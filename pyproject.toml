@@ -85,6 +85,9 @@ extras = [
     "pyarrow",
     "netCDF4",
     "h5netcdf",
+    # HDF5 compression filters HDF5 itself lacks, such as the ZFP some
+    # OptoDAS files use; dascore imports it before opening an HDF5 file.
+    "hdf5plugin",
     # The ZARR format, both zarr formats 2 and 3; older zarr 3 releases
     # cannot open a UPath store.
     "zarr>=3.4",

@@ -5,6 +5,8 @@ Tests for optoDAS files.
 import json
 import os
 import shutil
+import subprocess
+import sys
 import warnings
 from fractions import Fraction
 
@@ -13,9 +15,10 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import UnknownFiberFormatError
+from dascore.exceptions import MissingOptionalDependencyError, UnknownFiberFormatError
 from dascore.io.optodas import OptoDASV8
 from dascore.utils.downloader import fetch
+from tests.test_io.test_puniu.test_puniu import write_puniu
 
 
 class TestOptoDASIssues:
@@ -266,6 +269,91 @@ class TestVersion7:
                 len(coord),
             )
         assert summary.attrs.experiment == patch.attrs.experiment
+
+
+def _zfp_copy(source, path, key):
+    """Copy an HDF5 file to path, its dataset `key` losslessly ZFP-compressed."""
+    hdf5plugin = pytest.importorskip("hdf5plugin")
+    shutil.copyfile(source, path)
+    with h5py.File(path, "r+") as h5:
+        data, attrs = h5[key][:], dict(h5[key].attrs)
+        del h5[key]
+        zfp = hdf5plugin.Zfp(reversible=True)
+        h5.create_dataset(key, data=data, **zfp).attrs.update(attrs)
+    return path
+
+
+class TestFilters:
+    """Filters HDF5 lacks, such as ZFP (32013), come from hdf5plugin."""
+
+    _code = "\n".join(
+        [
+            "import sys, numpy as np, dascore as dc",
+            "assert 'hdf5plugin' not in sys.modules",
+            "args = iter(sys.argv[1:])",
+            "for zfp, source in zip(args, args):",
+            "    assert np.array_equal(dc.read(zfp)[0].data, dc.read(source)[0].data)",
+        ]
+    )
+
+    @pytest.fixture(scope="class")
+    def paths(self, tmp_path_factory):
+        """A ZFP copy of an OptoDAS file, and the original."""
+        source = fetch("decimated_optodas.hdf5")
+        path = tmp_path_factory.mktemp("zfp") / "optodas.hdf5"
+        return _zfp_copy(source, path, "data"), source
+
+    @pytest.fixture(scope="class")
+    def puniu_paths(self, tmp_path_factory):
+        """A ZFP copy of a Puniu file, whose reader slices h5py itself."""
+        folder = tmp_path_factory.mktemp("zfp_puniu")
+        source = write_puniu(folder / "source.h5")
+        return _zfp_copy(source, folder / "puniu.h5", "default"), source
+
+    @pytest.fixture
+    def uninstalled(self, paths, monkeypatch, hide_module):
+        """hdf5plugin as if not installed: ZFP unregistered and not importable."""
+        hdf5plugin = pytest.importorskip("hdf5plugin")
+        h5py.h5z.unregister_filter(hdf5plugin.ZFP_ID)
+        # Dropped, so importing it again registers its filters again.
+        for name in [x for x in sys.modules if x.split(".")[0] == "hdf5plugin"]:
+            monkeypatch.delitem(sys.modules, name)
+        hide_module("hdf5plugin")
+        yield
+        hdf5plugin.register("zfp")
+
+    @pytest.mark.skipif(
+        sys.platform == "emscripten", reason="emscripten does not support processes"
+    )
+    def test_read(self, puniu_paths, paths):
+        """In a fresh process, where only dascore imports hdf5plugin, data read."""
+        cmd = [sys.executable, "-c", self._code, *map(str, puniu_paths + paths)]
+        out = subprocess.run(cmd, timeout=120, capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+
+    @pytest.mark.parametrize("load", [dc.read, dc.spool])
+    def test_install_after_error(self, paths, uninstalled, monkeypatch, load):
+        """Without hdf5plugin, reading names the filter; once installed, it reads."""
+        match = r"HDF5 filter 32013 H5Z-ZFP.*pip install hdf5plugin"
+        with pytest.raises(MissingOptionalDependencyError, match=match):
+            load(paths[0])[0]
+        monkeypatch.delitem(sys.modules, "hdf5plugin")  # as if installed now
+        expected = dc.read(paths[1])[0].data
+        np.testing.assert_array_equal(load(paths[0])[0].data, expected)
+
+    def test_other_read_error(self, tmp_path, hide_module):
+        """With hdf5plugin hidden, a corrupt gzip chunk still raises HDF5's error."""
+        hide_module("hdf5plugin")
+        path = tmp_path / "corrupt.hdf5"
+        shutil.copyfile(fetch("decimated_optodas.hdf5"), path)
+        with h5py.File(path, "r+") as h5:
+            data = h5["data"][:]
+            del h5["data"]
+            kwargs = {"chunks": data.shape, "compression": "gzip"}
+            out = h5.create_dataset("data", data=data, **kwargs)
+            out.id.write_direct_chunk((0, 0), b"not deflate")
+        with pytest.raises(OSError, match="read data"):
+            dc.read(path)
 
 
 class TestUnsupportedVersion:
