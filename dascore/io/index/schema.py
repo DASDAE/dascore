@@ -34,6 +34,8 @@ from typing import NamedTuple, get_args, get_type_hints
 # when an index written by an older dascore would be read wrongly rather
 # than merely incompletely -- including when what a *stored value* means
 # changes, not only when a column does.
+# Version 43 reads Aragon HDAS netCDF-4 exports as ARAGON_NETCDF, not
+# NETCDF_CF.
 # Version 42 keeps a float grid's own terms, so a patch cut from a longer
 # grid rebuilds the labels it holds, and DASDAE data offsets.
 # Version 41 indexes patches by start time and keeps the longest time span
@@ -83,7 +85,7 @@ from typing import NamedTuple, get_args, get_type_hints
 # version 15 stored source coordinate and numeric attribute dtypes.
 # Earlier indexes lack the metadata required for reconstruction and are
 # rebuilt when opened.
-INDEX_VERSION = 42
+INDEX_VERSION = 43
 # Identity string so any tool can sanity-check what it opened.
 WHAT_IS_THIS = "dascore_spool_index"
 

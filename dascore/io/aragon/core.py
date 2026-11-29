@@ -6,7 +6,7 @@ import dascore as dc
 from dascore.constants import snap_type
 from dascore.io.netcdf.core import NetCDFNoCF
 from dascore.utils.hdf5 import H5Reader
-from dascore.utils.misc import _maybe_unpack, unbyte
+from dascore.utils.misc import _maybe_unpack, iterate, unbyte
 
 # The root attr holding the gauge length, in m.
 _GAUGE_ATTR = "Global_RAM_User_SET_Pulse_Width_(meter)"
@@ -30,22 +30,26 @@ class AragonNetCDFV1(NetCDFNoCF):
 
     def get_version(self, resource: H5Reader, **kwargs) -> str | None:
         """Return "1" for a netCDF-4 file marked ``das_type = "aragon"``."""
-        if unbyte(resource.attrs.get("das_type")) != "aragon":
+        marked = unbyte(resource.attrs.get("das_type")) == "aragon"
+        if not (marked and "strain" in resource):
             return None
-        is_netcdf = super().get_version(resource) is not None
-        return self.version if is_netcdf and "strain" in resource else None
+        return self.version if super().get_version(resource) else None
 
     def get_metadata(
         self, resource: H5Reader, *, snap: snap_type = ("time",)
     ) -> list[dc.PatchMeta]:
         """Describe the strain payload; see the class docstring."""
+        if not isinstance(snap, bool):  # the file names distance position
+            snap = tuple("position" if x == "distance" else x for x in iterate(snap))
         gauge = float(_maybe_unpack(resource.attrs[_GAUGE_ATTR]))
-        return [
-            meta.rename_coords(position="distance").update_attrs(
+        out = []
+        for meta in super().get_metadata(resource, snap=snap):
+            coords = meta.coords.rename_coord(position="distance")
+            meta = meta.update(coords=coords, dims=coords.dims).update_attrs(
                 data_category="DAS",
                 data_type="strain",
                 data_units="nanostrain",
                 gauge_length=gauge,
             )
-            for meta in super().get_metadata(resource, snap=snap)
-        ]
+            out.append(meta)
+        return out

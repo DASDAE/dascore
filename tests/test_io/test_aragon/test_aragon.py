@@ -59,6 +59,12 @@ class TestGetFormat:
             h5.move("strain", "temperature")
         assert AragonNetCDFV1().get_format(copy) is False
 
+    def test_not_netcdf_not_claimed(self, copy):
+        """A marked strain file not written through netCDF is not claimed."""
+        with h5py.File(copy, "r+") as h5:
+            del h5.attrs["_NCProperties"]
+        assert AragonNetCDFV1().get_format(copy) is False
+
 
 class TestRead:
     """Tests for the patch the reader returns."""
@@ -90,3 +96,15 @@ class TestRead:
         assert time.step is not None
         patch.pass_filter(time=(None, 10))
         assert dc.read(path, snap=False)[0].get_coord("time").step is None
+
+    def test_snap_names_distance(self, copy):
+        """A snap naming distance snaps the stored positions."""
+        with h5py.File(copy, "r+") as h5:
+            h5["position"][::2] += 0.01
+        assert dc.read(copy)[0].get_coord("distance").step is None
+        patch = dc.read(copy, snap=("distance",))[0]
+        assert patch.get_coord("distance").step is not None
+
+    def test_no_history(self, patch):
+        """Naming position distance is part of the read, not a processing step."""
+        assert patch.attrs.history == ()
