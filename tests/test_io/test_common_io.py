@@ -37,6 +37,7 @@ from dascore.io import BinaryReader, FiberIO
 from dascore.io import utils as io_utils
 from dascore.io.ai4eps import AI4EPSV1
 from dascore.io.ap_sensing import APSensingV10
+from dascore.io.aragon import AragonNetCDFV1
 from dascore.io.arrow import ArrowV1
 from dascore.io.asdf import ASDFV1
 from dascore.io.core import _default_snap, _required_resource_type
@@ -168,6 +169,7 @@ def puniu_matrix_file(tmp_path_factory):
 COMMON_IO_READ_TESTS = {
     AI4EPSV1(): ("ai4eps_1.h5",),
     APSensingV10(): ("ap_sensing_1.hdf5",),
+    AragonNetCDFV1(): ("aragon_netcdf_1.h5",),
     **{io: (_written(_ARROW_FILE),) for io in _ARROW_IOS},
     ASDFV1(): (_written(_ASDF_FILE),),
     DASDAEV1(): ("example_dasdae_event_1.h5",),
