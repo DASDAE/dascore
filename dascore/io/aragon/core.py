@@ -18,9 +18,10 @@ class AragonNetCDFV1(NetCDFNoCF):
 
     A ``strain`` (time, position) array in nanostrain, with the HDAS header
     as root attrs and ``das_type = "aragon"``. It reads as NETCDF_CF
-    version 0 does, with position named distance, nanostrain units, the
-    gauge length, and time snapped by default: the stored times restate a
-    grid, spaced (n - 1) / n of 1 / ``trigger_frequency`` apart.
+    version 0 does, with position named distance, those units, the header's
+    pulse width as the gauge length, and time snapped by default: the
+    stored times restate a grid, spaced (n - 1) / n of
+    1 / ``trigger_frequency`` apart.
     """
 
     name = "ARAGON_NETCDF"
@@ -29,7 +30,10 @@ class AragonNetCDFV1(NetCDFNoCF):
     fallback = False
 
     def get_version(self, resource: H5Reader, **kwargs) -> str | None:
-        """Return "1" for a netCDF-4 file marked ``das_type = "aragon"``."""
+        """
+        Return "1" for a netCDF-4 file marked ``das_type = "aragon"`` with a
+        ``strain`` variable.
+        """
         marked = unbyte(resource.attrs.get("das_type")) == "aragon"
         if not (marked and "strain" in resource):
             return None
@@ -39,17 +43,17 @@ class AragonNetCDFV1(NetCDFNoCF):
         self, resource: H5Reader, *, snap: snap_type = ("time",)
     ) -> list[dc.PatchMeta]:
         """Describe the strain payload; see the class docstring."""
-        if not isinstance(snap, bool):  # the file names distance position
+        if not isinstance(snap, bool):  # distance is stored as position
             snap = tuple("position" if x == "distance" else x for x in iterate(snap))
         gauge = float(_maybe_unpack(resource.attrs[_GAUGE_ATTR]))
-        out = []
-        for meta in super().get_metadata(resource, snap=snap):
-            coords = meta.coords.rename_coord(position="distance")
-            meta = meta.update(coords=coords, dims=coords.dims).update_attrs(
+        return [
+            meta.update(
+                coords=meta.coords.rename_coord(position="distance")
+            ).update_attrs(
                 data_category="DAS",
                 data_type="strain",
                 data_units="nanostrain",
                 gauge_length=gauge,
             )
-            out.append(meta)
-        return out
+            for meta in super().get_metadata(resource, snap=snap)
+        ]

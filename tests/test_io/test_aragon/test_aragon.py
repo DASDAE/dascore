@@ -12,6 +12,10 @@ import dascore as dc
 from dascore.io.aragon import AragonNetCDFV1
 from dascore.utils.downloader import fetch
 
+# Reading goes through the netCDF reader's xarray/h5netcdf engine.
+pytest.importorskip("xarray")
+pytest.importorskip("h5netcdf")
+
 FIXTURE = "aragon_netcdf_1.h5"
 
 
@@ -85,8 +89,8 @@ class TestRead:
 
     def test_time_snapped_by_default(self, patch, raw, path):
         """
-        The stored times snap from their ends, so filters run; their step
-        is (n - 1) / n of 1 / trigger_frequency, which is not used.
+        The stored times snap from their ends, not from trigger_frequency,
+        so filters run; snap=False keeps them with no step.
         """
         offsets = raw[1]
         time = patch.get_coord("time")
@@ -97,14 +101,15 @@ class TestRead:
         patch.pass_filter(time=(None, 10))
         assert dc.read(path, snap=False)[0].get_coord("time").step is None
 
-    def test_snap_names_distance(self, copy):
+    @pytest.mark.parametrize("snap", ["distance", ("distance",), ["distance"]])
+    def test_snap_names_distance(self, copy, snap):
         """A snap naming distance snaps the stored positions."""
         with h5py.File(copy, "r+") as h5:
             h5["position"][::2] += 0.01
         assert dc.read(copy)[0].get_coord("distance").step is None
-        patch = dc.read(copy, snap=("distance",))[0]
+        patch = dc.read(copy, snap=snap)[0]
         assert patch.get_coord("distance").step is not None
 
     def test_no_history(self, patch):
-        """Naming position distance is part of the read, not a processing step."""
+        """Renaming position to distance is part of the read, not a processing step."""
         assert patch.attrs.history == ()
