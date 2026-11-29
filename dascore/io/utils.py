@@ -13,6 +13,7 @@ from typing import Any, cast
 
 import numpy as np
 import pandas as pd
+from h5py import Dataset as H5pyDataset
 
 import dascore as dc
 from dascore.constants import _DASCORE_DIR, INVENTORY_ATTRS, snap_type
@@ -29,6 +30,7 @@ from dascore.exceptions import (
 )
 from dascore.models import ArrayLike
 from dascore.units import convert_units, get_quantity, get_quantity_str
+from dascore.utils.hdf5 import _load_missing_filters
 from dascore.utils.misc import _maybe_unpack, _to_slice, iterate, unbyte
 from dascore.utils.patch import _uneven_message
 from dascore.utils.time import to_exact_fraction
@@ -359,7 +361,13 @@ def slice_dataset(
     Terra15 file whose trailing rows were never written.
     """
     shape = dataset.shape if shape is None else shape
-    return dataset[windows_to_slices(windows, shape)]
+    slices = windows_to_slices(windows, shape)
+    try:
+        return dataset[slices]
+    except OSError:
+        if not (isinstance(dataset, H5pyDataset) and _load_missing_filters(dataset)):
+            raise
+        return dataset[slices]
 
 
 def stored_coord(

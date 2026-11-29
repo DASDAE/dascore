@@ -26,7 +26,7 @@ These install the latest stable release. To try a newer pre-release, see [Pre-re
 
 ## Optional extras
 
-`[extras]` adds SEG-Y, miniSEED, Zarr, and NetCDF support, plus xarray and dask (for [xarray support](tutorial/xarray.qmd)), Parquet (for saving annotations), ObsPy, and faster numerical backends. Without it, `dascore` alone is a lighter install that reads the HDF5-based formats most DAS instruments write.
+`[extras]` adds SEG-Y, miniSEED, Zarr, and NetCDF support, plus xarray and dask (for [xarray support](tutorial/xarray.qmd)), Parquet (for saving annotations), ObsPy, the HDF5 compression filters some files use (such as ZFP), and faster numerical backends. Without it, `dascore` alone is a lighter install that reads the HDF5-based formats most DAS instruments write.
 
 ## Pre-releases
 
