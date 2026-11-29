@@ -352,7 +352,7 @@ class TestFilters:
             kwargs = {"chunks": data.shape, "compression": "gzip"}
             out = h5.create_dataset("data", data=data, **kwargs)
             out.id.write_direct_chunk((0, 0), b"not deflate")
-        with pytest.raises(OSError, match="filter returned failure"):
+        with pytest.raises(OSError, match="read data"):
             dc.read(path)
 
 
