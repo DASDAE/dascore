@@ -2133,7 +2133,10 @@ class TestConformBoundaryPolicy:
         at all, and conform's own default reports it rather than
         quietly returning an empty spool.
         """
+        # follows `patch`, since one covering the same times is no member
+        time = patch.get_coord("time")
         other = patch.update_attrs(acquisition_key="DAS.R2D1..OTHER")
+        other = other.update_coords(time_min=time.max() + time.step)
         merged = dc.spool([patch, other]).chunk(time=None, group="tag", conflict="drop")
         assert "acquisition_key" not in merged.get_contents().columns
         with pytest.raises(UnresolvedPatchError, match="does not describe"):
