@@ -597,15 +597,18 @@ class TestUsageErrors:
         assert "error:" in captured.err
         assert "Traceback" not in captured.err
 
-    def test_closed_pipe(self, monkeypatch, capfd):
+    def test_closed_pipe(self, monkeypatch, capsys, tmp_path):
         """A reader that stops early, such as `head`, ends the command quietly."""
 
         def closed():
             raise BrokenPipeError
 
         monkeypatch.setattr("dascore.cli.read_bootstrap", closed)
-        assert main(["skill", "--bootstrap"]) == 1
-        assert capfd.readouterr().err == ""
+        # Redirect an independent stream; pytest must still read its own capture.
+        with (tmp_path / "stdout").open("w") as stdout, monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", stdout)
+            assert main(["skill", "--bootstrap"]) == 1
+        assert capsys.readouterr().err == ""
 
 
 class TestKeywordMetadata:

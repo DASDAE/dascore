@@ -2,7 +2,7 @@
 The kernel every operation runs on a lazy array, unless it registers its own.
 
 It computes nothing. It asks the processor for its
-`dascore._lazy.contract` for the input's dtype and the
+chunk contract (`dascore._lazy.contract`) for the input's dtype and the
 plan -- a contract written above the class which owns the kernel describes
 some other kernel, so it does not count -- then:
 

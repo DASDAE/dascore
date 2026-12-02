@@ -406,7 +406,7 @@ class TestProgressLine:
 
     def test_padded_counter(self):
         """Quarto pads the counter to the width of the total."""
-        line = "[ 980/1395] api/dascore/utils/_display/Table.qmd"
+        line = "[ 980/1395] api/dascore/utils/display/Table.qmd"
 
         assert _doc_report._PROGRESS.match(line)["path"].endswith("Table.qmd")
 
