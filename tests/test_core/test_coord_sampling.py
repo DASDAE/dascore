@@ -1,4 +1,4 @@
-"""Tests for a coordinate's step, its jittered and gapped flags, and inference."""
+"""Tests for a coordinate's step, its segments, and inference."""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ from fractions import Fraction
 import h5py
 import numpy as np
 import pytest
-from pydantic import ValidationError
 
 import dascore as dc
 import dascore.utils.patch
 from dascore.core.coords import NumericCoord, get_coord
 from dascore.exceptions import CoordError
-from dascore.io.dasdae.utils import _read_coord, _save_coord
+from dascore.io.dasdae.utils import _read_stored_coord, _save_coord
+from tests.conftest import segment_layout
 
 T0 = np.datetime64("2024-01-01T00:00:00", "ns")
 MS = np.timedelta64(1, "ms")
@@ -54,53 +54,43 @@ def _no_warning(func, *args, **kwargs):
         return func(*args, **kwargs)
 
 
-class TestFlags:
-    """A step and two independent flags describe how a coordinate is sampled."""
+class TestSampling:
+    """Only one grid has a step; segments and labels state none."""
 
     def test_range(self):
-        """A range is evenly sampled, neither jittered nor gapped."""
+        """A range is one grid, evenly sampled on its step."""
         coord = get_coord(start=0, stop=10, step=1)
-        assert coord.evenly_sampled
-        assert not coord.jittered and not coord.gapped
+        assert coord.evenly_sampled and coord.runs_count == 1 and coord.step == 1
 
     def test_gapped(self):
-        """Labels on a stated grid with skipped positions are gapped."""
+        """Labels on a stated grid with skipped positions are segments."""
         coord = get_coord(data=[1, 3, 4, 10, 11, 12], step=1)
-        assert coord.gapped and not coord.jittered
-        assert not coord.evenly_sampled
-        assert coord.step == 1
-
-    def test_jittered(self):
-        """Labels within half a step of a grid keep it and are jittered."""
-        values = _jittered_floats()
-        coord = get_coord(data=values, snap=False)
-        assert coord.jittered and not coord.gapped
-        assert not coord.evenly_sampled
-        assert coord.step == pytest.approx(1.0, rel=0.05)
-        np.testing.assert_array_equal(coord.values, values)
+        assert coord.runs_count == 3 and not coord.evenly_sampled
+        # segments share no grid; each states its own step
+        assert coord.step is None and {x.step for x in coord.segments} == {1}
 
     def test_jittered_and_gapped(self):
-        """Jitter and holes are independent; a coordinate can have both."""
-        coord = get_coord(data=[0.0, 1.1, 1.9, 5.05, 6.0], step=1.0)
-        assert coord.jittered and coord.gapped
-        assert coord.missing().count == 2
+        """Labels off a stated grid, with skipped positions, are one list."""
+        values = [0.0, 1.1, 1.9, 5.05, 6.0]
+        coord = get_coord(data=values, step=1.0)
+        assert coord.runs_count == 1 and coord.step is None
+        np.testing.assert_array_equal(coord.values, values)
 
     def test_irregular(self):
-        """A coordinate with no step is neither jittered nor gapped."""
+        """A coordinate of irregular labels has no step."""
         coord = get_coord(data=[0.0, 1.0, 5.0, 6.0])
         assert coord.step is None
-        assert not coord.jittered and not coord.gapped
         assert not coord.evenly_sampled
 
     def test_string_coord(self):
-        """Coordinates outside the sampling rules have neither flag."""
+        """Coordinates outside the sampling rules have no step."""
         coord = get_coord(data=np.array(["a", "b"]))
-        assert not coord.jittered and not coord.gapped
+        assert coord.step is None and not coord.evenly_sampled
 
-    def test_stored_labels_on_their_step(self):
-        """Stored labels sitting exactly on their step are evenly sampled."""
-        coord = NumericCoord.from_labels(np.arange(10), step=1)
-        assert coord.evenly_sampled
+    def test_labels_on_their_step(self):
+        """Labels sitting exactly on a stated step are its grid."""
+        coord = get_coord(data=np.arange(10), step=1)
+        assert coord.evenly_sampled and coord._grid is not None
 
 
 class TestInference:
@@ -124,18 +114,18 @@ class TestInference:
         assert get_coord(data=values, snap=snap).step is None
 
     def test_jittered_floats(self):
-        """Labels too jittered for the released snap get a step and the flag."""
+        """Labels too jittered for the released snap are labels, with no step."""
         values = _jittered_floats()
         coord = _no_warning(get_coord, data=values)
-        assert coord.jittered and coord.step is not None
+        assert coord.step is None
         np.testing.assert_array_equal(coord.values, values)
 
     def test_jittered_times(self):
-        """Time labels a nanosecond off their grid are jittered, judged exactly."""
+        """Time labels a nanosecond off their grid are labels, judged exactly."""
         jitter = np.tile([0, 1, -1], 10)[:30].astype("timedelta64[ns]")
         values = T0 + np.arange(30) * MS + jitter
         coord = get_coord(data=values, snap=False)
-        assert coord.jittered and coord.step == MS
+        assert coord.step is None and not coord.evenly_sampled
         np.testing.assert_array_equal(coord.values, values)
 
     @pytest.mark.parametrize("snap", [None, False])
@@ -152,24 +142,46 @@ class TestInference:
         coord = get_coord(data=_drifting_floats(), snap=False)
         assert coord.step is None
 
-    def test_far_from_zero(self):
-        """Floats far from zero are on their grid within a few ulps."""
+    @pytest.mark.parametrize("snap", [None, True, False])
+    def test_far_from_zero(self, snap):
+        """Floats far from zero are their grid within a few ulps, in every mode."""
         values = 1.6e9 + np.arange(1000) * 1e-3
-        coord = get_coord(data=values, snap=False)
-        assert coord.evenly_sampled
-        np.testing.assert_array_equal(coord.values, values)
+        coord = get_coord(data=values, snap=snap)
+        span = (values[-1] - values[0]) / (len(values) - 1)
+        assert coord.evenly_sampled and coord.step == pytest.approx(span)
+        ulps = 8 * np.spacing(values.max())
+        np.testing.assert_allclose(coord.values, values, rtol=0, atol=ulps)
 
-    def test_float32_held_in_float64(self):
+    @pytest.mark.parametrize("snap", [None, True, False])
+    def test_float32_held_in_float64(self, snap):
         """float64 labels holding float32 values are judged as float32."""
         values = np.linspace(0, 100, 1001, dtype=np.float32).astype(np.float64)
-        coord = get_coord(data=values, snap=False)
-        assert coord.evenly_sampled
-        np.testing.assert_array_equal(coord.values, values)
+        coord = get_coord(data=values, snap=snap)
+        span = (values[-1] - values[0]) / (len(values) - 1)
+        assert coord.evenly_sampled and coord.step == pytest.approx(span)
+        ulps = 8 * float(np.spacing(np.float32(100)))
+        np.testing.assert_allclose(coord.values, values, rtol=0, atol=ulps)
+
+    def test_rounded_last_label_is_in_bounds(self):
+        """Lookups take a label within the grid's allowance of its end, not past it."""
+        dist = np.arange(300) * 0.1  # the grid's last label is 29.9 rounded down
+        time = T0 + np.arange(20) * MS
+        coords = {"distance": dist, "time": time}
+        patch = dc.Patch(
+            data=np.ones((300, 20)), coords=coords, dims=("distance", "time")
+        )
+        coord = patch.get_coord("distance")
+        assert coord.max() < dist[-1] and coord.get_next_index(dist[-1]) == 299
+        assert patch.taper_range(distance=(0, 1, 28, dist[-1])).shape == patch.shape
+        assert patch.correlate(distance=dist[-1]).shape[0] == 300
+        assert coord.get_next_index(dist[-1] + 1e-8) == 299  # 1e-7 steps
+        with pytest.raises(ValueError, match="out of bounds"):
+            coord.get_next_index(dist[-1] + 1e-6)  # 1e-5 steps
 
     def test_descending(self):
         """A descending grid is judged as the ascending one is."""
         values = (1.6e9 + np.arange(1000) * 1e-3)[::-1]
-        coord = get_coord(data=values, snap=False)
+        coord = get_coord(data=values)
         assert coord.evenly_sampled and coord.step < 0
 
     def test_1024_hz_nanoseconds(self):
@@ -234,20 +246,25 @@ class TestMicrosecondGrid:
         holed = time[np.r_[0:2000, 2010:4000]]
         with h5py.File(tmp_path / "holed.h5", "w") as h5:
             _save_coord(holed, "_coord_time", h5, compact=True)
-            back = _read_coord(h5["_coord_time"], "time", {}, snap=False)
-        assert back.step_exact == Fraction(1, 1024) and not back.jittered
-        assert back.gapped and np.array_equal(back.values, holed.values)
+            back = _read_stored_coord(h5["_coord_time"], "time", {})
+        assert back.runs_count == 2
+        assert {x.step_exact for x in back.segments} == {Fraction(1, 1024)}
+        assert np.array_equal(back.values, holed.values)
 
-    def test_dasdae_strided_run_keeps_its_step(self, tmp_path):
-        """A stored run one stride apart reads back on its declared step."""
-        sparse = get_coord(data=np.arange(0, 2000, 2), step=1)
+    def test_dasdae_strided_segment_reads_back_as_its_grid(self, tmp_path):
+        """
+        Labels one stride apart, a segment of labels once concatenated, which
+        states no step, read back as the grid inference finds in them.
+        """
+        sparse = NumericCoord.from_labels(np.arange(0, 2000, 2))
         dense = get_coord(start=3000, stop=3010, step=1)
         coord = dc.core.coords.concat_coords(sparse, dense)
+        assert segment_layout(coord) == [("Labels", None, 1000), ("Grid", 1, 10)]
         with h5py.File(tmp_path / "strided.h5", "w") as h5:
             _save_coord(coord, "_coord_x", h5, compact=True)
-            back = _read_coord(h5["_coord_x"], "x", {}, snap=False)
-        assert back.step == 1 and back.gapped
-        np.testing.assert_array_equal(back.values, coord.values)
+            back = _read_stored_coord(h5["_coord_x"], "x", {})
+        assert back == coord
+        assert segment_layout(back) == [("Grid", 2, 1000), ("Grid", 1, 10)]
 
     def test_dasdae_round_trip(self, coord, labels, tmp_path):
         """DASDAE stores the grid and reads back the same labels."""
@@ -268,9 +285,8 @@ class TestMicrosecondGrid:
         """Missing positions of a microsecond grid are microsecond labels."""
         coord = get_coord(data=labels)
         holed = coord[np.r_[0:10, 15:30]]
-        missing = holed.missing()
-        assert missing.count == 5
-        np.testing.assert_array_equal(missing.positions(), labels[10:15])
+        assert [x.step_exact for x in holed.segments] == [coord.step_exact] * 2
+        np.testing.assert_array_equal(holed.values, labels[np.r_[0:10, 15:30]])
 
     def test_month_labels(self):
         """Months have no length in ticks, so they find no fractional grid."""
@@ -291,52 +307,27 @@ class TestStatedStep:
     """With a stated step, labels are placed on that grid (rule 2)."""
 
     def test_holes(self):
-        """Skipped positions are holes."""
+        """Skipped positions end a segment of the grid."""
         coord = get_coord(data=[0.0, 1.0, 2.0, 5.0, 6.0], step=1.0)
-        assert coord.gapped and coord.missing().count == 2
-
-    def test_jitter(self):
-        """Labels off the stated grid by under half a step are kept, jittered."""
-        values = np.array([0.0, 1.1, 1.95, 3.02])
-        coord = get_coord(data=values, step=1.0)
-        assert coord.jittered and not coord.gapped
-        assert coord.step == 1.0
-        np.testing.assert_array_equal(coord.values, values)
+        assert [(len(x), x.step) for x in coord.segments] == [(3, 1.0), (2, 1.0)]
 
     def test_integer_jitter(self):
-        """Integer labels off the stated grid are jittered, judged exactly."""
+        """Integer labels off the stated grid are labels, judged exactly."""
         coord = get_coord(data=[0, 10, 21, 30], step=10)
-        assert coord.jittered and coord.step == 10
+        assert coord.step is None and not coord.evenly_sampled
 
-    def test_one_position_raises(self):
-        """Two labels on one grid position raise."""
-        with pytest.raises(CoordError, match="one position"):
-            get_coord(data=[0.0, 1.0, 1.3, 2.0], step=1.0)
-
-    def test_drift_raises(self):
-        """Labels drifting half a step or more from the stated grid raise."""
-        with pytest.raises(CoordError, match="half a step"):
-            get_coord(data=np.arange(100) * 1.02, step=1.0)
+    def test_one_position(self):
+        """Two labels on one grid position are labels the step does not place."""
+        values = [0.0, 1.0, 1.3, 2.0]
+        coord = get_coord(data=values, step=1.0)
+        assert coord.step is None
+        np.testing.assert_array_equal(coord.values, values)
 
     def test_unsigned_past_int64(self):
         """Unsigned labels past the int64 range are kept, with no step."""
         values = np.array([0, 2**64 - 1], dtype=np.uint64)
         coord = get_coord(data=values, snap=False)
         np.testing.assert_array_equal(coord.values, values)
-
-    def test_drift_across_runs_drops_the_step(self):
-        """Offsets accumulating over many joined runs leave no common grid."""
-        pieces = [
-            NumericCoord.from_labels(np.array([1.8 * k, 1.8 * k + 0.9]), step=1.0)
-            for k in range(6)
-        ]
-        assert all(x.step == 1.0 for x in pieces)
-        assert dc.core.coords.concat_coords(*pieces).step is None
-
-    def test_stored_drift_raises(self):
-        """Stored labels drifting from their step are refused when built too."""
-        with pytest.raises(ValidationError, match="half a step"):
-            NumericCoord.from_labels(np.arange(100) * 1.02, step=1.0)
 
 
 class TestReleasedSnapping:
@@ -346,7 +337,7 @@ class TestReleasedSnapping:
         """The default reads labels exactly, as snap=False does, silently."""
         values = _slightly_jittered_floats()
         coord = _no_warning(get_coord, data=values)
-        assert coord.jittered
+        assert coord.step is None
         np.testing.assert_array_equal(coord.values, values)
 
     def test_snap_true_is_silent(self):
@@ -361,18 +352,11 @@ class TestReleasedSnapping:
         assert out == coord
 
     def test_snap_true_puts_stored_labels_on_a_grid(self):
-        """Labels on their step within rounding become a grid under snap=True."""
+        """Labels on their step within rounding are a grid, snapped or not."""
         values = np.linspace(0, 100, 1001, dtype=np.float32)[:100]
-        assert get_coord(data=values)._grid is None
+        assert get_coord(data=values)._grid is not None
         out = _no_warning(get_coord, data=values, snap=True)
         assert out.evenly_sampled and out._grid is not None
-
-    def test_snap_false_is_exact(self):
-        """snap=False reads labels exactly."""
-        values = _slightly_jittered_floats()
-        coord = _no_warning(get_coord, data=values, snap=False)
-        assert coord.jittered
-        np.testing.assert_array_equal(coord.values, values)
 
     def test_on_grid_is_silent(self):
         """Labels already on a grid give the same result and no warning."""
@@ -405,12 +389,12 @@ class TestSelectionKeepsStep:
         return get_coord(start=0, stop=20, step=1)
 
     def test_mask(self, coord):
-        """A mask removing a block leaves a hole."""
+        """A mask removing a block leaves two segments on the original step."""
         mask = np.ones(20, dtype=bool)
         mask[5:10] = False
         out, _ = coord.select(mask)
-        assert out.step == 1 and out.gapped
-        assert out.missing().count == 5
+        assert out.step is None and out == coord[np.flatnonzero(mask)]
+        assert [(len(x), x.step) for x in out.segments] == [(5, 1), (10, 1)]
 
     def test_regular_mask(self, coord):
         """Samples one stride apart, by mask or array, are that stride."""
@@ -422,15 +406,6 @@ class TestSelectionKeepsStep:
         """Only an explicit stride gives a coarser step."""
         out = coord[::2]
         assert out.step == 2 and out.evenly_sampled
-
-    def test_jittered_holes_keep_their_positions(self):
-        """A hole in jittered labels counts the samples removed, or states no step."""
-        jittered = get_coord(data=[0.0, 1.1, 1.9, 3.05, 4.0], step=1.0)
-        out = jittered[np.array([0, 3, 4])]
-        assert out.step == 1.0 and out.missing().count == 2
-        # 2.8 is nearer three steps than the two it was taken from
-        wide = get_coord(data=[0.0, 1.4, 2.8, 3.6], step=1.0)
-        assert wide[np.array([0, 2, 3])].step is None
 
     def test_stepless_take_stays_stepless(self):
         """Removing samples from labels with no step invents no grid."""
@@ -449,13 +424,13 @@ class TestSelectionKeepsStep:
             coord[np.array([0, 50])]
 
     def test_stored_grid_stacks(self):
-        """Tiles of labels on their step within rounding are placed by that step."""
+        """Tiles of labels on their step within rounding, a grid, take its step."""
         values = np.linspace(0, 100, 1001, dtype=np.float32)[:100]
-        distance = get_coord(data=values, snap=False)
-        assert distance.evenly_sampled and distance._grid is None
+        distance = get_coord(data=values)
+        assert distance.evenly_sampled and distance._grid is not None
         patch = dc.get_example_patch().select(distance=(0, 100), samples=True)
         patch = patch.update_coords(distance=distance)
-        out = patch.tile_apply(lambda x: x, mode="stack", distance=10, samples=True)
+        out = patch.window(distance=10, samples=True).apply(lambda x: x, mode="stack")
         offsets = out.get_coord("distance_offset").values
         np.testing.assert_allclose(offsets, np.arange(10) * 0.1, atol=1e-5)
 
@@ -472,26 +447,26 @@ class TestSelectionKeepsStep:
         data[tuple(index)] = np.nan
         out = random_patch.new(data=data).dropna("time")
         time = out.get_coord("time")
-        assert time.step == random_patch.get_coord("time").step
-        assert time.missing().count == 10
+        step = random_patch.get_coord("time").step
+        assert time.runs_count == 2 and {x.step for x in time.segments} == {step}
 
     def test_isel_array(self, random_patch):
         """Picking positions leaves holes."""
         out = random_patch.isel(time=[0, 1, 2, 7, 8])
         time = out.get_coord("time")
-        assert time.step == random_patch.get_coord("time").step
-        assert time.missing().count == 4
+        step = random_patch.get_coord("time").step
+        assert time.runs_count == 2 and {x.step for x in time.segments} == {step}
 
     def test_isel_slice_of_gapped(self, holed_patch):
-        """Slicing a gapped coordinate by position keeps its step."""
+        """Slicing a segmented coordinate by position keeps its segments."""
         out = holed_patch.isel(time=slice(50, 70))
         time = out.get_coord("time")
-        assert time.step == 1.0 and time.gapped
+        assert [(len(x), x.step) for x in time.segments] == [(10, 1.0), (10, 1.0)]
 
     def test_sel_of_gapped(self, holed_patch):
-        """Slicing a gapped coordinate by value keeps its step."""
+        """Slicing a segmented coordinate by value keeps its segments."""
         out = holed_patch.sel(time=slice(50.0, 110.0))
-        assert out.get_coord("time").gapped
+        assert out.get_coord("time").runs_count == 2
 
 
 class TestRequireEvenlySampled:
@@ -511,10 +486,20 @@ class TestRequireEvenlySampled:
             "stepless": stepless_seam_patch,
         }
 
-    @pytest.mark.parametrize("kind", ["gapped", "jittered", "stepless"])
-    def test_refuses(self, patches, kind):
-        """Gapped, jittered and stepless coordinates fail the check."""
-        with pytest.raises(CoordError, match=r"fill_gaps.*snap_coords"):
+    @pytest.mark.parametrize(
+        ("kind", "match"),
+        [
+            ("gapped", r"segments\. Use Patch\.fill_gaps.*snap_coords"),
+            ("jittered", r"no step\. Use Patch\.snap_coords"),
+            ("stepless", r"no step\. Use Patch\.snap_coords"),
+        ],
+    )
+    def test_refuses(self, patches, kind, match):
+        """
+        Gapped, jittered and stepless coordinates fail the check; one list of
+        labels has no gaps to fill, so only snap_coords is named for it.
+        """
+        with pytest.raises(CoordError, match=match):
             patches[kind].get_coord("time", require_evenly_sampled=True)
 
     def test_require_no_holes_removed(self):

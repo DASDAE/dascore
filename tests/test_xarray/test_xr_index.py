@@ -10,9 +10,9 @@ import pytest
 
 import dascore as dc
 from dascore.core.coords import (
-    Grid,
-    Labels,
+    BaseStringCoord,
     NumericCoord,
+    _float_allowance,
     concat_coords,
     get_coord,
 )
@@ -302,7 +302,7 @@ class TestIsel:
         lazy, _ = _pair(coord)
         assert isinstance(lazy.isel(x=slice(10, 60)).xindexes["x"], CoordIndex)
         strided = lazy.isel(x=slice(10, 60, 2)).xindexes["x"]
-        assert all(isinstance(run, Grid) for run in strided.coordinate.runs)
+        assert all(x.evenly_sampled for x in strided.coordinate.segments)
         assert np.array_equal(strided.coordinate.values, coord.values[10:60:2])
 
     def test_fancy_indexing_holds_its_picks(self):
@@ -310,7 +310,7 @@ class TestIsel:
         lazy, eager = _pair(MS)
         index = lazy.isel(x=[1, 5]).xindexes["x"]
         assert isinstance(index, CoordIndex)
-        assert isinstance(index.coordinate.runs[0], Labels)
+        assert not index.coordinate.segments[0].evenly_sampled
         _assert_same(
             lambda: lazy.isel(x=[0, 1, 2]) + lazy.isel(x=slice(0, 3)),
             lambda: eager.isel(x=[0, 1, 2]) + eager.isel(x=slice(0, 3)),
@@ -460,7 +460,7 @@ class TestConcat:
         """Parts which do not chain in order keep their labels, held as they are."""
         parts = self._parts(*pieces)
         out = xr.concat(parts, dim="x")
-        assert isinstance(out.xindexes["x"].coordinate.runs[0], Labels)
+        assert not out.xindexes["x"].coordinate.segments[0].evenly_sampled
         expected = np.concatenate([x["x"].values for x in parts])
         np.testing.assert_array_equal(out["x"].values, expected)
 
@@ -583,7 +583,13 @@ class TestAlignment:
         "steps,same,reads", [((1, (7, 6)), True, 8), (((6, 5), (4, 3)), False, 6)]
     )
     def test_labels_compare_in_blocks(self, monkeypatch, steps, same, reads):
-        """Labels are read a block at a time, stopping at the first difference."""
+        """
+        Labels are read a block at a time, stopping at the first difference.
+
+        A performance guard that keeps its spy: reading every label, or all
+        of them at once, gives the same answer, only with more memory and
+        time, so the reads are its only witness.
+        """
         first, second = (get_coord(start=0, step=x, shape=(6,)) for x in steps)
         original, sizes = NumericCoord._get_index_values, []
 
@@ -683,6 +689,28 @@ class TestFromVariables:
             lambda: eager.sel(x=eager["x"].values[3]),
         )
 
+    def test_rounded_labels_keep_their_step(self):
+        """
+        Float labels within the float allowance of a grid are held as that
+        grid through the index, on its exact step, and join a patch built by
+        default from the same labels.
+        """
+        dist = np.arange(300) * 0.1
+        time = np.datetime64("2024-01-01") + np.arange(50) * np.timedelta64(10, "ms")
+        data = np.random.default_rng(0).random((300, 50))
+        dims = ("distance", "time")
+        array = xr.DataArray(data, coords={"distance": dist, "time": time}, dims=dims)
+        indexed = array.drop_indexes("distance").set_xindex("distance", CoordIndex)
+        patch = xarray_to_patch(indexed)
+        coord = patch.get_coord("distance")
+        assert coord.evenly_sampled and coord.step == 0.1
+        moved = np.abs(coord.values - dist).max()
+        assert moved <= 2 * _float_allowance(dist, 0.1)
+        assert patch.pass_filter(distance=(None, 1)).shape == patch.shape
+        later = {"distance": dist, "time": time + np.timedelta64(500, "ms")}
+        built = dc.Patch(data=data, coords=later, dims=dims)
+        assert len(dc.spool([patch, built]).chunk(time=None)) == 1
+
     def test_aligns_with_a_lazy_array_without_reading_it(self, monkeypatch):
         """Equal labels align without evaluating the lazy side's labels."""
         lazy, eager = _pair(MS)
@@ -702,7 +730,7 @@ class TestFromVariables:
         text = xr.DataArray(np.arange(3), dims="x", coords={"x": ["a", "b", "c"]})
         out = text.drop_indexes("x").set_xindex("x", CoordIndex)
         picked = out.isel(x=[0, 1])
-        assert type(picked.xindexes["x"].coordinate).__name__ == "CoordString"
+        assert isinstance(picked.xindexes["x"].coordinate, BaseStringCoord)
         joined = xr.concat([picked, out.isel(x=[2])], "x")
         np.testing.assert_array_equal(joined["x"].values, ["a", "b", "c"])
 

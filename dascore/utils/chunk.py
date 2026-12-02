@@ -40,17 +40,22 @@ class ChunkPlan:
     members
         Instruction rows binding outputs to sources: `output_id`,
         `_patch_row`, the exact `{dim}_min/max` trim for that member, and
-        `_modified` (False when the member loads whole).
+        `_modified` (False when the member loads whole). A chunk plan's
+        members also say why each starts where it does
+        (`reason`), how far its stretch's grid moved its labels (`shift`,
+        in steps) and how many samples an earlier patch's overlap dropped
+        from it (`dropped`); a member of a stretch whose grid relabels it
+        carries its output's slice of that grid (`_{dim}_stretch`).
     dim
         The chunked dimension.
     value
         The requested chunk length (None for merge mode).
     params
-        Resolved parameters (group attrs, tolerances, overlap,
-        keep_partial, conflict, snap_coords, on_missing_dim) — recorded, not
-        referencing config.
+        Resolved parameters (group attrs, tolerances, max_shift, overlap,
+        keep_partial, conflict, on_missing_dim) — recorded, not referencing
+        config.
     trim_dims
-        Dimensions besides `dim` explicit windows trim (in `{dim}_min/max`).
+        Dimensions besides `dim` a window plan trims (in `{dim}_min/max`).
     """
 
     outputs: pd.DataFrame

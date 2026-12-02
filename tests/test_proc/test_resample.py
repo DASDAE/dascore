@@ -200,7 +200,13 @@ class TestDecimate:
             small_patch.decimate(distance=2)
 
     def test_scipy_decimation_gets_data(self, random_patch, monkeypatch):
-        """The scipy decimation helper receives the data, never the patch."""
+        """
+        The scipy decimation helper receives the data, never the patch.
+
+        An engine interface test that keeps its spy: scipy reads a patch
+        through its array interface, to the same values, so what the helper
+        is handed is its only witness.
+        """
         calls = []
 
         def decimate_spy(data, factor, ftype, axis):
@@ -421,14 +427,24 @@ class TestDecimateHoles:
     """Filtered decimation must not filter across a coordinate hole."""
 
     def test_filtered_holes_raise(self, holed_patch):
-        """Missing samples raise before filtering, naming the fixes."""
-        with pytest.raises(CoordError, match=r"not evenly sampled.*split_gaps"):
+        """More than one segment raises before filtering, naming the fixes."""
+        with pytest.raises(CoordError, match=r"segments.*fill_gaps.*split_gaps"):
             holed_patch.decimate(time=2)
 
+    def test_filtered_jitter_computes(self, jittered_patch, jittered_grid):
+        """One list of labels is an irregular axis, computed on by its labels."""
+        out = jittered_patch.decimate(time=2)
+        # every second label is kept as recorded, not as the step's grid
+        labels = jittered_patch.get_array("time")
+        np.testing.assert_array_equal(out.get_array("time"), labels[::2])
+        grid = jittered_grid.decimate(time=2)
+        assert out.get_coord("time") != grid.get_coord("time")
+        assert out.shape == grid.shape
+
     def test_stepless_runs(self, stepless_seam_patch):
-        """Step-less labels raise before filtering."""
-        with pytest.raises(CoordError, match="filtered decimate"):
-            stepless_seam_patch.decimate(time=2)
+        """Step-less labels are an irregular axis, which still decimates."""
+        out = stepless_seam_patch.decimate(time=2)
+        assert out.shape == (1, 60)
 
     def test_raw_striding_runs(self, holed_patch):
         """Striding without a filter still takes every nth sample."""
@@ -465,11 +481,23 @@ class TestShapeProcessors:
         assert not np.shares_memory(copied.data, random_patch.data)
 
     def test_decimate_factor_as_text(self, random_patch):
-        """Unfiltered, the factor is anything int takes; filtered, scipy's."""
+        """Unfiltered, the factor is any whole number int reads; filtered, scipy's."""
         out = random_patch.decimate(time="3", filter_type=None)
         assert out.equals(random_patch.decimate(time=3, filter_type=None))
         with pytest.raises(TypeError, match="cannot be interpreted as an integer"):
             random_patch.decimate(time="3")
+
+    def test_decimate_whole_float_factor(self, random_patch):
+        """Unfiltered, a whole float factor decimates as its integer does."""
+        out = random_patch.decimate(time=2.0, filter_type=None)
+        assert out.equals(random_patch.decimate(time=2, filter_type=None))
+
+    @pytest.mark.parametrize("filter_type", [None, "iir"])
+    @pytest.mark.parametrize("factor", [2.5, "2.5"])
+    def test_decimate_fractional_factor_raises(self, random_patch, filter_type, factor):
+        """A factor which is not a whole number is refused, not truncated."""
+        with pytest.raises(ParameterError, match="whole number"):
+            random_patch.decimate(time=factor, filter_type=filter_type)
 
     def test_interpolate_onto_text(self, random_patch):
         """Positions which are not numbers are scipy's to refuse."""

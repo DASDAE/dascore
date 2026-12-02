@@ -7,7 +7,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from tempfile import gettempdir
 from threading import Lock
 from typing import Literal
 
@@ -21,8 +20,9 @@ def _get_cache_root() -> Path:
 
 
 def _get_remote_cache_root() -> Path:
-    """Return the OS-appropriate temp directory used for remote-file caching."""
-    return Path(gettempdir()) / "dascore" / "remote_cache"
+    """Return the per-user directory used for remote-file caching."""
+    # Not the shared temp dir, where another user could claim the name first.
+    return _get_cache_root() / "remote_cache"
 
 
 class DascoreConfig(BaseModel):
@@ -163,10 +163,10 @@ class DascoreConfig(BaseModel):
         default=256,
         ge=1,
         description=(
-            "Runs a spool index stores per coordinate. A coordinate of more "
-            "runs (stretches between its holes, or of another sampling) is "
-            "stored by its envelope, step and flags, with a warning, and "
-            "read from its source when a report or plan needs its runs."
+            "Runs a spool index stores per coordinate; one of more runs is "
+            "stored by its envelope, with a warning, and read from its source "
+            "when a report or plan needs them. Removing samples (a mask, "
+            "dropna) past this many segments leaves one stepless label list."
         ),
     )
 
@@ -179,7 +179,7 @@ class DascoreConfig(BaseModel):
     # Remote IO and local materialization policy.
     remote_cache_dir: Path = Field(
         default_factory=_get_remote_cache_root,
-        description="Temporary directory used to materialize remote files locally.",
+        description="Private directory used to materialize remote files locally.",
     )
     allow_remote_cache: bool = Field(
         default=True,
@@ -231,6 +231,30 @@ class DascoreConfig(BaseModel):
             "merged dimension rather than whole. A selection reads only "
             "what it asks for whatever this is. Zero makes each source "
             "patch one block."
+        ),
+    )
+    numpy_fallback: Literal["raise", "warn", "ignore"] | None = Field(
+        default=None,
+        description=(
+            "What happens when an operation has no implementation for a "
+            "patch's array backend and can only run by converting the data "
+            "to NumPy: 'raise' refuses it, 'warn' converts with a "
+            "NumpyFallbackWarning, and 'ignore' converts silently. The "
+            "same setting decides whether lazy data are read into memory "
+            "for an operation with no chunk contract, and for a read, a "
+            "fill or a merge which cannot stay lazy. Arithmetic and NumPy "
+            "functions on a lazy patch are refused whatever it says. None, "
+            "the default, is 'raise' for lazy data and 'warn' otherwise."
+        ),
+    )
+    lazy_block_size: int = Field(
+        default=268_435_456,  # 256 MiB
+        ge=0,
+        description=(
+            "Most any one array should hold, in bytes, while the operations "
+            "pending on lazy patch data are run. Data which would need a "
+            "larger one are computed a chunk at a time, where the operations "
+            "allow it. Zero computes everything in one piece."
         ),
     )
     remote_hdf5_max_blocks: int = Field(

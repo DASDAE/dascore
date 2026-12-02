@@ -10,14 +10,14 @@ from typing import Any
 import numpy as np
 from pydantic import ConfigDict
 
-from dascore.core.processor import PatchProcessor
+from dascore.core.processor import PatchProcessor, _position_free_if_relative
 from dascore.exceptions import ParameterError
-from dascore.proc.basic import _scale_by
+from dascore.proc.basic import _as_float, _scale_by
 from dascore.units import Quantity
 from dascore.utils.array_api import array_namespace
 from dascore.utils.docs import compose_docstring
 from dascore.utils.misc import broadcast_for_index
-from dascore.utils.patch import _require_evenly_sampled, get_dim_axis_value
+from dascore.utils.patch import _refuse_segments, get_dim_axis_value
 from dascore.utils.signal import WINDOW_NAMES, get_ramp
 from dascore.utils.time import to_float
 
@@ -25,7 +25,7 @@ from dascore.utils.time import to_float
 def _get_taper_slices(patch, kwargs):
     """Get slice for start/end of patch."""
     dim, axis, value = get_dim_axis_value(patch, kwargs=kwargs)[0]
-    _require_evenly_sampled(patch, dim, "taper")
+    _refuse_segments(patch, dim, "taper")
     coord = patch.coords.coord_map[dim]
     if isinstance(value, Sequence | np.ndarray):
         if len(value) != 2:
@@ -71,8 +71,11 @@ class _Envelope(PatchProcessor):
     name = None
 
     def kernel(self, data, *, env):
-        """Return the data times the envelope."""
-        return _scale_by(data, env)
+        """Return the data times the envelope, keeping float data's dtype."""
+        data = _as_float(data)
+        return array_namespace(data).astype(
+            _scale_by(data, env), data.dtype, copy=False
+        )
 
 
 @compose_docstring(taper_type=sorted(WINDOW_NAMES))
@@ -98,13 +101,14 @@ class Taper(PatchProcessor):
 
     Returns
     -------
-    The tapered patch.
+    The tapered patch. Integer and boolean data become float64.
 
     Notes
     -----
-    A dimension with missing samples (holes in its step) raises; use
-    [split_gaps](`dascore.Patch.split_gaps`) or
-    [fill_gaps](`dascore.Patch.fill_gaps`) first.
+    A dimension of more than one segment (from `concatenate`, or samples
+    removed from its middle) raises; use [fill_gaps](`dascore.Patch.fill_gaps`)
+    or [split_gaps](`dascore.Patch.split_gaps`) first. One list of labels,
+    with or without a step, is an irregular axis, tapered by its labels.
 
     See Also
     --------
@@ -134,6 +138,12 @@ class Taper(PatchProcessor):
 
     model_config = ConfigDict(extra="allow")
 
+    # The ramps are a length of the window, never a place in it. Found
+    # against a float coordinate, a length can round a sample either way
+    # from one window to the next; in the windows of `Patch.window` every
+    # window is given the first one's, which is what a taper of each means.
+    position_free = True
+
     def get_metadata(self, meta):
         """Return the axis, the ramps, and where each meets the untouched middle."""
         shape = meta.shape
@@ -154,8 +164,9 @@ class Taper(PatchProcessor):
         return meta, plan
 
     def kernel(self, data, *, axis, start, stop, head, tail):
-        """Return the data with its ends scaled by the ramps, in its own dtype."""
+        """Return the data with its ends scaled by the ramps, as floats."""
         xp = array_namespace(data)
+        data = _as_float(data)
         spans = [(start, stop, None)]
         if head is not None:
             spans.insert(0, (None, start, head))
@@ -165,14 +176,14 @@ class Taper(PatchProcessor):
         for first, last, ramp in spans:
             piece = data[broadcast_for_index(data.ndim, axis, slice(first, last))]
             if ramp is not None:
-                # Scaled in float and cast back, as an in-place multiply was.
+                # The float64 ramps would promote single precision data.
                 piece = xp.astype(_scale_by(piece, ramp), data.dtype)
             pieces.append(piece)
         return xp.concat(pieces, axis=axis)
 
     def numpy_kernel(self, data, *, axis, start, stop, head, tail):
-        """Return a copy of the data with its ends scaled in place."""
-        out = np.array(data)
+        """Return a float copy of the data with its ends scaled in place."""
+        out = np.array(_as_float(data))
         for span, ramp in ((slice(None, start), head), (slice(stop, None), tail)):
             if ramp is not None:
                 inds = broadcast_for_index(out.ndim, axis, span)
@@ -325,6 +336,9 @@ class TaperRange(_Envelope):
     samples: Any = False
 
     model_config = ConfigDict(extra="allow")
+
+    # Where its values are measured from decides; see the function.
+    position_free = _position_free_if_relative
 
     def get_metadata(self, meta):
         """Return the envelope, shaped to broadcast along its axis."""

@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
+
 import numpy as np
 import pandas as pd
 import pytest
 from pydantic import ValidationError
 
 import dascore as dc
+from dascore.core import _spool_inventory
 from dascore.core.coords import get_coord
 from dascore.core.inventory import (
     Acquisition,
     CoordinateReferenceSystem,
     DistanceMap,
     FiberArray,
+    FiberSegment,
     Geometry,
     Inventory,
     Network,
@@ -130,6 +135,14 @@ class TestResolution:
         split = inventory.replace(old, old.new(acquisitions=(first, second)))
         with pytest.raises(PatchError, match="spans a change of acquisition"):
             patch.enrich(split, coords=False)
+
+    def test_straddling_an_unchanged_acquisition(self, patch, inventory):
+        """A network epoch inside the patch, repeating its acquisition, is no change."""
+        network = inventory.networks[0]
+        middle = patch.get_coord("time").values[len(patch.get_coord("time")) // 2]
+        epochs = (network.new(time_max=middle), network.new(time_min=middle))
+        split = inventory.new(networks=epochs).check()
+        assert patch.enrich(split, coords=False).attrs.gauge_length == 10.0
 
 
 class TestAttrs:
@@ -335,7 +348,8 @@ class TestChannelResolution:
     def test_channel_map_needs_a_channel_coord(self, patch, inventory):
         """A channel-axis map has nothing to read on a meters patch."""
         channel_map = _replace_acquisition(
-            inventory, distance_map=DistanceMap(channel=(0.0,), distance=(100.0,))
+            inventory,
+            distance_map=DistanceMap(channel=(0.0,), optical_distance=(100.0,)),
         )
         with pytest.raises(PatchError, match=r"\['channel'\]"):
             patch.enrich(channel_map, attrs=False, coords=("x",))
@@ -343,7 +357,8 @@ class TestChannelResolution:
     def test_channel_map_with_a_channel_coord(self, patch, inventory):
         """Given channel numbers, a one-point channel map resolves them."""
         channel_map = _replace_acquisition(
-            inventory, distance_map=DistanceMap(channel=(0.0,), distance=(100.0,))
+            inventory,
+            distance_map=DistanceMap(channel=(0.0,), optical_distance=(100.0,)),
         )
         channels = np.arange(len(patch.get_coord("distance")))
         with_channel = patch.update_coords(channel=("distance", channels))
@@ -356,8 +371,8 @@ class TestChannelResolution:
             inventory,
             distance_map=DistanceMap(
                 channel=(0.0, 299.0),
-                instrument_distance=(0.0, 299.0),
-                distance=(100.0, 399.0),
+                acquisition_distance=(0.0, 299.0),
+                optical_distance=(100.0, 399.0),
             ),
         )
         by_meters = patch.enrich(both, attrs=False, coords=("zone",))
@@ -371,13 +386,14 @@ class TestChannelResolution:
 
     def test_optical_distance_is_requestable(self, patch, inventory):
         """The path axis can be added once it does not collide."""
-        renamed = patch.rename_coords(distance="instrument_distance")
+        renamed = patch.rename_coords(distance="acquisition_distance")
         out = renamed.enrich(inventory, attrs=False, coords=("distance",))
         assert out.get_coord("distance").min() == 100.0
 
     def test_distance_collision_raises(self, patch, inventory):
         """Overwriting the mapped axis would break the next resolution."""
-        with pytest.raises(PatchError, match="will not overwrite"):
+        match = r"will not overwrite.*rename_coords\(distance='acquisition_distance'\)"
+        with pytest.raises(PatchError, match=match):
             patch.enrich(inventory, attrs=False, coords=("distance",))
 
 
@@ -399,13 +415,14 @@ class TestCoordinateUnits:
     def test_incompatible_units_raise(self, patch, inventory):
         """A coordinate which is not a length cannot be a distance."""
         seconds = patch.set_units(distance="s")
-        with pytest.raises(UnitError, match="instrument_distance"):
+        with pytest.raises(UnitError, match="acquisition_distance"):
             seconds.enrich(inventory, attrs=False, coords=("zone",))
 
     def test_a_channel_axis_ignores_units(self, patch, inventory):
         """Channel numbers count channels, so they state no unit."""
         channel_map = _replace_acquisition(
-            inventory, distance_map=DistanceMap(channel=(0.0,), distance=(100.0,))
+            inventory,
+            distance_map=DistanceMap(channel=(0.0,), optical_distance=(100.0,)),
         )
         channels = np.arange(len(patch.get_coord("distance")))
         with_channel = patch.update_coords(channel=("distance", channels))
@@ -424,7 +441,7 @@ class TestGeometryColumns:
         """Add a borehole-depth column over part of the path."""
         segment = Geometry(
             name="hole",
-            distance=(100.0, 200.0),
+            optical_distance=(100.0, 200.0),
             columns={"borehole_depth": (0.0, 100.0)},
             units={"borehole_depth": "m"},
             **kwargs,
@@ -474,7 +491,7 @@ class TestGeometryColumns:
         """Geometry which measures but does not place defines no axis."""
         segment = Geometry(
             name="hole",
-            distance=(100.0, 200.0),
+            optical_distance=(100.0, 200.0),
             columns={"borehole_depth": (0.0, 100.0)},
         )
         inv = _replace_path(inventory, geometry=(segment,))
@@ -489,12 +506,12 @@ class TestGeometryColumns:
         """Two holes are two holes, and the fiber between them is neither."""
         first = Geometry(
             name="hole 1",
-            distance=(100.0, 150.0),
+            optical_distance=(100.0, 150.0),
             columns={"borehole_depth": (0.0, 50.0)},
         )
         second = Geometry(
             name="hole 2",
-            distance=(300.0, 350.0),
+            optical_distance=(300.0, 350.0),
             columns={"borehole_depth": (0.0, 50.0)},
         )
         path = inventory.networks[0].fiber_arrays[0].optical_paths[0]
@@ -600,6 +617,30 @@ class TestCoords:
         inv = _replace_path(inventory, coupling=())
         out = patch.enrich(inv, attrs=False)
         assert "coupling" not in set(out.coords.coord_map)
+
+    def test_blanket_adds_buffer_type(self, patch, inventory):
+        """A stated buffer type is copied per segment under its short name."""
+        segments = (
+            FiberSegment(distance_min=0.0, distance_max=250.0, buffer_type="bare"),
+            FiberSegment(
+                distance_min=250.0, distance_max=500.0, buffer_type="loose_tube"
+            ),
+        )
+        inv = _replace_path(inventory, optical_components=segments)
+        out = patch.enrich(inv, attrs=False)
+        values = out.get_array("buffer_type")
+        assert values[0] == "bare" and values[-1] == "loose_tube"
+        named = patch.enrich(
+            inv, attrs=False, coords=("optical_components.buffer_type",)
+        )
+        assert np.all(named.get_array("optical_components.buffer_type") == values)
+        selected = out.select(buffer_type="loose_tube")
+        assert set(np.unique(selected.get_array("buffer_type"))) == {"loose_tube"}
+
+    def test_blanket_without_buffer_type(self, patch, inventory):
+        """A path stating no buffer type projects none."""
+        out = patch.enrich(inventory, attrs=False)
+        assert "buffer_type" not in set(out.coords.coord_map)
 
     def test_coords_false(self, patch, inventory):
         """No coordinates are added when none are wanted."""
@@ -913,7 +954,8 @@ class TestEdgeCases:
     def test_multidimensional_channel_coord_raises(self, patch, inventory):
         """One channel coordinate maps to one dimension of the patch."""
         affine = _replace_acquisition(
-            inventory, distance_map=DistanceMap(channel=(0.0,), distance=(100.0,))
+            inventory,
+            distance_map=DistanceMap(channel=(0.0,), optical_distance=(100.0,)),
         )
         shape = patch.shape
         two_d = patch.update_coords(channel=(patch.dims, np.ones(shape, dtype=float)))
@@ -930,7 +972,7 @@ class TestEdgeCases:
         """A two-axis CRS has no third axis to return."""
         flat = Geometry(
             name="flat",
-            distance=(100.0, 400.0),
+            optical_distance=(100.0, 400.0),
             columns={"x": (0.0, 1.0), "y": (0.0, 1.0)},
         )
         crs = CoordinateReferenceSystem(
@@ -968,7 +1010,7 @@ class TestProjectionDetails:
 
     def test_optical_distance_is_in_meters(self, patch, inventory):
         """Path lengths are meters, so path distance is too."""
-        renamed = patch.rename_coords(distance="instrument_distance")
+        renamed = patch.rename_coords(distance="acquisition_distance")
         out = renamed.enrich(inventory, attrs=False, coords=("distance",))
         assert out.get_coord("distance").units == dc.get_quantity("m")
 
@@ -1062,6 +1104,83 @@ class TestProjectionDetails:
             patch.enrich(inventory, attrs=False, coords=("coupling.attachment",))
 
 
+class TestManyPatches:
+    """One inventory enriching many patches, as a spool does."""
+
+    def test_each_channel_layout_gets_its_own_values(self, patch, inventory):
+        """Every layout matches a fresh inventory's, the first time and again."""
+        # Equal lengths, so only the channels' values tell these apart.
+        subs = [patch.select(distance=(x, x + 60), samples=True) for x in (0, 90, 180)]
+        # Equal lengths and first channels, on different steps.
+        subs += [
+            patch.decimate(distance=2, filter_type=None),
+            patch.select(distance=(0, 150), samples=True),
+        ]
+        for sub in subs * 2:
+            assert sub.enrich(inventory).equals(sub.enrich(inventory.model_copy()))
+
+    def test_each_path_gets_its_own_values(self, patch, inventory):
+        """Two epochs of a path, on the same channels, project their own."""
+        array = inventory.networks[0].fiber_arrays[0]
+        path = array.optical_paths[0]
+        time = patch.get_coord("time")
+        change = time.max() + time.step / 2
+        labels = tuple(x.new(value="east") if x.value else x for x in path.labels)
+        paths = (path.new(time_max=change), path.new(time_min=change, labels=labels))
+        split = inventory.replace(array, array.new(optical_paths=paths))
+        later = patch.update_coords(time_min=time.max() + time.step)
+        outs = [x.enrich(split, attrs=False, coords=("zone",)) for x in (patch, later)]
+        assert set(outs[0].coords.get_array("zone")) == {"north", "south"}
+        assert set(outs[1].coords.get_array("zone")) == {"east"}
+
+    def test_wide_layouts_past_what_is_kept(self, patch):
+        """Layouts holding more than an inventory keeps still get their own."""
+        inventory = inventory_patch_pair()[1]
+        count, time = 100_000, patch.get_coord("time").values[:2]
+
+        def wide(start):
+            """A patch of many channels, whose projections take about 12 MB."""
+            distance = np.linspace(start, start + 200, count)
+            coords = {"distance": distance, "time": time}
+            data = np.zeros((count, len(time)))
+            return dc.Patch(
+                data=data, coords=coords, dims=patch.dims, attrs=patch.attrs
+            )
+
+        first = wide(0).enrich(inventory)
+        for start in range(1, 8):
+            wide(start).enrich(inventory)
+        assert wide(0).enrich(inventory).equals(first)
+
+    def test_projection_past_what_is_kept_is_not_held(self, monkeypatch):
+        """A projection larger than all an inventory keeps is handed out only."""
+        monkeypatch.setattr(_spool_inventory, "_PROJECTION_BYTES", 0)
+        inventory = inventory_patch_pair()[1]
+        path = inventory.networks[0].fiber_arrays[0].optical_paths[0]
+        values = _spool_inventory.get_coord_values(
+            inventory, path, "distance", np.arange(10.0)
+        )
+        ref = weakref.ref(values)
+        del values
+        gc.collect()
+        assert ref() is None
+
+    def test_shared_values_stay_read_only(self, patch, inventory):
+        """A projection serves later patches, so none can make it writable."""
+        out = patch.enrich(inventory, attrs=False, coords=("zone",))
+        with pytest.raises(ValueError, match="WRITEABLE"):
+            out.coords.get_array("zone").flags.writeable = True
+
+    def test_inventory_is_let_go(self, patch):
+        """What enriching keeps is dropped with the inventory."""
+        inventory = inventory_patch_pair()[1]
+        path = weakref.ref(inventory.networks[0].fiber_arrays[0].optical_paths[0])
+        patch.enrich(inventory)
+        del inventory
+        gc.collect()
+        assert path() is None
+
+
 class TestEnrichContracts:
     """Contracts enrich keeps at track ends, markers, and channel maps."""
 
@@ -1081,9 +1200,9 @@ class TestEnrichContracts:
     def test_geometry_endpoint_is_local(self, patch, inventory):
         """The same rule holds for the geometry track."""
         columns = {"x": (0.0, 1.0), "y": (0.0, 1.0), "z": (0.0, 1.0)}
-        first = Geometry(distance=(100.0, 200.0), columns=columns)
+        first = Geometry(optical_distance=(100.0, 200.0), columns=columns)
         second = Geometry(
-            distance=(300.0, 400.0),
+            optical_distance=(300.0, 400.0),
             columns={"x": (3.0, 4.0), "y": (3.0, 4.0), "z": (3.0, 4.0)},
         )
         inv = _replace_path(inventory, geometry=(first, second))
@@ -1162,17 +1281,48 @@ class TestEnrichContracts:
         acq = inventory.networks[0].fiber_arrays[0].acquisitions[0]
         one_point = acq.new(
             spatial_interval=2.0,
-            distance_map=DistanceMap(instrument_distance=(0.0,), distance=(100.0,)),
+            distance_map=DistanceMap(
+                acquisition_distance=(0.0,), optical_distance=(100.0,)
+            ),
         )
         inv = inventory.replace(acq, one_point)
-        renamed = patch.rename_coords(distance="instrument_distance")
+        renamed = patch.rename_coords(distance="acquisition_distance")
         out = renamed.enrich(inv, attrs=False, coords=("distance",))
         assert out.get_coord("distance").values[10] == 110.0
 
-    def test_reserved_label_group_raises(self, inventory):
+    def test_former_coordinate_name_raises(self, patch, inventory):
+        """
+        A patch still carrying instrument_distance is told to rename it.
+
+        Beside an optical distance coordinate, it would otherwise be read
+        on that one instead, moving every channel by the map's offset.
+        """
+        dist_map = DistanceMap(acquisition_distance=(0.0,), optical_distance=(100.0,))
+        inv = _replace_acquisition(inventory, distance_map=dist_map)
+        old = patch.rename_coords(distance="instrument_distance")
+        values = old.get_array("instrument_distance") + 100.0
+        old = old.update_coords(distance=("instrument_distance", values))
+        with pytest.raises(PatchError, match="former name of 'acquisition_distance'"):
+            old.enrich(inv, attrs=False, coords=("x",))
+
+    def test_former_coordinate_name_ignored_by_channel_map(self, patch, inventory):
+        """A map read on channels never read the former name, so it is no issue."""
+        inv = _replace_acquisition(
+            inventory,
+            spatial_interval=1.0,
+            distance_map=DistanceMap(channel=(0.0,), optical_distance=(100.0,)),
+        )
+        channels = np.arange(len(patch.get_coord("distance")))
+        old = patch.rename_coords(distance="instrument_distance")
+        old = old.update_coords(channel=("instrument_distance", channels))
+        out = old.enrich(inv, attrs=False, coords=("x",))
+        assert "x" in out.coords.coord_map
+
+    @pytest.mark.parametrize("group", ["time", "acquisition_distance"])
+    def test_reserved_label_group_raises(self, inventory, group):
         """A group named after a coordinate would shadow it at enrichment."""
         path = inventory.networks[0].fiber_arrays[0].optical_paths[0]
-        label = OpticalPathLabel(distance_min=100.0, distance_max=200.0, group="time")
+        label = OpticalPathLabel(distance_min=100.0, distance_max=200.0, group=group)
         with pytest.raises(InvalidInventoryError, match="reserved name"):
             path.new(labels=(label,)).check()
 
@@ -1213,8 +1363,8 @@ class TestEnrichContracts:
             inventory,
             distance_map=DistanceMap(
                 channel=(0.0, 299.0),
-                instrument_distance=(0.0, 598.0),
-                distance=(100.0, 399.0),
+                acquisition_distance=(0.0, 598.0),
+                optical_distance=(100.0, 399.0),
             ),
         )
         channels = np.arange(len(patch.get_coord("distance")))
@@ -1228,8 +1378,8 @@ class TestEnrichContracts:
             inventory,
             distance_map=DistanceMap(
                 channel=(0.0, 299.0),
-                instrument_distance=(0.0, 299.0),
-                distance=(100.0, 399.0),
+                acquisition_distance=(0.0, 299.0),
+                optical_distance=(100.0, 399.0),
             ),
         )
         channels = np.arange(len(patch.get_coord("distance")))
@@ -1243,8 +1393,8 @@ class TestEnrichContracts:
             inventory,
             distance_map=DistanceMap(
                 channel=(0.0, 299.0),
-                instrument_distance=(0.0, 299.0),
-                distance=(100.0, 399.0),
+                acquisition_distance=(0.0, 299.0),
+                optical_distance=(100.0, 399.0),
             ),
         )
         mislabeled = patch.update_coords(
@@ -1259,7 +1409,7 @@ class TestEnrichContracts:
             inventory,
             spatial_interval=None,
             distance_map=DistanceMap(
-                channel=(0.0,), instrument_distance=(0.0,), distance=(100.0,)
+                channel=(0.0,), acquisition_distance=(0.0,), optical_distance=(100.0,)
             ),
         )
         channels = np.arange(len(patch.get_coord("distance")))
@@ -1272,7 +1422,7 @@ class TestEnrichContracts:
         no_slope = _replace_acquisition(
             inventory,
             spatial_interval=None,
-            distance_map=DistanceMap(channel=(0.0,), distance=(100.0,)),
+            distance_map=DistanceMap(channel=(0.0,), optical_distance=(100.0,)),
         )
         channels = np.arange(len(patch.get_coord("distance")))
         with_channel = patch.update_coords(channel=("distance", channels))
@@ -1294,13 +1444,24 @@ class TestEnrichContracts:
         )
 
     def test_enrich_writes_one_history_entry(self, patch, inventory):
-        """The operation is enrich; how it updates coords is its own business."""
+        """
+        The operation is enrich; how it updates coords is its own business.
+
+        The inventory is named rather than drawn.
+        """
         history = patch.enrich(inventory).attrs.history
         assert len(history) == 1
         assert history[0].startswith("enrich(")
+        assert "inventory='Inventory...'" in history[0]
 
     def test_enrich_encodes_the_inventory_once(self, patch, monkeypatch):
-        """Enriching many patches walks the immutable inventory once."""
+        """
+        Enriching many patches walks the immutable inventory once.
+
+        A performance guard that keeps its spy: walking the inventory again
+        gives the same id, only slower, so the count of walks is its only
+        witness.
+        """
         inventory = inventory_patch_pair()[1]
         walked = []
 

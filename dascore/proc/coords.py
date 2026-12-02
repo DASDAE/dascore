@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import warnings
 from functools import partial
-from typing import Any, ClassVar, Self
+from typing import Any, Self
 
 import numpy as np
 import pandas as pd
@@ -13,8 +13,10 @@ from pydantic import ConfigDict, field_validator
 from scipy.interpolate import interp1d
 
 import dascore as dc
+from dascore._lazy.contract import Unchanged, Window
 from dascore.constants import PatchType, select_values_description
-from dascore.core.coords import BaseCoord, _fill_layout, concat_coords
+from dascore.core.coords import BaseCoord, BaseNumericCoord, _fill_layout
+from dascore.core.interfaces import BaseLazyArray
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import (
     CoordError,
@@ -25,7 +27,6 @@ from dascore.exceptions import (
 )
 from dascore.utils.array_api import array_namespace
 from dascore.utils.docs import compose_docstring
-from dascore.utils.gaps import contiguous_windows
 from dascore.utils.indexing import get_indexers, label_indexer
 from dascore.utils.misc import (
     _apply_union_indexers,
@@ -35,7 +36,6 @@ from dascore.utils.misc import (
 )
 from dascore.utils.patch import (
     _uneven_message,
-    drop_associated_coords,
     get_dim_axis_value,
 )
 
@@ -85,8 +85,6 @@ class _Reorder(PatchProcessor):
     reverse: bool = False
 
     name = None
-    # Whether the coordinates are snapped to even samples once sorted.
-    _snap: ClassVar[bool] = False
 
     @field_validator("coords", mode="before")
     @classmethod
@@ -97,7 +95,9 @@ class _Reorder(PatchProcessor):
     def get_metadata(self, meta):
         """Return the sorted coordinates and the indexing they imply."""
         recorder = _IndexRecorder()
-        method = meta.coords.snap if self._snap else meta.coords.sort
+        # a snap states where to put the labels; a sort does not
+        snap = {x: getattr(self, x) for x in ("step", "max_shift") if hasattr(self, x)}
+        method = partial(meta.coords.snap, **snap) if snap else meta.coords.sort
         coords, _ = method(*self.coords, array=recorder, reverse=self.reverse)
         # The manager hands back itself when there was nothing to sort.
         if coords is meta.coords:
@@ -117,7 +117,9 @@ class SnapCoords(_Reorder):
 
     Sorts each specified coordinate, then replaces its labels with evenly spaced
     values between its endpoints in the selected sort direction. Data remain
-    unchanged after sorting, so snapping can shift labels. Use
+    unchanged after sorting, so snapping can shift labels: a label moved
+    more than one step warns, since a gap is being spread (use
+    [fill_gaps](`dascore.Patch.fill_gaps`) to keep it). Use
     [interpolate](`dascore.Patch.interpolate`) when linear interpolation is preferable.
 
     Parameters
@@ -126,6 +128,14 @@ class SnapCoords(_Reorder):
         Dimensions to snap. By default, snap every dimensional coordinate.
     reverse
         If True, reverse the sorting of the coordinates.
+    step
+        If given, move each label to the nearest position of this step's
+        grid through the first label instead, so labels skipping positions
+        become segments (past `dascore.config.max_index_runs`, one list with
+        no step, with a warning). Time steps may be given in seconds.
+    max_shift
+        If given, raise rather than move any label further than this many
+        steps.
 
     Examples
     --------
@@ -138,9 +148,16 @@ class SnapCoords(_Reorder):
     >>>
     >>> # snap the distance dimension
     >>> dist_snap = patch.snap_coords("distance")
+    >>>
+    >>> # put time on the grid of its smallest spacing, refusing moves over half a step
+    >>> import numpy as np
+    >>> time = patch.get_coord("time")
+    >>> step = np.diff(time.values).min()
+    >>> grid_snap = patch.snap_coords("time", step=step, max_shift=0.5)
     """
 
-    _snap = True
+    step: Any = None
+    max_shift: float | None = None
 
 
 class SortCoords(_Reorder):
@@ -191,9 +208,8 @@ def get_coord(
     require_sorted
         If True, require the coordinate to be sorted or raise Error.
     require_evenly_sampled
-        If True, require the coordinate to be evenly sampled or raise Error:
-        it must have a step and be neither jittered nor gapped (see
-        [`NumericCoord`](`dascore.core.coords.NumericCoord`)).
+        If True, require the coordinate to be evenly sampled, one grid (see
+        [`NumericCoord`](`dascore.core.coords.NumericCoord`)), or raise Error.
 
     Raises
     ------
@@ -461,7 +477,9 @@ def _coords_to_attrs(meta, names):
 
 class DropPrivateCoords(PatchProcessor):
     """
-    Drop all private coords in the patch.
+    Drop the coordinates whose names begin with an underscore.
+
+    A dimension is kept, whatever its name, so the data are untouched.
 
     Examples
     --------
@@ -476,25 +494,11 @@ class DropPrivateCoords(PatchProcessor):
     """
 
     def get_metadata(self, meta):
-        """Return the coordinates whose names are public, and what that costs."""
+        """Return the coordinates whose names are public, dimensions kept."""
         coords, _ = meta.coords.drop_private_coords()
         if coords is meta.coords:  # there were no private coords
             return meta, {}
-        # Unlike drop_coords, nothing here refuses a private *dimension*, and
-        # dropping one takes its axis with it: the manager empties that axis
-        # rather than removing it, so the data are emptied to match. Private
-        # coordinates which are not dimensions leave every axis alone.
-        private = {x for x in meta.dims if x.startswith("_")}
-        if not private:
-            return meta.new(coords=coords), {}
-        indexer = tuple(
-            slice(0, 0) if dim in private else slice(None) for dim in meta.dims
-        )
-        return meta.new(coords=coords), {"indexer": indexer}
-
-    def kernel(self, data, *, indexer=None):
-        """Return the data, emptied along any dimension which was private."""
-        return _selected(data, indexer)
+        return meta.new(coords=coords), {}
 
 
 class MakeBroadcastableTo(PatchProcessor):
@@ -691,7 +695,8 @@ def _selected(data, indexer, copy=False):
     if indexer is None:  # nothing was filtered out
         return data
     out = _apply_union_indexers(indexer, data)
-    return out.copy() if copy else out
+    # A lazy window holds no values yet, so there is nothing to copy.
+    return out.copy() if copy and not isinstance(out, BaseLazyArray) else out
 
 
 with warnings.catch_warnings():
@@ -719,6 +724,14 @@ with warnings.catch_warnings():
             """Return the samples the query picks out."""
             return _selected(data, indexer, self.copy)
 
+        def chunk_contract(self, dtype, plan):
+            """Return a window for one range per axis, and none for anything else."""
+            if (index := plan.get("indexer")) is None:
+                return Unchanged()
+            if all(isinstance(x, slice) and x.step in (None, 1) for x in index):
+                return Window(tuple(index))
+            return None
+
 
 @compose_docstring(select_params=select_values_description)
 class Select(_Query):
@@ -737,6 +750,8 @@ class Select(_Query):
     ----------
     copy
         Copy the result so it does not retain the original data array.
+        Data not read yet stay unread and uncopied, so the result may keep
+        its source.
     relative
         If True, select ranges are relative to the start of coordinate, if
         positive, or the end of the coordinate, if negative. The first bound
@@ -796,6 +811,8 @@ class Select(_Query):
     [Patch.isel](`dascore.Patch.isel`) : Xarray-compatible positional indexing.
     """
 
+    _names_windows = True
+
     def get_metadata(self, meta):
         """Return the selected coordinates and the indexers behind them."""
         queries = self.model_extra or {}
@@ -842,8 +859,14 @@ class Isel(PatchProcessor):
     Evenly sampled slice results stay compact; floating coordinate values can
     differ from xarray by rounding relative to the original range, as with `select`.
     Arrays preserve order and repetitions; arrays on multiple dimensions select
-    every combination of positions. Out-of-bounds scalar and array indices raise.
+    every combination of positions. Out-of-bounds scalar and array indices raise;
+    slices clip to the available samples. Boolean masks must be 1D.
     Labelled xarray indexers and multidimensional indexer arrays are not supported.
+
+    Associated coordinates follow the indexing: one along the indexed dimension
+    becomes scalar, and one spanning other dimensions keeps those axes. Scalar
+    indexers on every dimension give a scalar patch. Coordinates that were
+    already scalar are kept even with ``drop=True``.
 
     Examples
     --------
@@ -871,6 +894,7 @@ class Isel(PatchProcessor):
     missing_dims: str = "raise"
 
     history = None
+    _names_windows = True
 
     def get_metadata(self, meta):
         """Return the indexed coordinates and the indexers behind them."""
@@ -935,6 +959,9 @@ class Sel(PatchProcessor):
     MultiIndexes. Labelled xarray indexers and multidimensional indexer arrays
     are not supported. Dimensions without labels use positional indexing.
 
+    Associated and scalar coordinates are handled as in
+    [`Patch.isel`](`dascore.Patch.isel`).
+
     Examples
     --------
     >>> import dascore as dc
@@ -961,6 +988,7 @@ class Sel(PatchProcessor):
     drop: bool = False
 
     history = None
+    _names_windows = True
 
     def get_metadata(self, meta):
         """Resolve each label to a position, then index by position."""
@@ -993,6 +1021,8 @@ class Unselect(_Query):
     ----------
     copy
         Copy the result so it does not retain the original data array.
+        Data not read yet stay unread and uncopied, so the result may keep
+        its source.
     relative
         If True, unselect ranges are relative to the start of coordinate, if
         positive, or the end of the coordinate, if negative.
@@ -1015,9 +1045,10 @@ class Unselect(_Query):
 
     Notes
     -----
-    - Removing a range from the middle of a coordinate leaves a hole in
-      it, so the coordinate becomes segmented: it keeps its step and
-      reports the removed samples as missing. That is exactly what
+    - Removing a range from the middle of a coordinate leaves a gap in
+      it, so the coordinate becomes segments, one per stretch kept on its
+      original step (past `max_index_runs`, one list of labels with no
+      step), as `select` leaves them. That is exactly what
       [`Spool.unselect`](`dascore.core.spool.Spool.unselect`) refuses the
       patches' *own* coordinates for: at spool level the complement of a
       range is a hole in every patch rather than a choice between
@@ -1067,18 +1098,9 @@ class Unselect(_Query):
         trims: dict[str, Any] = {
             dim: np.flatnonzero(mask) for dim, mask in keep.items()
         }
-        out, kwargs = Select(**trims, samples=True).get_metadata(meta)
-        coords = out.coords
-        for dim, kept in trims.items():
-            coord = meta.coords.coord_map[dim]
-            # nothing removed, nothing kept, or no grid to keep
-            if len(kept) in (0, len(coord)) or not coord.evenly_sampled:
-                continue
-            # Rebuilt from the contiguous slices kept, so a hole keeps the step.
-            runs = np.split(kept, np.flatnonzero(np.diff(kept) != 1) + 1)
-            joined = concat_coords(*(coord[run[0] : run[-1] + 1] for run in runs))
-            coords = coords.update(**{dim: joined})
-        return (out if coords is out.coords else out.new(coords=coords)), kwargs
+        # select leaves each stretch kept its own segment, as removing
+        # samples does, up to `max_index_runs`
+        return Select(**trims, samples=True).get_metadata(meta)
 
 
 class Order(_Query):
@@ -1089,6 +1111,8 @@ class Order(_Query):
     ----------
     copy
         Copy the result so it does not retain the original data array.
+        Data not read yet stay unread and uncopied, so the result may keep
+        its source.
     relative
         If True, order values are relative to the start/end of the coordinates.
     samples
@@ -1452,13 +1476,11 @@ def split_gaps(self: PatchType) -> dc.Spool:
     """
     Split the patch into contiguous patches.
 
-    The patch splits at every hole
-    [missing](`dascore.core.coords.BaseCoord.missing`) reports and where
-    runs sharing no step change step or leave a gap; irregular labels
-    sharing no step stay one piece. Two gapped dimensions give one piece
-    per pair of stretches. Each output is a view of the patch's data; a
-    patch without holes comes back unchanged. A spool holds a patch with
-    holes whole, so this is the one way to split it.
+    The patch splits between its coordinates' segments; one list of
+    irregular labels stays one piece. Two dimensions of several segments
+    give one piece per pair of segments. Each output is a view of the
+    patch's data; a patch without gaps comes back unchanged. A spool holds
+    a patch with gaps whole, so this is the one way to split it.
 
     Parameters
     ----------
@@ -1484,7 +1506,11 @@ def split_gaps(self: PatchType) -> dc.Spool:
     >>> spool = patch.split_gaps()
     >>> assert len(spool) == 2
     """
-    windows = [contiguous_windows(self.get_coord(x)) for x in self.dims]
+    windows = []  # each dimension's (start, stop) per segment
+    for coord in (self.get_coord(x) for x in self.dims):
+        runs = isinstance(coord, BaseNumericCoord)
+        starts = coord._run_offsets().tolist() if runs else [0]
+        windows.append(list(zip(starts, [*starts[1:], coord.shape[0]], strict=True)))
     if all(len(x) == 1 for x in windows):
         return dc.spool([self])
     pieces = [
@@ -1531,14 +1557,41 @@ def _place_blocks(data, axis: int, length: int, blocks, fill) -> np.ndarray:
     return out
 
 
+def _fill_riders(coords, dim: str, length: int, blocks, action: str):
+    """
+    The coordinates, and riders along ``dim`` placed as the data is (NaN/NaT).
+
+    Blocks filling nothing can still cut ``dim`` (a window of a fill), which
+    cuts the riders as a selection does.
+    """
+    riders = {}
+    if sum(stop - start for start, stop, _ in blocks) == length:  # none filled
+        start, stop = (blocks[0][0], blocks[-1][1]) if blocks else (0, 0)
+        if (start, stop) != (0, len(coords.coord_map[dim])):
+            coords = coords.select(samples=True, **{dim: (start, stop)})[0]
+        return coords, riders
+    for name, dims in coords.dim_map.items():
+        kind = coords.coord_map[name].dtype.kind
+        edge = name in (f"{dim}_start", f"{dim}_stop")
+        if name == dim or dim not in dims or edge or kind not in "fcMm":
+            continue
+        coord = coords.coord_map[name]
+        fill = np.array("NaT", coord.dtype) if kind in "Mm" else np.nan
+        placed = _place_blocks(coord.values, dims.index(dim), length, blocks, fill)
+        riders[name] = (dims, coord.update(data=placed))  # keeping its units
+    return coords.drop_coords(*riders)[0].drop_associated(dim, action), riders
+
+
 class FillGaps(PatchProcessor):
     """
-    Fill the holes along a dimension with a constant value.
+    Fill the gaps between a dimension's segments with a constant value.
 
-    Places runs of samples on one evenly sampled grid and writes `fill_value`
-    where no sample sits, so a segmented coordinate (for example from
-    [`Spool.chunk`](`dascore.Spool.chunk`) with `snap_coords=False` across a
-    gap) becomes a plain range, unless a limit leaves wider holes as seams.
+    Joins segments onto one grid, on the earlier segment's step, and writes
+    `fill_value` where no sample sits, so a segmented coordinate (from
+    [`Spool.concatenate`](`dascore.Spool.concatenate`), or
+    [`Patch.select`](`dascore.Patch.select`) with a mask removing samples)
+    becomes one grid, unless a limit leaves wider gaps as segment
+    boundaries.
 
     Parameters
     ----------
@@ -1562,13 +1615,16 @@ class FillGaps(PatchProcessor):
 
     Notes
     -----
-    The coordinate needs a declared step: a segmented coordinate whose
-    runs share one step (different steps raise; resample first), or an
-    array declared with a step. A sample or run off the grid moves to the
-    nearest position, by at most half a step.
+    The segment after each gap filled moves onto the grid of the one before
+    it, to the positions nearest its labels, by under half a step; a move
+    beyond the rounding of a float label warns, saying how far. A segment
+    whose samples do not fit consecutive positions of that grid within half
+    a step (another step, or labels with none) raises: resample or snap it
+    first. So does a fill value the data's dtype cannot hold.
 
-    Non-dimensional coordinates along the dimension are dropped with a
-    warning, since their values at the filled positions are unknown.
+    Non-dimensional coordinates along the dimension take NaN (NaT for
+    times) at the filled positions; those of other dtypes are dropped with
+    a warning.
 
     Examples
     --------
@@ -1611,9 +1667,17 @@ class FillGaps(PatchProcessor):
         layout = _fill_layout(meta.get_coord(dim), limit, samples=self.samples)
         if layout is None:
             return meta, {"axis": axis, "length": None, "blocks": None}
-        coord, blocks = layout
-        coords = drop_associated_coords(meta.coords, dim, "Filling gaps along")
-        out = meta.new(coords=coords._update_grid(dim, **{dim: coord}))
+        coord, blocks, moved = layout
+        if moved:
+            msg = (
+                f"Filling gaps along {dim!r} moved the samples after a gap by "
+                f"up to {moved:.3g} of a step, onto the grid before it."
+            )
+            warnings.warn(msg, UserWarning, stacklevel=3)
+        coords, riders = _fill_riders(
+            meta.coords, dim, len(coord), blocks, "Filling gaps along"
+        )
+        out = meta.new(coords=coords._update_grid(dim, **{dim: coord}).update(**riders))
         return out, {"axis": axis, "length": len(coord), "blocks": blocks}
 
     def numpy_kernel(self, data, *, axis, length, blocks):

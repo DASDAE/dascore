@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+from fractions import Fraction
+
 import numpy as np
 import pytest
 from pydantic import ValidationError
@@ -12,7 +15,7 @@ import dascore.proc.coords
 from dascore import to_datetime64
 from dascore.compat import random_state
 from dascore.core.coordmanager import (
-    CoordManager,
+    BaseCoordManager,
     get_coord_manager,
 )
 from dascore.core.coords import (
@@ -62,12 +65,12 @@ class TestGetCoordManager:
     def test_not_associated_coord_1(self):
         """Ensure a not associated coord works as only input."""
         coords = {"time": (None, np.arange(10))}
-        assert isinstance(get_coord_manager(coords), CoordManager)
+        assert isinstance(get_coord_manager(coords), BaseCoordManager)
 
     def test_not_associated_coord_2(self):
         """Ensure an empty string not associated coord works as only input."""
         coords = {"time": ("", np.arange(10))}
-        assert isinstance(get_coord_manager(coords), CoordManager)
+        assert isinstance(get_coord_manager(coords), BaseCoordManager)
 
 
 class TestBasicCoordManager:
@@ -75,7 +78,7 @@ class TestBasicCoordManager:
 
     def test_init(self, coord_manager):
         """Ensure values can be init'ed."""
-        assert isinstance(coord_manager, CoordManager)
+        assert isinstance(coord_manager, BaseCoordManager)
 
     def test_to_dict(self, coord_manager):
         """CoordManager should be convertible to dict."""
@@ -102,7 +105,7 @@ class TestBasicCoordManager:
     def test_empty(self):
         """And empty coord manager should be possible."""
         coord = get_coord_manager()
-        assert isinstance(coord, CoordManager)
+        assert isinstance(coord, BaseCoordManager)
         assert dict(coord) == {}
         # shape should be the same as an empty array.
         assert coord.shape == np.array([]).shape
@@ -251,7 +254,7 @@ class TestCoordManagerInputs:
     def test_simple_inputs(self):
         """Simplest input case."""
         out = get_coord_manager(COORDS, DIMS)
-        assert isinstance(out, CoordManager)
+        assert isinstance(out, BaseCoordManager)
 
     def test_additional_coords(self):
         """Ensure additional (non-dimensional) coords work."""
@@ -312,6 +315,24 @@ class TestCoordManagerInputs:
         with pytest.raises(ValidationError):
             get_coord_manager(coords, dims=dims)
 
+    @pytest.mark.parametrize("value", [5.0, np.float64(5.0), np.datetime64(5, "s")])
+    @pytest.mark.parametrize("dims", [(), None])
+    def test_scalar_coord(self, cm_basic, value, dims):
+        """A scalar label makes a 0-d coordinate, as a 0-d array does."""
+        coord = cm_basic.update(x=(dims, value)).get_coord("x")
+        assert coord.shape == () and coord.values == value
+
+    def test_coord_unlike_its_value_raises(self, cm_basic):
+        """A value read as a coordinate of another shape is refused."""
+        with pytest.raises(CoordError, match="shape"):
+            cm_basic.update(x=((), np.int64(5)))
+
+    @pytest.mark.parametrize("name", ["time", "x"])
+    def test_scalar_coord_on_dimension_raises(self, cm_basic, name):
+        """One label cannot run along a dimension."""
+        with pytest.raises(CoordError, match="one label"):
+            cm_basic.update(**{name: ("time", 5.0)})
+
     def test_mappings_immutable(self, coord_manager):
         """Ensure the mappings are immutable."""
         with pytest.raises(Exception):
@@ -320,7 +341,7 @@ class TestCoordManagerInputs:
     def test_init_coord_manager_with_non_coord_dim(self, cm_non_coord_dim):
         """A non-coordinate dimension should be allowed."""
         cm = cm_non_coord_dim
-        assert isinstance(cm, CoordManager)
+        assert isinstance(cm, BaseCoordManager)
         assert cm.shape == (10, 5)
 
 
@@ -383,6 +404,15 @@ class TestDropPrivateCoords:
         """Ensure this does nothing when no private attrs are found."""
         out = cm_basic.drop_private_coords()[0]
         assert out is cm_basic
+
+    def test_private_dimension_kept(self):
+        """A dimension stays whatever its name, and so does the array."""
+        coords = {"_x": np.arange(3), "y": np.arange(4), "_on_x": ("_x", np.ones(3))}
+        cm = get_coord_manager(coords, dims=("_x", "y"))
+        array = np.ones(cm.shape)
+        out, new = cm.drop_private_coords(array=array)
+        assert out.dims == cm.dims and set(out.coord_map) == {"_x", "y"}
+        assert np.array_equal(new, array)
 
 
 class TestSelect:
@@ -664,7 +694,7 @@ class TestSelect:
         lat = cm_multidim.get_array("latitude")
         lat_mean = np.mean(lat)
         out, _ = cm_multidim.select(latitude=(..., lat_mean))
-        assert isinstance(out, dc.CoordManager)
+        assert isinstance(out, BaseCoordManager)
         # Multi-dim coord should raise CoordError
         msg = "Only 1 dimensional coordinates"
         with pytest.raises(CoordError, match=msg):
@@ -994,6 +1024,19 @@ class TestUpdate:
             out = cm.update(distance=new_dist)
         assert dropped_coords.isdisjoint(set(out.coord_map))
 
+    def test_size_change_warns_in_dim_order(self):
+        """Resizing several dimensions warns in their order, whatever the seed."""
+        # Eight names: no hash seed of the first 2,000 iterates a set of
+        # them in this order.
+        dims = ("h", "g", "f", "e", "d", "c", "b", "a")
+        coords = {x: np.arange(2) for x in dims}
+        coords |= {f"{x}_rider": (x, np.arange(2)) for x in dims}
+        cm = get_coord_manager(coords, dims=dims)
+        with pytest.warns(DASCoreWarning, match="Changing the length") as record:
+            cm.update(**{x: np.arange(3) for x in dims})
+        said = [str(x.message).split("'")[1] for x in record]
+        assert said == list(dims)
+
     def test_size_change_keeps_resupplied_coords(self, cm_multidim):
         """A rider given alongside its resized dimension is kept, silently."""
         cm = cm_multidim
@@ -1261,6 +1304,22 @@ class TestDecimate:
         assert len(out.coord_map["distance"]) < len(cm.coord_map["distance"])
         assert (out.shape[ind] * 2) == cm.shape[ind]
 
+    def test_whole_float_factor(self, cm_basic):
+        """A whole float factor slices the data as it does the coordinates."""
+        out, slices = cm_basic.decimate(time=2.0)
+        data = np.empty(cm_basic.shape)[slices]
+        assert data.shape == out.shape
+        assert slices[cm_basic.get_axis("time")] == slice(None, None, 2)
+
+    @pytest.mark.parametrize(
+        "factor",
+        [2.5, Fraction(2 * 10**16 + 1, 10**16), Decimal("2.0000000000000001")],
+    )
+    def test_fractional_factor_raises(self, cm_basic, factor):
+        """A factor which is not exactly a whole number is refused, not truncated."""
+        with pytest.raises(ParameterError, match="whole number"):
+            cm_basic.decimate(time=factor)
+
 
 class TestSort:
     """Tests for sorting coord managers."""
@@ -1312,6 +1371,11 @@ class TestSort:
         cm = cm_multidim
         with pytest.raises(CoordSortError, match="more than one dimension"):
             cm.sort("quality")
+
+    def test_sort_2d_coord_error_names_only_it(self, cm_multidim):
+        """The error names only the coordinate spanning several dimensions."""
+        with pytest.raises(CoordSortError, match=r"coordinate\(s\) \['quality'\]"):
+            cm_multidim.sort("time", "quality")
 
     def test_sort_two_coords_same_dim_raises(self, cm_multidim):
         """Trying to sort on two coords which share a dim should raise."""
@@ -1800,7 +1864,7 @@ class TestMakeBroadcastableTo:
     def test_returns_only_the_manager(self, collapsed):
         """The array the old signature took is gone, and so is the tuple."""
         out = collapsed.make_broadcastable_to((collapsed.shape[0], 3))
-        assert isinstance(out, CoordManager)
+        assert isinstance(out, BaseCoordManager)
         assert out.shape == (collapsed.shape[0], 3)
 
     def test_the_second_argument_is_keyword_only(self, collapsed):

@@ -1,0 +1,74 @@
+---
+title: Interfaces
+---
+
+Another package's classes can stand in for some of DASCore's objects. For each such object, [`dascore.core.interfaces`](`dascore.core.interfaces`) holds an interface: an abstract base class stating the members DASCore uses on an object it did not build.
+
+| Interface | DASCore's class | Also imported from |
+|---|---|---|
+| [`BaseCoord`](`dascore.core.interfaces.BaseCoord`) | either kind below | `dascore.core.coords` |
+| [`BaseNumericCoord`](`dascore.core.interfaces.BaseNumericCoord`) | [`NumericCoord`](`dascore.core.coords.NumericCoord`) | `dascore.core.coords` |
+| [`BaseStringCoord`](`dascore.core.interfaces.BaseStringCoord`) | [`CoordString`](`dascore.core.coords.CoordString`) | `dascore.core.coords` |
+| [`BaseCoordManager`](`dascore.core.interfaces.BaseCoordManager`) | [`CoordManager`](`dascore.core.coordmanager.CoordManager`) | `dascore.core.coordmanager` |
+| [`BaseLazyArray`](`dascore.core.interfaces.BaseLazyArray`) | `dascore._lazy.array.LazyArray` | `dascore._lazy.array` |
+| [`BaseSpool`](`dascore.core.interfaces.BaseSpool`) | [`Spool`](`dascore.Spool`) | `dascore`, `dascore.core.spool` |
+
+## Checks and annotations
+
+A check or annotation that accepts any implementation names the interface; one naming a concrete class accepts only DASCore's, as `dict` does where `Mapping` accepts any mapping. `isinstance(x, dc.BaseSpool)` asks whether `x` is a spool, and `isinstance(x, dc.Spool)` whether it is DASCore's.
+
+## Implementing one
+
+DASCore's classes subclass their interfaces. Another package's classes register with them when their module is imported, as `BaseNumericCoord.register(MyCoord)`, and then pass every check DASCore makes with the interface, `functools.singledispatch` and model fields annotated with it included. A coordinate registers with its kind, `BaseNumericCoord` or `BaseStringCoord`, which makes it a `BaseCoord` too.
+
+Registration is known at run time only: a type checker does not see it, so a registered class does not type-check as the interface. Registering checks no member, so a registered class must give them all, with the meanings DASCore's class gives them. Members with a leading underscore are for implementers, not users. A numeric coordinate's `runs` are DASCore's run classes, [`Grid`](`dascore.core.coords.Grid`), [`Labels`](`dascore.core.coords.Labels`) and [`Blank`](`dascore.core.coords.Blank`).
+
+Where DASCore builds an object, it builds its own unless a provider is active (below): [`get_coord(data=...)`](`dascore.core.coords.get_coord`) and [`get_coord_manager`](`dascore.core.coordmanager.get_coord_manager`) rebuild another package's coordinate as DASCore's from its `model_dump`, so DASCore's managers hold DASCore's coordinates. Another package's manager, lazy array or spool is kept as it is: a patch holds the manager, a selection keeps the lazy array unread until `load`, or `set_backend` to a backend in memory, reads it, `set_backend("lazy")` keeps it unread as the lazy backend's own, and `dc.spool` returns the spool. An operation on another package's lazy array runs what the library its array reports runs, which may read it: DASCore's refusal to read belongs to its own lazy array. A DASDAE file names the kind of each coordinate it stores, whichever class held it.
+
+## Building another package's objects
+
+A `Patch` subclass whose patches hold another package's objects sets `_provider` to a [`Provider`](`dascore.core.provider.Provider`) of the functions that build them, `get_coord`, `get_coord_manager` and `dascore._lazy.array.lazy_array`, each taking the arguments of DASCore's function of that name. The class's constructor and `update` build its manager with the provider, and a recipe given to the constructor becomes the provider's lazy array. A `PatchMeta` subclass states one likewise, and the metadata `drop_data` returns builds with its patch class's.
+
+While an operation runs on one of the class's patches, the provider is active ([`providing`](`dascore.core.provider.providing`) makes one active for a block): [`get_coord`](`dascore.core.coords.get_coord`) and [`get_coord_manager`](`dascore.core.coordmanager.get_coord_manager`) hand their arguments to it, DASCore's own coordinate and manager methods included, so the operation makes the package's objects rather than DASCore's. The provider runs with none active, so one that falls back to DASCore's functions gets DASCore's objects. A class stating no provider, DASCore's `Patch` among them, builds DASCore's objects, even inside another class's operation.
+
+Where DASCore computes a result without an operation, as NumPy's functions on a patch do, the result's constructor hands DASCore's manager to the provider, so a provider builds its own from one of DASCore's too.
+
+## Reading with another package's readers
+
+A package which reads some of DASCore's formats itself states its readers as a [`Readers`](`dascore.core.provider.Readers`) of three functions, and makes them active for a block with [`reading_with`](`dascore.core.provider.reading_with`). Inside it, DASCore asks them before its own readers: `get_format` for a file's format and version, `prepare_read` for the metadata of its patches and a loader of their arrays, as `FiberIO._prepare_read` gives them, which a read loads and a scan summarizes, and `reads` for whether `prepare_read` answers for a file, so a scan hands the file over unopened. Each returns None for a file it leaves to DASCore.
+
+The read or scan is still DASCore's: it walks directories, selects, validates the metadata, stamps the ids and raises its own errors. The loader fills the arrays a read loads. A backend which reads for itself, as the lazy backend does, is handed each stored window instead and reads it later with DASCore's reader of the format, so the readers answer only for files that reader reads too. Outside the block, DASCore's readers read.
+
+## Testing one
+
+`dascore.testing` holds a class of tests for each interface but `BaseCoord`: `BaseNumericCoordTests`, `BaseStringCoordTests`, `BaseCoordManagerTests`, `BaseLazyArrayTests` and `BaseSpoolTests`. A package's suite subclasses one and gives its fixture, a function building the package's objects: `make_coord` takes the arguments of `get_coord`, `make_manager` those of `get_coord_manager`, `make_lazy_array` a NumPy array, and `make_spool` what `dascore.spool` takes. Each test checks the objects are instances of the interface, or that a fixed case gives what DASCore's own class gives, ids included, raising the same kind of error where DASCore's raises. A test the package means to differ on is replaced by a method of the same name. DASCore's suite runs the same tests on its own classes.
+
+```python
+import pytest
+
+from dascore.testing import BaseNumericCoordTests
+
+
+class TestNumericCoord(BaseNumericCoordTests):
+    """The package's numeric coordinates."""
+
+    @pytest.fixture
+    def make_coord(self):
+        return build_coord  # takes the arguments of get_coord
+```
+
+DASCore's suite also checks its own source: each attribute read on an expression it can trace to one of these objects, outside the module of DASCore's class, is a member its interface states.
+
+## Members
+
+**`BaseCoord`.** Fields `units`, `step`, `shape`, `dtype` and `values`. Properties `size`, `ndim`, `data_id`, `evenly_sampled`, `step_exact`, `degenerate`, `sorted` and `reverse_sorted`. Methods `min`, `max`, `coord_range`, `get_sample_count`, `get_next_index`, `approx_equal`, `select`, `order`, `index`, `sort`, `new`, `update`, `update_limits`, `snap`, `set_units`, `convert_units`, `simplify_units`, `change_length`, `reduce_coord`, `align_to`, `to_summary` and `model_dump`, with `len`, indexing and `==`. For implementers, `_grid`, `_partial`, `_rich_style`, `_get_compatible_value`, `_get_index_values`, `_get_index`, `_get_slice_tuple`, `_samples_in`, `_gap_tolerance`, `_identity` and `_repr_fields`.
+
+**`BaseNumericCoord`.** A coordinate's members, and fields `runs` and `sources`, properties `runs_count` and `segments`, and for implementers `_with_runs`, `_run_offsets`, `_run_labels`, `_run_records`, `_direction` and `_slice_runs`.
+
+**`BaseStringCoord`.** A coordinate's members, no more; registering with it says the labels are text.
+
+**`BaseCoordManager`.** Fields `dims`, `scalar`, `coord_map` and `dim_map`. Properties `shape`, `size`, `coord_shapes` and `dim_to_coord_map`. Methods `get_coord`, `get_array`, `get_axis`, `coord_range`, `coord_size`, `min`, `max`, `step`, `get_coord_tuple_map`, `to_summary_dict`, `validate_data`, `select`, `isel`, `select_indexers`, `update`, `drop_coords`, `drop_private_coords`, `drop_associated`, `disassociate_coord`, `rename_coord`, `set_dims`, `transpose`, `squeeze`, `flip`, `sort`, `snap`, `decimate`, `set_units`, `convert_units`, `simplify_units` and `make_broadcastable_to`, with indexing, `in`, iteration over `(name, coordinate)` pairs and `==`. For implementers, `_update_grid`, `_select`, `_get_coord_dims_tuple`, `_get_dim_summary` and `_repr_section`.
+
+**`BaseLazyArray`.** Properties `shape`, `dtype` and `ndim`, and `__array__`, which reads the values. DASCore selects from one by indexing it, so indexing should give a lazy array too, still unread; DASCore's own selects through its recipe instead.
+
+**`BaseSpool`.** Properties `spool_path` and `backend`. Methods `set_backend`, `select`, `chunk`, `concatenate`, `update`, `split`, `map`, `get_contents`, `get_gaps`, `get_coverage` and `get_patch_names`, with `len`, iteration, indexing and `+`.

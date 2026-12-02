@@ -21,7 +21,7 @@ from dascore.core.coords import get_coord
 from dascore.core.summary import PatchSummary
 from dascore.exceptions import UnitError
 from dascore.io._index.backend import get_backend
-from dascore.io._index.ingest import summaries_to_records
+from dascore.io._index.ingest import _to_ns, summaries_to_records
 from dascore.io._index.query import InvalidSpoolQueryError, Query, resolve_query
 from dascore.io._index.schema import INDEX_VERSION
 from dascore.units import get_quantity
@@ -151,6 +151,16 @@ def backend(tmp_path):
     back.close()
 
 
+class TestToNs:
+    """Tests for converting index scalars to integer nanoseconds."""
+
+    def test_numpy_scalars(self):
+        """Numpy and pandas times of any unit convert to nanoseconds."""
+        assert _to_ns(np.datetime64(1, "s")) == 1_000_000_000
+        assert _to_ns(np.timedelta64(1500, "us")) == 1_500_000
+        assert _to_ns(pd.Timestamp("1970-01-01T00:00:02")) == 2_000_000_000
+
+
 class TestFlatRelation:
     """The flat patch-row relation contract."""
 
@@ -211,7 +221,11 @@ class TestElementDtype:
         assert got == expected
 
     def test_dtype_is_private_in_flat_relation(self):
-        """The spool sees `_dtype`, never a public `dtype` column."""
+        """
+        The spool sees `_dtype`, never a public `dtype` column.
+
+        An engine test (rule E): the relation's own columns are the subject.
+        """
         spool = dc.get_example_spool("random_das")
         df = spool._df
         assert "dtype" not in df.columns
@@ -472,6 +486,7 @@ class TestNameResolution:
         assert query.attrs == {"tag": "raw"} and "distance" in query.coords
 
 
+@pytest.mark.wasm_skip
 class TestNoFalseNegatives:
     """Property: reference-matching patches always appear in results."""
 
@@ -732,7 +747,13 @@ class TestLineageIds:
             assert np.array_equal(out.data, expected.data)
 
     def test_float32_absolute_bound_uses_source_precision(self, tmp_path, monkeypatch):
-        """Native float32 rounding determines a no-op without losing reader hints."""
+        """
+        Native float32 rounding determines a no-op without losing reader hints.
+
+        A performance guard that keeps its spy: a read without the hint
+        gives the same patch, only slowly, so the trim the resolver is
+        handed is its only witness.
+        """
         values = np.float32(538.14794921875) + np.arange(
             300, dtype=np.float32
         ) * np.float32(3.3)
@@ -866,6 +887,7 @@ class TestLineageIds:
         assert view[0].attrs.data_id == direct.attrs.data_id
         assert view[0].attrs.history == direct.attrs.history
 
+    @pytest.mark.wasm_skip
     @pytest.mark.parametrize("repeats", [2, 64])
     @pytest.mark.parametrize("regular", [False, True])
     def test_untracked_trims_replay_exactly(self, tmp_path, repeats, regular):
@@ -922,8 +944,11 @@ class TestLineageIds:
         dc.get_example_patch().abs().io.write(tmp_path / "source.h5", "dasdae")
         spool = dc.spool(tmp_path).update()
         view = spool.select(**{dim: bounds}, relative=True)
-        columns = ["_data_size", "data_id"]
-        assert view._df[columns].equals(spool._df[columns])
+        columns = ["data_size", "data_id"]
+        kept = view.get_contents()[columns]
+        assert kept.equals(spool.get_contents()[columns]) and kept.notna().all(
+            axis=None
+        )
         assert view[0].attrs.data_id == spool[0].attrs.data_id
         assert np.array_equal(view[0].data, spool[0].data)
 
@@ -945,23 +970,21 @@ class TestLineageIds:
         )
         view = spool.select(distance=(0, bound), relative=True)
         noop = spool.select(distance=(0, None), relative=True)
-        columns = ["_data_size", "data_id"]
+        columns = ["data_size", "data_id"]
+        rows, noop_rows = view.get_contents()[columns], noop.get_contents()[columns]
+        before = spool.get_contents()[columns]
         for index, (source, selected) in enumerate(zip(spool, view, strict=True)):
             direct = source.select(distance=(0, bound), relative=True)
             assert np.array_equal(selected.data, direct.data)
             assert selected.attrs.data_id == direct.attrs.data_id
-            row = view._df.iloc[index]
-            noop_row = noop._df.iloc[index][columns]
             assert noop[index].attrs.data_id == source.attrs.data_id
+            row, noop_row = rows.iloc[index], noop_rows.iloc[index]
             if source.get_coord("distance").dtype == np.dtype("float32"):
-                assert pd.isna(row["_data_size"])
-                assert pd.isna(row["data_id"])
-                assert noop_row.isna().all()
+                assert row.isna().all() and noop_row.isna().all()
             else:
-                assert row["_data_size"] == selected.data.size
+                assert row["data_size"] == selected.data.size
                 assert row["data_id"] == selected.attrs.data_id
-                assert noop_row.equals(spool._df.iloc[index][columns])
-                assert selected.shape == source.shape
+                assert noop_row.equals(before.iloc[index])
             # the whole span keeps every sample, float32 or not
             assert selected.shape == source.shape
 
@@ -973,14 +996,12 @@ class TestLineageIds:
             patch.io.write(tmp_path / f"{size}.h5", "dasdae")
         spool = dc.spool(tmp_path).update()
         view = spool.select(distance=(0, 10), relative=True)
-        whole = spool._df["distance_max"] <= 10
+        before, after = spool.get_contents(), view.get_contents()
+        whole = (before["distance_max"] <= 10).to_numpy()
         assert whole.any() and not whole.all()
-        for column in ("_data_size", "data_id"):
-            assert view._df.loc[~whole, column].isna().all()
-            assert (
-                view._df.loc[whole, column].to_numpy()
-                == spool._df.loc[whole, column].to_numpy()
-            ).all()
+        for column in ("data_size", "data_id"):
+            assert after[column][~whole].isna().all()
+            assert (after[column][whole] == before[column][whole]).all()
         for original, selected in zip(spool, view, strict=True):
             direct = original.select(distance=(0, 10), relative=True)
             assert selected.attrs.data_id == direct.attrs.data_id
@@ -1056,7 +1077,12 @@ class TestLineageIds:
         assert len(spool.select(tag="")) == int((tags == "").sum())
 
     def test_nothing_to_forget(self, written_spool):
-        """Forgetting the ids of no sources is not an error."""
+        """
+        Forgetting the ids of no sources is not an error.
+
+        An engine test (rule E): a move always names sources the index holds, so
+        only the backend is handed none.
+        """
         backend = written_spool.update()._catalog.backend
         assert backend._forget_lineage([]) is None
 
@@ -1090,6 +1116,8 @@ class TestLineageIds:
         assert moved.get_contents()["origin_id"].iloc[0] == ""
         # A fresh patch's data id is its origin's, so it is as stale.
         assert moved.get_contents()["data_id"].iloc[0] == ""
+        # A column no row states a value in is text all the same.
+        assert (moved.get_contents()[["origin_id", "data_id"]].dtypes == "str").all()
         assert len(moved.select(origin_id=stale)) == 0
         assert len(moved.select(data_id=stale)) == 0
         # The patch itself still says which data it is; only the index
@@ -1145,7 +1173,12 @@ class TestCoordDefinitionDedup:
         return frame["def_key"].tolist()
 
     def test_scalar_spelling_shares_one_definition(self):
-        """A range written with an int start is the one written with a float."""
+        """
+        A range written with an int start is the one written with a float.
+
+        An engine test (rule E): how many definitions the index stores is its
+        own record, which no public call shows.
+        """
         base = dc.get_example_patch()
         n = base.shape[base.get_axis("distance")]
         as_ints = base.update_coords(distance=get_coord(start=0, stop=n, step=1.0))
@@ -1157,7 +1190,11 @@ class TestCoordDefinitionDedup:
         assert len(set(keys)) == 1
 
     def test_time_precision_shares_one_definition(self):
-        """A step in milliseconds is the same step in nanoseconds."""
+        """
+        A step in milliseconds is the same step in nanoseconds.
+
+        An engine test (rule E), for the reason the test above gives.
+        """
         t0 = np.datetime64("2020-01-01", "ns")
         data = np.random.default_rng(0).random((2, 100))
         coarse = get_coord(

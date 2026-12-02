@@ -105,7 +105,11 @@ class TestIndexCoverageEdges:
             backend.query(Query(coords={"distance": (1 * m, 2 * s)}))
 
     def test_export_skips_source_without_patches(self, tmp_path):
-        """A non-fiber file gets a sources row with no patches; export skips it."""
+        """
+        A non-fiber file gets a sources row with no patches; export skips it.
+
+        An engine test (rule E) of the backend's source and export records.
+        """
         dc.get_example_patch().io.write(tmp_path / "a.h5", "dasdae")
         (tmp_path / "junk.txt").write_text("not a fiber file")
         spool = dc.spool(tmp_path).update(progress=None)
@@ -484,53 +488,51 @@ class TestAdaptAndBackendBasics:
 
     @pytest.mark.parametrize("operation", ["write", "delete"])
     def test_commit_failure_rolls_back(self, tmp_path, monkeypatch, operation):
-        """Write and delete commit failures both release their transaction."""
+        """
+        Write and delete commit failures both release their transaction, so
+        the index is unchanged and the next write can begin its own.
+        """
         back = get_backend(tmp_path / f"{operation}.sqlite3")
         records = summaries_to_records(make_summaries())
         initial = records[:1] if operation == "write" else records
         back.write_sources(initial)
         before = len(back.query())
-        original_rollback = back._rollback
-        rolled_back = []
-
-        def rollback():
-            rolled_back.append(True)
-            original_rollback()
 
         def commit_failure():
             raise RuntimeError("simulated commit failure")
 
-        monkeypatch.setattr(back, "_rollback", rollback)
         monkeypatch.setattr(back, "_commit", commit_failure)
         with pytest.raises(RuntimeError, match="commit failure"):
             if operation == "write":
                 back.write_sources(records[1:2])
             else:
                 back.delete_sources([records[0].source_path])
-        assert rolled_back
         assert len(back.query()) == before
+        monkeypatch.undo()
+        back.write_sources(records[1:2])
+        assert len(back.query()) == len(
+            records[:2] if operation == "write" else records
+        )
         back.close()
 
     def test_marker_commit_failure_rolls_back(self, tmp_path, monkeypatch):
-        """A marker commit failure restores the initial metadata value."""
+        """
+        A marker commit failure restores the initial metadata value, and
+        releases its transaction for the next write.
+        """
         back = get_backend(tmp_path / "marker.sqlite3")
         before = back.get_metadata()["last_indexed_ns"]
-        original_rollback = back._rollback
-        rolled_back = []
-
-        def rollback():
-            rolled_back.append(True)
-            original_rollback()
 
         def commit_failure():
             raise RuntimeError("simulated commit failure")
 
-        monkeypatch.setattr(back, "_rollback", rollback)
         monkeypatch.setattr(back, "_commit", commit_failure)
         with pytest.raises(RuntimeError, match="commit failure"):
             back.mark_initial_update_done()
-        assert rolled_back
         assert back.get_metadata()["last_indexed_ns"] == before
+        monkeypatch.undo()
+        back.mark_initial_update_done()
+        assert back.get_metadata()["last_indexed_ns"] != before
         back.close()
 
     def test_delete_failure_rolls_back(self, tmp_path, monkeypatch):
@@ -558,7 +560,7 @@ class TestAdaptAndBackendBasics:
     def test_flatten_skips_absent_columns(self, backend):
         """attr_meta rows without a matching result column are skipped."""
         df = backend._fetch_df("SELECT patch_row FROM patches LIMIT 2")
-        out = backend._flatten(df, backend._attr_meta())
+        out = backend._flatten(df, backend._attr_rows())
         assert len(out) == 2
 
     def test_duration_attr_roundtrip(self, backend):
@@ -1065,6 +1067,7 @@ class TestIngestEdges:
         assert ids == ["0", "1"]
 
 
+@pytest.mark.wasm_skip
 class TestIndexerEdges:
     """DBDirectoryIndexer edge behavior."""
 
@@ -1073,7 +1076,7 @@ class TestIndexerEdges:
         indexer = DBDirectoryIndexer(tmp_path)
         index_path = indexer.index_path
 
-        def fail_walk(scopes=None):
+        def fail_walk(scopes=None, on_error="warn"):
             raise OSError("simulated walk failure")
 
         monkeypatch.setattr(indexer, "_walk", fail_walk)
@@ -1185,7 +1188,12 @@ class TestDirSpoolPassthrough:
     """Directory spools accept a prebuilt indexer."""
 
     def test_spool_from_indexer(self, tmp_path, random_patch):
-        """Passing an indexer instance to _from_directory works."""
+        """
+        Passing an indexer instance to _from_directory works.
+
+        Engine interface: dc.spool takes paths, not indexers, so only the
+        private constructor reaches this branch.
+        """
         random_patch.io.write(tmp_path / "one.hdf5", "dasdae")
         indexer = DBDirectoryIndexer(tmp_path)
         spool = Spool._from_directory(indexer).update(progress=None)
@@ -1213,6 +1221,7 @@ class TestPatchRowsNeverReused:
         back.close()
         return out
 
+    @pytest.mark.wasm_skip
     @pytest.mark.parametrize("remove", ["rewrite", "delete", "clear"])
     def test_rows_after_removal_are_new(self, path, remove):
         """Rows freed by a rescan, delete, or clear are not handed out again."""
@@ -1271,6 +1280,7 @@ class TestFinalCoverage:
         assert typed_value(_Odd()) is None
 
 
+@pytest.mark.wasm_skip
 class TestCoordDeduplication:
     """Coord summaries are stored once per unique definition."""
 
@@ -1312,8 +1322,7 @@ class TestCoordDeduplication:
         )
         back = get_backend(tmp_path / "fp.sqlite3")
         back.write_sources(summaries_to_records([PatchSummary(**structured)]))
-        defs = back._fetch_df("SELECT def_key, data_id FROM coord_defs")
-        assert defs["data_id"].notna().all()
+        defs = back._fetch_df("SELECT def_key FROM coord_defs")
         assert defs["def_key"].str.startswith("fp:").all()
         back.close()
 
@@ -1391,6 +1400,9 @@ class TestPivotEdge:
         """
         A held coordinate with no data id has no identity key, yet a
         selection on it still trims the envelope the spool presents.
+
+        Fault injection (rule B): every summary states a data id, so the
+        index is handed one which does not, and its rows are checked for it.
         """
 
         def no_time_id(name, summary):
@@ -1443,6 +1455,18 @@ class TestCompositeSourceIdentity:
         assert df["source_path"].iloc[0].startswith("s3://bucket-b")
         back.close()
 
+    def test_select_source_path_with_base(self, tmp_path):
+        """Exact, glob and regex selectors all match the shown source path."""
+        record = summaries_to_records(make_summaries()[:1])[0]
+        back = get_backend(tmp_path / "base.sqlite3")
+        back.write_sources([dataclasses.replace(record, base_uri="s3://bucket/")])
+        shown = back.query()["source_path"].iloc[0]
+        assert shown.startswith("s3://bucket/") and "//" not in shown[5:]
+        for value in (shown, "s3://bucket/*", re.compile("^s3://bucket/")):
+            df = back.query(Query(attrs={"source_path": value}))
+            assert list(df["source_path"]) == [shown]
+        back.close()
+
     def test_replacement_is_base_scoped(self, tmp_path):
         """Rewriting a source under one base leaves the other base alone."""
         base = make_summaries()[0].dump_structured()
@@ -1463,6 +1487,7 @@ class TestCompositeSourceIdentity:
 class TestResourceCleanup:
     """Backends must not leak SQLite connections (review P2)."""
 
+    @pytest.mark.wasm_skip
     def test_gc_closes_connection(self):
         """Garbage collection closes the backend connection silently."""
         spool = dc.spool([dc.get_example_patch()])
@@ -1562,19 +1587,40 @@ class TestReservedAttrNames:
         with pytest.warns(UserWarning, match="collide with coordinate envelope"):
             spool = dc.spool([p1, p2])
             df = spool.get_contents()
-        backend = spool._catalog.backend
         # the attr is indexed and stays queryable via the _attrs namespace.
-        assert "event_time_min" in backend.attr_names()
         assert len(spool.select(_attrs={"event_time_min": 123.0})) == 1
         # the flat column is the coordinate envelope, not the attr value.
         assert "event_time_min" in df.columns
         assert 123.0 not in set(df["event_time_min"].dropna())
 
+    def test_unfilled_envelope_column_outlives_the_attr(self):
+        """A selection keeps a coordinate column no row fills, an attr's name too."""
+        stepless = dc.Patch(
+            data=np.zeros(3), coords={"x": np.array([0.0, 1.0, 5.0])}, dims=("x",)
+        )
+        stated = dc.Patch(data=np.zeros(3), coords={"y": np.arange(3.0)}, dims=("y",))
+        spool = dc.spool([stated.update_attrs(x_step=2.0), stepless])
+        with pytest.warns(UserWarning, match="collide with coordinate envelope"):
+            df = spool[1:].get_contents()
+        assert df["x_step"].isna().all()
+
+    def test_envelope_named_attr_goes_without_its_coordinate(self):
+        """An attr named like a coordinate's column goes where neither is kept."""
+        patches = [
+            dc.Patch(data=np.zeros(3), coords={x: np.arange(3.0)}, dims=(x,))
+            for x in ("y", "x", "z")
+        ]
+        patches[0] = patches[0].update_attrs(x_step=2.0, x_units="attr")
+        df = dc.spool(patches)[2:].get_contents()
+        assert not {"x_step", "x_units"} & set(df.columns)
+
     def test_data_units_attr_still_indexed(self):
         """A real ``*_units`` attr is not an envelope column; stays queryable."""
         patch = dc.get_example_patch().update_attrs(data_units="strain")
         spool = dc.spool([patch])
-        assert "data_units" in spool._catalog.backend.attr_names()
+        # the index holds the unit by its symbol
+        assert len(spool.select(data_units="ϵ")) == 1
+        assert not len(spool.select(data_units="m"))
 
 
 class TestWhatARowCannotState:
@@ -1594,7 +1640,13 @@ class TestWhatARowCannotState:
         ],
     )
     def test_the_row_says_whether_it_holds_every_attr(self, attrs, complete):
-        """An attr the index cannot hold (a value, a name) marks the row."""
+        """
+        An attr the index cannot hold (a value, a name) marks the row.
+
+        An engine test (rule E): a merge of such files shows it only with the
+        files made unreadable, many times the lines and time of reading the
+        row's flag (test_unreconstructable_attributes_keep_the_patch_path).
+        """
         patch = dc.get_example_patch().update_attrs(**attrs)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
@@ -1603,7 +1655,12 @@ class TestWhatARowCannotState:
         assert "_attrs_complete" not in spool.get_contents().columns
 
     def test_numeric_types_survive_catalog_transfer(self):
-        """Exporting and combining catalogs retains original numeric scalar types."""
+        """
+        Exporting and combining catalogs retains original numeric scalar types.
+
+        An engine test (rule E): the merge these types rebuild is shown only with
+        the files made unreadable, many times the cost of reading the rows.
+        """
         patch = dc.get_example_patch().update_attrs(
             channel_count=5, scale=np.float32(1.25)
         )
@@ -1619,7 +1676,12 @@ class TestWhatARowCannotState:
             assert "_attr_dtypes" not in spool.get_contents().columns
 
     def test_vendor_defaults_ride_with_the_row(self):
-        """A vendor field the index stores no value for is kept as JSON."""
+        """
+        A vendor field the index stores no value for is kept as JSON.
+
+        An engine test (rule E) of the row's encoding; the merge it allows is
+        test_vendor_model_merges_from_the_index.
+        """
         patch = dc.get_example_patch().update(attrs=FebusPatchAttrs())
         row = dc.spool([patch])._df.iloc[0]
         assert row["_attrs_complete"]
@@ -1691,7 +1753,12 @@ class TestWhatARowCannotState:
         assert record.attr_defaults is None
 
     def test_source_dtypes_survive_shared_coordinate_definitions(self):
-        """Identical coordinates share a definition; a dtype is part of one."""
+        """
+        Identical coordinates share a definition; a dtype is part of one.
+
+        An engine test (rule E): the shared definitions are the index's own
+        record, which nothing public names.
+        """
         base = dc.get_example_patch()
         dtypes = (np.int32, np.float64, np.float64)
         patches = [
@@ -1713,7 +1780,12 @@ class TestWhatARowCannotState:
             assert keys[1] == keys[2] != keys[0]
 
     def test_flat_attribute_collision_requires_loading(self):
-        """Queryable attrs omitted from flat rows cannot be reconstructed there."""
+        """
+        Queryable attrs omitted from flat rows cannot be reconstructed there.
+
+        An engine test (rule E), for the reason
+        test_the_row_says_whether_it_holds_every_attr gives.
+        """
         patch = dc.get_example_patch().update_attrs(distance_units="custom")
         spool = dc.spool([patch])
         with pytest.warns(UserWarning, match="collide with coordinate envelope"):
@@ -1722,7 +1794,12 @@ class TestWhatARowCannotState:
         assert len(spool.select(_attrs={"distance_units": "custom"})) == 1
 
     def test_associated_anywhere_is_associated(self):
-        """A name dimensional on one patch and riding another on the next."""
+        """
+        A name dimensional on one patch and riding another on the next.
+
+        An engine test (rule E) of what the backend records; the merge it
+        forces is test_a_coord_associated_anywhere_loads_patch.
+        """
         first = dc.get_example_patch()
         second = first.rename_coords(distance="sensor")
         values = second.get_coord("sensor").values * 2.0

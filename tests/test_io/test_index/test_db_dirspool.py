@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.core.spool import Spool
 from dascore.examples import spool_to_directory
 
 
@@ -25,7 +24,7 @@ def spool_directory(tmp_path_factory):
 @pytest.fixture()
 def db_spool(spool_directory):
     """A directory spool using its SQLite index."""
-    spool = Spool._from_directory(spool_directory)
+    spool = dc.spool(spool_directory)
     out = spool.update(progress=None)
     yield out
     out.indexer.close()
@@ -71,7 +70,12 @@ class TestDBDirectorySpools:
         assert patch.data.ndim == 2
 
     def test_update_is_incremental(self, db_spool):
-        """A second update with no changes rescans nothing."""
+        """
+        A second update with no changes rescans nothing.
+
+        A performance guard (rule C): a rescan builds the same index, so the
+        times the sources were indexed at are its witness.
+        """
         indexer = db_spool.indexer
         before = indexer._backend.get_sources()["last_indexed_ns"].max()
         db_spool.update(progress=None)
@@ -87,7 +91,7 @@ class TestUpdateLifecycle:
         """A modifiable spool directory and database spool."""
         spool = dc.get_example_spool("random_das")
         path = spool_to_directory(spool, path=tmp_path / "data")
-        out = Spool._from_directory(path).update(progress=None)
+        out = dc.spool(path).update(progress=None)
         yield path, out
         out.indexer.close()
 
@@ -138,7 +142,11 @@ class TestUpdateLifecycle:
             root.indexer.close()
 
     def test_no_change_update_uses_narrow_projection(self, fresh, monkeypatch):
-        """A no-op update reads only the stat columns, not the wide table."""
+        """
+        A no-op update reads only the stat columns, not the wide table.
+
+        A performance guard (rule C): the wide read gives the same update.
+        """
         _path, spool = fresh
         backend = spool.indexer._backend
 

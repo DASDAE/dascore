@@ -18,7 +18,16 @@ from dataclasses import replace
 from datetime import timedelta
 from functools import partial, singledispatch
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Self, TypeVar, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    NamedTuple,
+    Self,
+    TypeVar,
+    overload,
+)
 
 import numpy as np
 import pandas as pd
@@ -29,13 +38,15 @@ from rich.filesize import decimal as format_bytes
 from rich.text import Text
 
 import dascore as dc
-from dascore._lazy.recipe import Recipe
+from dascore.backends import ArrayBackend, LazyBackend, get_backend, reading_onto
 from dascore.compat import UPath, is_array
 from dascore.constants import (
+    _DASCORE_DIR,
     CONFLICT,
     ENRICH_CONFLICT,
     ON_MISSING,
     PROGRESS_LEVELS,
+    SOURCE_ATTRS,
     WARN_LEVELS,
     ExecutorType,
     PatchType,
@@ -57,6 +68,7 @@ from dascore.core._spool_inventory import (
     UNRESOLVED_WARNING,
     VALID_ON_UNRESOLVED,
     InventoryRef,
+    _fully_open,
     acquisition_conflicts,
     check_stampable,
     combine_inventories,
@@ -79,9 +91,12 @@ from dascore.core._spool_inventory import (
     unjudged_rows,
     unsubdividable,
 )
+from dascore.core.interfaces import BaseSpool
 from dascore.core.inventory import _SYSTEM_FACT_NAMES, Inventory
 from dascore.core.inventory_loader import BLESSED_NAME, carries_inventory
+from dascore.core.patch import _is_lazy
 from dascore.exceptions import (
+    CoordError,
     InsufficientMemoryError,
     InvalidInventoryError,
     InvalidSpoolError,
@@ -89,25 +104,31 @@ from dascore.exceptions import (
     MissingPatchError,
     ParameterError,
     RemoteCacheError,
+    UnitError,
     UnknownFiberFormatError,
     UnresolvedPatchError,
 )
 from dascore.units import Quantity
 from dascore.utils._chunk_plan import (
     _SOURCE_COLUMNS,
+    _drop_emptied,
     _drop_patch_local_empty,
     _ensure_patch_row,
+    _narrow,
+    _precision,
     _resolve_group_attrs,
     _structural,
-    _trim_explicit,
     build_chunk_plan,
     build_concat_plan,
     build_coverage_frame,
     build_gap_frame,
     build_subdivision_plan,
     coalesce_runs,
-    refuse_riders,
+    stack_plans,
     subdivision_pieces,
+    unknown_riders,
+    window_plan,
+    with_labels,
     with_runs,
 )
 from dascore.utils._display import (
@@ -128,15 +149,13 @@ from dascore.utils._explicit_ranges import (
     _select_manager,
     _source_manager,
     explicit_windows,
-    known_coordinates,
     looks_explicit,
 )
-from dascore.utils.array_api import backend_name, to_numpy
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
 from dascore.utils.downloader import resolve_example_uri
-from dascore.utils.identity import operation_context
+from dascore.utils.gaps import GapTolerance
 from dascore.utils.misc import (
     _spool_map,
     available_memory,
@@ -164,6 +183,7 @@ from dascore.utils.pd import (
 )
 from dascore.utils.remote_io import ensure_local_file
 from dascore.utils.time import to_float, to_timedelta64
+from dascore.warnings import DASCoreWarning
 
 if TYPE_CHECKING:
     from dascore.io._index.catalog import PatchCatalog
@@ -196,12 +216,110 @@ class _InventoryQuery(NamedTuple):
 _TIMES = _TIME_TYPES
 
 
-def _stamp_key(feature, label) -> tuple:
-    """A cut output's (feature_id, annotation), however a table spells blanks."""
-    return (
-        feature if isinstance(feature, str) else "",
-        None if pd.isna(label) else int(label),
+# Stands in for an argument the caller did not pass.
+_UNSET: Any = object()
+
+
+def _warn_snap_coords(snap_coords) -> None:
+    """Warn that chunk's `snap_coords`, if passed at all, has no effect."""
+    if snap_coords is _UNSET:
+        return
+    msg = (
+        "chunk's snap_coords is deprecated and has no effect from DASCore 1.0, "
+        "because chunk fits one grid to each stretch of joined patches. Use "
+        "Spool.concatenate to join patches keeping their recorded labels, and "
+        "Patch.snap_coords to regularize labels. Drop the argument."
     )
+    warnings.warn(msg, DeprecationWarning, stacklevel=3)
+
+
+class _PendingFill:
+    """A `fill_gaps` catalog, built when asked for; `windows` plans a chunk of it."""
+
+    def __init__(self, spool, dim, merge):
+        self.spool, self.dim, self.merge = spool, dim, merge
+        self.frames = spool._plan_frames(dim)
+        self._built = None
+
+    def _real(self):
+        """The fill's catalog, merging each stretch, built when first asked for."""
+        if self._built is None:
+            plan = self.windows(self.merge, {self.dim: None})
+            self._built = self.spool._chunked(self.frames[0], plan)._catalog
+        return self._built
+
+    def __getattr__(self, name):
+        if name.startswith("__") or "merge" not in self.__dict__:
+            raise AttributeError(name)
+        return getattr(self._real(), name)
+
+    def __len__(self) -> int:
+        return len(self._real())
+
+    def __iter__(self):
+        return iter(self._real())
+
+    def windows(self, params, dim_kwargs) -> ChunkPlan:
+        """A chunk's windows over the fill, each fed by the files it reaches."""
+        fill = {x: self.merge[x] for x in ("tolerance", "fill_value", "max_shift")}
+        # join patches whatever their steps, so a fill judges each, as a patch's
+        with dc.config_context(sampling_group_tolerance=np.inf):
+            plan = build_chunk_plan(self.frames[1], **(params | fill), **dim_kwargs)
+        return coalesce_runs(plan, self.frames[1])
+
+
+def _stamp_key(*stamps) -> tuple:
+    """A cut output's stamps, however a table spells blanks."""
+    return tuple(
+        None if pd.isna(x) or x == "" else x if isinstance(x, str) else int(x)
+        for x in stamps
+    )
+
+
+def _joined(frame, parts, dim) -> ChunkPlan:
+    """Join each part's rows along `dim` as chunk joins, each by its own merge."""
+    plans, done = [], np.zeros(len(frame), dtype=bool)
+    for rows, merge in parts:
+        try:
+            plans.append(build_chunk_plan(frame[rows], **merge))
+        except UnitError:  # a tolerance with units joins dims of its kind
+            plans.append(build_chunk_plan(frame[rows], **(merge | {"tolerance": None})))
+        done |= rows
+    ends = zip(frame[f"{dim}_min"][~done], frame[f"{dim}_max"][~done])
+    plans.append(build_subdivision_plan(frame[~done], [[x] for x in ends], dim))
+    return stack_plans(plans)
+
+
+def _composed(plan, pieces) -> ChunkPlan:
+    """A plan joining `pieces`' outputs, restated over their sources."""
+    piece = pieces.members.set_index("output_id").loc[plan.members["_patch_row"]]
+    piece, members = piece.reset_index(drop=True), plan.members.reset_index(drop=True)
+    own = [x for x in piece if x.endswith(("_min", "_max", "_units"))]
+    members = members.assign(  # each member is its piece, narrowed along the join
+        **{x: members[x].fillna(piece[x]) if x in members else piece[x] for x in own},
+        _patch_row=piece["_patch_row"],
+        _modified=members["_modified"].to_numpy(bool)
+        | piece["_modified"].to_numpy(bool),
+    )
+    return replace(plan, members=members, trim_dims=pieces.trim_dims)
+
+
+def _window_rows(kwargs, present) -> list[dict]:
+    """Explicit cut windows as one {dim: bounds} per row, refusing other forms."""
+    ranges = explicit_windows(kwargs)
+    if not kwargs or set(ranges) != set(kwargs):
+        got = ", ".join(x for x in kwargs if x not in ranges)
+        msg = "cut takes an annotation set or (n, 2) windows, eg time=[[start, stop]]; "
+        msg += f"{got} is not an (n, 2) array (wrap one range as [[start, stop]])."
+        raise ParameterError(msg if got else msg.split("; ")[0] + "; got no windows.")
+    rows = list(zip(*(x.rows for x in ranges.values())))
+    windows = [{x: y for x, y in zip(ranges, row) if y != (None, None)} for row in rows]
+    if present and (lacking := {x for window in windows for x in window} - present):
+        msg = f"cut windows bound dimensions only; no patch has {sorted(lacking)} as "
+        raise ParameterError(
+            msg + "a dimension (Spool.select takes other coordinates)."
+        )
+    return windows
 
 
 def _cut_pad(dim: str, pad, known: bool, timed: bool) -> list:
@@ -313,19 +431,258 @@ def _bytes_to_load(df: pd.DataFrame, lazy: Container[str] = frozenset()) -> int:
     return int(np.nansum(samples.to_numpy() * itemsize.to_numpy(dtype=float)))
 
 
-def _is_lazy(data) -> bool:
-    """Whether an array's values are read only when asked for."""
-    return isinstance(data, Recipe) or backend_name(data) == "dask"
-
-
 def _loaded(patch: dc.Patch) -> dc.Patch:
-    """The patch with its data array in memory."""
-    data = patch.data
-    if not _is_lazy(data):
-        return patch
-    # The array read is the one the patch described, so it keeps its id.
-    with operation_context():
-        return patch.to_patch(to_numpy(data))
+    """The patch with its data array in memory; see `Patch.load`."""
+    return patch.load()
+
+
+# What a selection does to a row it trims; the envelopes say where.
+_SELECTION = {"mode": "select"}
+
+
+def _stated_id(value) -> str | None:
+    """An id a row or patch states, or None for a blank one."""
+    return value if isinstance(value, str) and value else None
+
+
+class _Loads(NamedTuple):
+    """
+    What a spool row loads, told without reading a file.
+
+    A patch in memory is the patch; a stored array is its `data_id`; a
+    selection or plan is what it does (`recipe`) to which rows (`sources`).
+    A row stating none of these is known only once loaded. `load` gives the
+    patch of a selection or plan whose sources are all in memory.
+    """
+
+    patch: dc.Patch | None = None
+    data_id: str | None = None
+    recipe: Mapping | None = None
+    sources: tuple = ()
+    load: Callable[[], dc.Patch] | None = None
+
+    @classmethod
+    def of(cls, patch: dc.Patch) -> _Loads:
+        """A patch: itself in memory, or its id while its values are unread."""
+        held = None if _is_lazy(patch.data) else patch
+        return cls(held, _stated_id(patch.attrs.data_id))
+
+    @property
+    def in_memory(self) -> bool:
+        """Whether everything the row loads is already in memory."""
+        if self.recipe is None:
+            return self.patch is not None
+        return all(x.in_memory for x in self.sources)
+
+
+class _LoadsReader:
+    """Tell what spool rows load, sharing each plan's members between rows."""
+
+    def __init__(self):
+        self._members: dict[int, tuple] = {}
+        self._routes: dict[int, Mapping] = {}
+
+    def row(
+        self, path, data_id, resolver, source_id=None, window_id=None, whole=True
+    ) -> _Loads:
+        """
+        What one row loads through its resolver.
+
+        `source_id` names the source of a row a selection trimmed, and
+        `window_id` the samples it keeps of a stored one. Unless `whole`, a
+        selection may still trim what the row loads.
+        """
+        path, stated = str(path), _stated_id(data_id)
+        live = resolver.live_entries().get(path) if is_memory_uri(path) else None
+        if live is not None:
+            source = _Loads.of(live)
+        elif (route := self._route(resolver, path)) is not None:
+            return self._output(*route, whole=whole)
+        elif window_id is not None and not stated:
+            return _Loads(data_id=window_id)  # a window of a file
+        else:
+            source = _Loads(data_id=stated or _stated_id(source_id))
+        # A row a selection trimmed states no id: it loads part of its source.
+        return source if stated else _Loads(recipe=_SELECTION, sources=(source,))
+
+    def _route(self, resolver, path: str) -> tuple | None:
+        """The plan a path names and its output there, or None."""
+        if "://" not in path:
+            return None  # plans, like live patches, are named by URIs
+        if (routes := self._routes.get(id(resolver))) is None:
+            routes = getattr(resolver, "plan_entries", dict)()
+            self._routes[id(resolver)] = routes
+        for prefix, plan in routes.items():
+            if path.startswith(prefix):
+                return plan, path.removeprefix(prefix)
+        return None
+
+    def _output(self, plan, output: str, whole=True) -> _Loads:
+        """
+        What a plan output loads: its members, put together as planned.
+
+        Unless `whole`, a selection trims the output as it loads, so the
+        id of the whole of it names something else.
+        """
+        if getattr(plan, "mode", None) is None:
+            return _Loads()  # a route which is not a plan says nothing of its rows
+        if (members := self._members.get(id(plan))) is None:
+            rows = plan.member_rows
+            ids = rows.get("data_id", pd.Series(None, index=rows.index, dtype=object))
+            by_output = rows.groupby("output_id", sort=False).indices
+            members = by_output, rows["source_path"].tolist(), ids.tolist()
+            self._members[id(plan)] = members
+        by_output, paths, ids = members
+        # a chunk of files is named by what it does (see `layout_data_id`)
+        if whole and (laid := getattr(plan, "layout_data_id", None)) is not None:
+            if (data_id := laid(int(output))) is not None:
+                return _Loads(data_id=data_id)
+        cut = bool(plan.parent_residuals)  # trims the members as they load
+        sources = tuple(
+            self.row(paths[x], ids[x], plan.loader, whole=not cut)
+            for x in by_output[int(output)]
+        )
+        if plan.mode == "identity" and not plan.merge_kwargs:
+            return sources[0]  # one member, untouched but for the view's selection
+        recipe = {"mode": plan.mode, "dim": plan.dim, "trim_dims": plan.trim_dims}
+        return _Loads(recipe=recipe | plan.merge_kwargs, sources=sources)
+
+
+def _window_ids(rows: pd.DataFrame, where, stored: pd.DataFrame, residuals) -> dict:
+    """
+    The id of the window each trimmed row keeps of its file, by its position.
+
+    Only where loading names one: a selection naming a coordinate beside
+    a row's dimensions is derived as a select instead.
+    """
+    # Circular import: patch assembly reads files through the I/O framework.
+    from dascore.utils.patch_assembly import stored_window_id  # noqa: PLC0415
+
+    named = {name for coords, _, _ in residuals for name in coords}
+    sources = {x["_patch_row"]: x for x in stored.to_dict("records")}
+    out = {}
+    for index, row in zip(where, rows.to_dict("records"), strict=True):
+        source = sources.get(row.get("_patch_row"))
+        if source is None or named - set(str(row.get("dims")).split(",")):
+            continue
+        if (window := stored_window_id(row, source)) is not None:
+            out[index] = window
+    return out
+
+
+def _compare(one: _Loads, two: _Loads, memo: dict) -> bool | None:
+    """
+    Whether two rows load the same data, told from what they load from.
+
+    None where that cannot tell: a selection or plan against a plain row,
+    an unstated id, or different selections or plans of patches in memory.
+    `memo` keeps patch comparisons, which a source many plan outputs share
+    would repeat, with the patches, so their ids are not reused meanwhile.
+    """
+    if one.recipe is not None and two.recipe is not None:
+        if len(one.sources) != len(two.sources) or not deep_equality_check(
+            one.recipe, two.recipe
+        ):
+            return None if one.in_memory and two.in_memory else False
+        out = True
+        for x, y in zip(one.sources, two.sources, strict=True):
+            if (same := _compare(x, y, memo)) is False:
+                return False
+            out = out if same else None
+        return out
+    if one.recipe is not None or two.recipe is not None:
+        return None
+    if one.patch is not None and two.patch is not None:
+        key = (id(one.patch), id(two.patch))
+        if key not in memo:
+            same = one.patch is two.patch or one.patch == two.patch
+            memo[key] = (same, one.patch, two.patch)
+        return memo[key][0]
+    if None in (one.data_id, two.data_id):
+        return None
+    return one.data_id == two.data_id
+
+
+def _floats(column: pd.Series) -> np.ndarray:
+    """Which cells of a column hold floats (NaN included)."""
+    if column.dtype.kind == "f":
+        return np.ones(len(column), dtype=bool)
+    if column.dtype != object:
+        return np.zeros(len(column), dtype=bool)
+    return column.map(lambda x: isinstance(x, float | np.floating)).to_numpy(bool)
+
+
+def _without(rows: pd.DataFrame, cells: Mapping) -> pd.DataFrame:
+    """
+    The rows with the cells each column's mask in ``cells`` marks blanked.
+
+    A column blanked whole goes, so its dtype (float32 or float64) is not
+    compared either.
+    """
+    whole = [x for x, y in cells.items() if y.all()]
+    rest = {x: rows[x].mask(y) for x, y in cells.items() if not y.all()}
+    return rows.drop(columns=whole).assign(**rest)
+
+
+def _same_rows(one: Spool, two: Spool) -> bool:
+    """
+    Whether two spools' rows (`Spool._eq_state`) state the same.
+
+    A float coordinate's ends match within twice the float allowance, as a
+    looked-up value matches a grid label, and less than half a step: a row
+    restates the labels it keeps from its ends and step, where a patch cut
+    from a longer grid counts them from its parent's start.
+    """
+    mine, theirs = one._eq_state()["rows"], two._eq_state()["rows"]
+    if list(mine.columns) != list(theirs.columns) or len(mine) != len(theirs):
+        return False
+    # the rows stating each coordinate's ends as floats, in both spools; a
+    # coordinate holding other kinds in some patches holds them as objects
+    floats = {}
+    for name in (x[: -len("_step")] for x in mine.columns if x.endswith("_step")):
+        cols = [f"{name}_min", f"{name}_max"]
+        if set(cols) <= set(mine.columns):
+            cells = [_floats(x[y]) for x in (mine, theirs) for y in cols]
+            floats[name] = np.logical_and.reduce(cells)
+    blanked = {f"{x}_{end}": y for x, y in floats.items() for end in ("min", "max")}
+    if not _without(mine, blanked).equals(_without(theirs, blanked)):
+        return False
+    for name, held in floats.items():
+        cols = [f"{name}_min", f"{name}_max"]
+        these = mine.loc[held, cols].to_numpy(dtype=np.float64)
+        those = theirs.loc[held, cols].to_numpy(dtype=np.float64)
+        step = np.abs(mine.loc[held, f"{name}_step"].to_numpy(dtype=np.float64))
+        narrow = (_narrow(one._df, name) | _narrow(two._df, name))[held]
+        slack = 2 * _precision(False, step, narrow, *these.T, *those.T)[:, None]
+        same = (these == those) | (np.isnan(these) & np.isnan(those))
+        # never half a step apart, as on a grid at its dtype's precision
+        apart = np.abs(these - those)
+        near = (apart <= slack) & ~(apart >= step[:, None] / 2)
+        if not (same | near).all():
+            return False
+    return True
+
+
+def _warn_read(names, files: dict) -> None:
+    """Warn that planning read ``names``' labels from ``files``, if it read any."""
+    if not files:
+        return
+    msg = (
+        f"Planning read the {', '.join(map(repr, sorted(names)))} labels "
+        f"of {len(files)} file(s), since the index holds only the ends "
+        "of a coordinate with no step. To plan from the index alone, "
+        "write the data on a grid, eg snapped with Spool.snap_coords."
+    )
+    warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
+
+
+def _same_loads(one: _Loads, two: _Loads, memo: dict) -> bool:
+    """Whether two rows with equal metadata load the same data (see `Spool.__eq__`)."""
+    if (same := _compare(one, two, memo)) is not None:
+        return same
+    # In memory, a row compares as the patch it loads; files are known once read.
+    one, two = (_Loads.of(x.load()) if x.load else x for x in (one, two))
+    return _compare(one, two, {}) is not False
 
 
 def _spool_input_message(data) -> str:
@@ -350,9 +707,9 @@ def _spool_input_message(data) -> str:
     )
 
 
-class Spool(NodeRepr, NamespaceOwner):
+class Spool(NodeRepr, NamespaceOwner, BaseSpool):
     """
-    A container of patches: a view over a `PatchCatalog`.
+    dascore's container of patches: a view over a `PatchCatalog`.
 
     Construct directly from in-memory patches, or with
     [`dascore.spool`](`dascore.spool`) from patches, a directory of files,
@@ -399,6 +756,9 @@ class Spool(NodeRepr, NamespaceOwner):
     # Whether this spool has already said its inventory covers only part of
     # it; the warning is worth making once, not once per patch.
     _warned_unresolved: bool = False
+    # The backend which makes the array of each patch handed out; see
+    # `set_backend`. None hands them out as their readers return them.
+    _backend: ArrayBackend | None = None
     # single-file provenance (set by _from_file; drives update())
     _file_path = None
     _file_format = None
@@ -455,7 +815,12 @@ class Spool(NodeRepr, NamespaceOwner):
         lists them), so the frame states each patch's `dtype` and
         `data_size` -- the samples its data array holds. A row which
         does not know its size states none: a merged or subdivided
-        chunk output, or a patch a selection trims.
+        chunk output, or a patch a selection trims. A coordinate's
+        `{name}_units` column is object, holding None where a patch
+        states no units. An attribute has a column only if one of the
+        spool's patches states it, so a selection has none for those only
+        the patches it left out state. A text attribute's column is str,
+        holding "" where a patch states none.
 
         Examples
         --------
@@ -468,6 +833,107 @@ class Spool(NodeRepr, NamespaceOwner):
         # Shallow: copy-on-write is always on from pandas 3, so the
         # caller's frame detaches from the cached one on its first write.
         return present_columns(self._df.copy(deep=False))
+
+    @property
+    def unresolved_coords(self) -> tuple[str, ...]:
+        """
+        The names of coordinates whose range is unknown in some row.
+
+        A selection or chunk window cutting a coordinate along a dimension
+        (a rider, such as latitude along distance) states the range it
+        keeps where its step or the float grid the index records places
+        its labels. Elsewhere the range is unknown, NaN in `get_contents`,
+        until [`load_coords`](`dascore.Spool.load_coords`) reads it. This
+        reads nothing.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> import dascore as dc
+        >>> patch = dc.get_example_patch()
+        >>> count = len(patch.get_coord("distance"))
+        >>> lat = 40 + np.cumsum(np.random.random(count)) / 1000
+        >>> patch = patch.update_coords(lat=("distance", lat))
+        >>> spool = dc.spool([patch]).select(distance=(10, 20))
+        >>> assert spool.unresolved_coords == ("lat",)
+        >>> assert np.isnan(spool.get_contents()["lat_min"].iloc[0])
+        """
+        df, end = self._df, len("_dims")
+        columns = [str(x) for x in df.columns]
+        names = {x[1:-end] for x in columns if x[:1] == "_" and x.endswith("_dims")}
+        return tuple(sorted(x for x in names if unknown_riders(df, x).any()))
+
+    def load_coords(self, *names: str) -> Self:
+        """
+        Return a view stating coordinates of unknown range exactly.
+
+        Reads the labels of each named coordinate (by default, each of
+        `unresolved_coords`) for the
+        rows which state its range unknown, from their sources and without
+        their data, warning how many files it read. Returns this spool
+        where no row states one unknown.
+
+        Parameters
+        ----------
+        *names
+            The coordinates to state, all unknown ones if none are given.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> import dascore as dc
+        >>> patch = dc.get_example_patch()
+        >>> count = len(patch.get_coord("distance"))
+        >>> lat = 40 + np.cumsum(np.random.random(count)) / 1000
+        >>> patch = patch.update_coords(lat=("distance", lat))
+        >>> spool = dc.spool([patch]).select(distance=(10, 20)).load_coords()
+        >>> assert not spool.unresolved_coords
+        >>> assert spool.get_contents()["lat_min"].iloc[0] == lat[10]
+        """
+        if missing := set(names) - self._catalog.coord_names():
+            msg = f"Coordinates {sorted(missing)} are not in this spool."
+            raise CoordError(msg)
+        df = self._df.reset_index(drop=True)
+        files, read = {}, {}
+        for name in names or self.unresolved_coords:
+            for index in np.flatnonzero(unknown_riders(df, name)):
+                row = df.iloc[index].to_dict()
+                if (coord := self._read_coord(row, name, None, files)) is not None:
+                    read.setdefault(int(index), {})[name] = coord
+        if not read:
+            return self
+        _warn_read({x for y in read.values() for x in y}, files)
+        return self._new_from_catalog(self._materialize_lossy(snapped=read))
+
+    def get_unread_sources(self) -> list[Path | UPath]:
+        """
+        Get the files a directory spool's index walked but got no patches from.
+
+        These include files no reader recognizes, such as a README, as well
+        as fiber files whose scan failed (truncated, damaged, inaccessible,
+        or hitting a reader bug), which the scan skipped with a warning.
+        The reason a file was skipped is not recorded. Use
+        `update(retry_unreadable=True)` to rescan them, such as after
+        fixing a file or a reader.
+
+        Returns
+        -------
+        Sorted paths under the directory the spool derives from, read from
+        its whole index, so a selection does not narrow them. Spools not
+        backed by a directory index return an empty list.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> from pathlib import Path
+        >>> import dascore as dc
+        >>> path = Path(tempfile.mkdtemp())
+        >>> _ = dc.get_example_patch().io.write(path / "patch.h5", "dasdae")
+        >>> _ = (path / "README.txt").write_text("not fiber data")
+        >>> spool = dc.spool(path).update()
+        >>> assert spool.get_unread_sources() == [path / "README.txt"]
+        """
+        return self._catalog.unread_sources()
 
     def __len__(self) -> int:
         """Return len of spool."""
@@ -555,7 +1021,8 @@ class Spool(NodeRepr, NamespaceOwner):
             array = self._as_selector_array(item)
             return self._new_from_catalog(self._catalog.restrict(array))
         try:
-            return self._maybe_enrich(self._catalog.get_patch(int(item)))
+            patch = self._handed_out(lambda: self._catalog.get_patch(int(item)))
+            return self._maybe_enrich(patch)
         except MissingPatchError:
             # MissingPatchError subclasses IndexError for backwards
             # compatibility; it must never masquerade as out-of-bounds
@@ -576,8 +1043,99 @@ class Spool(NodeRepr, NamespaceOwner):
         """
         # The catalog snapshots the relation once and skips patches which
         # cannot be resolved (see #583).
-        for patch in self._catalog:
+        patches = iter(self._catalog)
+        while True:
+            # A patch at a time: a backend set for the reads of this spool
+            # must not be in force while the caller holds a patch.
+            try:
+                patch = self._handed_out(patches.__next__)
+            except StopIteration:
+                return
             yield self._maybe_enrich(patch)
+
+    def _handed_out(self, read: Callable[[], dc.Patch]) -> dc.Patch:
+        """Return the patch `read` gets, on the backend this spool was set to."""
+        backend = self._backend
+        if backend is None:
+            return read()
+        with reading_onto(backend):
+            patch = read()
+        # Whatever the read made, or the spool held, as the backend's own.
+        return patch._with_backend(backend)
+
+    @property
+    def backend(self) -> ArrayBackend | None:
+        """
+        Return the backend the spool was set to, or None if it was set to none.
+
+        Examples
+        --------
+        >>> import dascore as dc
+        >>> from dascore.backends import LazyBackend
+        >>>
+        >>> spool = dc.get_example_spool("random_das")
+        >>> assert spool.backend is None
+        >>> assert spool.set_backend("lazy").backend == LazyBackend()
+        """
+        return self._backend
+
+    def set_backend(self, backend: str | ArrayBackend | None) -> Self:
+        """
+        Return a spool whose patches hold arrays a backend makes.
+
+        Nothing is read or converted here. Each patch the new spool hands
+        out, by indexing or iterating, holds an array of the backend. `load`
+        reads every patch into memory, on the backend a lazy one computes
+        on. A spool with no backend set hands out whatever its files'
+        readers return.
+
+        Parameters
+        ----------
+        backend
+            An [`ArrayBackend`](`dascore.backends.ArrayBackend`), whose
+            options are its own, or the name of a registered one with its
+            default options: ``"numpy"`` for arrays in memory, the name
+            another package registers for arrays on its library, and
+            ``"lazy"`` for arrays which are not read until
+            [`load`](`dascore.Patch.load`). ``"lazy"`` computes each chunk
+            on NumPy, and ``"lazy[<name>]"`` names another backend to
+            compute on. Operations on the
+            patches run the kernels registered under the backend's name,
+            where it has any. None unsets the backend.
+
+        Raises
+        ------
+        ParameterError
+            If the name is no registered backend, or its array library
+            cannot be used.
+
+        Examples
+        --------
+        >>> import dascore as dc
+        >>> from dascore._lazy.array import LazyArray
+        >>> from dascore.utils.downloader import fetch
+        >>>
+        >>> spool = dc.spool(fetch("example_dasdae_event_1.h5"))
+        >>> lazy = spool.set_backend("lazy")
+        >>> patch = lazy[0]
+        >>> assert isinstance(patch.data, LazyArray)
+        >>> # Operations wait until the data are asked for.
+        >>> out = patch.abs().load()
+        >>> assert out.equals(spool[0].abs())
+
+        Notes
+        -----
+        [Lazy operations](`dascore/docs/notes/lazy_operations.qmd`) says
+        what a lazy backend reads and when, what cannot be lazy, and how
+        the `numpy_fallback` setting decides that.
+        """
+        if backend is not None:
+            backend = get_backend(backend)
+            # Refused here and not at the first patch, if it cannot be used.
+            backend._check()
+        new = self.__class__(self)
+        new._backend = backend
+        return new
 
     def load(self) -> Self:
         """
@@ -625,8 +1183,14 @@ class Spool(NodeRepr, NamespaceOwner):
             raise InsufficientMemoryError(msg)
         from dascore.io._index.catalog import _patch_path  # noqa: PLC0415
 
+        # Reading everything is what was asked for, so nothing is read
+        # lazily first: a lazy backend's patches are read onto the backend
+        # it computes on.
+        reader = self
+        if isinstance(self._backend, LazyBackend):
+            reader = self.set_backend(self._backend.compute)
         patches, seen = [], set()
-        for patch in self:
+        for patch in reader:
             patch = _loaded(patch)
             # A spool of patches holds each instance once, and a row
             # presented twice (an explicit window given twice, say) gives
@@ -697,6 +1261,9 @@ class Spool(NodeRepr, NamespaceOwner):
         up from it, is spool-wide state: the union carries whichever
         operand has one and applies it to every patch it yields, as
         attaching and enriching the union would; two different ones raise.
+        So is the backend set by `set_backend`: the union is on the first
+        one its operands were set to, and backends which make arrays of
+        different array libraries raise.
 
         Examples
         --------
@@ -718,6 +1285,25 @@ class Spool(NodeRepr, NamespaceOwner):
         union = PatchCatalog.union([x._as_union_member() for x in spools])
         new = Spool()
         new._catalog = union
+        # The backend the patches are handed out on is the spools' own.
+        # A spool with none set takes the other's, so spools gathered onto
+        # an empty one keep theirs.
+        backends: list[ArrayBackend] = []
+        for backend in (x._backend for x in spools):
+            if backend is not None and backend not in backends:
+                backends.append(backend)
+        # Arrays of one library, counting a lazy backend as the one it computes
+        # on: the union is on the first backend, whose kernels its patches run.
+        inner = [x.compute if isinstance(x, LazyBackend) else x for x in backends]
+        kinds = sorted({x._native for x in inner})
+        if len(kinds) > 1:
+            msg = (
+                "Spools whose backends make arrays of different array "
+                f"libraries cannot be added: {', '.join(kinds)}. Set them to "
+                "one backend first."
+            )
+            raise ParameterError(msg)
+        new._backend = backends[0] if backends else None
         # An attached inventory is part of what a spool yields, so it must
         # survive the union; two different ones have no combined answer.
         new._inventory, enrichment = combine_inventories(*spools)
@@ -742,7 +1328,10 @@ class Spool(NodeRepr, NamespaceOwner):
         Can be used to specify dimension ranges, or glob matches on
         string attributes, read as SQLite's GLOB reads them. Bare keyword
         names resolve against attributes first, then coordinates; unknown
-        names raise.
+        names raise. ``source_path`` selects like a string attribute,
+        matched against the ``source_path`` column of ``get_contents()``
+        (relative to the directory for a directory spool, normalised for
+        other spools); check that column for the exact spelling.
 
         Parameters
         ----------
@@ -767,10 +1356,12 @@ class Spool(NodeRepr, NamespaceOwner):
             envelopes. Exact sample selection occurs when a patch loads.
         **kwargs
             Specifies query. A coordinate accepts one ``(start, stop)`` range
-            or an ``(n, 2)`` array of absolute ranges (``None``, NaN or NaT
-            is open); arrays on several coordinates need equal row counts,
-            row ``i`` of each forming one box. Rows select independently in
-            input order, so overlaps and duplicates return separate pieces.
+            or an ``(n, 2)`` array of absolute ranges, in the forms
+            [Spool Chunking](`dascore/docs/notes/spool_chunking.qmd`)
+            lists; row ``i`` of each array forms one box. Rows select
+            independently in input order, each row's pieces in the spool's
+            order, so overlaps and duplicates return separate pieces;
+            [`Spool.cut`](`dascore.Spool.cut`) joins each row's pieces.
             Array ranges do not support ``samples=True`` or
             ``relative=True``. Attribute selectors retain their usual meaning.
 
@@ -803,7 +1394,7 @@ class Spool(NodeRepr, NamespaceOwner):
         >>> # one box per row on two dimensions; row two's time end is open
         >>> boxes = spool.select(distance=ranges, time=[time, [time[0], None]])
         """
-        out, unjudged = self._select_counted(
+        out, unjudged = self._resolving(_coords, kwargs)._select_counted(
             _attrs=_attrs,
             _coords=_coords,
             samples=samples,
@@ -812,6 +1403,32 @@ class Spool(NodeRepr, NamespaceOwner):
         )
         report_unjudged(unjudged)
         return out
+
+    def _resolving(self, _coords, kwargs) -> Self:
+        """
+        The spool, stating exactly the riders a selection needs.
+
+        A selection keeps patches by the labels of a rider it bounds, so
+        those some row states unknown are read first. Only a cut (a
+        selection or a plan) leaves one unknown.
+        """
+        catalog = self._catalog
+        # a bare name is an attribute's first, as the selection resolves it
+        tagged, attrs = selector_spec_names(_coords), catalog.backend.attr_names()
+        bounds = {k: v for k, v in kwargs.items() if k in tagged or k not in attrs}
+        if isinstance(_coords, Mapping):
+            bounds |= {str(k): v for k, v in _coords.items()}
+        riders = catalog.backend.associated_coord_names()
+        names = {
+            k
+            for k, v in bounds.items()
+            if k in riders and v is not None and v is not ... and not _fully_open(v)
+        }
+        plans = names and getattr(catalog.resolver, "plan_entries", dict)()
+        if not (names and (catalog.residuals or plans)):
+            return self
+        unknown = names & set(self.unresolved_coords)
+        return self.load_coords(*unknown) if unknown else self
 
     def _select_counted(
         self,
@@ -1053,7 +1670,7 @@ class Spool(NodeRepr, NamespaceOwner):
         """
         requested = requested_selector_names(_attrs, _coords, kwargs)
         backend = self._catalog.backend
-        known_attrs = set(backend.attr_names())
+        known_attrs = set(backend.attr_names()) | SOURCE_ATTRS
         known_coords = set(backend.coord_names())
         channels: dict = {}
         selectable: set = set()
@@ -1945,11 +2562,13 @@ class Spool(NodeRepr, NamespaceOwner):
         ----------
         size
             The number of patches desired in each output spool. The last
-            spool may have fewer patches. Must be greater than zero.
+            spool may have fewer patches. Must be a whole number greater
+            than zero.
         count
             The number of spools to include. If count is greater than
             the length of the spool then the output will be smaller than
-            count, with one patch per spool. Must be greater than zero.
+            count, with one patch per spool. Must be a whole number greater
+            than zero.
 
         Examples
         --------
@@ -1961,21 +2580,24 @@ class Spool(NodeRepr, NamespaceOwner):
         >>> split = spool.split(count=3)
         """
         if not ((count is not None) ^ (size is not None)):
-            msg = "Spool.split requires either spool_count or spool_size."
+            msg = "Spool.split requires exactly one of size or count."
             raise ParameterError(msg)
-        value = count if count is not None else size
+        name, value = ("count", count) if count is not None else ("size", size)
         assert value is not None  # the check above sets exactly one of them
         # A step of zero or less never advances start, so the loop below
         # would yield forever.
         if value <= 0:
             msg = f"Spool.split requires a positive size or count, got {value}."
             raise ParameterError(msg)
+        if not float(value).is_integer():
+            msg = f"Spool.split requires {name} to be a whole number, got {value}."
+            raise ParameterError(msg)
         length = len(self)
         start = 0
         if count is not None:
             step = int(np.ceil(length / value))
         else:
-            step = int(np.ceil(value))  # tolerate a non-integral size
+            step = int(value)
         if not length:
             return
         ids = self._catalog.ordered_rows()
@@ -2068,7 +2690,7 @@ class Spool(NodeRepr, NamespaceOwner):
         catalog = self._catalog
         return self._materialize_lossy() if catalog.transfer_is_lossy() else catalog
 
-    def _materialize_lossy(self, stamp=None, dtypes=None):
+    def _materialize_lossy(self, stamp=None, dtypes=None, snapped=None, **merge):
         """
         Bake residual trims and presentation order into a derived catalog.
 
@@ -2100,15 +2722,24 @@ class Spool(NodeRepr, NamespaceOwner):
             source_rows=working,
             plan=plan,
             parent=self._catalog,
-            merge_kwargs={},
+            merge_kwargs=merge,
             mode="identity",
             origin_path=self.spool_path,
             stamped=dtypes or tuple(stamp or ()),
+            # a re-plan from the members would load them unsnapped
+            lossy=bool(merge),
+            snapped=snapped,
         )
 
     # --- restructuring (materializing) operations -----------------------
 
-    def _plan_frames(self, dim: str | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    def _plan_frames(
+        self,
+        dim: str | None = None,
+        *cut_dims: str,
+        runs: bool = True,
+        labels: bool = False,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """
         Return (source_rows, working) frames for planning along ``dim``.
 
@@ -2119,38 +2750,61 @@ class Spool(NodeRepr, NamespaceOwner):
         boundaries, so it plans over the current output rows themselves
         (loaded through the plan resolver). Patch-local sample and relative
         residuals adjust the working envelopes so plans reflect the
-        loading truth.
+        loading truth. Rows are cut between their segments along `dim`
+        and `cut_dims`, unless not `runs`, and rows stating no step on
+        `dim` hold their labels, read from their sources, if `labels`.
         """
         from dascore.io._index.planned import (  # noqa: PLC0415
             PlanResolver,
             collapse_working_df,
+            with_untrimmed_origins,
         )
 
         resolver = self._catalog.resolver
         same_dim = isinstance(resolver, PlanResolver) and resolver.dim == dim
+        # members load under the plan's sample or relative selections, which
+        # a re-plan over them as bare rows would drop
+        if same_dim and any(s or r for _, s, r in resolver.parent_residuals):
+            same_dim = False
         base = collapse_working_df(self._catalog) if same_dim else None
-        # a collapsed re-plan's members are already cut at their holes
-        cut = base is None
+        # a collapsed member is cut where its output's runs say (eg the
+        # segments a concatenation kept), else each row at its own seams
+        cut = runs
         if base is None:
             base = self._catalog.to_df().reset_index(drop=True)
             if "_patch_row" in base.columns:
                 # the patch row in this catalog's index, which derived
                 # catalogs find their members' runs by
                 base = base.assign(_index_row=base["_patch_row"])
+            base = with_untrimmed_origins(base, dim, self._catalog)
         base = _ensure_patch_row(base)
         working = base.drop(columns=list(self._drop_columns), errors="ignore")
-        working = _drop_patch_local_empty(working)
+        # the index holds only the ends of a coordinate with no step, so a
+        # plan needing its labels reads them
+        key = "_index_row" if "_index_row" in working.columns else "_patch_row"
+        files, names = {}, set()
+
+        def read(row, name):
+            names.add(name)
+            return self._read_coord(row, name, key, files)
+
+        # a member a selection emptied holds nothing to plan
+        selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
+        working = _drop_emptied(working, selected, read)
         # a sample or relative selection resolves against the whole patch at
         # load, so its runs cannot be planned apart
         local = any(s or r for _, s, r in self._catalog.residuals)
-        if cut and dim is not None and not local:
-            working = self._with_runs(working, dim, modified=True)
+        for name in (dim, *cut_dims) if cut and dim is not None and not local else ():
+            working = self._with_runs(working, name, modified=True)
+        if labels and dim is not None:
+            working = with_labels(working, dim, partial(read, name=dim))
+        _warn_read(names, files)
         base = base[base["_patch_row"].isin(working["_patch_row"])]
         return base.reset_index(drop=True), working.reset_index(drop=True)
 
     def _with_runs(self, df: pd.DataFrame, dim: str, modified=False) -> pd.DataFrame:
         """
-        The relation with each patch cut at the holes its coordinate holds.
+        The relation with each patch cut at the gaps between its segments.
 
         The index states a coordinate's runs (see
         [`with_runs`](`dascore.utils._chunk_plan.with_runs`)); one stored
@@ -2159,51 +2813,69 @@ class Spool(NodeRepr, NamespaceOwner):
         if df.empty or "_patch_row" not in df.columns:
             return df
         catalog, files = self._catalog, {}
-        residuals = catalog.residuals
-        indexed = catalog.backend.coord_runs(dim, df["_patch_row"].dropna().unique())
+        residuals, key = catalog.residuals, "_index_row"
+        key = key if key in df.columns else "_patch_row"
+        indexed = catalog.backend.coord_runs(dim, df[key].dropna().unique())
         if any(samples or relative for _, samples, relative in residuals):
             # a sample or relative selection resolves against the loaded
             # coordinate, which the stored runs do not know, so it is read
-            indexed = {k: v._replace(records=None) for k, v in indexed.items()}
+            indexed = dict.fromkeys(indexed)
+        read = partial(self._read_coord, name=dim, key=key, files=files)
+        return with_runs(df, dim, indexed, read, modified=modified, key=key)
 
-        def read(row):
-            """The row's coordinate, read from its source and selected as it loads."""
+    def _read_coord(self, row, name: str, key: str | None, files: dict):
+        """
+        The row's coordinate, read from its source and selected as it loads.
+
+        ``key`` names the column holding the row's place in this spool's
+        relation, None where the row is one of its own.
+        """
+        catalog = self._catalog
+        residuals, source = catalog.residuals, row
+        if key is not None:
             rows = catalog.to_df()
-            (source,) = rows[rows["_patch_row"] == row["_patch_row"]].to_dict("records")
-            coords = _source_manager(catalog.resolver, source, files, projection=dim)
-            if coords is None:
-                return None
-            return _select_manager(coords, residuals).coord_map.get(dim)
-
-        return with_runs(df, dim, indexed, read, modified=modified)
+            (source,) = rows[rows["_patch_row"] == row[key]].to_dict("records")
+        # a selection on another coordinate needs that one to replay
+        whole = any(set(x) - {name} for x, _, _ in residuals)
+        projection = None if whole else name
+        coords = _source_manager(catalog.resolver, source, files, projection)
+        if coords is None:
+            return None
+        return _select_manager(coords, residuals).coord_map.get(name)
 
     def _build_chunk_plan(self, dim_kwargs, **params):
         """Build one plan from this spool's current source rows."""
-        name = next(iter(dim_kwargs), None)
-        source_rows, working = self._plan_frames(name)
-        windows = explicit_windows(dim_kwargs)
-        refuse_riders(windows, source_rows)
-        exact = {}
-        if name in windows:
-            exact = known_coordinates(self._catalog, source_rows, name)
-        kwargs = dim_kwargs | windows  # validated once
-        plan = build_chunk_plan(working, _exact_coords=exact, **params, **kwargs)
-        if trims := {k: v for k, v in windows.items() if k != name}:
-            lookup = partial(known_coordinates, self._catalog)  # members' only
-            plan = _trim_explicit(plan, source_rows, trims, lookup)
+        if "on_incomplete" in dim_kwargs:
+            msg = "chunk's on_incomplete was removed with its explicit windows; drop "
+            msg += "it, and pass explicit windows to Spool.cut, which keeps "
+            raise ParameterError(msg + "incomplete windows' samples.")
+        if "fill_value" in dim_kwargs:
+            msg = "chunk takes no fill_value: fill gaps first with Spool.fill_gaps"
+            raise ParameterError(msg + ", eg spool.fill_gaps(time=10).chunk(time=60).")
+        dim = next(iter(dim_kwargs), None)
+        fill = self._catalog  # onto its files, unless the caller's seam test joins it
+        own = params["tolerance"] is not None or params["max_shift"] is not None
+        if isinstance(fill, _PendingFill) and fill.dim == dim and not own:
+            if fill.merge["conflict"] == "raise":  # else attrs need whole stretches
+                return fill.frames[0], fill.windows(params, dim_kwargs)
+        # windows cut a patch with no step by its labels
+        value = dim_kwargs.get(dim)
+        source_rows, working = self._plan_frames(
+            dim, labels=value is not None and value is not Ellipsis
+        )
+        plan = build_chunk_plan(working, **params, **dim_kwargs)
         return source_rows, coalesce_runs(plan, working)
 
     def chunk_plan(
         self,
         overlap: numeric_types | timeable_types | None = None,
         keep_partial: bool = False,
-        snap_coords: bool = True,
-        tolerance: float | Quantity | np.timedelta64 = 1.5,
+        snap_coords: Any = _UNSET,
+        tolerance: float | Quantity | np.timedelta64 | None = None,
         conflict: CONFLICT = "raise",
         group: str | Sequence[str] | None = None,
         on_missing_dim: Literal["raise", "drop"] = "raise",
-        fill_value=None,
-        on_incomplete: WARN_LEVELS = "raise",
+        max_shift: float | None = None,
         **kwargs,
     ):
         """
@@ -2214,13 +2886,17 @@ class Spool(NodeRepr, NamespaceOwner):
         chunked spool would contain (envelopes, step, carried attributes),
         its `members` table shows exactly which slice of which source patch
         feeds each output, and `params` records every resolved parameter
-        (including the group attributes and sampling tolerance in effect).
+        (including the group attributes, sampling tolerance and `max_shift`
+        in effect). Each member also says why it starts where it does
+        (`reason`: "stretch" or "gap" where it opens a stretch of joined
+        patches, "window" where a window starts inside it, "seam" or
+        "tolerance" for the test which joined it to the piece before), how
+        far fitting its stretch's grid moved its labels (`shift`, in steps)
+        and how many of its samples an earlier patch's overlap dropped
+        (`dropped`).
         Accepts the same arguments as
-        [`chunk`](`dascore.Spool.chunk`). A dimension can be an ``(n, 2)``
-        array of absolute inclusive windows. Each requested window is checked
-        against compatible source groups, and ``on_incomplete`` controls
-        requests that cannot produce a complete output after ``keep_partial``
-        and the existing tolerance/fill rules are applied.
+        [`chunk`](`dascore.Spool.chunk`), so lengths only; explicit
+        windows go to [`Spool.cut`](`dascore.Spool.cut`).
 
         Examples
         --------
@@ -2231,18 +2907,19 @@ class Spool(NodeRepr, NamespaceOwner):
         >>> # See which sources contribute to the first output patch.
         >>> members = plan.members
         >>> first = members[members["output_id"] == 0]
+        >>> # and why each piece starts, and how far the grid moved it
+        >>> reasons = members[["reason", "shift", "dropped"]]
         """
+        _warn_snap_coords(snap_coords)
         _, plan = self._build_chunk_plan(
             kwargs,
             overlap=overlap,
             keep_partial=keep_partial,
-            snap_coords=snap_coords,
             tolerance=tolerance,
+            max_shift=max_shift,
             conflict=conflict,
             group=group,
             on_missing_dim=on_missing_dim,
-            fill_value=fill_value,
-            on_incomplete=on_incomplete,
         )
         return plan
 
@@ -2266,28 +2943,33 @@ class Spool(NodeRepr, NamespaceOwner):
         self,
         dim: str = "time",
         *,
-        tolerance: float | Quantity | np.timedelta64 = 1.5,
+        tolerance: float | Quantity | np.timedelta64 | None = None,
+        max_shift: float | None = None,
         group: str | Sequence[str] | None = None,
         on_missing_dim: Literal["raise", "drop"] = "drop",
     ) -> pd.DataFrame:
         """
         Return a dataframe with one row per gap along a dimension.
 
-        Each row is a boundary that ``chunk`` would refuse to fill under the
-        same grouping and tolerance rules. A patch with holes enters a spool
-        as its contiguous pieces, so its holes are gaps like any other. A gap
-        a larger tolerance hides is still a chunk break unless ``fill_value``
-        is given.
+        Each row is a seam where ``chunk`` with the same arguments starts a
+        new patch: the later patch does not start one step after the
+        earlier one ends, give or take ``max_shift`` (nor within
+        ``tolerance``). A patch with holes enters a spool as its contiguous
+        pieces, so its holes are gaps like any other.
 
         Parameters
         ----------
         dim
             The dimension to look for gaps along.
         tolerance
-            The maximum number of samples patches can be spaced and still
-            count as contiguous, or a quantity or timedelta bounding the
-            excess over one sample in the coordinate's own units (eg
-            `1 * s`). Same meaning as chunk's `tolerance`.
+            Off by default. A number joins seams up to that many steps
+            wide; a quantity or timedelta (eg `1 * s`) joins seams up to
+            that width in the coordinate's own units. Same meaning as
+            chunk's `tolerance`.
+        max_shift
+            How far, as a fraction of a step, a seam may be from one step
+            wide and still join; None means `dascore.config.max_shift`.
+            Same meaning as chunk's `max_shift`.
         group
             Attributes which separate patches into unrelated groups; a gap
             is never reported between two groups. Defaults to the config
@@ -2308,19 +2990,23 @@ class Spool(NodeRepr, NamespaceOwner):
         step wider than the missing extent. Subtract the magnitude of
         the returned `{dim}_step` for the extent itself; the step keeps
         the coordinate's sign, which is negative for a descending one.
+        `missing` counts the samples the gap is missing, on the earlier
+        patch's step (NaN where it has none): a seam 1.3 steps wide is a
+        gap missing none.
 
         `group_id` names the group each gap belongs to, and is the
         column to join against
         [`get_coverage`](`dascore.core.spool.Spool.get_coverage`).
 
-        Overlapping and fully-nested patches never open a gap: each
-        boundary is measured against the furthest point reached so far,
-        not the previous row.
+        Each boundary is measured against the furthest point reached so
+        far, not the previous row. An overlapping patch continues from its
+        first sample at least one step less `max_shift` past that point,
+        so one on the earlier patch's grid opens no gap, while one off it
+        (by half a step, say) opens one there.
 
-        A sample-count tolerance scales the step, so patches whose step
-        is unknown report no gaps. An absolute tolerance needs no step
-        (an unknown one counts as nothing), so it reports their gaps like
-        any other patch's.
+        Patches whose step is unknown join where they overlap or touch,
+        and across a seam only under a tolerance stated as a quantity or
+        timedelta; without one, every such seam is a gap.
 
         See Also
         --------
@@ -2340,11 +3026,17 @@ class Spool(NodeRepr, NamespaceOwner):
         >>> assert len(gaps) == 2
         >>> # A contiguous spool has none.
         >>> assert random_spool().get_gaps().empty
+        >>> # A seam 1.3 steps wide is a gap missing no sample, unless a
+        >>> # tolerance spans it.
+        >>> late = random_spool(time_gap=np.timedelta64(1_200_000, "ns"), length=2)
+        >>> assert late.get_gaps()["missing"].tolist() == [0]
+        >>> assert late.get_gaps(tolerance=1.5).empty
         """
         out = build_gap_frame(
             self._with_runs(self._report_relation(), dim),
             dim,
             tolerance=tolerance,
+            max_shift=max_shift,
             group=group,
             on_missing_dim=on_missing_dim,
         )
@@ -2354,7 +3046,8 @@ class Spool(NodeRepr, NamespaceOwner):
         self,
         dim: str = "time",
         *,
-        tolerance: float | Quantity | np.timedelta64 = 1.5,
+        tolerance: float | Quantity | np.timedelta64 | None = None,
+        max_shift: float | None = None,
         group: str | Sequence[str] | None = None,
         on_missing_dim: Literal["raise", "drop"] = "drop",
     ) -> pd.DataFrame:
@@ -2369,10 +3062,13 @@ class Spool(NodeRepr, NamespaceOwner):
         dim
             The dimension to measure along.
         tolerance
-            The maximum number of samples patches can be spaced and still
-            count as contiguous, or a quantity or timedelta bounding the
-            excess over one sample in the coordinate's own units (eg
-            `1 * s`). Same meaning as chunk's `tolerance`.
+            Off by default. A number joins seams up to that many steps
+            wide; a quantity or timedelta (eg `1 * s`) joins seams up to
+            that width in the coordinate's own units. Same meaning as
+            chunk's `tolerance`.
+        max_shift
+            How far, as a fraction of a step, a seam may be from one step
+            wide and still join; None means `dascore.config.max_shift`.
         group
             Attributes which separate patches into unrelated groups.
             Defaults to the config option `patch_kind_attrs`; sampling
@@ -2390,16 +3086,15 @@ class Spool(NodeRepr, NamespaceOwner):
         group's gaps as
         [`get_gaps`](`dascore.core.spool.Spool.get_gaps`) reports them,
         `covered` is the rest, and `coverage` is `covered / span` (1.0
-        when the span is zero, meaning a single sample). `group_id`
-        matches the gap frame's, so the two join on it.
+        when the span is zero, meaning a single sample). `missing` sums
+        the samples the group's gaps miss (NaN where a gap's step is
+        unknown). `group_id` matches the gap frame's, so the two join on
+        it.
 
         Coverage is measured from the envelopes the index records for each
-        row. A hole is not visible in a group whose step is unknown: a
-        sample-count tolerance has nothing to scale there, so the group
-        reports no gaps and counts as fully covered. An absolute tolerance
-        does measure it. Gaps and coverage alike are what `chunk` would make
-        of the data with a `fill_value`, so a `coverage` of 1.0 says "nothing
-        chunk would refuse to fill", not "nothing missing".
+        row, at the seams `chunk` with the same arguments splits at, so a
+        `coverage` of 1.0 says "chunk joins all of it", not "nothing
+        missing".
 
         See Also
         --------
@@ -2423,6 +3118,7 @@ class Spool(NodeRepr, NamespaceOwner):
             self._with_runs(self._report_relation(), dim),
             dim,
             tolerance=tolerance,
+            max_shift=max_shift,
             group=group,
             on_missing_dim=on_missing_dim,
         )
@@ -2433,13 +3129,12 @@ class Spool(NodeRepr, NamespaceOwner):
         self,
         overlap: numeric_types | timeable_types | None = None,
         keep_partial: bool = False,
-        snap_coords: bool = True,
-        tolerance: float | Quantity | np.timedelta64 = 1.5,
+        snap_coords: Any = _UNSET,
+        tolerance: float | Quantity | np.timedelta64 | None = None,
         conflict: CONFLICT = "raise",
         group: str | Sequence[str] | None = None,
         on_missing_dim: Literal["raise", "drop"] = "raise",
-        fill_value=None,
-        on_incomplete: WARN_LEVELS = "raise",
+        max_shift: float | None = None,
         **kwargs,
     ) -> Self:
         """
@@ -2454,20 +3149,21 @@ class Spool(NodeRepr, NamespaceOwner):
             If True, keep the segments which are smaller than chunk size.
             This often occurs because of data gaps or at end of chunks.
         snap_coords
-            If True (default), simplify the coordinates of joined patches to
-            an evenly sampled range, absorbing the sub-sample jitter of
-            labels rounded on their way to a file. If False, joined
-            coordinates keep their exact labels.
+            Deprecated and ignored from DASCore 1.0, with a warning: `chunk`
+            always fits one grid to each stretch of joined patches. Use
+            [`Spool.concatenate`](`dascore.Spool.concatenate`) to join
+            patches keeping their recorded labels, and `Patch.snap_coords`
+            to regularize labels.
         tolerance
-            The maximum number of samples a block of data can be spaced (gap)
-            and still be considered contiguous. A quantity or timedelta
-            instead bounds the excess over one sample in the coordinate's
-            own units (eg `tolerance=1 * s` admits a spacing of one step
-            plus a second), which also works for patches whose sampling
-            interval is unknown. Either way a boundary of one sample is
-            contiguous. Without `fill_value` a missing sample always ends an
-            output, so a looser tolerance only matters with one. See
-            `dascore.utils.gaps.GapTolerance`.
+            Off by default. A number joins seams up to that many steps wide
+            as well as those `max_shift` joins, closing each gap by
+            refitting the stretch's grid as v0.1.24 did (a seam wider than
+            1.5 steps joined this way warns). A quantity or timedelta (eg
+            `tolerance=1 * s`) is the widest seam joined, in the
+            coordinate's own units; patches with no step join where they
+            overlap or touch, and across a seam only under this form. A
+            `dascore.utils.gaps.GapTolerance` keeps its own meaning: its
+            excess is past one step.
         conflict
             {conflict_desc}
         group
@@ -2483,37 +3179,30 @@ class Spool(NodeRepr, NamespaceOwner):
         on_missing_dim
             What to do when patches lack the chunked dimension: "raise"
             (default) or "drop" (exclude them from the output).
-        on_incomplete
-            For explicit ``(n, 2)`` windows, ``"raise"`` (default) raises
-            ``ChunkError`` for an unmet request, ``"warn"`` reports and skips
-            it, and ``"ignore"`` skips it silently. With ``keep_partial=True``,
-            nonempty available pieces are accepted before this policy is
-            applied; wholly absent requests still follow it. Other chunk
-            modes retain their existing behavior.
-        fill_value
-            If given, the value written into the samples missing from a
-            merge, so an output may span a hole `tolerance` spans. Without
-            it no output holds a hole. The value has to
-            survive a cast to the data's own dtype, so `np.nan` needs
-            float data; fill integer data with an integer, or cast it
-            first.
+        max_shift
+            How far, as a fraction of a step, a seam may be from one step
+            wide and still join: two patches join when the later starts one
+            step (the earlier patch's) after the earlier ends, give or take
+            this and the precision labels are stored in. A plain number,
+            0 <= max_shift < 0.5; None means `dascore.config.max_shift`
+            (0.2). It bounds each seam, not how far labels move in total.
         kwargs
             kwargs are used to specify the dimension along which to chunk, eg:
             `time=10` chunks along the time axis in 10 second increments.
-            Each window is half-open, ``[start, start + length)``, so
-            windows without overlap share no sample; only a final partial
-            window is dropped, unless ``keep_partial=True``.
+            Windows start at ``start + k * (length - overlap)`` from each
+            stretch's first label and are half-open, ``[start, start +
+            length)``, holding the samples whose labels on the stretch's
+            grid fall inside, so windows without overlap share no sample;
+            only a final partial window is dropped, unless
+            ``keep_partial=True`` or the stretch has no step.
             The value may also be a quantity: one of the coordinate's own
             units (`time=10 * s`) or a data size (`time=25 * megabytes`),
             which chunks so each patch's data array is about that large.
-            `overlap` accepts the same forms. An ``(n, 2)`` array instead
-            requests absolute coordinate windows with inclusive
-            endpoints, in input order. Overlapping and duplicate windows
-            produce separate outputs. Explicit windows do not accept
-            ``overlap``; quantities in their bounds are absolute points.
-            ``None``, ``...``, NaN, NaT or a signed infinity is open. Arrays on
-            several dimensions need equal row counts, row ``i`` of each one
-            window: the first is chunked, the others trim (see the notes).
+            `overlap` accepts the same forms. An ``(n, 2)`` array of
+            explicit windows is refused: use
+            [`Spool.cut`](`dascore.Spool.cut`) to join each window, or
+            [`Spool.select`](`dascore.Spool.select`) for each source's
+            matching part unjoined.
 
         Examples
         --------
@@ -2531,24 +3220,31 @@ class Spool(NodeRepr, NamespaceOwner):
         >>> size_chunked = spool.chunk(time=1 * megabytes)
         >>> # merge along time axis
         >>> time_merged = spool.chunk(time=...)
-        >>> # merge across holes of up to 9 missing samples, filling them
-        >>> gapless = spool.chunk(time=..., tolerance=10, fill_value=np.nan)
-        >>> # Request two independent absolute windows and inspect the plan.
-        >>> start = spool.get_contents()["time_min"].min()
-        >>> step = spool.get_contents()["time_step"].iloc[0]
-        >>> windows = np.array([
-        ...     [start, start + 4 * step],
-        ...     [start + 8 * step, start + 12 * step],
-        ... ])
-        >>> selected = spool.select(time=windows)
-        >>> explicit = spool.chunk(time=windows, on_incomplete="ignore")
-        >>> explicit_plan = spool.chunk_plan(time=windows, on_incomplete="ignore")
-        >>> assert len(explicit_plan.outputs) == len(explicit)
-        >>> # the same windows, each trimmed to distances 10 through 20
-        >>> boxes = spool.chunk(time=windows, distance=np.array([[10, 20]] * 2))
+        >>> # also join seams up to 1.5 steps wide, as v0.1.24 did by default
+        >>> released = spool.chunk(time=..., tolerance=1.5)
+        >>> # fill gaps of up to 10 seconds first, then chunk across them
+        >>> gapless = spool.fill_gaps(time=10).chunk(time=...)
 
         Notes
         -----
+        Patches join into stretches across seams the seam test passes (see
+        `max_shift` and `tolerance`). Where patches overlap, each sample is
+        kept once and the earlier patch wins: a later patch continues from
+        its first sample at least one step less `max_shift` past the
+        earlier one's end, if that sample passes the seam test, and starts
+        a new stretch otherwise. Each stretch gets one grid before windows
+        are cut: it starts at the stretch's first label, and its step is
+        the roundest one its patches state which keeps every patch's first
+        and last label within `max_shift` of its numbered position, or
+        else the stretch's span spread evenly over its samples. So every
+        output is one evenly sampled run, and chunk outputs rejoin exactly,
+        except from a stretch holding a patch with no step, which keeps
+        its labels as recorded. So does a stretch needing a fractional step
+        under 100 ticks, the only one kept for want of a grid: time
+        stretches of any practical length get a grid. The index holds only
+        the ends of a coordinate with no step, so planning windows over it
+        reads its labels from each source, with a warning.
+
         Data-size chunks measure only the data array and round sample counts down.
         Mixed dtypes are sized after promotion.
 
@@ -2562,25 +3258,91 @@ class Spool(NodeRepr, NamespaceOwner):
         which takes the same arguments and returns the plan without
         touching any data.
 
+        See Also
+        --------
+        [`Spool.cut`](`dascore.Spool.cut`) joins each of a set of explicit
+        windows, as chunk joins.
+
+        [`Spool.fill_gaps`](`dascore.Spool.fill_gaps`) fills gaps, which
+        chunk then joins across; chunk itself never fills.
+
+        [`Spool.select`](`dascore.Spool.select`) returns each source's part
+        of explicit windows, unjoined.
+
         Keywords
         --------
         spool, chunking, overlapping chunks, gaps, archive
         """
+        _warn_snap_coords(snap_coords)
         source_rows, plan = self._build_chunk_plan(
             kwargs,
             overlap=overlap,
             keep_partial=keep_partial,
-            snap_coords=snap_coords,
             tolerance=tolerance,
+            max_shift=max_shift,
             conflict=conflict,
             group=group,
             on_missing_dim=on_missing_dim,
-            fill_value=fill_value,
-            on_incomplete=on_incomplete,
         )
         return self._chunked(source_rows, plan)
 
-    def _chunked(self, source_rows, plan, stamp=None, dtypes=None, lossy=None):
+    @compose_docstring(conflict_desc=attr_conflict_description)
+    def fill_gaps(
+        self,
+        *args,
+        fill_value: Any = np.nan,
+        samples: bool = False,
+        conflict: CONFLICT = "raise",
+        **kwargs,
+    ) -> Self:
+        """
+        Fill the gaps within and between patches along a dimension.
+
+        Lazily joins patches, and each patch's segments, across gaps up to
+        the given size into one patch per stretch, filled as
+        [`Patch.fill_gaps`](`dascore.Patch.fill_gaps`) fills; wider gaps
+        stay. A later [`chunk`](`dascore.Spool.chunk`) or
+        [`cut`](`dascore.Spool.cut`) joins across the filled gaps, loading
+        only the files each output reaches (every file of its stretch under
+        a `conflict` other than "raise", whose attrs depend on them all).
+
+        Parameters
+        ----------
+        *args, fill_value, samples, **kwargs
+            As [`Patch.fill_gaps`](`dascore.Patch.fill_gaps`) takes them; a
+            fill value the data cannot hold raises as a patch loads.
+        conflict
+            {conflict_desc}
+
+        Examples
+        --------
+        >>> import dascore as dc
+        >>> spool = dc.get_example_spool("random_das", time_gap=1)
+        >>> filled = spool.fill_gaps(time=2)  # gaps up to 2 s: one patch
+        >>> chunks = filled.chunk(time=4)
+        """
+        if len(args) + len(kwargs) != 1:
+            msg = "fill_gaps fills along one dimension, eg fill_gaps(time=10)."
+            raise ParameterError(msg)
+        dim, size = (args[0], None) if args else next(iter(kwargs.items()))
+        if size is None:
+            tolerance = GapTolerance(count=np.inf, nearest=True)
+        elif samples:
+            bad = isinstance(size, bool) or not isinstance(size, numbers.Integral)
+            if bad or size < 0:
+                msg = f"A sample count must be a non-negative integer, got {size!r}."
+                raise ParameterError(msg)
+            # a gap's spacing in steps
+            tolerance = GapTolerance(count=float(size + 1), nearest=True)
+        else:
+            tolerance = GapTolerance(excess=size, nearest=True)  # past one step
+        fill_value = np.nan if fill_value is None else fill_value  # as a patch's
+        # a later segment moves onto the grid by under half a step
+        merge = dict(tolerance=tolerance, conflict=conflict, fill_value=fill_value)
+        merge["max_shift"] = np.nextafter(0.5, 0)
+        return self._new_from_catalog(_PendingFill(self, dim, merge))
+
+    def _chunked(self, source_rows, plan, stamp=None, dtypes=None, lossy=False):
         """
         Return the spool a chunk plan describes.
 
@@ -2591,65 +3353,257 @@ class Spool(NodeRepr, NamespaceOwner):
 
         # read from the plan: its values are normalized (eg a dimensionless
         # tolerance is a plain multiple)
-        names = ("conflict", "snap_coords", "fill_value", "tolerance")
+        names = ("conflict", "fill_value", "tolerance", "max_shift")
+        merge = {x: plan.params[x] for x in names if x in plan.params}
+        # windows over a fill's outputs load from its files, in one layer
+        base, fill = self, self._catalog
+        if isinstance(fill, _PendingFill) and merge.get("fill_value") is not None:
+            base = fill.spool
         catalog = derived_catalog(
             source_rows=source_rows,
             plan=replace(plan, outputs=plan.outputs.assign(**(stamp or {}))),
-            parent=self._catalog,
-            merge_kwargs={x: plan.params[x] for x in names if x in plan.params},
+            parent=base._catalog,
+            merge_kwargs=merge,
             mode="chunk",
-            origin_path=self.spool_path,
+            origin_path=base.spool_path,
             stamped=dtypes or tuple(stamp or ()),
-            lossy=isinstance(plan.value, ExplicitRanges) if lossy is None else lossy,
+            lossy=lossy,
         )
         return self._new_from_catalog(catalog)
 
-    @compose_docstring(experimental=experimental_note)
-    def cut(self, annotations: dc.AnnotationSet, /, **pads) -> Self:
+    def snap_coords(
+        self, *coords, reverse: bool = False, step=None, max_shift=None
+    ) -> Self:
         """
-        Return one lazy patch per feature of an annotation set.
+        Lazily snap each patch alone, as `Patch.snap_coords` does as it loads.
+
+        Takes `Patch.snap_coords`' arguments. Planning reads the coordinate
+        of each patch the index states no step or a descending one for
+        (every patch, given `step` or `reverse`), to state the snapped one,
+        so a `max_shift` it breaks raises here.
+
+        Examples
+        --------
+        >>> import dascore as dc
+        >>> spool = dc.spool([dc.get_example_patch("wacky_dim_coords_patch")])
+        >>> snapped = spool.snap_coords("time")
+        >>> assert snapped[0].get_coord("time").evenly_sampled
+        """
+        rows, files = self._df.reset_index(drop=True), {}
+        resolver, residuals = self._catalog.resolver, self._catalog.residuals
+        kwargs = dict(reverse=reverse, step=step, max_shift=max_shift)
+        dims = rows["dims"].fillna("").astype(str).str.split(",")
+        snapped: dict[int, dict] = {}
+        for dim in coords or sorted({x for row in dims for x in row if x}):
+            if f"{dim}_step" not in rows:
+                msg = f"Coordinate {dim!r} is not a dimension of this spool."
+                raise CoordError(msg)
+            # only labels change, and a descending grid, which a snap sorts,
+            # unless a step or a reversal is asked for
+            steps = rows[f"{dim}_step"]
+            moves = steps.isna() | (to_float(steps.to_numpy()) < 0) | reverse
+            moves |= step is not None
+            for index in np.flatnonzero(dims.map(lambda x, d=dim: d in x) & moves):
+                row = rows.iloc[index].to_dict()
+                # a selection on another coordinate needs that one to replay
+                whole = any(set(x) - {dim} for x, _, _ in residuals)
+                manager = _source_manager(resolver, row, files, None if whole else dim)
+                manager = _select_manager(manager, residuals)
+                with suppress_warnings(UserWarning):  # warned as patches load
+                    manager = manager.snap(dim, **kwargs)[0]
+                snapped.setdefault(int(index), {})[dim] = manager.coord_map[dim]
+        catalog = self._materialize_lossy(snapped=snapped, snap=(coords, kwargs))
+        return self._new_from_catalog(catalog)
+
+    @compose_docstring(experimental=experimental_note)
+    def cut(
+        self,
+        annotations: dc.AnnotationSet | None = None,
+        /,
+        *,
+        tolerance: float | Quantity | np.timedelta64 | None = None,
+        max_shift: float | None = None,
+        conflict: CONFLICT = "raise",
+        **kwargs,
+    ) -> Self:
+        """
+        Return one lazy patch per window, from explicit windows or annotations.
 
         {experimental}
 
-        Each feature, lone rows included, is cut to its bounds (see
-        `AnnotationSet.bounds`) and merged across source patches along
-        every dimension, as `chunk` merges, so a gap still leaves several
-        patches. A feature skips any patch lacking a dimension it bounds.
-        Selection includes both ends, so the sample at a range's
-        (half-open) maximum is kept; an empty range gives nothing. A
-        feature spanning a dimension keeps the spool's full extent along
-        it, one holding no samples gives nothing, and overlapping features
-        duplicate data. Nothing is loaded.
+        Each window is cut from the sources it reaches and joined across
+        them as [`chunk`](`dascore.Spool.chunk`) joins, along every
+        dimension, so a gap leaves labelled fragments. Windows are either
+        `(n, 2)` arrays (`time=windows`, in the forms
+        [Spool Chunking](`dascore/docs/notes/spool_chunking.qmd`) lists),
+        or the features of an annotation set, lone rows included, cut to
+        their bounds (see `AnnotationSet.bounds`). Bounds include both
+        ends, so the sample at an annotation range's (half-open) maximum
+        is kept. Windows bound dimensions only (`select` also takes other
+        coordinates). A window skips any patch lacking a dimension it
+        bounds, one holding no samples gives nothing, overlapping windows
+        duplicate data, and inside a window an earlier source's samples are
+        its own (rule 6). Unlike `chunk`'s windows, no window need be
+        complete. Planning reads coordinates but no data arrays.
 
-        Each output states `feature_id` (blank for a lone row) and
-        `annotation` (a lone row's index label, blank for a feature), as
-        attrs and as `get_contents` columns, which join back to the set.
-        Their envelopes are the samples kept, not the window asked for.
+        Each output states, as attrs and `get_contents` columns, its
+        `window` (its row) or, cut by annotations, its `feature_id` (blank
+        for a lone row) and `annotation` (a lone row's index label, blank
+        for a feature), which join back to the set. A cut replaces these
+        labels wherever patches carry them, blanking the other kind's.
+        They are written to files like any attribute and differ between
+        outputs, so rejoining outputs needs `chunk(..., conflict="drop")`.
+        Envelopes are the samples kept, not the window asked for.
 
         Parameters
         ----------
         annotations
-            The set to cut by.
-        **pads
-            `dim=(before, after)`: offsets added to a feature's ends along
-            `dim` which are stated values, `before` (usually negative) to
-            its minimum and `after` to its maximum; range ends are kept. A
-            feature at a single value needs one. Time offsets are
-            timedeltas, strings with units such as "-1s", or seconds.
+            The set to cut by; without it, keywords give the windows.
+        tolerance
+            As for `chunk`, along each dimension a window bounds, for that
+            window; one with units, along those of its kind only.
+        max_shift
+            As for `chunk`, along each dimension a window bounds, for that
+            window.
+        conflict
+            As for `chunk`, for the sources each window joins.
+        **kwargs
+            Without `annotations`, `dim=windows`: an `(n, 2)` array of
+            absolute bounds (a dimension named `tolerance` or `max_shift`
+            cannot take one). With them, `dim=(before, after)`: offsets
+            added to a feature's ends along `dim` which are stated values,
+            `before` (usually negative) to its minimum and `after` to its
+            maximum; range ends are kept. A feature at a single value needs
+            one. Time offsets are timedeltas, strings with units such as
+            "-1s", or seconds.
 
         Examples
         --------
+        >>> import numpy as np
         >>> import pandas as pd
         >>> import dascore as dc
         >>> spool = dc.get_example_spool()
         >>> start = spool.get_contents()["time_min"].min()
+        >>> second = np.timedelta64(1, "s")
+        >>> # two windows, each joined across the files it spans
+        >>> windows = np.array([[start, start + 9 * second], [start, start + second]])
+        >>> cut = spool.cut(time=windows)
+        >>> assert cut.get_contents()["window"].tolist() == [0, 1]
+        >>> # or cut around the times an annotation set picks
         >>> frame = pd.DataFrame({"time": [start + pd.Timedelta("10s")]})
         >>> picks = dc.AnnotationSet(frame, dims=("distance", "time"))
         >>> cut = spool.cut(picks, time=("-1s", "3s"))
         >>> assert len(cut) == 1
         """
         present = {x for dims in self._df["dims"] for x in dims.split(",")}
-        dtypes = {"feature_id": "str", "annotation": "Int64"}  # as presented
+        if annotations is not None and not isinstance(annotations, dc.AnnotationSet):
+            msg = "cut's windows are keywords, eg cut(time=windows); its only "
+            raise ParameterError(msg + "positional argument is an annotation set.")
+        if annotations is None:
+            windows = _window_rows(kwargs, present)
+            stamps, dtypes = [(x,) for x in range(len(windows))], {"window": "Int64"}
+        else:
+            windows, stamps = self._annotation_windows(annotations, present, kwargs)
+            dtypes = {"feature_id": "str", "annotation": "Int64"}  # as presented
+        # a cut replaces every cut label: its own kind's, and the other's blank
+        kinds = {"window": "Int64", "feature_id": "str", "annotation": "Int64"}
+        blank = {x: y for x, y in kinds.items() if x in self._df and x not in dtypes}
+        columns = np.array(stamps, dtype=object).reshape(-1, len(dtypes)).T
+        sets = self._df["dims"].map(lambda x: ",".join(sorted(x.split(","))))
+        cuts = []  # one plan per set of patch dims, then one merge per dim
+        rank = {_stamp_key(*x): i for i, x in enumerate(stamps)}
+        for have, rows in self._df["_patch_row"].groupby(sets, sort=False):
+            have = [x for x in str(have).split(",") if x]  # "" states no dims
+            asks = [i for i, w in enumerate(windows) if have and set(w) <= set(have)]
+            if not asks:  # every window bounds a dim these patches lack, or none
+                continue
+            part = self._restrict_to_rows(rows)
+            # the pieces' first dim is the one with the most distinct starts
+            # (ties: the one most windows bound); merges then join every dim
+            split = {x: part._df[f"{x}_min"].nunique() for x in have}
+            counts = {x: sum(x in windows[i] for i in asks) for x in have}
+            main = min(have, key=lambda x: (-split[x], -counts[x]))
+            others = [x for x in have if x != main]
+            # pieces never span a hole, so only a window in several needs joins
+            arrays = {
+                x: ExplicitRanges(tuple(windows[i].get(x, (None,) * 2) for i in asks))
+                for x in [main, *others]
+            }
+            source_rows, working = part._plan_frames(main, *others)
+            joins = {"tolerance": tolerance, "max_shift": max_shift}
+            owning = joins | {"conflict": conflict, "others": others}
+            working = working.drop(columns=list(kinds), errors="ignore")  # replaced
+            plan = window_plan(working, arrays, part._catalog, source_rows, owning)
+            if plan.outputs.empty:
+                continue
+            asked = np.take(asks, plan.outputs["_request_row"])
+            stamp = {
+                x: pd.array(np.take(y, asked), "Int64") if t == "Int64" else y[asked]
+                for (x, t), y in zip(dtypes.items(), columns)
+            }
+            stamp |= {x: pd.array([None] * len(asked), y) for x, y in blank.items()}
+            labels = dtypes | blank
+            kinds_seen = _resolve_group_attrs(None, set(working))
+            pieces = replace(plan, outputs=plan.outputs.assign(**stamp))
+            # the first join goes onto the files, so its windows load by array
+            # reads; joins along other dims then join its outputs
+            stale = [f"_{x}_def_key" for x in plan.trim_dims]  # their trims say
+            frame = pieces.outputs.rename(columns={"output_id": "_patch_row"})
+            frame = frame.drop(columns=stale, errors="ignore").assign(_modified=False)
+            out, passes = None, [main, *others]
+            for num, dim in enumerate(passes):
+                if out is not None:
+                    source_rows, frame = out._plan_frames(dim)
+                # only pieces of one window alike on every other dim can join
+                alike = [f"{x}_{y}" for x in have if x != dim for y in ("min", "max")]
+                many = frame[[*labels, *alike]].astype(object).duplicated(keep=False)
+                if not many.any():
+                    if out is None:
+                        out = part._chunked(
+                            source_rows, pieces, dtypes=labels, lossy=True
+                        )
+                    continue
+                steps = [f"{x}_step" for x in have if x != dim]
+                group = [*kinds_seen, *labels, *alike, *steps]
+                merge: dict[str, Any] = dict(
+                    group=group, conflict=conflict, **{dim: None}
+                )
+                # the overrides apply for the windows which bound the dim
+                keys = frame[list(dtypes)].astype(object).itertuples(index=False)
+                own = np.array(
+                    [dim in windows[rank[_stamp_key(*x)]] for x in keys], bool
+                )
+                parts = [
+                    (many.to_numpy() & x, merge | y)
+                    for x, y in ((own, joins), (~own, {}))
+                ]
+                joined = _joined(frame, [x for x in parts if x[0].any()], dim)
+                if len(joined.outputs) < len(frame):  # others it made alike may join
+                    passes += [
+                        x for x in have if x != dim and x not in passes[num + 1 :]
+                    ]
+                joined = joined if out is not None else _composed(joined, pieces)
+                out = (part if out is None else out)._chunked(
+                    source_rows, joined, dtypes=labels, lossy=True
+                )
+            assert out is not None, "the first pass always plans the pieces"
+            cuts.append(out)
+        if not cuts:
+            return self._new_from_catalog(
+                self._restrict_to_rows([])._materialize_lossy({}, dtypes)
+            )
+        out = sum(cuts[1:], cuts[0])
+        # back into window order, each window's pieces in coordinate order
+        keys = out._df[list(dtypes)].astype(object).itertuples(index=False)
+        named = sorted(present - {""})
+        ranked = sorted(named, key=lambda x: -self._df[f"{x}_min"].nunique())
+        mins = [f"{x}_min" for x in ranked if f"{x}_min" in out._df]
+        frame = out._df[mins].assign(_rank=[rank[_stamp_key(*x)] for x in keys])
+        frame = frame.reset_index(drop=True).sort_values(["_rank", *mins])
+        return out._new_from_catalog(out._catalog.restrict(frame.index.to_numpy()))
+
+    def _annotation_windows(self, annotations, present, pads) -> tuple[list, list]:
+        """An annotation set's windows, as {dim: bounds}, and their stamps."""
         bounds, closed = annotations._extents()
         for dim, pad in pads.items():
             known = dim in set(annotations.dims) & present
@@ -2680,54 +3634,7 @@ class Spool(NodeRepr, NamespaceOwner):
             if window is not None:  # None: an empty range
                 windows.append(window)
                 stamps.append((row["feature_id"] or "", row["annotation"]))
-        feature_ids, labels = np.array(stamps, dtype=object).reshape(-1, 2).T
-        sets = self._df["dims"].map(lambda x: ",".join(sorted(x.split(","))))
-        cuts = []  # one plan per set of patch dims, then one merge per dim
-        for have, rows in self._df["_patch_row"].groupby(sets, sort=False):
-            have = str(have).split(",")
-            asks = [i for i, w in enumerate(windows) if set(w) <= set(have)]
-            if not asks:  # every window bounds a dim these patches lack
-                continue
-            part = self._restrict_to_rows(rows)
-            # the plan merges along the dim with the most distinct starts
-            # (ties: the one most windows bound); it trims the rest
-            split = {x: part._df[f"{x}_min"].nunique() for x in have}
-            counts = {x: sum(x in windows[i] for i in asks) for x in have}
-            main = min(have, key=lambda x: (-split[x], -counts[x]))
-            others = [x for x in have if x != main]
-            dims = [main, *(x for x in others if counts[x])]
-            ends = [[windows[i].get(x, (None,) * 2) for i in asks] for x in dims]
-            arrays = {x: np.array(y) for x, y in zip(dims, ends, strict=True)}
-            source_rows, plan = part._build_chunk_plan(
-                arrays, keep_partial=True, on_incomplete="ignore"
-            )
-            if plan.outputs.empty:
-                continue
-            asked = np.take(asks, plan.outputs["_request_row"])
-            stamp = {
-                "feature_id": np.take(feature_ids, asked),
-                "annotation": pd.array(np.take(labels, asked), "Int64"),
-            }
-            out = part._chunked(source_rows, plan, stamp, dtypes)
-            # merging each feature along the other dims splits their holes;
-            # after a trim, along the first again joins what it made alike
-            group = [*_resolve_group_attrs(None, set(out._df)), *dtypes]
-            for dim in [*others, *([main] if len(dims) > 1 else [])]:
-                out = out.chunk(**{dim: None}, group=group)
-            cuts.append(out)
-        if not cuts:
-            return self._new_from_catalog(
-                self._restrict_to_rows([])._materialize_lossy({}, dtypes)
-            )
-        out = sum(cuts[1:], cuts[0])
-        # back into feature order, each feature's pieces in coordinate order
-        rank = {_stamp_key(*x): i for i, x in enumerate(stamps)}
-        keys = out._df[list(dtypes)].astype(object).itertuples(index=False)
-        ranked = sorted(sorted(present), key=lambda x: -self._df[f"{x}_min"].nunique())
-        mins = [f"{x}_min" for x in ranked if f"{x}_min" in out._df]
-        frame = out._df[mins].assign(_rank=[rank[_stamp_key(*x)] for x in keys])
-        frame = frame.reset_index(drop=True).sort_values(["_rank", *mins])
-        return out._new_from_catalog(out._catalog.restrict(frame.index.to_numpy()))
+        return windows, stamps
 
     @compose_docstring(conflict_desc=attr_conflict_description)
     def concatenate(
@@ -2792,7 +3699,8 @@ class Spool(NodeRepr, NamespaceOwner):
             )
             warnings.warn(msg, DeprecationWarning, stacklevel=2)
         dim = next(iter(kwargs), None)
-        source_rows, working = self._plan_frames(dim)
+        # each patch joins whole, its segments kept
+        source_rows, working = self._plan_frames(dim, runs=False)
         plan = build_concat_plan(working, conflict=conflict, group=group, **kwargs)
         merge_kwargs = {"conflict": conflict, "count": plan.params["count"]}
         catalog = derived_catalog(
@@ -2940,6 +3848,7 @@ class Spool(NodeRepr, NamespaceOwner):
         client: ExecutorType | None = None,
         paths: Sequence[str | Path] | None = None,
         retry_unreadable: bool = False,
+        on_error: WARN_LEVELS = "warn",
     ) -> Self:
         """
         Updates the contents of the spool, return the updated spool.
@@ -2975,16 +3884,27 @@ class Spool(NodeRepr, NamespaceOwner):
             no patches, whether no reader claimed them or their scan failed,
             so a reader fix takes effect. Otherwise these are rescanned only
             once they change. Other spools ignore it.
+        on_error
+            What a directory spool does about a source that looks like fiber
+            data but cannot be read (damaged, truncated, inaccessible, an
+            unsupported version, or a reader error): "warn" (the default)
+            skips it with a warning, "raise" raises a
+            [`ScanError`](`dascore.exceptions.ScanError`), and "ignore" skips
+            it silently. A raise leaves new and changed sources unrecorded,
+            so the next update scans them again. Skipped sources are listed
+            by [`get_unread_sources`](`dascore.core.spool.Spool.get_unread_sources`).
+            Other spools ignore it.
 
         Notes
         -----
         Process pools can parallelize HDF5 scans, whose h5py calls are
         serialized within one process. Reusing a pool avoids paying its
         startup cost on every update. Each worker opens its own sources and
-        uses the configuration active when update was called. Warnings are
-        emitted where the scan runs. Parent-process warning capture and filters
-        do not automatically apply to process workers; configure their warning
-        handling in the worker initializer or environment.
+        uses the configuration active when update was called. Warnings raised
+        in a worker process, or in a thread where warning filters are
+        context-local (free-threaded builds), are replayed in the caller so its
+        filters apply; other threads warn directly under the process-wide
+        filters.
         Missing optional dependencies are handled per batch, so an unreadable
         batch can raise even if other batches contain readable files. The
         caller is responsible for executor support and initialization.
@@ -3014,6 +3934,7 @@ class Spool(NodeRepr, NamespaceOwner):
                 client=client,
                 paths=paths,
                 retry_unreadable=retry_unreadable,
+                on_error=on_error,
             )
             return self._new_from_catalog(catalog)
         if self._file_path is not None:
@@ -3032,6 +3953,8 @@ class Spool(NodeRepr, NamespaceOwner):
             refreshed._inventory = self._inventory
             refreshed._enrich_kwargs = self._enrich_kwargs
             refreshed._on_unresolved = self._on_unresolved
+            # Nor to hand its patches out on another backend.
+            refreshed._backend = self._backend
             return refreshed
         if isinstance(catalog.resolver, LiveResolver):
             return self  # in-memory contents are trivially current
@@ -3042,10 +3965,18 @@ class Spool(NodeRepr, NamespaceOwner):
 
     def __eq__(self, other) -> bool:
         """
-        Equality check which ignores the state of lazy realization.
+        Whether two spools would load the same patches, reading no file.
 
-        The flat relations are built and compared directly so that
-        equality does not depend on whether they were realized yet.
+        Rows compare in order: first their metadata (`_eq_state`, float
+        coordinate ends within twice the float allowance), then what each
+        loads. A patch in memory compares as a patch; a file row,
+        or a patch against a file row, compares `data_id`; a selection or
+        chunk of files compares the `data_id` its rows say it loads with
+        (`stored_window_id`, `PlanResolver.layout_data_id`); any other
+        selection or plan compares its sources by the same rules, and what
+        it does to them. Where those cannot tell, a row of patches in memory
+        compares as the patch it loads, so a view equals its loaded result;
+        one of files is known only once read, and compares by metadata alone.
         """
         if self is other:
             return True
@@ -3054,9 +3985,10 @@ class Spool(NodeRepr, NamespaceOwner):
             return deep_equality_check(self.__dict__, other_dict)
         # Models compare with ==; deep_equality_check walks their fields,
         # where an unset (NaT) time never equals itself.
-        if (self._inventory, self._enrichment()) != (
+        if (self._inventory, self._enrichment(), self._backend) != (
             other._inventory,
             other._enrichment(),
+            other._backend,
         ):
             return False
         # views over the same catalog state are equal without realizing
@@ -3075,7 +4007,42 @@ class Spool(NodeRepr, NamespaceOwner):
             and mine._ids == theirs._ids
         ):
             return True
-        return deep_equality_check(self._eq_state(), other._eq_state())
+        # a range a cut left unknown compares as it loads
+        one, two = self.load_coords(), other.load_coords()
+        if not _same_rows(one, two):
+            return False
+        pairs, memo = zip(one._loads(), two._loads(), strict=True), {}
+        return all(_same_loads(x, y, memo) for x, y in pairs)
+
+    def _loads(self) -> list[_Loads]:
+        """What each row loads, told without reading a file (see `__eq__`)."""
+        df, catalog = self._df, self._catalog
+        none = pd.Series(None, index=df.index, dtype=object)
+        ids, rows = df.get("data_id", none), df.get("_patch_row", none)
+        # A row a selection trimmed states no id; the index holds its source's,
+        # and the samples the row keeps of it name a window of a file.
+        stored, windows = {}, {}
+        if (blank := ids.isna()).any() and "data_id" in df:
+            found = catalog.backend.query(patch_rows=rows[blank].tolist())
+            stored = dict(zip(found["_patch_row"], found.get("data_id", none)))
+            where = np.flatnonzero(blank.to_numpy())
+            windows = _window_ids(df[blank], where, found, catalog.residuals)
+        reader, out = _LoadsReader(), []
+        for index, (path, data_id, row) in enumerate(
+            zip(df.get("source_path", none), ids, rows, strict=True)
+        ):
+            loads = reader.row(
+                path,
+                data_id,
+                catalog.resolver,
+                stored.get(row),
+                windows.get(index),
+                whole=not catalog.residuals,
+            )
+            if loads.recipe is not None and loads.in_memory:
+                loads = loads._replace(load=partial(catalog.get_patch, index))
+            out.append(loads)
+        return out
 
     def _eq_state(self) -> dict:
         """
@@ -3088,10 +4055,10 @@ class Spool(NodeRepr, NamespaceOwner):
         selections folded into the envelopes — a trimmed view equals
         its materialized twin, and spools differing only by a samples
         trim differ in their adjusted envelopes. Whether rows come from
-        a live registry, an index file, or a plan is invisible; data
-        arrays are never compared (metadata-level, like everything
-        here). Because the state is enumerated — never ``__dict__`` —
-        new instance attributes cannot silently join equality.
+        a live registry, an index file, or a plan is invisible here;
+        what each row loads is compared after (`_loads`). Because the
+        state is enumerated — never ``__dict__`` — new instance
+        attributes cannot silently join equality.
         """
         from dascore.io._index.catalog import _SOURCE_SUFFIX  # noqa: PLC0415
         from dascore.io._index.schema import SOURCE_STAT_COLUMNS  # noqa: PLC0415
@@ -3107,14 +4074,9 @@ class Spool(NodeRepr, NamespaceOwner):
             # backend provenance (format/version) are not content; equal
             # spools must compare equal without them, and column order
             # (a construction artifact) must not matter. A patch's own
-            # ids go too: a plan's outputs state none (a merged patch
-            # derives its own from its members'), so
-            # keeping them would make a view unequal to its own
-            # materialization over a column neither describes it by.
-            # Coordinate def keys are representation artifacts too: a
-            # residual-trimmed
-            # view cannot know its trimmed `data_id` without loading,
-            # and data values are never compared here anyway.
+            # ids go too: a plan's outputs and a selection's trimmed rows
+            # state none, so `_loads` compares what each row loads
+            # instead. Coordinate def keys are representation artifacts.
             drop = [
                 "source_path",
                 "_patch_row",
@@ -3409,12 +4371,6 @@ class Spool(NodeRepr, NamespaceOwner):
         return blocks
 
 
-# There is one spool class; the old ABC name stays as an alias so
-# annotations and isinstance checks written against it keep working.
-# `Spool` is the name to use in new code.
-BaseSpool = Spool
-
-
 def spool(
     obj: path_types
     | Spool
@@ -3555,7 +4511,7 @@ def _spool_from_str(path, snap=None, **kwargs):
         raise InvalidSpoolError(msg)
 
 
-@_spool_from_obj.register(Spool)
+@_spool_from_obj.register(BaseSpool)
 def _spool_from_spool(spool, **kwargs):
     """Return a spool from a spool."""
     return spool

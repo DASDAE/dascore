@@ -16,6 +16,7 @@ import numpy as np
 from numpy.lib.array_utils import normalize_axis_tuple
 
 import dascore as dc
+from dascore.backends import _refuse_mixed
 from dascore.compat import array, is_array
 from dascore.constants import PatchType
 from dascore.exceptions import ParameterError, PatchBroadcastError, UnitError
@@ -30,9 +31,11 @@ from dascore.units import (
 from dascore.utils.array_api import (
     array_namespace,
     asarray_like,
+    backend_name,
     is_foreign,
     is_numpy,
     nan_reduce,
+    refuse_lazy,
 )
 from dascore.utils.identity import (
     DIGEST_SIZE,
@@ -46,6 +49,7 @@ from dascore.utils.identity import (
 from dascore.utils.patch import (
     _merge_aligned_coords,
     _merge_models,
+    _operand_arrays,
     align_patch_coords,
     numpy_fallback,
     swap_kwargs_dim_to_axis,
@@ -252,6 +256,10 @@ def _apply_operator(operator, *arrays, **kwargs):
     return func(*arrays, **kwargs)
 
 
+# The unary ufuncs which are powers, and so change the units.
+_UNARY_POWERS = {np.sqrt: 0.5, np.cbrt: 1 / 3, np.square: 2, np.reciprocal: -1}
+
+
 def _apply_unary_ufunc(operator: np.ufunc, patch, *args, **kwargs):
     """
     Create a patch from a unary ufunc.
@@ -273,6 +281,13 @@ def _apply_unary_ufunc(operator: np.ufunc, patch, *args, **kwargs):
     We assume the shape of the array won't change.
     """
     out = _apply_operator(operator, patch.data, *args, **kwargs)
+    patch_attrs = patch.attrs
+    exponent = _UNARY_POWERS.get(operator)
+    if exponent is not None and patch_attrs.data_units is not None:
+        # a power's units, settled as the binary power settles them
+        probe = dc.Patch(data=np.ones(1), coords={"x": [0]}, dims=("x",))
+        probe = probe.update_attrs(data_units=patch_attrs.data_units) ** exponent
+        patch_attrs = patch_attrs.update(data_units=probe.attrs.data_units)
 
     # As for the binary case: a ufunc has no patch function to name it, so
     # `np.abs(patch)` would otherwise record that nothing happened.
@@ -284,7 +299,7 @@ def _apply_unary_ufunc(operator: np.ufunc, patch, *args, **kwargs):
             "kwargs": _without_patch_values(kwargs, [patch]),
         },
     )
-    attrs = stamp(patch.attrs, [patch.attrs], operation or None)
+    attrs = stamp(patch_attrs, [patch.attrs], operation or None)
     return patch.new(data=out, attrs=attrs)
 
 
@@ -358,6 +373,11 @@ def _needs_equal_units(operator) -> bool:
     return _refuses(1.5 * dimensionless) and not _refuses(1.5 * meter)
 
 
+def _has_scale(quantity) -> bool:
+    """True for a dimensionless unit which is not exactly 1 (µϵ, %, 0.25)."""
+    return quantity.dimensionless and quantity.to("dimensionless").magnitude != 1
+
+
 def _is_logarithmic_unit(quantity) -> bool:
     """
     Return True for a logarithmic unit (dB), whose base conversion is not linear.
@@ -388,6 +408,12 @@ _OFFSET_UNIT_OPERATORS = frozenset(
         np.not_equal,
     }
 )
+
+
+def _is_plain_numpy(patch) -> bool:
+    """Whether a patch holds an array of NumPy's and was set to no backend."""
+    # Any array of no other library, as an array-like of none is NumPy's.
+    return patch.backend is None and backend_name(patch.data) == "numpy"
 
 
 def _apply_binary_ufunc(
@@ -482,7 +508,7 @@ def _apply_binary_ufunc(
         magnitude = float(f"{quantity.magnitude:.12g}")
         if magnitude == 1:
             return get_quantity_str(quantity.units)
-        return str(magnitude * quantity.units)
+        return get_quantity_str(magnitude * quantity.units)
 
     def _apply_op_one_unitful(
         patch, other, operator, attrs, data_units, other_units, reversed=False
@@ -538,6 +564,22 @@ def _apply_binary_ufunc(
         if is_power and np.ndim(other) > 0 and data_units is not None and not reversed:
             msg = f"{operator} with units {data_units} needs a scalar exponent."
             raise UnitError(msg)
+        # An exponent, or a logaddexp operand, must be dimensionless itself:
+        # the data are bare, so a scale in its units (µϵ, %) would be lost.
+        # with one side unitful, the exponent is the patch exactly when reversed
+        exponent_has_units = is_power and (data_units is not None) == reversed
+        wants_dimensionless = exponent_has_units or operator in (
+            np.logaddexp,
+            np.logaddexp2,
+        )
+        if wants_dimensionless and _has_scale(known):
+            msg = (
+                f"{operator} needs a dimensionless operand without a scale, "
+                f"not {known}; convert it to dimensionless first "
+                "(Patch.convert_units('dimensionless') or "
+                "Quantity.to('dimensionless')), or drop the units."
+            )
+            raise UnitError(msg)
         # The exponent's value decides the units of a power; for every other
         # operation any value does, so a pair whose bare result is not zero
         # is tried first (2 // 1.5 is 1, and reversed 1.5 // 2 is 0).
@@ -548,19 +590,34 @@ def _apply_binary_ufunc(
         other_q = other_units if other_units is not None else dimensionless
         # µϵ is dimensionless, so the registry would coerce the bare side
         # into it (1.5 becomes 1.5e6 µϵ) instead of asking it to adopt.
+        # A logarithmic unit (dBm) stands in too, so its powers are refused.
+        is_scaled = _has_scale(known) or _is_logarithmic_unit(known)
+        stand_in = is_scaled and not _needs_equal_units(operator)
         if known.dimensionless and _needs_equal_units(operator):
             patch_q = other_q = known
+        elif stand_in:
+            # Elsewhere a scale is coerced too (2 µϵ // 1.5 is 0), so metres
+            # stand in for the unit and are mapped back to it after.
+            meter = get_quantity("meter")
+            assert meter is not None
+            if data_units is not None:
+                patch_q = meter
+            else:
+                other_q = meter
+
+        # the registry lacks float_power; its units are those of power
+        probe_op = np.power if operator is np.float_power else operator
 
         def _probe(value, probe_other):
             pair = (value * patch_q, probe_other * other_q)
             try:
-                return operator(*(pair[::-1] if reversed else pair))
+                return probe_op(*(pair[::-1] if reversed else pair))
             except DimensionalityError:
                 # equal units needed: the side without adopts the other's
                 adopt = data_units if data_units is not None else other_units
                 pair = (value * adopt, probe_other * adopt)
                 try:
-                    return operator(*(pair[::-1] if reversed else pair))
+                    return probe_op(*(pair[::-1] if reversed else pair))
                 except DimensionalityError as er:
                     msg = f"{operator} failed with units {data_units} and {other_units}"
                     raise UnitError(msg) from er
@@ -590,15 +647,29 @@ def _apply_binary_ufunc(
         if not hasattr(probe, "units"):
             # a comparison: no units
             return new_data, attrs.update(data_units=None)
-        # one of the pairs always gives a usable bare result for a ufunc
-        # which returns units at all
-        assert np.isfinite(plain) and plain != 0, f"no usable probe for {operator}"
+        if not (np.isfinite(plain) and plain != 0):
+            # Only a power gets here, its scalar operand zero or not finite:
+            # an unscaled dimensionless result stays so, others are undefined.
+            assert is_power, f"no usable probe for {operator}"
+            if _has_scale(known) or probe.units != dimensionless.units:
+                msg = (
+                    f"{operator} with units {data_units} has no defined units "
+                    f"for the exponent {other}; drop the units first."
+                )
+                raise UnitError(msg)
+            return new_data, attrs.update(data_units=get_quantity_str(probe.units))
         try:
-            return new_data, attrs.update(data_units=_label(probe / plain))
+            result = probe / plain
         except TypeError:
             # a logarithmic level cannot be divided by a number, but it has
             # kept its unit through the operation
             return new_data, attrs.update(data_units=get_quantity_str(probe.units))
+        if stand_in and (power := result.dimensionality["[length]"]):
+            if power != 1 and _is_logarithmic_unit(known):
+                msg = f"{operator} with logarithmic units {known} has no defined units."
+                raise UnitError(msg)
+            result = result.magnitude * known.magnitude**power * known.units**power
+        return new_data, attrs.update(data_units=_label(result))
 
     def _apply_op_both_unitful(
         patch, other, operator, attrs, data_units, other_units, reversed=False
@@ -1028,6 +1099,7 @@ def apply_array_func(func, *args, **kwargs):
     backends are converted to numpy and the result converted back.
     """
     _raise_on_out(kwargs)
+    refuse_lazy(getattr(func, "__name__", "operation"), _operand_arrays(args, kwargs))
     if (data := _get_foreign_data(args, kwargs)) is not None:
         name = getattr(func, "__name__", "operation")
         runner = functools.partial(_apply_array_func, func)
@@ -1231,6 +1303,16 @@ def apply_ufunc(ufunc, *args, **kwargs):
             f"supported for use with Patch. Use the patch.data array directly."
         )
         raise ParameterError(msg)
+    # Whichever operand is lazy, before any is converted or applied.
+    refuse_lazy(getattr(ufunc, "__name__", "operation"), _operand_arrays(args, kwargs))
+    patches = [x for x in (*args, *kwargs.values()) if isinstance(x, dc.Patch)]
+    if len(patches) > 1 and not any(_is_plain_numpy(x) for x in patches):
+        # Of one array library: no patch's data are put on another's, by a
+        # fallback through NumPy or otherwise. A NumPy patch of no backend
+        # is taken in by the other's library, as it always was, and the
+        # result is of the first patch's backend.
+        name = getattr(ufunc, "__name__", "operation")
+        _refuse_mixed([x.data for x in patches], f"{name} of two patches")
     data = _get_foreign_data(args, kwargs)
     if data is None or _backend_can_apply(ufunc, key, args, kwargs, data):
         out = func(ufunc, *args, **kwargs)

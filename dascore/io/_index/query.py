@@ -21,6 +21,7 @@ from typing import NamedTuple
 import numpy as np
 import pandas as pd
 
+from dascore.constants import SOURCE_ATTRS
 from dascore.exceptions import (
     InvalidSpoolQueryError,
     ParameterError,
@@ -31,9 +32,12 @@ from dascore.io._index.ingest import TypedValue, typed_value
 from dascore.io._index.schema import glob_expr, quote
 from dascore.units import convert_units, get_quantity
 from dascore.utils.misc import glob_to_regex, is_range
+from dascore.utils.misc import stated_units as _normalize_unit
 from dascore.utils.pd import resolve_selector_namespaces
+from dascore.utils.time import to_timedelta64
 
 _GLOB_CHARS = frozenset("*?[")
+_INT64 = np.iinfo(np.int64)
 
 
 class _Unset(Enum):
@@ -92,6 +96,12 @@ def _is_collection(value) -> bool:
     return isinstance(value, list | tuple | set | frozenset)
 
 
+# The source path as the flat relation shows it, base URI joined on.
+_SOURCE_PATH_SQL = (
+    "(CASE WHEN COALESCE(s.base_uri, '') = '' THEN s.source_path "
+    "ELSE RTRIM(s.base_uri, '/') || '/' || s.source_path END)"
+)
+
 # Shared join skeleton for the patch relation. The attrs join is 1:1 (one
 # attrs row per patch), so it is safe for both the projection and the count.
 _FROM = (
@@ -128,13 +138,6 @@ def _coerce_scalar(value, target_kinds: set[str]):
         except (ValueError, TypeError):
             pass
     return typed
-
-
-def _normalize_unit(value) -> str | None:
-    """Return a nullable unit string from a dataframe value."""
-    if value is None or pd.isnull(value) or value == "":
-        return None
-    return str(value)
 
 
 def _to_target_unit(typed, target_units: str | None, name: str):
@@ -215,7 +218,7 @@ def _range_bounds(
 
 
 def _compatible_coord_units(
-    rows: pd.DataFrame, typed_values: list, name: str
+    rows: _Rows, typed_values: list, name: str
 ) -> set[str] | None:
     """
     Return stored units compatible with quantity-valued coord selectors.
@@ -267,9 +270,63 @@ class _Where:
         return " AND ".join(self.clauses) if self.clauses else "TRUE"
 
 
+class _Rows:
+    """One name's metadata rows, column by column, as the builders read them."""
+
+    __slots__ = ("columns",)
+
+    def __init__(self, columns: dict[str, list]):
+        self.columns = columns
+
+    def __getitem__(self, column: str) -> list:
+        return self.columns[column]
+
+    def get(self, column: str, default=()):
+        return self.columns.get(column, default)
+
+    def __len__(self) -> int:
+        return len(next(iter(self.columns.values()), ()))
+
+    @property
+    def empty(self) -> bool:
+        return not len(self)
+
+
+class MetaRows:
+    """
+    A metadata frame (attr_meta, coord_meta) as plain rows grouped by name.
+
+    The clause builders look rows up by name many times per query, and the
+    frames hold a handful of rows: a pandas selection costs far more than
+    the rows do. ``frame`` is the frame they came from.
+    """
+
+    def __init__(self, frame: pd.DataFrame, key: str):
+        self.frame = frame
+        self.all = {str(c): frame[c].tolist() for c in frame.columns}
+        self._names = list(self.all)
+        groups: dict = {}
+        for i, name in enumerate(self.all.get(key, ())):
+            groups.setdefault(name, []).append(i)
+        self._groups = {
+            name: _Rows({c: [self.all[c][i] for i in rows] for c in self._names})
+            for name, rows in groups.items()
+        }
+
+    def items(self):
+        """Each name with its rows, in the order the names first appear."""
+        return self._groups.items()
+
+    def named(self, name) -> _Rows:
+        """The rows whose key column is ``name`` (none: empty columns)."""
+        if (rows := self._groups.get(name)) is not None:
+            return rows
+        return _Rows({c: [] for c in self._names})
+
+
 def build_attr_clause(
     where: _Where,
-    attr_meta: pd.DataFrame,
+    attr_meta: MetaRows,
     name: str,
     value,
 ) -> re.Pattern | None:
@@ -277,19 +334,23 @@ def build_attr_clause(
     Add SQL for one attr predicate; return a residual pattern if the
     predicate must be re-applied in pandas (regex).
     """
-    rows = attr_meta[attr_meta["attr_name"] == name]
-    if rows.empty:
-        msg = f"{name!r} is not an attribute of any patch in this spool."
-        raise InvalidSpoolQueryError(msg)
-    kinds = set(rows["value_kind"])
-    columns = dict(zip(rows["value_kind"], rows["column_name"]))
-    units = {
-        kind: _normalize_unit(unit)
-        for kind, unit in zip(rows["value_kind"], rows["units"], strict=True)
-    }
+    rows = attr_meta.named(name)
+    kinds, columns, units = {"str"}, {"str": _SOURCE_PATH_SQL}, {}
+    if name not in SOURCE_ATTRS:
+        if rows.empty:
+            msg = f"{name!r} is not an attribute of any patch in this spool."
+            raise InvalidSpoolQueryError(msg)
+        kinds = set(rows["value_kind"])
+        columns = {
+            k: f"a.{quote(c)}" for k, c in zip(rows["value_kind"], rows["column_name"])
+        }
+        units = {
+            kind: _normalize_unit(unit)
+            for kind, unit in zip(rows["value_kind"], rows["units"], strict=True)
+        }
 
     def col(kind):
-        return f"a.{quote(columns[kind])}"
+        return columns[kind]
 
     if isinstance(value, re.Pattern):
         # Regex is a residual filter; SQL only requires the attr be
@@ -399,6 +460,8 @@ def evaluate_attr_predicate(values, name: str, value, units=None) -> np.ndarray:
         where the range form — which keeps its converted bounds — does.
         """
         out = _coerce_scalar(item, kinds)
+        if out.kind not in kinds:  # matches nothing, as in the index
+            return out
         value = _to_target_unit(out, units.get(out.kind), name)
         return replace(out, value=value)
 
@@ -472,7 +535,7 @@ def _dimensional_bounds(value) -> list[_UnitBound]:
 
 
 def _add_exists_clause(
-    where: _Where, rows: pd.DataFrame, name: str, value: CoordExists
+    where: _Where, rows: _Rows, name: str, value: CoordExists
 ) -> None:
     """Add an existence clause, narrowed to dimensionally usable units."""
     conditions = ["pc.coord_name = ?"]
@@ -503,11 +566,42 @@ def _add_exists_clause(
     )
 
 
+def _numbers_on_times(conditions: list, params: list, lo, hi) -> tuple[list, list]:
+    """
+    Widen a bare number range's conditions to definitions held as times.
+
+    `Patch.select` reads a number on a datetime as seconds since 1970 and on
+    a duration as seconds, the same count of nanoseconds, which the index
+    holds both kinds as. A bound past what nanoseconds hold opens its side,
+    or leaves no time inside the range, as its sign says.
+    """
+    branch: list = ["cd.value_kind = ?"]
+    args: list = ["time"]
+    for bound, column, op, side in (
+        (lo, "max_int", ">=", -1),
+        (hi, "min_int", "<=", 1),
+    ):
+        if bound is None:
+            continue
+        try:
+            typed = typed_value(to_timedelta64(bound))
+        except OverflowError:  # TimeOverflowError, or a float overflowing first
+            if np.sign(bound) == side:
+                continue
+            return conditions, params
+        if typed is not None:  # an infinity is NaT, an open side
+            branch.append(f"cd.{column} {op} ?")
+            args.append(typed.value)
+    numbers, times = (" AND ".join(x) for x in (conditions[1:], branch))
+    return [conditions[0], f"(({numbers}) OR ({times}))"], [*params, *args]
+
+
 def build_coord_clause(
     where: _Where,
-    coord_meta: pd.DataFrame,
+    coord_meta: MetaRows,
     name: str,
     value,
+    time_span: int | None = None,
 ) -> None:
     """
     Add a patch_coords/coord_defs semi-join clause for one coord
@@ -515,8 +609,10 @@ def build_coord_clause(
 
     Candidacy only: envelope overlap, never false negatives. Exact
     membership/boolean masks are applied at patch load, above this layer.
+    ``time_span`` is the index's `max_time_span`, which bounds where an
+    absolute-time overlap can start.
     """
-    rows = coord_meta[coord_meta["coord_name"] == name]
+    rows = coord_meta.named(name)
     if isinstance(value, CoordExists):
         _add_exists_clause(where, rows, name, value)
         return
@@ -526,7 +622,9 @@ def build_coord_clause(
     kinds = set(rows["value_kind"]) or {"time", "num", "str"}
     typed_values = []
     if is_range(value):
-        kind, lo, hi, typed_values = _range_bounds(value, kinds)
+        # times take numbers too (see `_numbers_on_times`), reversed or not
+        takes = kinds | {"num"} if "time" in kinds else kinds
+        kind, lo, hi, typed_values = _range_bounds(value, takes)
     else:
         # Scalars, value membership, and boolean masks have no exact
         # patch-level meaning spool-wide; resolve_query rejects them
@@ -542,6 +640,13 @@ def build_coord_clause(
         for bound, column, op in ((lo, "time_max", ">="), (hi, "time_min", "<=")):
             if bound is not None:
                 where.add(f"p.{column} {op} ?", bound)
+        # A patch ending at or after lo starts no earlier than lo - time_span,
+        # so saying so changes no result but lets SQLite seek
+        # idx_patches_time. INT64_MAX states no bound, as does a start
+        # before what int64 holds.
+        if lo is not None and time_span is not None and time_span < _INT64.max:
+            if (start := lo - time_span) > _INT64.min:
+                where.add("p.time_min >= ?", start)
         return
 
     min_col, max_col = {
@@ -577,6 +682,8 @@ def build_coord_clause(
         for bound, _typed, bound_col, op in sides:
             conditions.append(f"cd.{bound_col} {op} ?")
             params.append(bound)
+        if kind == "num" and "time" in kinds:
+            conditions, params = _numbers_on_times(conditions, params, lo, hi)
     elif not compatible_units:
         conditions.append("cd.units IS NULL")
     else:
@@ -612,8 +719,9 @@ def build_coord_clause(
 
 def _build_where(
     queries: list[Query],
-    attr_meta: pd.DataFrame,
-    coord_meta: pd.DataFrame,
+    attr_meta: MetaRows,
+    coord_meta: MetaRows,
+    time_span: int | None = None,
 ) -> tuple[_Where, list[tuple[str, re.Pattern]]]:
     """Compose the shared WHERE clause and any regex residuals."""
     where = _Where()
@@ -624,7 +732,7 @@ def _build_where(
             if residual is not None:
                 residuals.append((name, residual))
         for name, value in one.coords.items():
-            build_coord_clause(where, coord_meta, name, value)
+            build_coord_clause(where, coord_meta, name, value, time_span)
     return where, residuals
 
 
@@ -635,7 +743,7 @@ _HOT_COORDS = ("time", "distance")
 
 
 def _order_clause(
-    order_by, attr_meta: pd.DataFrame, coord_meta: pd.DataFrame
+    order_by, attr_meta: MetaRows, coord_meta: MetaRows
 ) -> tuple[str, list]:
     """
     Resolve an order spec into an ORDER BY clause and its parameters.
@@ -653,9 +761,9 @@ def _order_clause(
     # (expression, parameters) of each sort key
     if kind == "coord" and name in _HOT_COORDS:
         column = f"p.{quote(f'{name}_min')}"
-        rows = coord_meta[coord_meta["coord_name"] == name]
+        rows = coord_meta.named(name)
         if name == "time" and (
-            rows["value_kind"].ne("time").any() or rows["is_relative"].any()
+            any(x != "time" for x in rows["value_kind"]) or any(rows["is_relative"])
         ):
             # Only absolute times populate the hot column. Other time
             # coordinate kinds sort by their own minimum after absolute times.
@@ -670,7 +778,7 @@ def _order_clause(
             missing_time = "p.time_min IS NULL, "
         keys = [(column, params)]
     elif kind == "coord":
-        rows = coord_meta[coord_meta["coord_name"] == name]
+        rows = coord_meta.named(name)
         # one key per kind the coord is stated under, so each kind's values
         # sort among themselves in any view, kinds in coord_meta's order
         keys = [
@@ -683,26 +791,27 @@ def _order_clause(
             for value_kind in dict.fromkeys(rows["value_kind"])
         ]
     else:
-        rows = attr_meta[attr_meta["attr_name"] == name]
+        rows = attr_meta.named(name)
         columns = [quote(c) for c in rows["column_name"]]
         # an attr observed under several kinds orders by its first column
         keys = [(f"a.{columns[0]}", params)]
     # rows without a value sort last regardless of direction (matching
-    # the ordinal renumberer's missing-time-last rule); each null key
-    # repeats its expression, so its parameters repeat too
-    sql = ", ".join(f"{column} IS NULL, {column} {direction}" for column, _ in keys)
-    params = [x for _, key_params in keys for x in (*key_params, *key_params)]
+    # the ordinal renumberer's missing-time-last rule); NULLS LAST rather
+    # than an IS NULL key, so time order can read idx_patches_time
+    sql = ", ".join(f"{column} {direction} NULLS LAST" for column, _ in keys)
+    params = [x for _, key_params in keys for x in key_params]
     return f"ORDER BY {missing_time}{sql}, s.ordinal, p.patch_row", params
 
 
 def build_sql(
     query: Query | Sequence[Query],
-    attr_meta: pd.DataFrame,
-    coord_meta: pd.DataFrame,
+    attr_meta: MetaRows,
+    coord_meta: MetaRows,
     count: bool = False,
     order_by=None,
     patch_rows=None,
     ids_only: bool = False,
+    time_span: int | None = None,
 ) -> tuple[str, list, list[tuple[str, re.Pattern]]]:
     """
     Build SQL for one or more AND-composed queries.
@@ -715,7 +824,8 @@ def build_sql(
     attr-only queries). ``order_by`` overrides the default ordinal
     ordering (see `_order_clause`); ``patch_rows`` restricts rows to an
     id membership (one JSON parameter, so the SQLite bound-variable cap
-    does not limit membership size).
+    does not limit membership size); ``time_span`` is the index's
+    `max_time_span` (see `build_coord_clause`).
 
     Returns (sql, params, residuals), where residuals pairs attr names
     with regex patterns that must be re-applied to the resulting
@@ -724,7 +834,7 @@ def build_sql(
     back to a projected count.
     """
     queries = _as_query_list(query)
-    where, residuals = _build_where(queries, attr_meta, coord_meta)
+    where, residuals = _build_where(queries, attr_meta, coord_meta, time_span)
     if patch_rows is not None:
         where.add(
             "p.patch_row IN (SELECT value FROM json_each(?))",
@@ -746,7 +856,7 @@ def build_sql(
     # attr columns selected explicitly: `a.*` would duplicate patch_row,
     # and the duplicate's spelling in the result is not worth relying on.
     attr_cols = "".join(
-        f", a.{quote(col)}" for col in attr_meta["column_name"].unique()
+        f", a.{quote(col)}" for col in dict.fromkeys(attr_meta.all["column_name"])
     )
     sql = (
         "SELECT s.source_path, s.base_uri, s.source_format, s.format_version, "

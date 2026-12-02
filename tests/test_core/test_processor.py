@@ -18,21 +18,47 @@ from pydantic import ConfigDict, Field, ValidationError
 from scipy import ndimage
 
 import dascore as dc
+from dascore._lazy.array import LazyArray
+from dascore._lazy.chain import Node
+from dascore._lazy.contract import ChunkContract, Pointwise, Unchanged
+from dascore._lazy.kernels import lazy_kernel
+from dascore._lazy.recipe import Recipe
+from dascore.backends import ArrayAPIBackend
+from dascore.config import config_context
 from dascore.constants import PatchMetaType, PatchType
 from dascore.core import processor as processor_module
-from dascore.core.processor import PatchProcessor, register_kernel
+from dascore.core.processor import (
+    PatchProcessor,
+    captured_operation,
+    register_kernel,
+)
+from dascore.core.source import ArraySource
 from dascore.exceptions import (
+    LazyOperationError,
     ParameterError,
     PatchAttributeError,
     PatchCoordinateError,
     PatchDataError,
+    PatchError,
 )
-from dascore.proc.basic import Abs, Normalize, _known_real
+from dascore.proc.basic import Abs, Normalize, Real, _known_real
+from dascore.utils import plugins as plugins_module
 from dascore.utils.array_api import backend_name
 from dascore.utils.docs import compose_docstring
 from dascore.utils.identity import encode
-from dascore.utils.patch_registry import patch_function_tag, resolve_patch_function
+from dascore.utils.patch_registry import (
+    _call_name,
+    patch_function_tag,
+    resolve_patch_function,
+)
 from dascore.warnings import NumpyFallbackWarning
+
+
+class _Elsewhere(ArrayAPIBackend):
+    """A registered backend these tests register kernels for, and never run."""
+
+    name = "elsewhere"
+    array_type = "elsewhere_library.Array"
 
 
 class SeamScale(PatchProcessor):
@@ -131,6 +157,25 @@ class SeamKernelNamed(PatchProcessor):
     def kernel(self, data):
         """Hand the data back."""
         return data
+
+
+class SeamLazyScale(SeamScale):
+    """Scale, stating that each sample needs only itself."""
+
+    name = "seam_lazy_scale"
+
+    @staticmethod
+    def seam_lazy_scale(patch: PatchType, /, factor: float = 2.0) -> PatchType:
+        """Scale the patch."""
+        return SeamLazyScale(factor=factor).run(patch)
+
+    def chunk_contract(self, dtype, plan):
+        """Pointwise for every dtype, a no-op for a factor of one."""
+        return Unchanged() if self.factor == 1 else Pointwise()
+
+    def kernel(self, data):
+        """Scale every sample; a factor of one hands the data back."""
+        return data if self.factor == 1 else data * self.factor
 
 
 def _host_method(host, name, monkeypatch, run=None):
@@ -596,7 +641,7 @@ class TestCheck:
 
             name = None
 
-        @register_kernel(Elsewhere, "cupy")
+        @register_kernel(Elsewhere, "elsewhere")
         def _elsewhere(processor, data):
             """Never called from these tests."""
             raise AssertionError
@@ -901,6 +946,28 @@ class TestOperationId:
         assert Other() != SeamScale()
         assert Other().operation_id != SeamScale().operation_id
 
+    def test_a_script_tag_is_not_its_name(self, monkeypatch):
+        """One whose method a script defines is named by its source instead."""
+
+        def clean(patch):
+            """Stand in for a method a script defined."""
+            return patch
+
+        clean.__module__ = "__main__"
+        clean.__qualname__ = "clean"
+
+        class Scripted(SeamScale):
+            """A processor whose method lives in `__main__`."""
+
+            name = None
+
+        monkeypatch.setattr(Scripted, "patch_function", clean)
+        assert patch_function_tag(clean) == "__main__:clean"
+        assert "@" in Scripted().tag
+        # Called through its method, it is the same operation.
+        monkeypatch.setattr(clean, "__processor__", Scripted, raising=False)
+        assert _call_name(clean) == Scripted().tag
+
     def test_the_version_counts(self, monkeypatch):
         """A bump makes a new operation."""
         before = SeamScale().operation_id
@@ -1064,7 +1131,7 @@ class TestKernelFor:
 
             name = None
 
-        @register_kernel(Local, "cupy")
+        @register_kernel(Local, "elsewhere")
         def _never(processor, data):
             """Registered for a backend nothing here uses."""
             raise AssertionError
@@ -1084,13 +1151,13 @@ class TestKernelFor:
 
             name = None
 
-        @register_kernel(Child, "cupy")
+        @register_kernel(Child, "elsewhere")
         def _child(processor, data):
-            """The child's cupy kernel."""
+            """The child's kernel for another backend."""
             return data
 
-        assert Child.kernel_for("cupy") is _child
-        assert Parent.kernel_for("cupy") is SeamScale.__dict__["kernel"]
+        assert Child.kernel_for("elsewhere") is _child
+        assert Parent.kernel_for("elsewhere") is SeamScale.__dict__["kernel"]
 
     def test_a_subclass_kernel_beats_a_parents_backend_kernel(self):
         """A parent's backend kernel must not answer for a subclass."""
@@ -1169,10 +1236,10 @@ def kernel_plugins(monkeypatch):
         found = loaders.get(name, [])
         return [SimpleNamespace(value="fake.module", load=x) for x in found]
 
-    processor_module._load_kernel_plugin.cache_clear()
-    monkeypatch.setattr(processor_module, "entry_points", _entry_points)
+    plugins_module.load_backend_plugins.cache_clear()
+    monkeypatch.setattr(plugins_module, "entry_points", _entry_points)
     yield loaders
-    processor_module._load_kernel_plugin.cache_clear()
+    plugins_module.load_backend_plugins.cache_clear()
 
 
 class TestKernelPlugins:
@@ -1251,9 +1318,9 @@ class TestKernelPlugins:
             lambda: register_kernel(Local, "meta_backend")(lambda processor, data: data)
         ]
         patch = dc.get_example_patch()
-        meta = dc.PatchMeta(
-            patch.coords, attrs=patch.attrs, dtype=patch.dtype, backend="meta_backend"
-        )
+        meta = dc.PatchMeta(patch.coords, attrs=patch.attrs, dtype=patch.dtype)
+        # As the description of data on that backend says, once dropped.
+        meta._kernel_key = "meta_backend"
         with pytest.raises(PatchDataError):
             Local().run(meta)
 
@@ -1389,8 +1456,8 @@ class TestWhereOperationsAreListed:
             __module__ = "dascore.proc.basic"
             __qualname__ = "SeamPartial"
 
-        @register_kernel(SeamPartial, "cupy")
-        def _cupy(processor, data):
+        @register_kernel(SeamPartial, "elsewhere")
+        def _elsewhere_kernel(processor, data):
             """Registered while nothing is listed, so nothing is checked."""
             return data
 
@@ -1683,6 +1750,7 @@ class TestBatchOneParameters:
         expected = ndimage.sobel(patch.data, axis=axis, mode="constant", cval=1.0)
         assert np.allclose(out, expected)
 
+    @pytest.mark.wasm_skip
     def test_kurtosis_along_either_axis(self, patch):
         """The answer does not depend on where the dimension sits."""
         out = patch.kurtosis(time=16, samples=True)
@@ -1772,3 +1840,426 @@ class TestAggregations:
         """`dascore.proc.aggregate` stays the module, not the function."""
         assert isinstance(dc.proc.aggregate, ModuleType)
         assert dc.proc.agg.aggregate is dc.Patch.aggregate
+
+
+@pytest.fixture()
+def lazy_patch():
+    """A patch whose data are a recipe of a constant, not read yet."""
+    recipe = Recipe.from_source(ArraySource.full((4, 3), -2.0))
+    coords = {"distance": np.arange(4), "time": np.arange(3)}
+    return dc.Patch(data=recipe, coords=coords, dims=("distance", "time"))
+
+
+@pytest.fixture()
+def unwritten(tmp_path):
+    """A lazy patch like `lazy_patch` of a file never written: reading it raises."""
+    path = tmp_path / "never_written.h5"
+    source = ArraySource(path=str(path), format="DASDAE", version="1")
+    recipe = Recipe.from_source(source.describe((4, 3), np.float64))
+    coords = {"distance": np.arange(4), "time": np.arange(3)}
+    return dc.Patch(data=recipe, coords=coords, dims=("distance", "time"))
+
+
+class TestLazyKernelFor:
+    """Which kernel the lazy backend runs; it never falls back."""
+
+    def test_a_kernel_is_answered_by_the_lazy_kernel(self):
+        """The array api kernel is never reached."""
+        assert SeamScale.kernel_for("lazy") is lazy_kernel
+        assert Abs.kernel_for("lazy") is lazy_kernel
+
+    def test_a_numpy_kernel_is_answered_by_the_lazy_kernel(self):
+        """Neither is the numpy fallback."""
+
+        class NumpyOnly(PatchProcessor):
+            """A processor with only a numpy kernel."""
+
+            name = None
+
+            def numpy_kernel(self, data):
+                """Hand the data back."""
+                return data
+
+        assert NumpyOnly.kernel_for("lazy") is lazy_kernel
+
+    def test_no_kernel_is_metadata_only(self):
+        """A processor with no kernel has none for the lazy backend either."""
+        assert SeamHidden.kernel_for("lazy") is None
+        assert not processor_module._has_kernel(SeamHidden)
+
+    def test_own_registered_kernel_wins(self):
+        """A class's own lazy kernel answers for it."""
+
+        class Local(SeamScale):
+            """A class to register against."""
+
+            name = None
+
+        @register_kernel(Local, "lazy")
+        def _own(processor, data):
+            """The class's own lazy kernel."""
+            return data
+
+        assert Local.kernel_for("lazy") is _own
+
+    def test_subclass_kernel_beats_parents_lazy_kernel(self):
+        """A parent's registered lazy kernel must not answer for a subclass."""
+
+        class Parent(SeamScale):
+            """The parent."""
+
+            name = None
+
+        @register_kernel(Parent, "lazy")
+        def _parent(processor, data):
+            """The parent's lazy kernel."""
+            return data
+
+        class Child(Parent):
+            """A subclass computing something else."""
+
+            name = None
+
+            def kernel(self, data):
+                """The child's own arithmetic."""
+                return data + 1
+
+        assert Parent.kernel_for("lazy") is _parent
+        assert Child.kernel_for("lazy") is lazy_kernel
+
+    def test_registered_kernel_only_is_not_metadata_only(self, unwritten):
+        """A class whose kernel is registered for numpy alone still computes."""
+
+        class Triple(PatchProcessor):
+            """An operation whose only kernel is registered for numpy."""
+
+            name = None
+
+        @register_kernel(Triple, "numpy")
+        def _triple(processor, data):
+            """Triple it."""
+            return data * 3
+
+        assert Triple.kernel_for("lazy") is lazy_kernel
+        # No contract, so refused rather than handed back untouched.
+        with pytest.raises(LazyOperationError, match="Triple cannot run"):
+            Triple()(unwritten)
+
+    def test_dask_is_unchanged(self):
+        """Dask keeps the array api kernel and the numpy fallback."""
+        assert SeamScale.kernel_for("dask") is SeamScale.__dict__["kernel"]
+
+
+class TestLazyRefusal:
+    """An operation with no chunk contract reads nothing and raises."""
+
+    @pytest.mark.parametrize(
+        "run",
+        (
+            lambda x: SeamScale()(x),
+            lambda x: x.normalize("time"),
+            lambda x: x.detrend("time"),
+            lambda x: x.sobel_filter("time"),
+        ),
+        ids=("seam", "array_api_kernel", "numpy_kernel", "filter"),
+    )
+    def test_refused(self, unwritten, run):
+        """The error is the lazy one, and names a way out."""
+        with pytest.raises(LazyOperationError, match=r"patch\.load\(\)"):
+            run(unwritten)
+
+    def test_names_the_operation(self, lazy_patch):
+        """The message says which operation was refused."""
+        with pytest.raises(LazyOperationError, match=r"^normalize cannot run"):
+            lazy_patch.normalize("time")
+
+    def test_any_contract_is_chained(self, unwritten):
+        """A contract of the operation's own kind is chained like any other."""
+
+        class Shifted(ChunkContract):
+            """A contract written outside DASCore."""
+
+        class Own(SeamScale):
+            """States a contract of its own."""
+
+            name = None
+
+            def chunk_contract(self, dtype, plan):
+                """A contract nothing in DASCore defines."""
+                return Shifted()
+
+        out = Own()(unwritten)
+        assert isinstance(out.data.chain.last.contract, Shifted)
+
+    def test_reconcile_refused_before_it_runs(self, unwritten):
+        """A reconcile is given the kernel's result, so it never sees lazy data."""
+
+        class Reading(SeamLazyScale):
+            """Reads the result in its reconcile."""
+
+            name = None
+
+            def reconcile(self, data, out, meta):
+                """Look at the values."""
+                np.asarray(data)
+                return out
+
+        with pytest.raises(LazyOperationError, match="Reading cannot run"):
+            Reading(factor=3)(unwritten)
+
+    def test_reconciled_patch_refused(self, unwritten):
+        """With a lazy kernel of its own, a reconcile returning a patch is refused."""
+
+        class Reconciled(SeamLazyScale):
+            """Reconciles to a patch of its own."""
+
+            name = None
+
+            def reconcile(self, data, out, meta):
+                """A patch, not metadata."""
+                return out.to_patch(np.zeros(out.shape))
+
+        @register_kernel(Reconciled, "lazy")
+        def _append(processor, data, **plan):
+            """Chain the step, as the generic kernel would."""
+            return data._appended(Node(processor, plan))
+
+        with pytest.raises(LazyOperationError, match="reconcile returns a patch"):
+            Reconciled()(unwritten)
+
+
+class TestInheritedContract:
+    """A contract holds only for the kernel it was written beside, or below."""
+
+    @staticmethod
+    def _doubled_real():
+        """A subclass of Real whose own kernel doubles real data."""
+
+        class DoubledReal(Real):
+            """The real part, doubled."""
+
+            name = None
+
+            def kernel(self, data):
+                """Double it."""
+                return data * 2
+
+        return DoubledReal
+
+    @staticmethod
+    def _running_abs():
+        """A subclass of Abs whose own kernel is cumulative, not pointwise."""
+
+        class RunningAbs(Abs):
+            """Cumulative magnitude along the first axis."""
+
+            name = None
+
+            def kernel(self, data):
+                """Sum the magnitudes along the first axis."""
+                return np.cumsum(np.abs(data), axis=0)
+
+        return RunningAbs
+
+    @pytest.mark.parametrize("make", ("_doubled_real", "_running_abs"))
+    def test_overriding_kernel_drops_parents_contract(
+        self, lazy_patch, unwritten, make
+    ):
+        """The parent's contract describes the parent's kernel, so it is refused."""
+        cls = getattr(self, make)()
+        # The eager result is not the input: a lazy no-op would be wrong.
+        eager = lazy_patch.load()
+        assert not np.array_equal(cls()(eager).data, eager.data)
+        with pytest.raises(LazyOperationError, match=cls.__name__):
+            cls()(unwritten)
+
+    def test_inherited_kernel_and_contract_kept(self, lazy_patch):
+        """A subclass which changes neither keeps both."""
+
+        class Renamed(SeamLazyScale):
+            """The same operation under no name of its own."""
+
+            name = None
+
+        out = Renamed(factor=3)(lazy_patch)
+        assert len(out.data.chain) == 1
+
+    def test_contract_written_over_a_parents_kernel(self, lazy_patch):
+        """A contract a subclass states for the kernel it inherits holds."""
+
+        class PointwiseScale(SeamScale):
+            """States what its parent's kernel does."""
+
+            name = None
+
+            def chunk_contract(self, dtype, plan):
+                """Each sample needs only itself."""
+                return Pointwise()
+
+        out = PointwiseScale(factor=3)(lazy_patch)
+        assert np.array_equal(out.load().data, np.full((4, 3), -6.0))
+
+
+class TestLazyStep:
+    """An operation with a contract appends a step and reads nothing."""
+
+    def test_pointwise_appends(self, unwritten):
+        """The step is settled with what the patch says it holds."""
+        out = SeamLazyScale(factor=3)(unwritten)
+        assert backend_name(out.data) == "lazy"
+        assert out.data.recipe is unwritten.data.recipe
+        node = out.data.chain.last
+        assert len(out.data.chain) == 1 and not node.pending
+        assert node.processor == SeamLazyScale(factor=3)
+        assert node.contract == Pointwise()
+        assert node.shape == out.shape
+        assert node.dtype == out.dtype
+        assert node.data_id == out.attrs.data_id
+
+    def test_matches_eager(self, lazy_patch):
+        """Loaded, the result and its id are the eager ones."""
+        out = SeamLazyScale(factor=3)(lazy_patch)
+        eager = SeamLazyScale(factor=3)(lazy_patch.load())
+        loaded = out.load()
+        assert np.array_equal(loaded.data, eager.data)
+        assert loaded.attrs == eager.attrs
+        assert loaded.attrs.data_id == eager.attrs.data_id
+
+    def test_unchanged_is_a_no_op(self, lazy_patch, unwritten):
+        """The patch itself comes back, as it does eagerly."""
+        assert SeamLazyScale(factor=1)(unwritten) is unwritten
+        eager = lazy_patch.load()
+        assert SeamLazyScale(factor=1)(eager) is eager
+
+    def test_unchanged_data_new_metadata(self, lazy_patch, unwritten):
+        """Data handed back under new metadata keep the array, as eagerly."""
+
+        class Relabel(PatchProcessor):
+            """Changes an attr, and hands the data back."""
+
+            name = None
+
+            def get_metadata(self, meta):
+                """A new tag."""
+                return meta.new(attrs=meta.attrs.update(tag="relabelled")), {}
+
+            def chunk_contract(self, dtype, plan):
+                """Nothing to do to the data."""
+                return Unchanged()
+
+            def kernel(self, data):
+                """Hand the data back."""
+                return data
+
+        unread = Relabel()(unwritten)
+        assert unread.data is unwritten.data
+        assert unread.attrs.tag == "relabelled"
+        out = Relabel()(lazy_patch)
+        assert out.data is lazy_patch.data
+        eager = Relabel()(lazy_patch.load())
+        assert out.attrs.data_id == eager.attrs.data_id != lazy_patch.attrs.data_id
+
+    def test_metadata_only_keeps_the_data(self, unwritten):
+        """An operation with no kernel leaves the lazy array as it was."""
+        out = unwritten.update_attrs(station="here").rename_coords(time="t")
+        assert out.data is unwritten.data
+        assert out.attrs.station == "here"
+        assert "t" in out.dims
+
+    def test_undeclared_dtype_raises_at_load(self, lazy_patch):
+        """A kernel whose result differs from its metadata is caught."""
+
+        class Halving(SeamLazyScale):
+            """Computes float32 while its metadata keeps the input's dtype."""
+
+            name = None
+
+            def chunk_contract(self, dtype, plan):
+                """Pointwise, for the kernel written here."""
+                return Pointwise()
+
+            def kernel(self, data):
+                """Scale, in single precision."""
+                return (data * self.factor).astype(np.float32)
+
+        out = Halving()(lazy_patch)
+        assert out.dtype == np.float64
+        with pytest.raises(PatchError, match=r"Halving computed .* float32"):
+            out.load()
+
+    def test_bypass_settles_the_final_id(self, lazy_patch):
+        """The bypass gives the patch a new id after `_run`; the step takes it."""
+        bypass = SeamLazyScale.patch_function.raw_function
+        out = bypass(lazy_patch, factor=3)
+        assert out.attrs.data_id != lazy_patch.attrs.data_id
+        assert out.data.chain.last.data_id == out.attrs.data_id
+        # A metadata-only bypass after it leaves the step's id alone.
+        renamed = dc.proc.rename_coords.raw_function(out, time="t")
+        assert renamed.data is out.data
+        assert renamed.data.chain.last.data_id == out.attrs.data_id
+
+    def test_bypass_leaves_earlier_steps(self, lazy_patch):
+        """A bypass never changes the id of a step it did not add."""
+
+        class Moved(PatchProcessor):
+            """Changes an attr; its lazy kernel copies the array, chain and all."""
+
+            name = None
+
+            def get_metadata(self, meta):
+                """A new tag."""
+                return meta.new(attrs=meta.attrs.update(tag="moved")), {}
+
+            def kernel(self, data):
+                """Hand the data back."""
+                return data
+
+        @register_kernel(Moved, "lazy")
+        def _copy(processor, data):
+            """A new lazy array holding the same steps."""
+            return LazyArray(data.recipe, data.chain)
+
+        scaled = SeamLazyScale(factor=3)(lazy_patch)
+        before = [x.data_id for x in scaled.data.chain]
+        token = processor_module._RECORD.set(False)
+        try:
+            out = Moved()(scaled)
+        finally:
+            processor_module._RECORD.reset(token)
+        assert out.attrs.data_id != scaled.attrs.data_id
+        assert [x.data_id for x in out.data.chain] == before
+
+    def test_ids_disabled(self, lazy_patch):
+        """With ids disabled, the step's id is the patch's: empty."""
+        with config_context(patch_provenance="disabled"):
+            out = SeamLazyScale(factor=3)(lazy_patch)
+            raw = SeamLazyScale.patch_function.raw_function(lazy_patch, factor=3)
+        assert out.data.chain.last.data_id == out.attrs.data_id == ""
+        assert raw.data.chain.last.data_id == raw.attrs.data_id == ""
+
+
+class TestCapturedOperation:
+    """A patch method's operation can be had without running it."""
+
+    def test_returns_the_operation(self):
+        """The method's arguments are resolved into its processor."""
+        patch = dc.get_example_patch()
+        found = captured_operation(dc.Patch.detrend, patch, "time", type="constant")
+        assert found == dc.proc.Detrend(dim="time", type="constant")
+        # Nothing is left behind: the next call runs.
+        assert patch.abs() is not patch
+
+    def test_a_failed_call_leaves_nothing_behind(self):
+        """A method which raises still hands operations back to being run."""
+        patch = dc.get_example_patch()
+        with pytest.raises(TypeError):
+            captured_operation(dc.Patch.detrend, patch, not_an_argument=1)
+        assert patch.abs() is not patch
+
+    @pytest.mark.parametrize(
+        "method", (lambda x: x, lambda x: x.abs().real()), ids=("none", "two")
+    )
+    def test_refuses_what_is_not_one_operation(self, method):
+        """A function which runs no operation, or several, is not one."""
+        with pytest.raises(ParameterError, match="not a single patch operation"):
+            captured_operation(method, dc.get_example_patch())

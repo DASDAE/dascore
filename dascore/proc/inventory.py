@@ -22,6 +22,7 @@ from dascore.core._spool_inventory import (
     VALID_ON_MISSING,
     _unstated,
     attr_owner,
+    former_axis_coord,
     get_coord_values,
     get_interrogator,
     header_agrees,
@@ -120,19 +121,17 @@ def _resolve_context(inventory, source_id, times) -> ResolvedContext:
         other = context if first == last else inventory.resolve(source_id, time=last)
     except InvalidInventoryError as error:
         raise UnresolvedPatchError(str(error)) from error
-    if first != last:
-        if other.acquisition != context.acquisition:
-            what = "acquisition"
-        elif other.optical_path != context.optical_path:
-            what = "optical path"
-        else:
-            what = ""
-        if what:
-            msg = (
-                f"The patch spans a change of {what} for {source_id!r} "
-                f"between {first} and {last}; select or split it first."
-            )
-            raise PatchError(msg)
+    # Both ends resolve to the same objects unless an epoch bound falls inside
+    # the patch, and a tuple compares its items by identity first.
+    ends = [(x.acquisition, x.optical_path) for x in (context, other)]
+    if ends[0] != ends[1]:
+        changed = other.acquisition != context.acquisition
+        what = "acquisition" if changed else "optical path"
+        msg = (
+            f"The patch spans a change of {what} for {source_id!r} "
+            f"between {first} and {last}; select or split it first."
+        )
+        raise PatchError(msg)
     return context
 
 
@@ -247,6 +246,8 @@ def _get_channel_axes(patch, context) -> list[tuple[str, str]]:
             "its channels cannot be placed on the optical path."
         )
         raise PatchError(msg)
+    if (reason := former_axis_coord(dist_map, patch.coords.coord_map)) is not None:
+        raise PatchError(f"The patch {reason}.")
     if out := map_axis_coords(dist_map, patch.coords.coord_map):
         return out
     msg = (
@@ -254,7 +255,7 @@ def _get_channel_axes(patch, context) -> list[tuple[str, str]]:
         f"path distance, so it needs one of the {readable_on(dist_map)} "
         f"coordinates, and this patch has {sorted(patch.coords.coord_map)}. "
         "An acquisition whose patches carry interrogator meters is "
-        "calibrated with a distance_map on the instrument_distance axis, "
+        "calibrated with a distance_map on the acquisition_distance axis, "
         "one control point being enough to state an origin."
     )
     raise PatchError(msg)
@@ -354,12 +355,14 @@ def _get_blanket_coord_names(inventory, path) -> list[str]:
     Return the coordinate names a blanket request copies.
 
     The geometry columns, the label groups, and how each channel is
-    coupled: what the path says about each channel. Optical distance and
-    the other typed tracks are asked for by name, since they restate what
-    the patch's own axis and the inventory already record; a coupling
-    condition states something about the fiber's surroundings which
-    nothing else does, and is the first thing a deployment comparing
-    grouted with hanging fiber has to select on.
+    coupled and buffered: what the path says about each channel. Optical
+    distance and the other typed tracks are asked for by name, since they
+    restate what the patch's own axis and the inventory already record; a
+    coupling condition states something about the fiber's surroundings
+    which nothing else does, and is the first thing a deployment comparing
+    grouted with hanging fiber has to select on. The buffer states the
+    matching fact about the fiber inside its cable: a tight fiber strains
+    with the cable while a loose one does not.
     """
     crs = inventory.coordinate_reference_system
     # The axes are copied under the names the CRS gives them, and only where
@@ -372,7 +375,9 @@ def _get_blanket_coord_names(inventory, path) -> list[str]:
     out += [x for x in seen if x]
     # A path with no coupling conditions resolves to nothing here, and a
     # blanket request asks only for what the path itself states.
-    return out + (["coupling"] if path.coupling else [])
+    out += ["coupling"] if path.coupling else []
+    buffered = any(getattr(x, "buffer_type", "") for x in path.optical_components)
+    return out + (["buffer_type"] if buffered else [])
 
 
 def _stated_kind(values, unset) -> str:
@@ -464,7 +469,7 @@ def _get_coords(inventory, context, patch, coords, on_missing) -> dict:
                 f"The patch's {name!r} coordinate is the one this acquisition "
                 "maps onto the path, so enrich will not overwrite it with the "
                 "path distance. Rename it first "
-                f"(patch.rename_coords({name}='instrument_distance'))."
+                f"(patch.rename_coords({name}='acquisition_distance'))."
             )
             raise PatchError(msg)
         existing = patch.coords.coord_map.get(name)

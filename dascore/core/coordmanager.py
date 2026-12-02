@@ -57,11 +57,15 @@ from rich.text import Text
 from dascore.constants import dascore_styles, select_values_description
 from dascore.core.coords import (
     BaseCoord,
+    BaseNumericCoord,
     CoordSummary,
     Labels,
     NumericCoord,
+    _CoordModel,
     get_coord,
 )
+from dascore.core.interfaces import BaseCoordManager
+from dascore.core.provider import provided
 from dascore.exceptions import (
     CoordDataError,
     CoordError,
@@ -232,7 +236,7 @@ def _resolve_selection(cm, kwargs, samples=False, relative=False, operation="sel
 _COORD_NUMERIC = frozenset({"min", "max", "step", "shape"})
 
 
-class CoordManager(RichRepr, DascoreBaseModel):
+class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
     """
     Class for managing coordinates.
 
@@ -362,7 +366,7 @@ class CoordManager(RichRepr, DascoreBaseModel):
 
         def _warn_resized(dropped, coord_map, kwargs):
             """Say which riders of a resized dimension are lost, not replaced."""
-            for dim in set(coord_map) & set(self.dims):
+            for dim in (x for x in self.dims if x in coord_map):
                 if len(coord_map[dim]) == len(self.coord_map[dim]):
                     continue
                 skip = {dim, *kwargs, *_cell_edge_names(dim, self.coord_map)}
@@ -446,13 +450,14 @@ class CoordManager(RichRepr, DascoreBaseModel):
             **{name: value for name, value in kwargs.items() if name not in names}
         )
 
-    def drop_associated(self, dim: str, action: str) -> Self:
+    def drop_associated(self, dim: str, action: str | None) -> Self:
         """
         Drop, with a warning, the non-dimensional coordinates along a dimension.
 
         Use when an operation changes the dimension's samples in a way its
         associated coordinates cannot follow, leaving their values unknown;
-        `action` begins the warning, eg "Resampling". Cell edges are left
+        `action` begins the warning, eg "Resampling". None drops them
+        silently, for operations which collapse the dimension. Cell edges are left
         for the grid update, which drops them without a warning, and
         private coordinates belong to the operations which made them.
         """
@@ -464,7 +469,8 @@ class CoordManager(RichRepr, DascoreBaseModel):
         ]
         if not names:
             return self
-        if public := [x for x in names if not x.startswith("_")]:
+        public = [x for x in names if not x.startswith("_")]
+        if public and action is not None:
             _warn_dropped(dim, public, action)
         return self.drop_coords(*names)[0]
 
@@ -496,7 +502,7 @@ class CoordManager(RichRepr, DascoreBaseModel):
             """Coordinates should be one dimensional."""
             dims = [self.dim_map[x] for x in coords]
             if any(len(x) > 1 for x in dims):
-                bad_coord = [y for x, y in zip(dims, coords, strict=True) if len(y) > 1]
+                bad_coord = [y for x, y in zip(dims, coords, strict=True) if len(x) > 1]
                 msg = (
                     f"cannot simultaneously sort coordinate(s) {bad_coord}"
                     f" because they are associated with more than one dimension."
@@ -551,7 +557,12 @@ class CoordManager(RichRepr, DascoreBaseModel):
         return out, array
 
     def snap(
-        self, *coords, array: MaybeArray = None, reverse: bool = False
+        self,
+        *coords,
+        array: MaybeArray = None,
+        reverse: bool = False,
+        step=None,
+        max_shift=None,
     ) -> tuple[Self, MaybeArray]:
         """
         Force the specified coordinates to be monotonic and evenly sampled.
@@ -567,6 +578,10 @@ class CoordManager(RichRepr, DascoreBaseModel):
             The array to sort/snap.
         reverse
             If true, sort in descending order, else ascending.
+        step
+            Place the labels on this step's grid instead of spreading them.
+        max_shift
+            Raise where a label would move further than this many steps.
         """
         coords = self.dims if len(coords) == 0 else coords
         cm, array = self.sort(*coords, array=array, reverse=reverse)
@@ -576,7 +591,7 @@ class CoordManager(RichRepr, DascoreBaseModel):
         updates = {}
         for coord_name in coords:
             current = cm.coord_map[coord_name]
-            snapped = current.snap()
+            snapped = current.snap(step=step, max_shift=max_shift, warn=True)
             if snapped is not current:
                 updates[coord_name] = snapped
         if not updates:
@@ -684,9 +699,9 @@ class CoordManager(RichRepr, DascoreBaseModel):
         return self.drop_coords(*no_dim_coords)
 
     def drop_private_coords(self, array=None) -> tuple[Self, MaybeArray]:
-        """Drop all coordinates whose name begin with an underscore."""
-        cmap = self.coord_map
-        private = tuple(x for x in cmap.keys() if x.startswith("_"))
+        """Drop the coordinates, dimensions apart, whose names begin with "_"."""
+        dims = set(self.dims)
+        private = [x for x in self.coord_map if x.startswith("_") and x not in dims]
         return self.drop_coords(*private, array=array)
 
     def set_dims(self, **kwargs: str) -> Self:
@@ -862,7 +877,7 @@ class CoordManager(RichRepr, DascoreBaseModel):
             ordered = isinstance(key[0], slice) or (
                 isinstance(key[0], np.ndarray) and key[0].size
             )
-            one_dim = isinstance(coord, NumericCoord) and coord.ndim == 1
+            one_dim = isinstance(coord, BaseNumericCoord) and coord.ndim == 1
             if one_dim and not coord._partial and ordered:
                 new_coord = coord[key[0]]
                 if not new_coord.size:
@@ -1048,7 +1063,7 @@ class CoordManager(RichRepr, DascoreBaseModel):
 
     def equals(self, other) -> bool:
         """Return True if other coordinates are approx equal."""
-        if not isinstance(other, self.__class__):
+        if not isinstance(other, BaseCoordManager):
             return False
         if not set(self.dims) == set(other.dims):
             return False
@@ -1280,6 +1295,11 @@ class CoordManager(RichRepr, DascoreBaseModel):
         assert len(kwargs) == 1
         (dim, value) = next(iter(kwargs.items()))
         assert dim in self.dims
+        # compared exactly, so no factor is truncated; text is read as a number
+        number = float(value) if isinstance(value, str) else value
+        if int(number) != number:
+            msg = f"A decimation factor must be a whole number, not {value}."
+            raise ParameterError(msg)
         dim_slice = slice(None, None, int(value))
         updates = {}
         for name, coord_dims in self.dim_map.items():
@@ -1288,10 +1308,7 @@ class CoordManager(RichRepr, DascoreBaseModel):
             coord = self.coord_map[name].index(dim_slice, axis=coord_dims.index(dim))
             updates[name] = (coord_dims, coord)
         new = self.update(**updates)
-        slices = tuple(
-            slice(None, None) if d != dim else slice(None, None, value)
-            for d in new.dims
-        )
+        slices = tuple(slice(None, None) if d != dim else dim_slice for d in new.dims)
         return new, slices
 
     @property
@@ -1430,7 +1447,8 @@ class CoordManager(RichRepr, DascoreBaseModel):
 
         def _flip_coord(coord, axis):
             inds = broadcast_for_index(coord.ndim, axis, slice(None, None, -1))
-            return coord[inds]
+            # a 1D coordinate takes the slice itself, which keeps its segments
+            return coord[inds[0]] if coord.ndim == 1 else coord[inds]
 
         out = {}
         dim_map = self.dim_map
@@ -1467,8 +1485,9 @@ class CoordManager(RichRepr, DascoreBaseModel):
         return self.update(**out)
 
 
+@provided
 def get_coord_manager(
-    coords: CoordManagerInput | CoordManager | None = None,
+    coords: CoordManagerInput | BaseCoordManager | None = None,
     dims: Sequence[str] | None = None,
     shape=None,
 ) -> CoordManager:
@@ -1487,6 +1506,12 @@ def get_coord_manager(
     shape
         The data array shape which will be managed by coord manager. This
         allows non-coordinate dimensions to be initiated.
+
+    Notes
+    -----
+    A patch class's [`Provider`](`dascore.core.provider.Provider`) can
+    build the manager instead; see
+    [Interfaces](`dascore/docs/notes/interfaces.qmd`).
 
     Examples
     --------
@@ -1513,14 +1538,16 @@ def get_coord_manager(
     # return coords if we already have a coord manager.
     # A list of dims would never compare equal to a CoordManager's tuple.
     dims = None if dims is None else tuple(dims)
-    if isinstance(coords, CoordManager):
+    if isinstance(coords, BaseCoordManager):
         # maybe try to rename dims.
         if dims is not None and dims != coords.dims:
             kwargs = {i: v for i, v in zip(coords.dims, dims, strict=True)}
             coords = coords.rename_coord(**kwargs)
-        if not coords.dims and shape is not None and coords.scalar != (shape == ()):
+        stale = not coords.dims and shape is not None and coords.scalar != (shape == ())
+        if stale and isinstance(coords, CoordManager):  # another package's is kept
             coords = coords.model_copy(update={"scalar": shape == ()})
-        return coords
+        # Type checkers see another package's manager as a CoordManager.
+        return cast("CoordManager", coords)
     # this allows a simple dict without dims to be passed and dims pulled
     # from dict keys.
     if dims is None:
@@ -1575,16 +1602,12 @@ def _get_coord_dim_map(coords, dims):
         # stored labels can be left non-canonical by slicing (e.g. an evenly
         # spaced subset that should collapse to a grid), and a partial coord
         # stating a whole range should canonicalize to one.
-        if isinstance(coord, BaseCoord) and coord._grid is not None:
+        if isinstance(coord, _CoordModel) and coord._grid is not None:
             return coord
-        stored = isinstance(coord, NumericCoord) and coord.runs_count == 1
+        stored = isinstance(coord, BaseNumericCoord) and coord.runs_count == 1
         if stored and isinstance(coord.runs[0], Labels):
-            # Rebuilding from the run would hand back the same labels, so
-            # the values are read again for the inference to see them,
-            # exactly: they were stored as they are, and a scalar stays one.
-            snap = False if coord.ndim else None
-            values, units, step = coord.values, coord.units, coord.step
-            out = get_coord(data=values, units=units, step=step, snap=snap)
+            # the run would rebuild as itself; the inference reads its labels
+            out = get_coord(data=coord.values, units=coord.units)
         else:
             if hasattr(coord, "model_dump"):
                 coord = coord.model_dump(exclude_defaults=True)
@@ -1628,6 +1651,9 @@ def _get_coord_dim_map(coords, dims):
             )
             raise CoordError(msg)
         cval = coord[1]
+        scalar = isinstance(cval, float | complex | str | np.generic)
+        if scalar and not isinstance(cval, np.integer):
+            cval = np.asarray(cval)  # one label, as a 0-d array is read
         # pull out any relevant info from attrs.
         coord_out = _get_coord(cval)
         # check if this is added a new dimension.
@@ -1635,7 +1661,17 @@ def _get_coord_dim_map(coords, dims):
             if newdname not in dims:
                 new_dims.append(newdname)
         expected_shape = (cval,) if isinstance(cval, int) else np.shape(cval)
-        assert coord_out.shape == expected_shape
+        if coord_out.shape != expected_shape:
+            msg = (
+                f"Coordinate {name!r} would have shape {coord_out.shape}, not "
+                f"the shape {expected_shape} of the value given for it."
+            )
+            raise CoordError(msg)
+        if dim_names and not coord_out.ndim:
+            msg = (
+                f"Coordinate {name!r} is one label, so it cannot run along {dim_names}."
+            )
+            raise CoordError(msg)
         return coord_out, dim_names
 
     assert not isinstance(coords, CoordManager)

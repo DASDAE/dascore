@@ -20,6 +20,7 @@ from markdown_it import MarkdownIt
 
 import dascore as dc
 from dascore.cli import main
+from dascore.exceptions import InvalidInventoryError
 from dascore.utils import _doc_corpus as doc_corpus
 from dascore.utils import doc_cache
 
@@ -31,6 +32,7 @@ def corpus(tmp_path_factory):
     return root, doc_corpus.write_corpus(root)
 
 
+@pytest.mark.wasm_skip
 class TestDocuments:
     """Real API aliases and authored documents share one corpus."""
 
@@ -106,7 +108,10 @@ class TestDocuments:
     def test_aliases(self, corpus):
         """Export aliases resolve to one canonical document."""
         root, index = corpus
-        assert index["aliases"]["BaseSpool.chunk"] == index["aliases"]["Spool.chunk"]
+        assert (
+            index["aliases"]["Spool.chunk"]
+            == index["aliases"]["core.spool.Spool.chunk"]
+        )
         assert doc_cache.read_document(
             root, index, "Patch.select"
         ) == doc_cache.read_document(root, index, "dascore.proc.coords.select")
@@ -606,6 +611,7 @@ class TestUsageErrors:
 class TestKeywordMetadata:
     """Preserve usable keyword metadata in ordinary Markdown documents."""
 
+    @pytest.mark.wasm_skip
     @pytest.mark.parametrize("value", ["[2024]", "false", "null", "{filtering: true}"])
     def test_invalid(self, tmp_path, monkeypatch, value):
         """Malformed keyword types fail with a document-specific diagnostic."""
@@ -619,6 +625,7 @@ class TestKeywordMetadata:
         ):
             doc_corpus.write_corpus(tmp_path / "output")
 
+    @pytest.mark.wasm_skip
     @pytest.mark.parametrize(
         "value, expected",
         [
@@ -638,3 +645,48 @@ class TestKeywordMetadata:
         text = (tmp_path / "output" / record["path"]).read_text(encoding="utf-8")
         front = yaml.safe_load(text.split("---", 2)[1])
         assert front["keywords"] == expected
+
+
+class TestInventory:
+    """The inventory commands start a directory and report its problems."""
+
+    @pytest.fixture
+    def skeleton(self, tmp_path, capsys):
+        """A freshly initialized inventory directory."""
+        path = tmp_path / "inventory"
+        assert main(["inventory", "init", str(path)]) == 0
+        capsys.readouterr()
+        return path
+
+    def test_init_check(self, skeleton, capsys):
+        """A new skeleton loads as written and checks clean."""
+        (network,) = dc.inventory(skeleton).networks
+        assert network.fiber_arrays[0].acquisitions[0].gauge_length == 10.0
+        files = [x for x in skeleton.rglob("*") if x.is_file()]
+        assert not any("NaT" in x.read_text() for x in files)
+        assert main(["inventory", "check", str(skeleton)]) == 0
+        assert capsys.readouterr().out.startswith("OK: 1 networks, 1 fiber arrays")
+
+    def test_init_not_empty(self, tmp_path, capsys):
+        """Init refuses a directory which already holds something."""
+        (tmp_path / "notes.txt").write_text("keep")
+        assert main(["inventory", "init", str(tmp_path)]) == 2
+        assert "is not empty" in capsys.readouterr().err
+        assert [x.name for x in tmp_path.iterdir()] == ["notes.txt"]
+
+    def test_check_broken(self, skeleton, capsys):
+        """Check reports the loader's message for a bad value and fails."""
+        path = skeleton / "acquisitions" / "XX.STA.00.DAS.yaml"
+        text = path.read_text().replace("gauge_length: 10.0", "gauge_length: ten")
+        path.write_text(text)
+        with pytest.raises(InvalidInventoryError) as error:
+            dc.inventory(skeleton)
+        assert main(["inventory", "check", str(skeleton)]) == 1
+        captured = capsys.readouterr()
+        assert not captured.out
+        assert str(error.value) in captured.err
+
+    def test_check_missing(self, tmp_path, capsys):
+        """Check on a missing directory is a usage error."""
+        assert main(["inventory", "check", str(tmp_path / "missing")]) == 2
+        assert "is not a directory" in capsys.readouterr().err

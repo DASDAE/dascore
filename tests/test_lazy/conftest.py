@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import shutil
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import pairwise, product
-from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -13,10 +13,11 @@ import pytest
 
 import dascore as dc
 from dascore._lazy.block import AXIS_FIELDS
-from dascore._lazy.recipe import Recipe
+from dascore._lazy.recipe import Recipe, RecipeTable
 from dascore.core.source import ArraySource
 from dascore.io import core as io_core
 from dascore.utils.downloader import fetch
+from dascore.utils.identity import operation_context
 
 
 @pytest.fixture(scope="module")
@@ -59,8 +60,11 @@ def two_files(patch, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def two_sources(two_files):
-    """The source of each of the two files."""
-    return [dc.read(x)[0]._source for x in two_files]
+    """
+    The source of each of the two files, read by the reader: these test its
+    handles, which offsets of where the bytes are would skip.
+    """
+    return [dc.read(x)[0]._source._without_layout() for x in two_files]
 
 
 @pytest.fixture(scope="module")
@@ -134,10 +138,6 @@ def grid(shape, edges):
     ]
 
 
-# The format arguments every from_columns test shares.
-FORMAT = MappingProxyType({"format": "DASDAE", "version": "1", "source_dtype": "f4"})
-
-
 def mixed_sources():
     """Files under and outside a base, keys, origins and constants; mixed adds casts."""
     whole = ArraySource(path="/root/a.h5", format="DASDAE", version="1")
@@ -163,17 +163,54 @@ def mixed():
     return Recipe.from_sources(mixed_sources(), base_uri="/root/", cast_via=casts)
 
 
+def stored_files(count, shape, dtype="f4", root="/root/", files=None, keys=False):
+    """
+    Return whole stored arrays, one per member, over `files` paths if given.
+
+    `dtype` may be one dtype or one per member; `keys` gives every third
+    member the key "k".
+    """
+    dtypes = dtype if isinstance(dtype, list) else [dtype] * count
+    return [
+        ArraySource(
+            path=f"{root}f{x % (files or count):03d}.h5",
+            format="DASDAE",
+            version="1",
+            key="k" if keys and x % 3 == 0 else "",
+        ).describe(shape, dtypes[x])
+        for x in range(count)
+    ]
+
+
 def many_members(count=300):
     """Return an array of many members over a few files, some paths repeated."""
-    return Recipe.from_columns(
-        [f"/root/f{x % 97:03d}.h5" for x in range(count)],
-        (2, 3),
-        format="DASDAE",
-        version="1",
-        source_dtype=["f4", "i2"] * (count // 2),
-        key=[["", "k"][x % 3 == 0] for x in range(count)],
-        base_uri="/root/",
+    sources = stored_files(
+        count, (2, 3), ["f4", "i2"] * (count // 2), files=97, keys=True
     )
+    return Recipe.from_sources(sources, base_uri="/root/")
+
+
+def rebuilt(array, changes=(), order=None, shape=None):
+    """
+    Return the array with its placement edited, which no constructor makes.
+
+    Constructors only build arrays which hold, so the arrays `validate`,
+    `load` and the ids must still handle are made by editing a table's own
+    storage. `changes` are `(field, member, out_axis, value)` placement
+    edits, `order` reorders the members, and `shape` replaces the shape.
+    """
+    table = RecipeTable.from_arrays([array])
+    ndim = array.ndim
+    axes = {name: np.array(values) for name, values in table.axes.items()}
+    for name, member, out_axis, value in changes:
+        axes[name][member * ndim + out_axis] = value
+    members = table.members
+    if order is not None:
+        rows = np.add.outer(np.asarray(order) * ndim, np.arange(ndim)).ravel()
+        axes = {name: values[rows] for name, values in axes.items()}
+        members = members.take(np.asarray(order))
+    shapes = table.shapes if shape is None else np.asarray(shape, np.int64)
+    return replace(table, axes=axes, members=members, shapes=shapes, _ids={})[0]
 
 
 # Constant values which compare equal but are distinct sources.
@@ -219,3 +256,54 @@ def assert_same_members(array, expected, stored=True):
     assert np.array_equal(ours.source_row, theirs.source_row)
     assert ours.cast.values == theirs.cast.values
     assert np.array_equal(ours.cast.codes, theirs.cast.codes)
+
+
+@pytest.fixture()
+def recipe_loads(monkeypatch):
+    """Record each recipe which is loaded, whatever loads it."""
+    calls = []
+    original = Recipe.load
+
+    def recorded(self):
+        calls.append(self)
+        return original(self)
+
+    monkeypatch.setattr(Recipe, "load", recorded)
+    return calls
+
+
+def stored_patch(directory, data, name="stored"):
+    """Write the example patch holding `data` and read it back from the file."""
+    path = directory / f"{name}.h5"
+    dc.write(dc.get_example_patch().new(data=data), path, "dasdae")
+    return dc.read(path)[0]
+
+
+def lazy_patch(stored):
+    """The stored patch holding a recipe of its file, under the same attrs."""
+    # Inside an operation, so the patch keeps the stored patch's id.
+    with operation_context():
+        return stored.to_patch(Recipe.from_source(stored._source))
+
+
+@pytest.fixture(scope="module")
+def stored_float(tmp_path_factory):
+    """A stored float patch with negative values and every cell distinct."""
+    shape = dc.get_example_patch().shape
+    values = np.arange(np.prod(shape), dtype=np.float64).reshape(shape)
+    directory = tmp_path_factory.mktemp("stored_float")
+    return stored_patch(directory, values - values.mean())
+
+
+def unreadable(stored, directory, name="unreadable"):
+    """
+    Return the patch read from a copy of a stored patch's file, then delete it.
+
+    Its source names a file which is gone, so any read of it raises: what
+    runs on the patch, or on a lazy patch of it, read nothing.
+    """
+    path = directory / f"{name}.h5"
+    shutil.copyfile(stored._source.path, path)
+    out = dc.read(path)[0]
+    path.unlink()
+    return out

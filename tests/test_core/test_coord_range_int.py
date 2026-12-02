@@ -903,7 +903,7 @@ class TestValidationErrors:
 
     def test_time_units_do_not_convert(self, hz_1024):
         """Time coordinates hand themselves back from unit conversion."""
-        assert hz_1024._convert_units("ms") is hz_1024
+        assert hz_1024.convert_units("ms") is hz_1024
 
     def test_float_range_failure_is_still_partial(self):
         """A float range that cannot validate stays a partial, as before."""
@@ -948,6 +948,16 @@ class TestFloatRepresentation:
         )
         assert len(coord) == 5
 
+    def test_one_element_arrays_state_the_scalar_range(self):
+        """A one-element start, stop or step builds what its value builds."""
+        expected = get_coord(start=0.0, stop=10.0, step=2.0)
+        for name in ("start", "stop", "step"):
+            kwargs = dict(start=0.0, stop=10.0, step=2.0)
+            kwargs[name] = np.array([kwargs[name]])
+            coord = get_coord(**kwargs)
+            assert coord.data_id == expected.data_id
+            assert np.ndim(coord.step) == 0
+
     def test_needs_three_values(self):
         """Fewer than three of start, stop, step, shape is an error or a partial."""
         with pytest.raises(CoordError, match="start, stop, and step"):
@@ -983,7 +993,7 @@ class TestFloatRepresentation:
 
     def test_time_units_fixed(self, coarse_time):
         """Time coordinates do not convert units."""
-        assert coarse_time._convert_units("ms") is coarse_time
+        assert coarse_time.convert_units("ms") is coarse_time
 
     def test_zero_d_array_bound(self, floats):
         """A 0-d array bound is unboxed."""

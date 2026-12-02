@@ -5,6 +5,7 @@ from __future__ import annotations
 import pickle
 import re
 import sqlite3
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -17,6 +18,8 @@ from dascore.io._index.catalog import (
     _extremes_coord,
     _forget_what_a_trim_invalidates,
     _source_envelopes,
+    resolve_against_root,
+    resolve_texts_against_root,
 )
 from dascore.io._index.query import InvalidSpoolQueryError, glob_to_regex
 from dascore.units import m
@@ -34,6 +37,20 @@ def patches():
 def live_catalog(patches):
     """A catalog over live patches."""
     return PatchCatalog.from_patches(patches)
+
+
+class TestResolveTextsAgainstRoot:
+    """A column of stored paths resolves as each path does on its own."""
+
+    @pytest.mark.parametrize("root", [Path("/data/index"), Path("."), Path("/")])
+    def test_matches_one_at_a_time(self, root):
+        """Relative paths join the root; absolute paths and URIs pass through."""
+        paths = ["a.h5", "sub/b.h5", ".", "/abs/c.h5", "s3://bucket/d.h5"]
+        out = resolve_texts_against_root(pd.Series(paths), root)
+        assert out == [str(resolve_against_root(x, root)) for x in paths]
+        # Windows before Python 3.13 takes "/abs/c.h5" as absolute, so it
+        # passes through there rather than joining as pathlib joins it
+        assert out[:3] == [str(root / x) for x in paths[:3]]
 
 
 class TestLaziness:
@@ -386,16 +403,16 @@ class TestSourceEnvelopes:
             "time_step": 1.0,
         }
 
-    @pytest.mark.parametrize(
-        "residual",
-        [
-            ({"time": (1.0, None)}, False, True),  # relative bounds
-            ({"time": _canonical_range((1 * m, 2 * m))}, False, False),  # units
-        ],
-    )
-    def test_a_selection_the_reader_cannot_take_keeps_nothing(self, rows, residual):
+    def test_a_selection_the_reader_cannot_take_keeps_nothing(self, rows):
         """It cuts on the patch, which records it without any help."""
+        residual = ({"time": _canonical_range((1 * m, 2 * m))}, False, False)
         assert _source_envelopes(rows, (residual,)) == {}
+
+    def test_a_relative_selection_keeps_the_source_grid(self, rows):
+        """Its samples sit on the source's grid, which planning counts from."""
+        residual = ({"time": (1.0, None)}, False, True)
+        out = _source_envelopes(rows, (residual,))
+        assert out["_time_source_envelope"].iloc[0]["time_min"] == 0.0
 
     def test_a_lone_sample_range_keeps_its_envelope(self, rows):
         """It counts from the source, which the envelope restates as values."""
@@ -564,12 +581,11 @@ class TestViewSerialization:
         payload = pickle.dumps(view)
         baseline = pickle.dumps(dc.spool([patches[0]]))
         assert len(payload) < 2 * len(baseline)
-        # the round trip serves the right patch from a one-entry registry
+        # the round trip serves the right patch
         loaded = pickle.loads(payload)
-        assert len(loaded._catalog.resolver.live_entries()) == 1
-        assert loaded[0].attrs["tag"] == "0"
-        # and the root spool's registry is untouched
-        assert len(spool._catalog.resolver.live_entries()) == 5
+        assert len(loaded) == 1 and loaded[0] == patches[0]
+        # and the root spool still holds every patch
+        assert [x.attrs.tag for x in spool] == [str(i) for i in range(5)]
 
 
 class TestCatalogConcurrency:
@@ -634,8 +650,9 @@ class TestSelectingWithinAMembership:
         """
         spool = dc.get_example_spool("diverse_das")
         picked = spool[np.array([3, 1, 0])]
-        before = picked._df["_patch_row"].tolist()
-        assert picked.select(tag="*")._df["_patch_row"].tolist() == before
+        before = picked.get_contents()
+        assert not before["time_min"].is_monotonic_increasing
+        assert picked.select(tag="*").get_contents().equals(before)
 
 
 class TestGlobTranslation:

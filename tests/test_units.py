@@ -17,6 +17,7 @@ from dascore.units import (
     Hz,
     Quantity,
     assert_dtype_compatible_with_units,
+    conversion_factors,
     convert_units,
     ft,
     get_byte_count,
@@ -41,25 +42,22 @@ from dascore.warnings import DASCoreWarning
 class TestUnitInit:
     """Ensure units can be initialized."""
 
-    def test_stale_pint_cache_falls_back(self, monkeypatch):
+    def test_stale_pint_cache_falls_back(self, monkeypatch, tmp_path):
         """Stale Pint disk cache should not prevent registry creation."""
 
         class FakeRegistry:
             pass
 
-        cache_folders = []
-        removed_paths = []
-        cache_path = "pint-cache"
+        cache_path = tmp_path / "pint-cache"
+        (cache_path / "stale").mkdir(parents=True)
         fake_registry = FakeRegistry()
 
-        def unit_registry(*args, **kwargs):
-            cache_folders.append(kwargs.get("cache_folder"))
-            if len(cache_folders) == 1 and kwargs.get("cache_folder") == ":auto:":
+        def unit_registry(*, cache_folder):
+            """A registry which cannot load while the stale cache is there."""
+            assert cache_folder == ":auto:"
+            if cache_path.exists():
                 raise FileNotFoundError("stale pint cache")
             return fake_registry
-
-        def rmtree(path, ignore_errors):
-            removed_paths.append((path, ignore_errors))
 
         monkeypatch.setattr(units.pint, "UnitRegistry", unit_registry)
         monkeypatch.setattr(
@@ -67,12 +65,10 @@ class TestUnitInit:
             "user_cache_path",
             lambda appname, appauthor: cache_path,
         )
-        monkeypatch.setattr(units.shutil, "rmtree", rmtree)
 
         registry = units._get_unit_registry()
 
-        assert cache_folders == [":auto:", ":auto:"]
-        assert removed_paths == [(cache_path, True)]
+        assert not cache_path.exists()
         assert registry is fake_registry
 
     def test_time(self):
@@ -125,6 +121,21 @@ class TestGetQuantStr:
         quant = get_quantity("10 m /s")
         out = get_quantity_str(quant)
         assert "10.0" in out
+
+    @pytest.mark.parametrize(
+        "quant",
+        (
+            get_quantity("m") ** np.float64(1 / 3),
+            get_quantity("m") ** np.float32(1 / 3),
+            get_quantity("m") ** np.float32(0.1),
+            get_quantity("100 m") ** (1 / 3),
+            get_quantity("m ** (1/3) / s ** 0.333333"),
+            get_quantity("m ** 1.23456789 * s ** 1.23457e-7 / kg ** 2"),
+        ),
+    )
+    def test_exponents_round_trip(self, quant):
+        """Each exponent reads back exactly from the string."""
+        assert get_quantity(get_quantity_str(quant)) == quant
 
     def test_equal_quantities_keep_distinct_strings(self):
         """
@@ -207,6 +218,48 @@ class TestGetQuantity:
         quant1 = get_quantity("degC")
         assert "°C" in str(quant1)
 
+    @pytest.mark.parametrize(
+        ("units", "expected"),
+        [
+            ("degC/s", "1 delta_degC/s"),
+            ("2 degC/s", "2 delta_degC/s"),
+            ("m/degC", "1 m/delta_degC"),
+            ("degC^2", "1 delta_degC^2"),
+            ("degrees C/s", "1 delta_degC/s"),
+            ("° F / s", "1 delta_degF/s"),
+        ],
+    )
+    def test_compound_temperature_is_delta(self, units, expected):
+        """An offset unit in a compound is a difference, as in get_unit."""
+        assert units_match(units, expected)
+
+    def test_compound_temperature_round_trips(self):
+        """The delta quantity's string reads back as the same quantity."""
+        quant = get_quantity("2 degF/s")
+        assert get_quantity(get_quantity_str(quant)) == quant
+        assert get_quantity(get_quantity_str(quant.units)) == quant / 2
+
+    def test_bare_temperature_is_absolute(self):
+        """A temperature on its own keeps its offset unit."""
+        assert not get_quantity("20 degC")._is_multiplicative
+
+    def test_decibel_rate_unchanged(self):
+        """Decibels in a compound keep the expression parser's reading."""
+        quant = get_quantity("20 dB/m")
+        assert quant.units == 1 / get_unit("m")
+        assert np.isclose(quant.magnitude, 100)
+        mult1, add, mult2 = conversion_factors("dB/m", "dB/km")
+        assert np.isclose(mult1 * mult2, 1000)
+        assert add == 0
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [("1 m + 2 cm", 1.02 * m), ("inf s", np.inf * get_unit("s"))],
+    )
+    def test_expressions_only_quantity_reads(self, value, expected):
+        """Expressions the unit parser cannot read still parse."""
+        assert get_quantity(value) == expected
+
     def test_timedelta64(self):
         """Ensure time deltas can be converted to quantity"""
         quant = get_quantity(dc.to_timedelta64(20))
@@ -216,6 +269,58 @@ class TestGetQuantity:
         """Ensure time deltas can be converted to quantity"""
         quant = get_quantity(dc.to_datetime64(20))
         assert quant == (20 * dc.get_unit("s"))
+
+
+class TestTemperatureSpellings:
+    """Tests for the degree spellings files use for temperature."""
+
+    celsius = (
+        "degrees C",
+        "deg C",
+        "degree C",
+        "deg. C",
+        "degreesC",
+        "degrees_Celsius",
+        "degree Celsius",
+        "degrees Celsius",
+        "Degrees C",
+        "° C",
+    )
+    fahrenheit = ("degrees F", "deg F", "degreesF", "degrees_Fahrenheit", "° F")
+
+    @pytest.mark.parametrize("spelling", celsius)
+    def test_celsius(self, spelling):
+        """Each spelling names degrees Celsius, not coulomb degrees."""
+        assert get_quantity(spelling) == get_quantity("degC")
+        assert get_unit(spelling) == get_unit("degC")
+
+    @pytest.mark.parametrize("spelling", fahrenheit)
+    def test_fahrenheit(self, spelling):
+        """Each spelling names degrees Fahrenheit, not farad degrees."""
+        assert get_quantity(spelling) == get_quantity("degF")
+
+    @pytest.mark.parametrize(
+        ("spelling", "expected"),
+        [("C", "coulomb"), ("F", "farad"), ("deg", "degree"), ("degC", "kelvin")],
+    )
+    def test_controls_unchanged(self, spelling, expected):
+        """Strings that already parse keep their dimensions."""
+        quant = get_quantity(spelling)
+        assert quant.dimensionality == get_quantity(expected).dimensionality
+
+    def test_magnitude_without_space(self):
+        """A number written against the spelling keeps its magnitude."""
+        assert get_quantity("20degrees C") == get_quantity("20 degC")
+
+    @pytest.mark.parametrize("units", ["mdeg C", "µdeg C"])
+    def test_prefixed_degree_unchanged(self, units):
+        """A prefixed degree is not a temperature spelling."""
+        expected = get_quantity(units.replace(" ", "*"))
+        assert get_quantity(units) == expected
+
+    def test_explicit_product_unchanged(self):
+        """An explicit product of degree and coulomb stays a product."""
+        assert get_quantity("deg*C").units == get_unit("degree") * get_unit("C")
 
 
 class TestParenthesizedFactor:

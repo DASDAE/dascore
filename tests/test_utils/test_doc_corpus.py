@@ -56,6 +56,24 @@ class TestAuthoredDocuments:
         assert "https://dascore.org/api/dascore.html" in text
         assert "```python\nraise AssertionError" in text
 
+    def test_divs(self, sources):
+        """Callouts keep a label, and text only for the website is left out."""
+        source, output = sources
+        (source / "page.qmd").write_text(
+            "---\ntitle: Divs\n---\n"
+            ":::{.callout-tip}\nTip text.\n:::\n"
+            '::: {.content-visible when-format="html"}\n'
+            ":::{.callout-note}\nWebsite only.\n:::\n:::\n"
+            '::: {.content-hidden when-format="html"}\nAgents only.\n:::\n'
+            "```markdown\n:::\n```\nAfter.\n"
+        )
+        doc_corpus.write_corpus(output)
+        text = next(output.rglob("page.md")).read_text()
+        assert "**Tip:**\nTip text." in text
+        assert "Website only" not in text and "Note" not in text
+        assert "Agents only." in text and "After." in text
+        assert "```markdown\n:::\n```" in text
+
     @pytest.mark.parametrize(
         "body, message",
         [
@@ -142,24 +160,6 @@ class TestAuthoredDocuments:
         assert f"[download]({base}/_static/diagram.svg)" in text
         assert "![external](https://example.com/image.png)" in text
 
-    def test_readme(self, tmp_path, monkeypatch):
-        """Installed metadata wins over an unrelated sibling README."""
-        package = tmp_path / "dascore"
-        package.mkdir()
-        readme = tmp_path / "readme.md"
-        readme.write_text("Unrelated package README")
-        monkeypatch.setattr(doc_corpus, "PACKAGE_PATH", package)
-        distribution = SimpleNamespace(
-            read_text=lambda name: "Name: dascore\n\nPackaged README"
-        )
-        monkeypatch.setattr(
-            doc_corpus.metadata, "distribution", lambda name: distribution
-        )
-        assert doc_corpus._read_readme() == "Packaged README"
-        (tmp_path / "pyproject.toml").write_text('[project]\nname = "dascore"\n')
-        readme.write_text("Editable source README")
-        assert doc_corpus._read_readme() == "Editable source README"
-
 
 class TestApiInspection:
     """Only supported owned objects and modules are inspected."""
@@ -226,21 +226,26 @@ class TestApiInspection:
             assert omitted == ["dascore.doc_probe: missing optional_driver"]
 
     def test_private_modules(self, isolated_api, tmp_path, monkeypatch):
-        """Private package subtrees and helper modules are excluded before import."""
-        for name in ("core/_private/helper.py", "core/_helper.py", "core/public.py"):
+        """
+        Private package subtrees and helper modules are excluded before import,
+        so a private module which fails when run is never run.
+        """
+        for name in ("core/_private/helper.py", "core/_helper.py"):
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("raise AssertionError('must not run')")
+        (tmp_path / "core/public.py").write_text("")
         monkeypatch.setattr(doc_corpus, "PACKAGE_PATH", tmp_path)
         monkeypatch.setattr(doc_corpus, "_API_MODULES", ())
         monkeypatch.setattr(doc_corpus, "_API_PACKAGES", ("core",))
-        imported = []
 
         def import_owned(name):
-            imported.append(name)
-            return ModuleType(name)
+            """Import a module of the temporary package by running its file."""
+            module = ModuleType(name)
+            path = tmp_path.joinpath(*name.split(".")[1:]).with_suffix(".py")
+            exec(path.read_text(), vars(module))
+            return module
 
         monkeypatch.setattr(doc_corpus, "import_module", import_owned)
         records, _ = doc_corpus._api_documents()
-        assert imported == ["dascore.core.public"]
-        assert list(records) == [f"module:{name}" for name in imported]
+        assert list(records) == ["module:dascore.core.public"]

@@ -1,5 +1,7 @@
 """Tests for correlate patch processing function."""
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -290,6 +292,79 @@ class TestCorrelateErrors:
             patch_1d.correlate(time=0, samples=True)
 
 
+class TestCorrelateND:
+    """Patches with more than 2 dims correlate each batch separately."""
+
+    @pytest.fixture()
+    def patch_3d(self):
+        """A (source, distance, time) patch with data units."""
+        rng = np.random.default_rng(42)
+        coords = {
+            "source": np.arange(3),
+            "distance": np.array([0.0, 1.0]),
+            "time": np.arange(400) * 0.005,
+        }
+        dims = ("source", "distance", "time")
+        patch = dc.Patch(data=rng.random((3, 2, 400)), coords=coords, dims=dims)
+        return patch.update_attrs(data_units="m/s")
+
+    def _assert_matches_2d(self, out, patch, batch):
+        """Each batch slice of out equals correlating that 2D slice."""
+        for index in np.ndindex(*(len(patch.get_coord(x)) for x in batch)):
+            select = dict(zip(batch, index))
+            part = patch.select(**select, samples=True).squeeze(batch)
+            expected = part.correlate(distance=0, samples=True)
+            got = out.select(**select, samples=True).squeeze(batch)
+            assert got.dims == expected.dims
+            assert np.allclose(got.data, expected.data)
+            assert got.update(data=expected.data).equals(expected)
+
+    def test_3d_matches_2d_slices(self, patch_3d):
+        """The issue's 3D patch gives the per-source 2D results."""
+        out = patch_3d.correlate(distance=0, samples=True, lag_dim="time")
+        assert out.dims == ("source", "distance", "lag_time", "source_distance")
+        assert get_quantity(out.attrs.data_units) == get_quantity("m/s") ** 2
+        self._assert_matches_2d(out, patch_3d, ["source"])
+
+    def test_4d_matches_2d_slices(self, patch_3d):
+        """Two batch dims, on either side of the source dim, broadcast."""
+        data = np.stack([patch_3d.data, 2 * patch_3d.data], axis=2)
+        coords = {**dict(patch_3d.coords.coord_map), "shot": np.array([10, 20])}
+        dims = ("source", "distance", "shot", "time")
+        patch = dc.Patch(data=data, coords=coords, dims=dims)
+        out = patch.correlate(distance=0, samples=True, lag_dim="time")
+        assert out.dims == (*dims[:3], "lag_time", "source_distance")
+        self._assert_matches_2d(out, patch, ["source", "shot"])
+
+    @pytest.mark.parametrize("pad", (True, False))
+    def test_transformed_batch_dim_stays_transformed(self, patch_3d, pad):
+        """Only the lag dim is inverted; a transformed batch dim is kept."""
+        spectra = patch_3d.dft("source", pad=pad)
+        out = spectra.correlate(distance=0, samples=True, lag_dim="time")
+        assert out.dims[0] == "ft_source"
+        self._assert_matches_2d(out, spectra, ["ft_source"])
+
+    def test_padded_batch_dim_inverts_to_its_length(self, patch_3d):
+        """Inverting a padded batch dim after correlating restores its length."""
+        # 17 sources, which dft pads to 18.
+        data = np.random.default_rng(42).random((17, 2, 400))
+        coords = patch_3d.coords.update(source=np.arange(17))
+        patch = patch_3d.new(data=data, coords=coords)
+        out = patch.dft("source").correlate(distance=0, samples=True, lag_dim="time")
+        assert out.idft("source").get_coord("source") == patch.get_coord("source")
+
+    def test_missing_lag_dim_raises(self, patch_3d):
+        """A patch with more than 2 dims must name the lag dim."""
+        with pytest.raises(ParameterError, match="lag_dim must be one of"):
+            patch_3d.correlate(distance=0, samples=True)
+
+    @pytest.mark.parametrize("lag_dim", ("distance", "bob"))
+    def test_bad_lag_dim_raises(self, patch_3d, lag_dim):
+        """The lag dim must be a dim other than the source dim."""
+        with pytest.raises(ParameterError, match="lag_dim must be one of"):
+            patch_3d.correlate(distance=0, samples=True, lag_dim=lag_dim)
+
+
 class TestCorrelateShiftProcessor:
     """What the CorrelateShift class guarantees beyond the framework."""
 
@@ -345,3 +420,260 @@ class TestCorrelateMetadata:
         assert out.dims == ("distance", "lag_time", "source_distance")
         assert out.shape == (300, 4000, 1)
         assert out.dtype == corr(random_patch).dtype == np.float64
+
+
+class TestCorrelateNormalize:
+    """Normalized correlation divides by the trace and source energies."""
+
+    @pytest.fixture()
+    def patch(self):
+        """A small random patch with data units."""
+        patch = dc.get_example_patch("random_das", shape=(6, 51))
+        return patch.update_attrs(data_units="m/s")
+
+    def _zero_lag(self, out):
+        """Return the zero-lag slice of a correlation along lag_time."""
+        lags = to_float(out.get_array("lag_time"))
+        return out.select(lag_time=np.argmin(np.abs(lags)), samples=True)
+
+    def test_autocorrelation_peak_is_one(self, patch):
+        """Every trace correlated with itself is one at zero lag."""
+        out = patch.correlate(distance=list(range(6)), samples=True, normalize=True)
+        assert np.allclose(np.diagonal(self._zero_lag(out).squeeze("lag_time").data), 1)
+
+    def test_bounded(self, patch):
+        """Every value lies in [-1, 1]."""
+        out = patch.correlate(distance=[0, 3], samples=True, normalize=True)
+        assert np.abs(out.data).max() <= 1 + 1e-12
+
+    def test_matches_manual_normalization(self):
+        """The result equals dividing by the energies by hand."""
+        patch = dc.get_example_patch().pass_filter(time=(5, 50))
+        energy = (patch**2).sum("time").data
+        cc = patch.correlate(distance=0, samples=True).squeeze()
+        expected = cc.data / np.sqrt(energy * energy[0])
+        out = patch.correlate(distance=0, samples=True, normalize=True).squeeze()
+        assert np.allclose(out.data, expected)
+
+    def test_multiple_sources(self, patch):
+        """Each source of a batch matches correlating it alone."""
+        out = patch.correlate(distance=[1, 4], samples=True, normalize=True)
+        for i, source in enumerate([1, 4]):
+            single = patch.correlate(distance=source, samples=True, normalize=True)
+            assert np.allclose(out.data[..., i], single.data[..., 0])
+        assert np.allclose(self._zero_lag(out).data[[1, 4], 0, [0, 1]], 1)
+
+    def test_nd_patch(self):
+        """Each batch of an N-D patch is normalized by its own traces."""
+        rng = np.random.default_rng(0)
+        coords = {"source": [0, 1], "distance": [0.0, 1.0], "time": np.arange(40)}
+        patch = dc.Patch(data=rng.random((2, 2, 40)), coords=coords, dims=list(coords))
+        kwargs = dict(distance=0, samples=True, normalize=True)
+        out = patch.correlate(lag_dim="time", **kwargs)
+        for i in range(2):
+            part = patch.select(source=i, samples=True).squeeze("source")
+            assert np.allclose(out.data[i], part.correlate(**kwargs).data)
+        assert np.allclose(self._zero_lag(out).data[:, 0, 0, 0], 1)
+
+    @pytest.mark.parametrize("real", [True, False])
+    def test_frequency_domain_matches(self, patch, real):
+        """A transformed patch normalizes as the time-domain one does."""
+        expected = patch.correlate(distance=[0, 2], samples=True, normalize=True)
+        dft = patch.pad(time="correlate").dft("time", real=real)
+        out = dft.correlate(distance=[0, 2], samples=True, normalize=True)
+        out = out.idft().correlate_shift("time")
+        assert np.allclose(out.data, expected.data)
+        assert np.allclose(self._zero_lag(out).data[2, 0, 1], 1)
+        assert get_quantity(out.attrs.data_units).dimensionless
+
+    def test_zero_trace_gives_zeros(self, patch):
+        """A trace with no energy correlates to zeros without a warning."""
+        data = patch.data.copy()
+        data[2] = 0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = patch.new(data=data).correlate(
+                distance=[0, 2], samples=True, normalize=True
+            )
+        assert np.all(out.data[2] == 0)
+        assert np.all(out.data[..., 1] == 0)
+
+    def test_units_dimensionless(self, patch):
+        """The result is dimensionless, with or without coordinate units."""
+        out = patch.correlate(distance=0, samples=True, normalize=True)
+        assert get_quantity(out.attrs.data_units).dimensionless
+        no_units = patch.update_coords(time=np.arange(51)).set_units(time=None)
+        out = no_units.correlate(distance=0, samples=True, normalize=True)
+        assert get_quantity(out.attrs.data_units) == get_quantity("dimensionless")
+
+    @pytest.mark.parametrize("scale", [1e-13, 1e10])
+    def test_float32_amplitude_invariant(self, scale):
+        """Tiny or huge single-precision traces still peak at one."""
+        time = np.arange(51) * 0.004
+        wave = np.exp(-(((time - 0.1) / 0.02) ** 2))
+        data = (np.stack([wave, wave[::-1]]) * scale).astype(np.float32)
+        coords = {"distance": [0.0, 1.0], "time": time}
+        patch = dc.Patch(data=data, coords=coords, dims=("distance", "time"))
+        out = patch.correlate(distance=0, samples=True, normalize=True)
+        assert out.dtype == np.float32
+        assert np.isclose(np.abs(out.data).max(), 1, atol=1e-5)
+
+    def test_nan_source_stays_nan(self, patch):
+        """A NaN in the source gives NaN, not zeros, like the default."""
+        data = patch.data.copy()
+        data[0, 3] = np.nan
+        out = patch.new(data=data).correlate(
+            distance=[0, 1], samples=True, normalize=True
+        )
+        assert np.all(np.isnan(out.data[..., 0]))
+        assert not np.any(np.isnan(out.data[1, :, 1]))
+
+
+class TestCorrelateOther:
+    """Correlating each trace with the matching trace of another patch."""
+
+    step = 0.01
+
+    def _patch(self, data, time_start=0.0, **coords):
+        """Return a patch whose last dimension is time."""
+        time = time_start + np.arange(data.shape[-1]) * self.step
+        coords = {**coords, "time": time}
+        return dc.Patch(data=data, coords=coords, dims=list(coords))
+
+    def _expected(self, out, x, y):
+        """Return out's trace beside numpy's full correlation of x with y."""
+        lags = np.round(to_float(out.get_array("lag_time")) / self.step)
+        full = (lags >= -(len(y) - 1)) & (lags <= len(x) - 1)
+        assert np.allclose(out.data[~full], 0)
+        return out.data[full], np.correlate(x, y, "full")
+
+    def test_matches_source(self):
+        """A source trace as other gives the single-patch result."""
+        patch = dc.get_example_patch("random_das", shape=(4, 51))
+        expected = patch.correlate(distance=2, samples=True).squeeze()
+        other = patch.select(distance=2, samples=True).squeeze()
+        out = patch.correlate(other=other, lag_dim="time")
+        assert out.coords == expected.coords
+        assert np.allclose(out.data, expected.data)
+
+    def test_aligned_patches(self):
+        """Each shared channel is correlated with its counterpart."""
+        rng = np.random.default_rng(0)
+        a = self._patch(rng.random((3, 40)), distance=[0.0, 1.0, 2.0])
+        b = self._patch(rng.random((3, 40)), time_start=5, distance=[1.0, 2.0, 3.0])
+        out = a.correlate(other=b, lag_dim="time")
+        assert np.all(out.get_array("distance") == [1.0, 2.0])
+        for i in range(2):
+            trace = out.isel(distance=i)
+            assert np.allclose(*self._expected(trace, a.data[i + 1], b.data[i]))
+
+    def test_broadcast_dim(self):
+        """A dimension only one patch has is broadcast."""
+        rng = np.random.default_rng(1)
+        a = self._patch(rng.random((2, 2, 30)), source=[0, 1], distance=[0.0, 1.0])
+        b = self._patch(rng.random((2, 30)), distance=[0.0, 1.0])
+        out = a.correlate(other=b, lag_dim="time")
+        assert out.get_coord("source").shape == (2,)
+        trace = out.isel(source=1, distance=0)
+        assert np.allclose(*self._expected(trace, a.data[1, 0], b.data[0]))
+
+    @pytest.mark.parametrize("offset", [0, 37, 80])
+    def test_template_shift(self, offset):
+        """A short template peaks at the lag where it sits in the record."""
+        template = np.sin(np.arange(20.0))
+        data = np.zeros(100)
+        data[offset : offset + 20] = template
+        record = self._patch(data)
+        other = self._patch(template, time_start=3)
+        out = record.correlate(other=other)
+        lags = to_float(out.get_array("lag_time"))
+        assert np.isclose(lags[np.argmax(out.data)], offset * self.step)
+        assert np.allclose(*self._expected(out, data, template))
+        # Swapping the patches flips the sign.
+        swapped = other.correlate(other=record)
+        lags = to_float(swapped.get_array("lag_time"))
+        assert np.isclose(lags[np.argmax(swapped.data)], -offset * self.step)
+
+    @pytest.mark.parametrize("scale", [1e-6, 3.0, 1e6])
+    def test_normalized_template_peaks_at_one(self, scale):
+        """An embedded template, at any scale, peaks at one."""
+        template = np.sin(np.arange(20.0))
+        data = np.zeros(100)
+        data[30:50] = template * scale
+        out = self._patch(data).correlate(other=self._patch(template), normalize=True)
+        assert np.isclose(np.abs(out.data).max(), 1)
+
+    def test_units(self):
+        """Data units are the product of both patches', or none."""
+        rng = np.random.default_rng(2)
+        a = self._patch(rng.random(20)).set_units("m/s")
+        b = self._patch(rng.random(10)).set_units("m")
+        units = a.correlate(other=b).attrs.data_units
+        assert get_quantity(units) == get_quantity("m**2/s")
+        normalized = a.correlate(other=b, normalize=True).attrs.data_units
+        assert get_quantity(normalized) == get_quantity("1")
+        assert (
+            a.correlate(other=b.update_attrs(data_units=None)).attrs.data_units is None
+        )
+
+    @pytest.mark.parametrize(
+        "kwargs, match",
+        [
+            ({"other": np.ones(10)}, "must be a Patch"),
+            ({"distance": 0}, "cannot be combined"),
+            ({"samples": True}, "cannot be combined"),
+            ({}, "lag_dim must name"),
+            ({"lag_dim": "distance"}, "lag_dim must name"),
+        ],
+    )
+    def test_refused(self, kwargs, match):
+        """Arguments other cannot be used with are refused."""
+        patch = self._patch(np.ones((2, 10)), distance=[0.0, 1.0])
+        kwargs = {"other": patch.sel(distance=0.0)} | kwargs
+        with pytest.raises(ParameterError, match=match):
+            patch.correlate(**kwargs)
+
+    def test_mismatched_step(self):
+        """Patches with different steps along lag_dim are refused."""
+        patch = self._patch(np.ones(10))
+        other = dc.Patch(
+            data=np.ones(5), coords={"time": np.arange(5) * 0.02}, dims=["time"]
+        )
+        with pytest.raises(ParameterError, match=r"step is 0\.01 but other's is 0\.02"):
+            patch.correlate(other=other)
+
+    def test_mismatched_small_step(self):
+        """Tiny steps that differ are refused too."""
+        coords = {"time": np.arange(10) * 1e-9}
+        patch = dc.Patch(data=np.ones(10), coords=coords, dims=["time"])
+        other = patch.update_coords(time=np.arange(10) * 2e-9)
+        with pytest.raises(ParameterError, match="step"):
+            patch.correlate(other=other)
+
+    def test_transformed_refused(self):
+        """A patch already transformed along lag_dim is refused."""
+        patch = self._patch(np.ones(10))
+        with pytest.raises(ParameterError, match="untransformed"):
+            patch.dft("time").correlate(other=patch, lag_dim="ft_time")
+
+    def test_step_in_other_units(self):
+        """A step stated in other units of time is compared as one."""
+        rng = np.random.default_rng(3)
+        patch = self._patch(rng.random(20)).set_units(time="s")
+        other = self._patch(rng.random(10)).set_units(time="s")
+        time_ms = other.get_array("time") * 1000
+        other_ms = other.update_coords(time=time_ms).set_units(time="ms")
+        expected = patch.correlate(other=other)
+        assert patch.correlate(other=other_ms).equals(expected)
+
+    def test_step_units_differ(self):
+        """Equal magnitudes in different units are different steps."""
+        patch = self._patch(np.ones(10)).set_units(time="s")
+        with pytest.raises(ParameterError, match=r"0\.01 s but other's is 0\.01 ms"):
+            patch.correlate(other=patch.set_units(time="ms"))
+
+    def test_step_units_incompatible(self):
+        """Lag coordinates whose units do not convert are refused."""
+        patch = self._patch(np.ones(10)).set_units(time="s")
+        with pytest.raises(UnitError, match="do not convert"):
+            patch.correlate(other=patch.set_units(time="m"))

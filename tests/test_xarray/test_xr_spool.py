@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tracemalloc
 import typing
 from contextlib import contextmanager
 
 import fsspec
+import h5py
 import numpy as np
 import pytest
 from fsspec.implementations.memory import MemoryFileSystem
@@ -22,7 +24,6 @@ from dascore.io._index.planned import PlanResolver
 from dascore.units import get_quantity_str
 from dascore.utils.patch_assembly import PatchAssembler
 from dascore.xarray.patch import _cf_unit_str
-from tests.conftest import join_patches
 
 
 @pytest.fixture
@@ -38,6 +39,43 @@ def array_reads(monkeypatch):
 
     monkeypatch.setattr(io_core, "_open_array_reader", _recording)
     return reads
+
+
+def _unpatchable(path):
+    """
+    Shorten a one-patch DASDAE file's stored time coordinate by a sample, in
+    place and keeping its mtime, so it no longer reads as a patch while its
+    data still read as an array.
+    """
+    stat = os.stat(path)
+    with h5py.File(path, "r+") as h5:
+        (group,) = h5["waveforms"].values()
+        attrs = group["_coord_time"].attrs
+        attrs.modify("length", attrs["length"] - 1)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+def _only_decodable(path, axis, keep):
+    """
+    Store a one-patch DASDAE file's data as gzip chunks one index thick along
+    `axis`, where only the chunks at `keep` decode.
+    """
+    with h5py.File(path, "r+") as h5:
+        (group,) = h5["waveforms"].values()
+        data, attrs = group["data"][()], dict(group["data"].attrs)
+        del group["data"]
+        chunks = tuple(1 if x == axis else n for x, n in enumerate(data.shape))
+        node = group.create_dataset(
+            "data", data.shape, data.dtype, chunks=chunks, compression="gzip"
+        )
+        node.attrs.update(attrs)
+        for index in range(data.shape[axis]):
+            offset = tuple(index if x == axis else 0 for x in range(data.ndim))
+            if index in keep:  # stored as if the gzip filter were skipped
+                block = np.take(data, [index], axis=axis).tobytes()
+                node.id.write_direct_chunk(offset, block, 1)
+            else:
+                node.id.write_direct_chunk(offset, b"not gzip")
 
 
 class TestSpoolToXarray:
@@ -57,6 +95,19 @@ class TestSpoolToXarray:
     def _leaves(self, tree):
         """Return the datasets holding a data variable."""
         return [node for node in tree.subtree if "data" in node.dataset]
+
+    def test_seams_join_as_chunk_joins(self):
+        """A 1.3-step seam splits segments unless tolerance or max_shift joins it."""
+        first = dc.get_example_patch()
+        time = first.get_coord("time")
+        later = first.update_coords(time_min=time.max() + 1.3 * time.step)
+        spool = dc.spool([first, later])
+        assert len(self._leaves(spool.io.to_xarray())) == 2
+        for kwargs in (dict(tolerance=1.5), dict(max_shift=0.4)):
+            (leaf,) = self._leaves(spool.io.to_xarray(**kwargs))
+            expected = spool.chunk(time=None, **kwargs)[0].get_coord("time")
+            values = leaf.dataset["time"].values
+            np.testing.assert_array_equal(values, expected.values)
 
     def test_tree_structure(self, diverse_tree):
         """Each leaf holds one lazy data variable with dim coordinates."""
@@ -130,25 +181,29 @@ class TestSpoolToXarray:
         tree = spool.io.to_xarray()
         assert len(self._leaves(tree))
 
-    def test_compute_reads_only_needed_blocks(
-        self, diverse_spool_directory, monkeypatch, array_reads
-    ):
-        """A small selection loads only the member blocks it touches."""
-        spool = dc.spool(diverse_spool_directory).update()
+    def test_compute_reads_only_needed_blocks(self, diverse_spool_directory, tmp_path):
+        """
+        A small selection loads only the member blocks it touches, so every
+        other file, in this segment or another, can be gone.
+        """
+        ignore = shutil.ignore_patterns(".dascore_index*")
+        directory = shutil.copytree(
+            diverse_spool_directory, tmp_path / "x", ignore=ignore
+        )
+        spool = dc.spool(directory).update()
         tree = spool.io.to_xarray()
-        calls = []
-        # A block reads through whichever path its format offers, so both
-        # are counted: what the test pins is how many members are read.
-        original = PlanResolver._load_member
-
-        def _counting(self, kwargs):
-            calls.append("patch")
-            return original(self, kwargs)
-
-        monkeypatch.setattr(PlanResolver, "_load_member", _counting)
         # The DAS2.R2D1..RAW random segment merges three source patches;
         # slicing inside the first must load exactly one of the three,
         # and the loaded values must match the eagerly chunked patch.
+        segment = spool.select(acquisition_key="DAS2.R2D1..RAW")
+        merged = segment.chunk(time=None)[0]
+        expected = merged.data[:, :5] if merged.dims[0] != "time" else merged.data[:5]
+        rows = segment.get_contents().sort_values("time_min")
+        needed = rows["source_path"].iloc[0]
+        others = set(spool.get_contents()["source_path"]) - {needed}
+        assert len(others) >= 2
+        for path in others:
+            (directory / path).unlink()
         leaf = next(
             x
             for x in self._leaves(tree)
@@ -157,9 +212,6 @@ class TestSpoolToXarray:
         data = leaf.dataset["data"]
         assert data.data.npartitions == 3
         small = data.isel(time=slice(0, 5)).compute()
-        assert len(calls) + len(array_reads) == 1
-        merged = spool.select(acquisition_key="DAS2.R2D1..RAW").chunk(time=None)[0]
-        expected = merged.data[:, :5] if merged.dims[0] != "time" else merged.data[:5]
         np.testing.assert_array_equal(small.values, expected)
 
     def test_plan_backed_spool(self, random_spool):
@@ -172,7 +224,12 @@ class TestSpoolToXarray:
 
     @pytest.mark.parametrize("bad_dtype", [None, ""])
     def test_missing_dtype_raises(self, random_spool, monkeypatch, bad_dtype):
-        """An index without a dtype cannot size the arrays; say so."""
+        """
+        An index without a dtype cannot size the arrays; say so.
+
+        An engine test (rule E): every index built now records the dtype, so
+        the rows are stripped of it to stand for one which did not.
+        """
         original = PatchAssembler._df_to_dict_list
 
         def _null_dtype(self, df):
@@ -190,7 +247,12 @@ class TestSpoolToXarray:
         assert loose < default
 
     def test_stale_index_shape_raises(self, random_spool, monkeypatch):
-        """A block whose loaded shape breaks its promise raises clearly."""
+        """
+        A block whose loaded shape breaks its promise raises clearly.
+
+        Fault injection (rule B): the stale check refuses any file which no
+        longer holds what the index promised, so the short load is injected.
+        """
         original = PlanResolver._load_member
 
         def _truncated(self, kwargs):
@@ -352,7 +414,10 @@ class TestSpoolToXarray:
         )
         spool = dc.spool([random_patch, gap])
         tol = dc.get_quantity("10 m")
-        merged = join_patches([random_patch, gap], "distance")
+        # a spread under 100 ticks keeps the recorded labels (rule 6)
+        (merged,) = spool.chunk(distance=None, tolerance=tol)
+        recorded = np.concatenate([x.get_array("distance") for x in spool])
+        assert np.array_equal(merged.get_array("distance"), recorded)
         tree = spool.io.to_xarray(dim="distance", tolerance=tol)
         leaves = self._leaves(tree)
         assert len(leaves) == 1
@@ -526,74 +591,87 @@ class TestToXarrayReadArray:
         out = self._leaf(spool.io.to_xarray(dim="distance"))["data"].data.compute()
         assert np.array_equal(out, spool.chunk(distance=None)[0].data)
 
-    def test_fast_path_loads_blocks(
-        self, dasdae_directory, override_calls, monkeypatch
-    ):
-        """With an override, computing never builds a member Patch."""
-        spool = dc.spool(dasdae_directory).update()
+    def test_fast_path_loads_blocks(self, dasdae_directory, tmp_path):
+        """
+        With an override, computing never builds a member Patch, so files
+        which no longer read as patches still compute.
+        """
+        directory = shutil.copytree(dasdae_directory, tmp_path / "x")
+        spool = dc.spool(directory).update()
         eager = spool.chunk(time=None)[0].data
-        # The eager reference can use dev's array fast path too; count
-        # only reads made by constructing and computing the xarray tree.
-        override_calls.clear()
+        files = sorted(directory.glob("*.h5"))
+        assert files
+        for path in files:
+            _unpatchable(path)
         tree = spool.io.to_xarray()
-        assert not override_calls
-
-        def _fail(*args, **kwargs):
-            raise AssertionError("fast path fell back to patch loading")
-
-        monkeypatch.setattr(PlanResolver, "_load_member", _fail)
         out = self._leaf(tree)["data"].data.compute()
         assert np.array_equal(out, eager)
-        assert len(override_calls) == len(spool)
 
     def test_residual_spool_falls_back(self, dasdae_directory, override_calls):
-        """A samples-selected spool loads through the exact patch path."""
+        """
+        A samples-selected spool loads through the exact patch path.
+
+        A guard that keeps its spy: array reads of the same files give the
+        same values, so the reads are its only witness.
+        """
         spool = dc.spool(dasdae_directory).update()
         sub = spool.select(time=(2, 100), samples=True)
         out = self._leaf(sub.io.to_xarray())["data"].data.compute()
         assert np.array_equal(out, sub.chunk(time=None)[0].data)
         assert override_calls == []
 
-    def test_chunked_spool_reads_file_windows(self, dasdae_directory, override_calls):
+    def test_chunked_spool_reads_file_windows(self, dasdae_directory, tmp_path):
         """A plan-backed spool's trimmed rows read windows of their files.
 
         Its collapsed member rows state trimmed envelopes beside each
         file's own range, so each window is placed on the file's grid;
         one placed on the trimmed envelope would read the wrong samples.
+        The windows are array reads, so files which no longer read as
+        patches still load.
         """
-        spool = dc.spool(dasdae_directory).update().chunk(time=3)
+        directory = shutil.copytree(dasdae_directory, tmp_path / "x")
+        spool = dc.spool(directory).update().chunk(time=3)
         eager = spool.chunk(time=None)[0].data
-        override_calls.clear()
+        files = sorted(directory.glob("*.h5"))
+        assert files
+        for path in files:
+            _unpatchable(path)
         out = self._leaf(spool.io.to_xarray())["data"].data.compute()
         assert np.array_equal(out, eager)
-        assert len(override_calls) > len(dc.spool(dasdae_directory))
 
-    def test_interior_window_fast_path(self, tmp_path, override_calls):
+    def test_interior_window_fast_path(self, tmp_path):
         """An overlap-trimmed member reads an interior file window.
 
         Two half-overlapping files merge into one segment, so the second
         member's window starts mid-file — the case where a wrong window
-        anchor would silently read the wrong samples.
+        anchor would silently read the wrong samples. Both read as array
+        windows, so files which no longer read as patches still load, and
+        the second's overlapped samples no longer decode, so it must read
+        from inside the file.
         """
-        first = dc.get_example_patch()
+        first = dc.get_example_patch().update_attrs(history=[])
         time = first.get_coord("time")
         half = time.values[len(time) // 2]
         # distinct data so reading the wrong file cannot pass parity
         second = first.update_coords(time_min=half).new(data=first.data + 1)
+        second = second.update_attrs(history=[])
+        eager = dc.spool([first, second]).chunk(time=None)[0].data
         for num, patch in enumerate((first, second)):
-            patch.update_attrs(history=[]).io.write(tmp_path / f"p{num}.h5", "dasdae")
-        spool = dc.spool(tmp_path).update()
-        eager = spool.chunk(time=None)[0].data
-        override_calls.clear()
-        out = self._leaf(spool.io.to_xarray())["data"].data.compute()
-        assert np.array_equal(out, eager)
-        # the trimmed member's window must not be anchored at the start
+            patch.io.write(tmp_path / f"p{num}.h5", "dasdae")
         axis = first.dims.index("time")
-        starts = sorted(windows[axis][0] for _, windows in override_calls)
-        assert len(override_calls) == 2
-        assert starts[0] == 0 and starts[1] > 0
+        kept = eager.shape[axis] - len(time)  # the second's samples in the merge
+        assert 0 < kept < len(time)
+        _only_decodable(
+            tmp_path / "p1.h5", axis, set(range(len(time) - kept, len(time)))
+        )
+        spool = dc.spool(tmp_path).update()
+        for num in range(2):
+            _unpatchable(tmp_path / f"p{num}.h5")
+        out = self._leaf(spool.io.to_xarray())["data"].data.compute()
+        # the trimmed member's window must not be anchored at the start
+        assert np.array_equal(out, eager)
 
-    def test_mixed_data_units_convert_as_chunk(self, tmp_path, override_calls):
+    def test_mixed_data_units_convert_as_chunk(self, tmp_path):
         """A file in other data units loads as a patch, converted to the first's."""
         first = dc.get_example_patch()
         time = first.get_coord("time")
@@ -605,11 +683,11 @@ class TestToXarrayReadArray:
         spool = dc.spool(tmp_path).update()
         kwargs = dict(group=[], conflict="keep_first")
         (merged,) = spool.chunk(time=None, **kwargs)
-        override_calls.clear()
+        # the first is in the merged units already, so reads as a window,
+        # from a file which no longer reads as a patch
+        _unpatchable(tmp_path / "a.h5")
         out = self._leaf(spool.io.to_xarray(**kwargs))["data"].values
         np.testing.assert_allclose(out, merged.data)
-        # the first is in the merged units already, so reads as a window
-        assert [path for path, _ in override_calls] == [str(tmp_path / "a.h5")]
 
     def test_a_file_rewritten_after_building_raises(self, tmp_path):
         """A window read which is not the shape indexed says to update."""
@@ -781,7 +859,7 @@ class TestToXarrayLazyCoords:
         np.testing.assert_array_equal(sub.compute().values, expected.data)
 
     def test_segmented_time_stays_lazy(self, random_patch):
-        """A jittered merge is not one range; it is served as its segments."""
+        """A merge of drifting steps is one range, still served lazily."""
         from dascore.xarray.index import CoordIndex  # noqa: PLC0415
 
         coord = random_patch.get_coord("time")
@@ -793,7 +871,8 @@ class TestToXarrayLazyCoords:
         data = self._leaf(spool.io.to_xarray())["data"]
         index = data.xindexes["time"]
         assert isinstance(index, CoordIndex)
-        assert index.coordinate.runs_count > 1
+        # no stated step fits both, so the merge spreads them evenly
+        assert index.coordinate.runs_count == 1
         merged = spool.chunk(time=None)[0]
         np.testing.assert_array_equal(
             data["time"].values, merged.get_coord("time").values
@@ -809,14 +888,26 @@ class TestToXarrayBlockSize:
         pytest.importorskip("xarray")
         pytest.importorskip("dask")
 
+    @staticmethod
+    def _write(path, decodable=None):
+        """
+        Write three adjacent DASDAE files with distinct data per file; with
+        `decodable`, a dimension and indices along it, only the data there
+        decode, so a read of anything more raises.
+        """
+        spool = dc.get_example_spool("random_das", length=3, time_gap=0)
+        for num, patch in enumerate(spool):
+            name = path / f"p{num}.h5"
+            patch.new(data=patch.data + num).io.write(name, "dasdae")
+            if decodable is not None:
+                dim, keep = decodable
+                _only_decodable(name, patch.dims.index(dim), keep)
+        return path
+
     @pytest.fixture(scope="class")
     def dasdae_directory(self, tmp_path_factory):
         """Three adjacent DASDAE files with distinct data per file."""
-        path = tmp_path_factory.mktemp("to_xarray_block_size")
-        spool = dc.get_example_spool("random_das", length=3, time_gap=0)
-        for num, patch in enumerate(spool):
-            patch.new(data=patch.data + num).io.write(path / f"p{num}.h5", "dasdae")
-        return path
+        return self._write(tmp_path_factory.mktemp("to_xarray_block_size"))
 
     @pytest.fixture(scope="class")
     def file_spool(self, dasdae_directory):
@@ -856,38 +947,38 @@ class TestToXarrayBlockSize:
         return [windows[axis] for _, windows in reads]
 
     @pytest.mark.parametrize("quarters", [0, 1])
-    def test_a_selection_reads_only_its_samples(
-        self, file_spool, array_reads, quarters
-    ):
+    def test_a_selection_reads_only_its_samples(self, file_spool, tmp_path, quarters):
         """A window reaches the reader as itself, whatever the blocks are.
 
         The selection fuses into the segment source's own read, so the
-        blocks bound a bulk read and say nothing about this one.
+        blocks bound a bulk read and say nothing about this one: only the
+        window's samples need to decode.
         """
         block_size = quarters * file_spool[0].data.nbytes // 4
-        data = self._leaf(file_spool.io.to_xarray(block_size=block_size))
+        spool = dc.spool(self._write(tmp_path, ("time", range(3, 11)))).update()
+        data = self._leaf(spool.io.to_xarray(block_size=block_size))
         piece = data.isel(time=slice(3, 11)).compute()
-        assert self._time_windows(file_spool, array_reads) == [(3, 11)]
         assert piece.sizes["time"] == 8
 
-    def test_a_selection_reads_only_the_members_it_covers(
-        self, file_spool, array_reads
-    ):
-        """A window inside one member never opens the others."""
+    def test_a_selection_reads_only_the_members_it_covers(self, file_spool, tmp_path):
+        """A window inside one member never opens the others, so they can be gone."""
         samples = len(file_spool[0].get_coord("time"))
-        data = self._leaf(file_spool.io.to_xarray())
+        spool = dc.spool(self._write(tmp_path)).update()
+        data = self._leaf(spool.io.to_xarray())
         # a window straddling the first seam covers two of three members
+        (tmp_path / "p2.h5").unlink()
         straddle = data.isel(time=slice(samples - 2, samples + 2)).compute()
         assert straddle.sizes["time"] == 4
-        assert len({path for path, _ in array_reads}) == 2
 
-    def test_a_selection_on_another_dimension_reads_less(self, file_spool, array_reads):
-        """A distance window is pushed into the read, not applied after."""
-        data = self._leaf(file_spool.io.to_xarray())
-        axis = file_spool[0].dims.index("distance")
+    def test_a_selection_on_another_dimension_reads_less(self, tmp_path):
+        """
+        A distance window is pushed into the read, not applied after, so
+        only its samples need to decode.
+        """
+        spool = dc.spool(self._write(tmp_path, ("distance", range(3)))).update()
+        data = self._leaf(spool.io.to_xarray())
         narrow = data.isel(distance=slice(0, 3)).compute()
         assert narrow.sizes["distance"] == 3
-        assert {windows[axis] for _, windows in array_reads} == {(0, 3)}
 
     @pytest.mark.parametrize("block_size", [0, 1_000_000])
     def test_every_index_form_matches_the_merged_patch(self, file_spool, block_size):
@@ -938,26 +1029,41 @@ class TestToXarrayBlockSize:
         expected = random_patch.transpose(*data.dims).isel(**index)
         assert np.array_equal(data.isel(**index).compute().values, expected.data)
 
-    def test_a_window_ending_on_a_seam_reads_one_member(self, file_spool, array_reads):
-        """The member after a window's end is not opened for no samples."""
+    def test_a_window_ending_on_a_seam_reads_one_member(
+        self, file_spool, array_reads, tmp_path
+    ):
+        """
+        The member after a window's end is not opened for no samples, so it
+        can be gone.
+
+        Its second half keeps its spy: an empty read beside the whole
+        compute gives the same values, so the windows are its only witness.
+        """
         samples = len(file_spool[0].get_coord("time"))
-        data = self._leaf(file_spool.io.to_xarray())
+        spool = dc.spool(self._write(tmp_path)).update()
+        data = self._leaf(spool.io.to_xarray())
+        for num in (1, 2):
+            (tmp_path / f"p{num}.h5").unlink()
         data.isel(time=slice(0, samples)).compute()
-        assert self._time_windows(file_spool, array_reads) == [(0, samples)]
         array_reads.clear()
         self._leaf(file_spool.io.to_xarray(block_size=0)).compute()
         windows = self._time_windows(file_spool, array_reads)
         assert len(windows) == len(file_spool)
         assert all(stop > start for start, stop in windows)
 
-    def test_a_selection_missing_every_member_reads_nothing(
-        self, file_spool, array_reads
-    ):
-        """An empty window has no member to ask, and is empty rather than absent."""
-        data = self._leaf(file_spool.io.to_xarray())
+    def test_a_selection_missing_every_member_reads_nothing(self, tmp_path):
+        """
+        An empty window has no member to ask, and is empty rather than
+        absent, so every file can be gone.
+        """
+        spool = dc.spool(self._write(tmp_path)).update()
+        data = self._leaf(spool.io.to_xarray())
+        files = sorted(tmp_path.glob("*.h5"))
+        assert files
+        for path in files:
+            path.unlink()
         out = data.isel(time=slice(0, 0)).compute()
         assert out.sizes["time"] == 0
-        assert array_reads == []
 
     def test_a_patch_read_still_narrows_other_dimensions(self, file_spool, monkeypatch):
         """A member loading as a patch applies the other dimensions' windows itself."""
@@ -968,13 +1074,16 @@ class TestToXarrayBlockSize:
         got = data.isel(distance=slice(0, 4), time=slice(0, 6)).compute().values
         assert np.array_equal(got, whole[:4, :6])
 
-    def test_a_block_reads_only_its_own_window(self, file_spool, array_reads):
-        """Computing one piece reads that piece's samples, not the file."""
+    def test_a_block_reads_only_its_own_window(self, file_spool, tmp_path):
+        """
+        Computing one piece reads that piece's samples, not the file, so
+        only they need to decode.
+        """
         quarter = file_spool[0].data.nbytes // 4
-        data = self._leaf(file_spool.io.to_xarray(block_size=quarter))
         samples = len(file_spool[0].get_coord("time"))
+        path = self._write(tmp_path, ("time", range(samples // 4)))
+        data = self._leaf(dc.spool(path).update().io.to_xarray(block_size=quarter))
         piece = data.isel(time=slice(0, samples // 4)).compute()
-        assert self._time_windows(file_spool, array_reads) == [(0, samples // 4)]
         assert piece.sizes["time"] == samples // 4
 
     def test_a_member_the_index_cannot_window_stays_whole(self, random_spool):
@@ -1017,7 +1126,9 @@ class TestToXarrayBlockSize:
     ):
         """A file member which cannot be windowed is one block, read once.
 
-        Splitting it would load the whole file once per piece.
+        Splitting it would load the whole file once per piece. An engine test
+        (rule E): every format which writes also reads arrays, so the resolver
+        is made to name none, as a format without `read_array` would.
         """
         monkeypatch.setattr(PlanResolver, "_member_array_source", lambda *args: None)
         quarter = file_spool[0].data.nbytes // 4
@@ -1330,6 +1441,16 @@ class TestTreeMatchesChunk:
         with pytest.raises(PatchConversionError, match="sample selection"):
             spool.io.to_xarray()
 
+    def test_rechunked_relative_selection_refused(self, to_spool):
+        """A same-dimension chunk of a relative selection is refused when built."""
+        patch = dc.get_example_patch().select(
+            distance=(0, 2), time=(0, 20), samples=True
+        )
+        patch = patch.update_coords(distance=np.arange(2))
+        spool = to_spool([patch]).select(distance=(0.1, None), relative=True)
+        with pytest.raises(PatchConversionError, match="relative one"):
+            spool.chunk(time=None).io.to_xarray()
+
     @pytest.mark.parametrize("select", [dict(time=(1, -1)), dict(time=(5, None))])
     def test_rechunked_sample_selection(self, patches, to_spool, select):
         """
@@ -1364,13 +1485,14 @@ class TestTreeMatchesChunk:
         spool = dc.spool(members).chunk(time=None)
         return spool.select(distance=(1, None), samples=True)
 
-    @pytest.mark.parametrize("starts", [(0, 20), (0, 10)])
+    # (0, 20.5, 41): seams 1.5 steps wide are gaps, so nothing is snapped
+    @pytest.mark.parametrize("starts", [(0, 20), (0, 10), (0, 20.5, 41)])
     def test_selection_of_an_exact_chunk(self, starts):
         """A selected chunk whose envelope is its merged grid converts as chunk."""
         spool = self._selected_chunk(starts)
         self._assert_matches(spool.io.to_xarray(), spool.chunk(time=None))
 
-    @pytest.mark.parametrize("starts", [(0, 15.2), (0, 20.5, 41)])
+    @pytest.mark.parametrize("starts", [(0, 15.2)])
     def test_selection_of_a_snapped_chunk_refused(self, starts):
         """
         A selected chunk which snapped its members is refused when built.
@@ -1423,6 +1545,29 @@ class TestTreeMatchesChunk:
         if select is not None:
             spool = spool.select(samples=True, **select)
         tree = spool.io.to_xarray(dim="distance", group=[])
+        self._assert_matches(tree, spool.chunk(distance=None, group=[]))
+
+    @pytest.mark.parametrize("source", ["memory", "dasdae"])
+    def test_members_cut_from_one_float_grid(self, tmp_path, source):
+        """
+        Members cut from one float grid state the id chunk gives (#1718).
+
+        They hold that grid's labels, which their rows rebuild only to the
+        last place, so the grid moves none of them.
+        """
+        patch = dc.get_example_patch()
+        grid = dc.get_coord(start=0.0, step=0.1, shape=(patch.shape[0],))
+        whole = patch.update_coords(distance=grid)
+        cuts = [(0, 150), (150, None)]
+        members = [whole.select(distance=x, samples=True) for x in cuts]
+        spool = dc.spool(members)
+        if source == "dasdae":
+            # members sharing a time range need a directory each
+            for num, member in enumerate(members):
+                spool_to_directory([member], tmp_path / str(num))
+            spool = dc.spool(tmp_path).update()
+        tree = spool.io.to_xarray(dim="distance", group=[])
+        assert all("data_id" in x.attrs for x in _segments(tree))
         self._assert_matches(tree, spool.chunk(distance=None, group=[]))
 
     def test_mixed_dtypes(self, patches, to_spool):

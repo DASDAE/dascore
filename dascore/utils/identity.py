@@ -54,6 +54,7 @@ from pandas.core.util.hashing import hash_pandas_object
 from pint import Quantity, Unit
 
 from dascore.config import DascoreConfig, get_config
+from dascore.core.interfaces import BaseCoordManager
 from dascore.exceptions import ParameterError
 from dascore.models.base import DascoreBaseModel, model_values
 from dascore.models.registry import TAG_FIELD, get_model_tag
@@ -98,6 +99,12 @@ _UNIT = "$unit"
 # The attrs which say which data a patch is. Never compared where patches
 # are combined: the result's are worked out from its members'.
 _ID_FIELDS = ("origin_id", "data_id")
+
+# The modules a script or notebook runs as: `__main__`, and `__mp_main__`
+# in a worker `multiprocessing` spawns to re-run it. Nothing outside the
+# process can import what they define, so a path into one names nothing
+# on its own.
+SCRIPT_MODULES = ("__main__", "__mp_main__")
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,14 +416,17 @@ def narrowed_data_id(
     after: ArraySource | None,
     coords=None,
     new_coords=None,
+    indexer=None,
 ) -> str | None:
     """
     Return the id of a window of the array a patch already is, or None.
 
-    A patch nothing has been done to *is* its source, so narrowing it to
-    something the source can still load names a window of the same array
-    rather than the result of an operation. Windows compose, so which
-    selections led there does not matter.
+    Narrowing a patch to one run of samples along each dimension names a
+    window of it (see [`window_data_id`](`dascore.utils.identity.window_data_id`)):
+    its `data_id` and the samples it keeps, however they were asked for.
+    A patch nothing has been done to *is* its source, so while its source
+    can still load the result, the window is counted from the whole stored
+    array instead, and slicing twice and slicing once agree.
 
     Parameters
     ----------
@@ -427,30 +437,40 @@ def narrowed_data_id(
     after
         The source the narrowed patch would load from, if any.
     coords, new_coords
-        The coordinates before and after the narrowing. A source states a
-        dimensional window and nothing else, so without them, or when
-        anything outside that window moved, there is no window to name.
+        The coordinates before and after the narrowing. A window says which
+        samples along each dimension and nothing else, so without them, or
+        when anything outside that moved, there is no window to name.
+    indexer
+        What the narrowing took along each dimension, for a patch its
+        source does not name.
 
     Returns
     -------
     The window's id, or None when the result must be derived as usual:
-    the patch is no longer what its source loads (anything was done to
-    it), or one of the two describes no array (a stepped, fancy or
-    non-contiguous selection detaches the source).
+    a stepped, fancy or non-contiguous selection keeps no window, and
+    neither does one which changed anything else.
     """
-    if before is None or after is None or not (before.loadable and after.loadable):
-        return None
-    if (getattr(attrs, "data_id", "") or "") != before.data_id:
+    if coords is None or new_coords is None:
         return None
     if not _only_the_window_moved(coords, new_coords):
         return None
-    return after.data_id
+    data_id = getattr(attrs, "data_id", "") or ""
+    stored = before is not None and after is not None
+    if stored and before.loadable and after.loadable and data_id == before.data_id:
+        return after.data_id
+    if not data_id or indexer is None:
+        return None
+    windows = []
+    for index, size in zip(indexer, coords.shape, strict=True):
+        span = range(size)[index] if isinstance(index, slice) else None
+        if span is None or span.step != 1:
+            return None
+        windows.append((span.start, span.start + len(span)))
+    return window_data_id(data_id, windows, coords.shape)
 
 
 def _only_the_window_moved(coords, new_coords) -> bool:
-    """Whether two coord managers differ only where a source window can."""
-    if coords is None or new_coords is None:
-        return False
+    """Whether two coord managers differ only where a window can."""
     if coords.dims != new_coords.dims or coords.dim_map != new_coords.dim_map:
         return False
     first, second = coords.coord_map, new_coords.coord_map
@@ -488,7 +508,7 @@ _DEFAULT_MAX_SHIFT = DascoreConfig.model_fields["max_shift"].default
 
 def _snap_names(snap) -> bool | list[str]:
     """True for every dimension, else the sorted names a snap option gives."""
-    if snap is True:
+    if snap is True or snap is None:  # DASDAE's default snaps as True does
         return True
     # No dimension named is snapping turned off, and a name given twice is
     # given once.
@@ -517,8 +537,35 @@ def with_ids(attrs):
     return attrs.model_copy(update=update)
 
 
+def window_data_id(base: str, windows: Sequence, extent: Sequence[int]) -> str:
+    """
+    Return the id of the samples some windows take of an array.
+
+    Parameters
+    ----------
+    base
+        The data id of the whole array.
+    windows
+        A half-open `(start, stop)` sample range for each axis, counted
+        from the whole array's start, so the selections which led to them
+        do not matter.
+    extent
+        The whole array's shape; windows taking all of it are the array.
+
+    Examples
+    --------
+    >>> from dascore.utils.identity import window_data_id
+    >>> assert window_data_id("a", [(0, 3)], (3,)) == "a"
+    >>> assert window_data_id("a", [(0, 2)], (3,)) != "a"
+    """
+    windows = tuple((int(start), int(stop)) for start, stop in windows)
+    if not windows or windows == tuple((0, int(x)) for x in extent):
+        return base
+    return H("window", [base, windows])
+
+
 def merge_operation(params: Mapping[str, Any] | None = None) -> str:
-    """Return the id of merging patches into one, under these merge options."""
+    """Return the id of merging patches into one, laid out as ``params`` say."""
     return operation_id("Merge", dict(params or {}))
 
 
@@ -709,6 +756,8 @@ def _encode(obj: Any) -> Any:
         return {_ID: list(identity())}
     if isinstance(obj, DascoreBaseModel):
         return _encode_model(obj)
+    if isinstance(obj, BaseCoordManager):
+        return _encode_manager(obj)
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         cls = type(obj)
         fields = {x.name: getattr(obj, x.name) for x in dataclasses.fields(obj)}
@@ -800,6 +849,16 @@ def _encode_model(model: DascoreBaseModel) -> Any:
     # out, so that two of them do not read alike.
     cls = type(model)
     tag = get_model_tag(cls) or f"{cls.__module__}.{cls.__qualname__}"
+    return {_MODEL: {TAG_FIELD: tag, "fields": _encode_mapping(fields)}}
+
+
+def _encode_manager(manager: BaseCoordManager) -> Any:
+    """Encode another package's manager as dascore's, so both get one id."""
+    # Imported here: the manager's module imports this one.
+    from dascore.core.coordmanager import CoordManager  # noqa: PLC0415
+
+    fields = {name: getattr(manager, name) for name in CoordManager.model_fields}
+    tag = get_model_tag(CoordManager)
     return {_MODEL: {TAG_FIELD: tag, "fields": _encode_mapping(fields)}}
 
 
@@ -920,17 +979,19 @@ def callable_name(func: Any) -> str:
     Return a name which says which function or class this is.
 
     Its import path, when the path leads back to it. Otherwise -- defined
-    inside a call -- the path, a digest of its source and its encoded
-    defaults. Anything holding state that leaves out is refused: closure
-    cells, a bound instance, a callable object, or a lambda, which shares
-    its source line with its neighbours.
+    inside a call, or in a script (`SCRIPT_MODULES`) -- the path, a digest of
+    its source and its encoded defaults. Anything holding state that leaves
+    out is refused: closure cells, a bound instance, a callable object, or a
+    lambda, which shares its source line with its neighbours.
     """
     module = getattr(func, "__module__", None) or "<unknown>"
     qualname = getattr(func, "__qualname__", None)
     if not isinstance(qualname, str):
         _refuse(func, "is a callable object, whose state is not its name")
-    path = f"{module}:{qualname}"
-    if _resolves(func, module, qualname):
+    # Script paths name nothing outside the process; workers spell them `__main__`.
+    script = module in SCRIPT_MODULES
+    path = f"{SCRIPT_MODULES[0] if script else module}:{qualname}"
+    if not script and _resolves(func, module, qualname):
         return path
     # A builtin's `__self__` is its module. Anything else it is bound to --
     # an instance, or the class an inherited classmethod reads -- is state.

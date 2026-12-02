@@ -6,7 +6,8 @@ This is the consumer of the members (instruction) table that
 joins member rows to their source rows, loads each source patch through
 a caller-supplied loader, applies exact trims, and merges multi-member
 outputs. When the output size is known, a merge whose members the rows
-fully describe becomes a recipe (`dascore._lazy.recipe.Recipe`) -- the window
+fully describe becomes a
+`dascore._lazy.recipe.Recipe` -- the window
 of a stored array each member is, read into one output -- and any other
 such merge streams loaded patches into a pre-allocated buffer; the rest
 concatenate. The spool owns *what* rows exist; this module owns *how* a
@@ -25,32 +26,46 @@ import numpy as np
 import pandas as pd
 
 import dascore as dc
+from dascore._lazy.array import LazyArray, cast_on_library, join
 from dascore._lazy.recipe import Recipe
+from dascore.backends import _refuse_mixed, read_backend, spool_backend
 from dascore.core.coordmanager import CoordManager, get_coord_manager
-from dascore.core.coords import _grid_coord, get_coord
+from dascore.core.coords import Grid, _grid_coord, get_coord
 from dascore.core.source import ArraySource
 from dascore.exceptions import (
-    ChunkError,
     CoordMergeError,
     InvalidFiberIOError,
     ParameterError,
     UnitError,
 )
+from dascore.io._index.ingest import def_key_data_id
 from dascore.io._index.schema import RESERVED_ATTR_COLUMNS
 from dascore.units import conversion_factors, get_quantity, units_match
-from dascore.utils._chunk_plan import _SOURCE_COLUMNS
-from dascore.utils.array_api import to_numpy
+from dascore.utils._chunk_plan import _SOURCE_COLUMNS, stretch_coordinate
+from dascore.utils.array_api import (
+    _as_numpy_dtype,
+    backend_name,
+    decide_fallback,
+    is_numpy,
+    to_numpy,
+)
 from dascore.utils.attrs import (
     _is_missing,
     combine_patch_attrs,
     warn_if_histories_differ,
 )
 from dascore.utils.chunk import _READ_PAD
+from dascore.utils.coordmanager import merge_coord_managers
 from dascore.utils.identity import (
+    derive,
+    encode,
     ids_enabled,
+    merge_operation,
     operation_context,
+    operation_id,
     stamp,
     try_operation_id,
+    window_data_id,
 )
 from dascore.utils.misc import broadcast_for_index, is_range
 from dascore.utils.patch import (
@@ -58,17 +73,13 @@ from dascore.utils.patch import (
     _get_merge_dim,
     _get_merged_coord,
     _split_coord_merge_kwargs,
-    drop_associated_coords,
+    merge_layout,
 )
 from dascore.utils.pd import (
     _convert_min_max_in_kwargs,
     get_dim_names_from_columns,
 )
 from dascore.utils.time import to_float
-
-# Slack when counting whole steps between a window edge and a sample, so a
-# ratio a float rounding short of a whole number still counts it.
-_STEP_SNAP_RTOL = 1e-9
 
 
 def _get_varying_dim(df) -> str | None:
@@ -189,8 +200,8 @@ def _plan_trim_kwargs(patch, kwargs, plan_dim, trim_dims=()) -> dict:
     an open select window admits a patch lacking the plan's own dim.
     """
     coord_map = patch.coords.coord_map
-    # an unmodified member states no range
-    has_dim = plan_dim in kwargs and plan_dim in coord_map
+    # an unmodified member states no range, and an emptied one has no labels
+    has_dim = plan_dim in kwargs and len(coord_map.get(plan_dim, ())) > 0
     out = {plan_dim: kwargs[plan_dim]} if has_dim else {}
     for dim in trim_dims:
         (low, high), coord = kwargs.get(dim, (None, None)), coord_map.get(dim)
@@ -398,6 +409,65 @@ def _units_converted(row: Mapping, dim: str) -> bool:
     return not _is_null(source_units) and source_units != row.get(f"_{dim}_units")
 
 
+def stored_window_id(row: Mapping, stored: Mapping) -> str | None:
+    """
+    The data id of the samples a trimmed row keeps of its stored array.
+
+    Worked out from the rows alone, as loading names a window (see
+    [`window_data_id`](`dascore.utils.identity.window_data_id`)): `stored`
+    is the index's row for the whole array, and the samples of each of its
+    ranges inside the row's are the window. None where the two rows name
+    different arrays, a range is not evenly sampled or is in other units,
+    or the row keeps none of a range's samples.
+    """
+    found = _stored_window(row, stored)
+    return None if found is None else found[0]
+
+
+def _stored_window(row: Mapping, stored: Mapping):
+    """
+    `stored_window_id`, the coordinates of the samples the row keeps, and
+    each dimension's first kept sample and whole coordinate as rebuilt.
+    """
+    base, dims = stored.get("data_id"), stored.get("dims")
+    if _is_missing(base) or not dims or row.get("dims") != dims:
+        return None
+    if not _same_array(row, stored):
+        return None
+    windows, extent, coords, spans = [], [], {}, {}
+    for dim in str(dims).split(","):
+        units = {_stated_unit(x.get(f"_{dim}_units")) for x in (row, stored)}
+        if _units_converted(row, dim) or len(units) > 1:
+            return None
+        whole = coord_from_row(stored, dim, units=units.pop())
+        bounds = _row_bounds(row, dim)
+        if whole is None or bounds is None:
+            return None
+        kept, index = whole.select(bounds)  # one run: the grid is even
+        if not len(kept):
+            return None
+        windows.append(index.indices(len(whole))[:2])
+        extent.append(len(whole))
+        coords[dim] = coord_at_stored_unit(kept, stored, dim) or kept
+        spans[dim] = (windows[-1][0], whole)
+    return window_data_id(str(base), windows, extent), coords, spans
+
+
+def _same_array(row: Mapping, stored: Mapping) -> bool:
+    """Whether a row names the array an index row does; its path may be rooted."""
+    path, named = (
+        str(x.get("source_path") or "").replace("\\", "/") for x in (row, stored)
+    )
+    keys = [x.get("source_patch_key") or "" for x in (row, stored)]
+    located = bool(named) and (path == named or path.endswith(f"/{named}"))
+    return located and keys[0] == keys[1]
+
+
+def _stated_unit(value) -> str | None:
+    """A row's units for a range, None where it states none."""
+    return None if _is_null(value) or value == "" else str(value)
+
+
 # What a source's own range is called beside a member's trim of it. Not
 # min/max/step: code scanning a frame for `<x>_min`/`<x>_max`/`<x>_step`
 # triples would read these as a dimension named `<dim>_src`.
@@ -435,10 +505,11 @@ def coord_from_row(row: Mapping, dim: str, units=None):
 
     The exact grid a row carries rebuilds the coordinate the file holds,
     either way it runs; the whole-tick envelope only approximates a
-    fractional step and states no direction. The grid counts ticks in the
-    file's units and dtype, so a unit-converted row, or one stating only
-    the float dtype the frame holds every envelope as, is rebuilt from
-    its envelope alone.
+    fractional step and states no direction. So does a float grid's own
+    `Grid`, where the row's ends are its first and last labels. A grid
+    counts in the file's units and dtype, so a unit-converted row, or one
+    stating only the float dtype the frame holds every envelope as, is
+    rebuilt from its envelope alone.
     """
     values = _row_values(row, dim)
     if values is None:
@@ -450,6 +521,11 @@ def coord_from_row(row: Mapping, dim: str, units=None):
         *terms, length = grid
         start = hi if terms[0] < 0 else lo
         return _grid_coord(terms, units, start=start, shape=(length,))
+    if isinstance(grid, Grid) and not _units_converted(row, dim):
+        # the file's own float labels, where the row states all of them
+        coord = get_coord(runs=(grid,), dtype=np.asarray(lo).dtype, units=units)
+        if (coord.min(), coord.max()) == (lo, hi):
+            return coord
     if step < np.zeros((), dtype=np.asarray(step).dtype):
         return None
     return get_coord(start=lo, stop=hi + step, step=step, units=units)
@@ -520,141 +596,220 @@ def coord_at_stored_unit(coord, row: Mapping, dim: str):
     return coord if unit == "ns" else _at_unit(coord, unit)
 
 
-def patch_from_fill(
-    coords: CoordManager, row: Mapping, plan_dim: str, fill_value
-) -> dc.Patch:
+def on_stretch_grid(coords: CoordManager, dim: str, row: Mapping) -> CoordManager:
     """
-    The all-fill patch an output row with no members describes.
+    The coordinates with ``dim`` labelled by the stretch grid ``row`` names.
 
-    A window lying wholly inside a bridged hole has no source to read
-    from, so its samples are all the fill value. It must still look like
-    the outputs beside it, though: `coords` is a sibling's coordinates,
-    which is what states the values, dtypes and units of every dimension
-    this plan did not chunk. Only the chunked dimension comes from the
-    row, which is the window the plan advertised.
+    A chunk plan fits one grid to each stretch of joined patches and gives
+    each output's members its slice (``_{dim}_stretch``); an output whose
+    stretch keeps its one patch's own labels names none and is returned
+    as it is. The grid is in the plan's dtype; a time counted in another
+    unit keeps it where every label is whole in that unit, and otherwise
+    takes nanoseconds, as the plan does. A coordinate which did not load
+    the samples the plan numbered keeps the labels it was assembled with.
     """
-    # the cast check lives with fill_gaps, which proc imports from utils
-    from dascore.proc.coords import _fill_scalar  # noqa: PLC0415
+    spec = row.get(f"_{dim}_stretch")
+    if dim not in coords.coord_map:
+        return coords
+    current = coords.coord_map[dim]
+    if spec == "labels" and len(getattr(current, "runs", ())) > 1:  # one list
+        labels = get_coord(data=current.values, units=current.units)
+        return coords._update_grid(dim, **{dim: labels})
+    if not isinstance(spec, tuple):
+        return coords
+    dtype, (origin, num, den, *rest, stated) = np.dtype(current.dtype), spec
+    spec = (origin, num, den, *rest, str(dtype))
+    if dtype.kind in "Mm" and dtype != stated:  # the plan's ticks are nanoseconds
+        per = int(np.array(1, dtype).astype(stated).view(np.int64))
+        start, step = np.int64(origin).view(stated), np.int64(num).view("m8[ns]")
+        steps = np.dtype(dtype.str.replace("M", "m"))  # a timedelta in the unit
+        own = (start.astype(dtype), step.astype(steps), 0, *rest, str(dtype))
+        whole = den == 1 and not origin % per and not num % per
+        spec = own if whole else (origin, num, den, *rest, stated)
+    coord = stretch_coordinate(spec, current.units)
+    if len(coord) != len(current):
+        # a source changed since it was planned, so its samples are not
+        # the ones the plan numbered; they keep the labels they came with
+        return coords
+    return coords._update_grid(dim, **{dim: coord})
 
-    sibling = coords.coord_map[plan_dim]
-    bounds = _row_values(row, plan_dim)
-    step = sibling.step
-    if bounds is None or _is_null(step):
-        msg = (
-            f"Cannot fill a hole along {plan_dim!r}: a window no source feeds "
-            "takes the span its plan row states and the step its neighbours "
-            "are sampled at, and one of those is missing. Chunk without a "
-            "pending sample or relative selection, or without fill_value."
-        )
-        raise ChunkError(msg)
-    # The row's envelope orders values and so states no direction; the
-    # step beside it does, which is why the window is rebuilt from both.
-    low, high, _ = bounds
-    length = int(np.round(abs(high - low) / abs(step))) + 1
-    descending = step < step * 0
-    coord = get_coord(
-        start=high if descending else low,
-        step=step,
-        shape=(length,),
-        units=sibling.units,
+
+def _regridded(coords: CoordManager, attrs, dim: str, row: Mapping):
+    """
+    The coordinates and attrs of an output on its stretch's grid.
+
+    Moving the labels onto the grid is part of what was done, so the grid
+    joins the id where it changes them; an id nobody knows stays unknown.
+    """
+    placed = on_stretch_grid(coords, dim, row)
+    if placed is coords or not (ids_enabled() and attrs.data_id):
+        return placed, attrs
+    coord = placed.coord_map[dim]
+    if _same_labels(coord, coords.coord_map[dim]):
+        return placed, attrs
+    # The labels themselves: a grid's own id also says which stretch it
+    # was cut from, which the labels may not show.
+    labels = [encode(x.values) for x in _label_blocks(coord)]
+    params = {"dim": dim, "dtype": str(coord.dtype), "units": coord.units}
+    operation = operation_id("Regrid", params | {"labels": labels})
+    return placed, stamp(attrs, [attrs], operation)
+
+
+def _held_labels(coord, array: tuple, at: int, spec: tuple):
+    """
+    The labels a member loads with along a stretch, or None if unknown.
+
+    Integer and time grids rebuild exactly from a row. A float grid
+    rebuilt from its ends and step can differ in the last place from the
+    labels its array holds (a file cut from a longer grid keeps that
+    grid's terms), so it stands only where the array's coordinate id (its
+    def key) confirms it; failing that, the stretch's grid over the
+    array's samples does where it has that id. `array` is the member's
+    first sample in its array, the array's coordinate as rebuilt and that
+    id; `at` is the member's first sample in its output, `spec` the
+    output's stretch.
+    """
+    start, whole, coord_id = array
+    if np.dtype(whole.dtype).kind != "f" or whole.data_id == coord_id:
+        return coord
+    grid = _held_grid(spec, at - start, len(whole), whole.units, coord_id)
+    return None if grid is None else grid[start : start + len(coord)]
+
+
+def _held_grid(spec: tuple, at: int, size: int, units, coord_id):
+    """
+    The stretch's grid over an array of ``size`` samples, if the array holds it.
+
+    `at` is where the array's first sample falls in the output, and
+    `coord_id` the id of the coordinate the array holds.
+    """
+    origin, num, den, count, phase, first, _, dtype = spec
+    if not 0 <= first + at <= count - size:
+        return None
+    terms = (origin, num, den, count, phase, first + at, size, dtype)
+    grid = stretch_coordinate(terms, units)
+    return grid if grid.data_id == coord_id else None
+
+
+def _same_labels(first, second) -> bool:
+    """Whether two coordinates hold exactly the same labels, dtype and units."""
+    if first.data_id == second.data_id:
+        return True
+    if (first.shape, first.dtype, first.units) != (
+        second.shape,
+        second.dtype,
+        second.units,
+    ):
+        return False
+    # coordinate equality forgives rounding, which an id must not
+    pairs = zip(_label_blocks(first), _label_blocks(second), strict=True)
+    return all(np.array_equal(x.values, y.values) for x, y in pairs)
+
+
+def _label_blocks(coord, size: int = 2**18):
+    """A coordinate a few megabytes at a time, so no grid is spelled out whole."""
+    return (coord[x : x + size] for x in range(0, len(coord), size))
+
+
+def _of_the_spool(patch: dc.Patch) -> dc.Patch:
+    """Return a member as one of the backend of the spool putting it together."""
+    # Before the members are joined, so those of another kind are its own.
+    backend = spool_backend()
+    return patch if backend is None else patch._with_backend(backend)
+
+
+def _on_stretch_grid(patch: dc.Patch, dim: str, row: Mapping) -> dc.Patch:
+    """The patch with its ``dim`` labels on its stretch's grid (see above)."""
+    coords, attrs = _regridded(patch.coords, patch.attrs, dim, row)
+    if coords is patch.coords:
+        return patch
+    with operation_context():
+        out = dc.Patch(data=patch.data, coords=coords, attrs=attrs, dims=patch.dims)
+    # The same data on other labels: of the backend they were of.
+    out._backend = patch._backend
+    return out
+
+
+def fill_on_grid(patch, dim: str, grid, merge, dtype=None):
+    """
+    Fill a fill plan's assembled members, as `Patch.fill_gaps` does, onto the
+    nearest positions of ``grid``; the fill, in ``dtype``, pads the rest.
+    """
+    fill_value = merge["fill_value"]
+    # proc imports from utils, so this is imported here
+    from dascore.proc.coords import (  # noqa: PLC0415
+        _fill_riders,
+        _fill_scalar,
+        _place_blocks,
     )
-    # A coordinate riding the chunked dimension describes samples which
-    # are not there, so it cannot come along; one riding any other
-    # dimension is the same for every patch here and does.
-    coords = drop_associated_coords(coords, plan_dim, "Filling the gaps along")
-    coords = coords._update_grid(plan_dim, **{plan_dim: coord})
-    dtype = np.dtype(row.get("_dtype") or np.float64)
-    data = np.full(coords.shape, _fill_scalar(fill_value, dtype), dtype=dtype)
-    attrs = _attrs_from_row(row, coords.dims, coord_names=set(coords.coord_map))
-    return dc.Patch(data=data, coords=coords, dims=coords.dims, attrs=attrs)
 
-
-def _whole_steps(ratio) -> int:
-    """How many whole steps fit in a ratio, forgiving float error at the edge."""
-    return int(np.floor(float(ratio) + _STEP_SNAP_RTOL))
-
-
-def _fill_limit(tolerance) -> tuple:
-    """
-    The widest hole a fill may close, as `Patch.fill_gaps` states limits.
-
-    A tolerance admits a spacing of so many steps; a hole of that spacing
-    is missing one fewer sample than it spans. An infinite count sets no
-    limit, which is the one way to ask for every hole to be filled.
-    """
-    if (count := tolerance.count) is not None:
-        if not np.isfinite(count):
-            return None, False
-        return max(int(np.floor(count)) - 1, 0), True
-    # an absolute excess is already stated per hole, not per spacing
-    return tolerance, False
-
-
-def fill_to_row(
-    patch: dc.Patch, dim: str, row: Mapping, fill_value, tolerance
-) -> dc.Patch:
-    """
-    Write the fill value into every sample an assembled output is missing.
-
-    Two kinds are missing, and only the whole output knows both. Inside
-    it are the holes a bridged gap left, whether the members were merged
-    across one or a single member carried one of its own. Outside them
-    are the edge positions a window laid over a hole advertises but no
-    source feeds. A row stating no evenly sampled window (a descending
-    coordinate, whose direction an envelope cannot express) keeps the
-    interior fill and is not padded.
-    """
-    # the placement and the cast check live with fill_gaps, which proc
-    # imports from utils
-    from dascore.proc.coords import _fill_scalar, _place_blocks  # noqa: PLC0415
-
-    # Bounded by the same tolerance which decided the merge: planning
-    # normally splits a patch at its holes, but a pending sample or
-    # relative selection keeps it from describing them, and the whole
-    # patch arrives here with its holes intact.
-    limit, samples = _fill_limit(tolerance)
+    if isinstance(patch.data, LazyArray):
+        coord = patch.get_coord(dim)
+        stated = dtype is None or patch.data.dtype == np.dtype(dtype)
+        if stated and coord.evenly_sampled and (grid is None or coord == grid):
+            # No gap to fill and nothing to cast: left as lazy as it was.
+            return patch
+        # A fill is written into the data, which a lazy patch holds none
+        # of: reading them is the fallback setting's to allow.
+        what = f"This fill cannot stay lazy: filling along {dim} writes into the data"
+        decide_fallback(what, "its data were read into memory")
+        patch = patch.load()
+    if dtype and patch.data.dtype != np.dtype(dtype):  # as its row states it
+        with operation_context():
+            patch = patch.new(data=cast_on_library(patch.data, np.dtype(dtype)))
+    # the size `Spool.fill_gaps` gave: samples and one, every gap, or a width
+    tol = merge["tolerance"]
+    samples = tol.count is not None and bool(np.isfinite(tol.count))
+    limit = int(tol.count) - 1 if samples else None if tol.count else tol
     patch = patch.fill_gaps(**{dim: limit}, fill_value=fill_value, samples=samples)
-    coord = patch.get_coord(dim)
-    bounds = _row_values(row, dim)
-    step = coord.step
-    # A row whose envelope the plan could not state -- a pending relative
-    # selection resolves against the patch, not the plan -- says nothing
-    # about where the window ends, so there is no span to pad out to.
-    if bounds is None or _is_null(step):
+    coord: Any = patch.get_coord(dim)  # numeric, as only those fill
+    if grid is None or coord == grid:
         return patch
-    # Counted on the samples' own grid and anchored on their own first
-    # label, so padding can only ever add positions around them: a target
-    # built from the window's edges instead would move every label
-    # whenever those edges did not land on the samples' grid.
-    low, high, _ = bounds
-    size = abs(step)
-    below = _whole_steps((coord.min() - low) / size)
-    above = _whole_steps((high - coord.max()) / size)
-    # the envelope orders values; the array may run the other way
-    before, after = (above, below) if step < step * 0 else (below, above)
-    if before <= 0 and after <= 0:
-        return patch
-    before, after = max(before, 0), max(after, 0)
-    target = get_coord(
-        start=coord.values[0] - before * step,
-        step=step,
-        shape=(before + len(coord) + after,),
-        units=coord.units,
-    )
+    sign = 1 if grid.sorted or len(grid) < 2 else -1
+    first = round(grid._samples_in((coord[0] - grid[0]) * sign)) if len(grid) else 0
+    start, stop = max(-first, 0), min(len(coord), len(grid) - first)
+    blocks = ((start, stop, first + start),) if stop > start else ()
+    if not is_numpy(patch.data):
+        # Placed on the grid by writing into a NumPy array.
+        decide_fallback(
+            f"Filling onto a grid has no {backend_name(patch.data)} implementation",
+            "the data were converted to numpy",
+            lazy=False,
+        )
     data = to_numpy(patch.data)
-    axis = patch.get_axis(dim)
     fill = _fill_scalar(fill_value, data.dtype)
-    blocks = ((0, data.shape[axis], before),)
-    data = _place_blocks(data, axis, len(target), blocks, fill)
-    coords = drop_associated_coords(patch.coords, dim, "Filling the gaps along")
-    # What the padding is and where it went, so the same chunk loaded twice
-    # is the same array rather than two random ids.
-    params = {"dim": dim, "value": fill_value, "before": before, "after": after}
+    data = _place_blocks(data, patch.get_axis(dim), len(grid), blocks, fill)
+    coords, riders = _fill_riders(
+        patch.coords, dim, len(grid), blocks, "Filling the gaps along"
+    )
+    # where the members went in the window, so loading twice gives one id
+    params = {"dim": dim, "value": fill_value, "first": first, "grid": grid}
     attrs = stamp(patch.attrs, [patch.attrs], try_operation_id("Fill", params))
     with operation_context():
         return patch.new(
-            data=data, coords=coords._update_grid(dim, **{dim: target}), attrs=attrs
+            data=data,
+            coords=coords._update_grid(dim, **{dim: grid}).update(**riders),
+            attrs=attrs,
         )
+
+
+def _loaded_to(data, dtype: np.dtype, via: np.dtype | None = None):
+    """
+    Return data, in memory if they were lazy, cast to a NumPy dtype.
+
+    `via` is the dtype the samples round at first, as the streaming buffer
+    rounds a member placed before a wider one.
+    """
+    if isinstance(data, LazyArray):
+        decide_fallback(
+            "This merge cannot stay lazy: its members are of different "
+            "dtypes, which promote a member at a time",
+            "its members were read into memory",
+        )
+        data = data.load()
+    if via is not None:
+        data = cast_on_library(data, via)
+    return cast_on_library(data, dtype)
 
 
 def _cast_via(dtype: np.dtype, chain: Sequence[np.dtype]) -> np.dtype | None:
@@ -706,12 +861,15 @@ class PatchAssembler:
     # recipe reads the window the index promised rather than the whole
     # array, so a file rewritten since would otherwise pass unnoticed.
     # Takes the joined member frame; the caller keeps what was recorded.
-    # Only a source measured now and found unchanged keeps the recipe.
-    sources_unchanged: Callable[[pd.DataFrame], bool] | None = None
+    # Only a source measured now and found unchanged keeps the recipe;
+    # with strict=False, only one measured and found changed fails.
+    sources_unchanged: Callable[..., bool] | None = None
     trim_dims: tuple[str, ...] = ()
     # Whether members carry coordinates the rows cannot rebuild, so the
     # index cannot stand for their patches (it can still size them).
     aux_coords: bool = False
+    # Attrs the plan restates on its output, so members' values never clash.
+    stamped: tuple[str, ...] = ()
 
     def _patch_from_instruction_df(self, joined):
         """Get the patches joined columns of instruction df."""
@@ -737,6 +895,20 @@ class PatchAssembler:
                     joined, df_dict_list, merge_dim, samples, units
                 )
                 return [patch]
+        if merging:
+            # Members whose merged size the rows do not state are merged as
+            # patches; joining lazy ones keeps them lazy where it can.
+            out = self._loaded_members(joined, df_dict_list, merge_dim, units)
+            out = _force_patch_merge(out, merge_kwargs=self.merge_kwargs)
+        else:
+            out = self._loaded_members(joined, df_dict_list, merge_dim, units)
+        patches = [x["patch"] for x in out]
+        if len(patches) == 1 and df_dict_list:
+            patches = [self._on_grid(patches[0], joined, df_dict_list[0])]
+        return patches
+
+    def _loaded_members(self, joined, df_dict_list, merge_dim, units) -> list[dict]:
+        """Return each member as a patch, with what merging needs of its coords."""
         out = []
         target_units = None
         for patch_kwargs in df_dict_list:
@@ -747,9 +919,18 @@ class PatchAssembler:
             info = patch.coords._get_dim_summary()
             info["patch"] = patch
             out.append(info)
-        if len(out) > expected_len:
-            out = _force_patch_merge(out, merge_kwargs=self.merge_kwargs)
-        return [x["patch"] for x in out]
+        return out
+
+    def _on_grid(self, patch, joined, row) -> dc.Patch:
+        """The patch on its stretch's grid, unless a source changed since planning."""
+        unchanged, spec = self.sources_unchanged, row.get(f"_{self.plan_dim}_stretch")
+        if (
+            isinstance(spec, tuple)
+            and unchanged
+            and not unchanged(joined, strict=False)
+        ):
+            return patch  # its samples are not the ones the plan numbered
+        return _on_stretch_grid(patch, self.plan_dim, row)
 
     def _load_trimmed_patch(self, patch_kwargs, joined, units=None) -> dc.Patch:
         """Load a single patch and trim it to its instruction range."""
@@ -768,8 +949,16 @@ class PatchAssembler:
         # and its trim dims are narrowed, everything else loads untouched.
         trims = (self.plan_dim, self.trim_dims)
         if select_kwargs := _plan_trim_kwargs(patch, source_kwargs, *trims):
+            # a window of the member, named by the samples it keeps
             patch = patch.select(**_as_plan_units(patch, select_kwargs, patch_kwargs))
-        return patch if units is None else patch.convert_units(units)
+        # Already in the plan's units, spelled as the plan spells them,
+        # there is nothing to convert, and a lazy member is not asked to
+        # run what would do nothing. The same quantity spelled another way
+        # is still converted, which restates its units.
+        stated = get_quantity(patch.attrs.data_units)
+        if units is None or str(stated) == str(get_quantity(units)):
+            return _of_the_spool(patch)
+        return _of_the_spool(patch.convert_units(units))
 
     def _merge_patches_streaming(
         self, joined, df_dict_list, merge_dim, samples, units=None
@@ -790,9 +979,10 @@ class PatchAssembler:
         metas = self._member_meta_from_index(df_dict_list)
         if metas is not None:
             out = self._merge_from_index(joined, df_dict_list, merge_dim, metas)
-            if out is not None:
-                return out
-        return self._stream(joined, df_dict_list, merge_dim, samples, units)
+            if out is not None:  # its sources were found unchanged
+                return _on_stretch_grid(out, self.plan_dim, df_dict_list[0])
+        out = self._stream(joined, df_dict_list, merge_dim, samples, units)
+        return self._on_grid(out, joined, df_dict_list[0])
 
     def _merge_from_index(self, joined, df_dict_list, merge_dim, metas):
         """
@@ -814,8 +1004,19 @@ class PatchAssembler:
             return None
         if self.sources_unchanged is not None and not self.sources_unchanged(joined):
             return None
+        backend = read_backend()
         try:
-            data = recipe.load()
+            # Under a lazy backend the recipe is the patch's data: nothing
+            # is read, and a file which does not hold the array its row
+            # described says so when the data are asked for.
+            data = recipe.load() if backend is None else backend.from_recipe(recipe)
+            # A backend which made another array than the recipe describes
+            # says so on the patch path, where each member is checked.
+            if (tuple(data.shape), _as_numpy_dtype(data.dtype)) != (
+                recipe.shape,
+                recipe.dtype,
+            ):
+                return None
         except (InvalidFiberIOError, ParameterError):
             # the resource did not hold the array its row described: a
             # different shape, or fewer axes than the windows name
@@ -823,7 +1024,38 @@ class PatchAssembler:
         coords = [meta.coords for meta in metas]
         attrs = [meta.attrs for meta in metas]
         defaults = _row_defaults(df_dict_list[0])
-        return self._assemble(data, dims, merge_dim, coords, attrs, defaults)
+        grid = self._stretch_held(df_dict_list, metas)
+        return self._assemble(
+            data, dims, merge_dim, coords, attrs, df_dict_list, defaults, grid
+        )
+
+    def _stretch_held(self, rows, metas):
+        """
+        The output's grid where every member's file holds its stretch's grid.
+
+        A float stretch's grid joins the id where it moves the members'
+        labels, and the rows rebuild those only to the last place (see
+        `_held_labels`). A file cut from that grid keeps its terms, which
+        its coordinate id confirms; the members' labels then join to the
+        grid itself, as the files' own do on the patch path, and the grid
+        moves none. None at the first member it does not confirm.
+        """
+        dim = self.plan_dim
+        spec, first = rows[0].get(f"_{dim}_stretch"), metas[0].coords.coord_map[dim]
+        floats = isinstance(spec, tuple) and np.dtype(first.dtype).kind == "f"
+        # a member sized from its envelope names no samples of its array
+        if not (floats and ids_enabled() and all(x.window for x in metas)):
+            return None
+        at, units = 0, first.units
+        for row, meta in zip(rows, metas, strict=True):
+            axis = meta.dims.index(dim)
+            start = meta.window[axis].indices(meta.extent[axis])[0]
+            coord_id = def_key_data_id(row.get(f"_{dim}_def_key"))
+            size = meta.extent[axis]
+            if _held_grid(spec, at - start, size, units, coord_id) is None:
+                return None
+            at += meta.coords.shape[axis]
+        return stretch_coordinate(spec, units) if at == spec[6] else None
 
     def _recipe(self, rows, metas, dims, axis) -> Recipe | None:
         """
@@ -873,6 +1105,93 @@ class PatchAssembler:
             meta.attrs = meta.attrs.update(data_id=source.data_id)
         return source
 
+    def layout_data_id(self, rows, stored=None) -> str | None:
+        """
+        The data id loading gives one output, from its member rows alone.
+
+        Nothing is read. Each member is its array's id, or the window a
+        trim keeps of it (`stored_window_id`), laid out and put on a grid
+        as assembly does. `stored` holds, beside each row, the index's row
+        for the array the member is cut from, which a member row trimmed
+        before planning no longer states itself. None where loading could
+        name the output otherwise: a member converted to other units, one
+        the rows cannot place, or a float grid whose labels they cannot
+        confirm (see `_held_labels`) or, joined with other members, cannot
+        rebuild, so whether loading moves one is unknown.
+        """
+        dim, stored = self.plan_dim, stored or [None] * len(rows)
+        if len({_stated_unit(x.get("data_units")) for x in rows}) > 1:
+            return None  # loading converts the later members
+        # members in the output coordinate's order, as assembly sorts them
+        descending = all(to_float(_as_numpy(x[f"{dim}_step"])) < 0 for x in rows)
+        order = sorted(
+            range(len(rows)), key=lambda x: rows[x][f"{dim}_min"], reverse=descending
+        )
+        members = [self._member_layout(rows[x], stored[x]) for x in order]
+        if None in members:
+            return None
+        ids, coords, arrays = zip(*members, strict=True)
+        offsets = [0, *accumulate(len(x) for x in coords)][:-1]
+        data_id = ids[0]
+        if len(ids) > 1:
+            conflict = self.merge_kwargs.get("conflict") or "raise"
+            data_id = derive(ids, merge_operation(merge_layout(dim, offsets, conflict)))
+        first = rows[order[0]]
+        if not isinstance(spec := first.get(f"_{dim}_stretch"), tuple):
+            return data_id  # only a stretch's grid moves labels
+        held = [
+            _held_labels(*x, spec) for x in zip(coords, arrays, offsets, strict=True)
+        ]
+        if None in held:
+            return None
+
+        def placed(labels) -> str:
+            """The id the output takes when its members hold ``labels``."""
+            each = [get_coord_manager({dim: x}, dims=(dim,)) for x in labels]
+            joined = _get_merged_coord(dim, each)
+            attrs = dc.PatchAttrs(data_id=data_id)
+            return _regridded(joined, attrs, dim, first)[1].data_id
+
+        # Members merged from the index keep the labels their rows rebuild
+        # unless every file holds the stretch's grid (`_stretch_held`), and
+        # merged as patches the files' own; the id stands where both name
+        # the output alike. One member always loads as a patch.
+        on_grid = all(x is not y for x, y in zip(held, coords, strict=True))
+        both = [held] if len(held) == 1 or on_grid else [held, coords]
+        named = {placed(x) for x in both}
+        return named.pop() if len(named) == 1 else None
+
+    def _member_layout(self, row: Mapping, stored: Mapping | None):
+        """
+        A member's id, its labels along the plan's dimension, and its array
+        there (see `_held_labels`), or None.
+        """
+        dim, data_id = self.plan_dim, row.get("data_id")
+        if row.get("_modified") or _is_missing(data_id):
+            whole = self._whole_source(row) or stored
+            if whole is None or (found := _stored_window(row, whole)) is None:
+                return None
+            # the array's own labels: an envelope only rounds them
+            coord_id = def_key_data_id(whole.get(f"_{dim}_def_key"))
+            return found[0], found[1][dim], (*found[2][dim], coord_id)
+        if any(_units_converted(row, x) for x in str(row["dims"]).split(",")):
+            return None
+        units = _stated_unit(row.get(f"_{dim}_units"))
+        coord = coord_from_row(row, dim, units=units)
+        if coord is None:
+            return None
+        coord = coord_at_stored_unit(coord, row, dim) or coord
+        coord_id = def_key_data_id(row.get(f"_{dim}_def_key"))
+        return data_id, coord, (0, coord, coord_id)
+
+    def _whole_source(self, row: Mapping) -> Mapping | None:
+        """The row for the whole array a cut member's row trims, if it says."""
+        ends = [source_range_column(self.plan_dim, x) for x in SOURCE_RANGE_ENDS]
+        if any(_is_null(row.get(x)) for x in ends) or self.trim_dims:
+            return None
+        names = [f"{self.plan_dim}_{x}" for x in ("min", "max", "step")]
+        return {**row, **{x: row[y] for x, y in zip(names, ends, strict=True)}}
+
     def describe_output(self, rows, units=None) -> OutputMeta | None:
         """
         What one output is, from its member rows in order; nothing is read.
@@ -910,10 +1229,16 @@ class PatchAssembler:
         coords, attrs = metas[0].coords, metas[0].attrs
         if len(metas) > 1:
             coords, attrs = self._merged_meta(
-                self.plan_dim, [x.coords for x in metas], [x.attrs for x in metas]
+                self.plan_dim,
+                [x.coords for x in metas],
+                [x.attrs for x in metas],
+                rows,
             )
+        if (grid := self._stretch_held(rows, metas)) is not None:
+            coords = coords._update_grid(self.plan_dim, **{self.plan_dim: grid})
         if not all(known):
             attrs = attrs.update(data_id="")
+        coords, attrs = _regridded(coords, attrs, self.plan_dim, rows[0])
         return OutputMeta(dims, coords, attrs, chain[-1], metas)
 
     def _stream(self, joined, df_dict_list, merge_dim, samples, units=None):
@@ -927,9 +1252,31 @@ class PatchAssembler:
         buffer, offset, axis, dims = None, 0, None, None
         coords, attrs = [], []
         target_units = None
-        for patch_kwargs in df_dict_list:
+        # Made of several, the merged patch is of the first one's backend.
+        first = None
+        for number, patch_kwargs in enumerate(df_dict_list):
             patch = self._load_trimmed_patch(patch_kwargs, joined, units)
+            first = patch._backend if number == 0 else first
             patch, target_units = _match_merge_units(patch, merge_dim, target_units)
+            if not is_numpy(patch.data):
+                # Lazy, or on another library: joined where the members
+                # are, not copied into a NumPy buffer. What is in the buffer
+                # already is joined with them, as one array in memory.
+                held = []
+                if buffer is not None and axis is not None:
+                    head = broadcast_for_index(buffer.ndim, axis, slice(0, offset))
+                    held.append(buffer[head])
+                out = self._joined(
+                    joined,
+                    patch,
+                    df_dict_list[number + 1 :],
+                    merge_dim,
+                    units,
+                    target_units,
+                    held=(held, coords, attrs, dims),
+                    rows=df_dict_list,
+                )
+                return out._with_backend(first)
             data, coord = patch.data, patch.coords
             if dims is None:
                 dims = patch.dims
@@ -975,11 +1322,67 @@ class PatchAssembler:
         assert dims is not None
         if offset != buffer.shape[axis]:  # over-estimated; trim excess.
             buffer = buffer[broadcast_for_index(buffer.ndim, axis, slice(0, offset))]
-        return self._assemble(buffer, dims, merge_dim, coords, attrs)
+        out = self._assemble(buffer, dims, merge_dim, coords, attrs, df_dict_list)
+        return out._with_backend(first)
 
-    def _assemble(self, data, dims, merge_dim, coords, attrs, defaults=None):
+    def _joined(
+        self, joined, patch, rest, merge_dim, units, target_units, *, held, rows
+    ):
+        """
+        Merge members which are not NumPy arrays by joining them where they are.
+
+        A lazy member which is a window of what is stored stays one, and the
+        merged patch reads nothing; members on another library are joined
+        there. What cannot be joined so is read or converted as the
+        `numpy_fallback` setting allows, as is joining them with members
+        already copied into memory. The dtype is promoted a member at a
+        time, as the buffer of NumPy members promotes it.
+
+        `patch` is the first member which is not NumPy, `rest` the rows
+        after it, and `held` the data, coordinates, attrs and dimensions of
+        the members before it, already in memory.
+        """
+        data, coords, attrs, dims = held
+        data, coords, attrs = list(data), list(coords), list(attrs)
+        dims = dims or patch.dims
+        patches = [patch]
+        for patch_kwargs in rest:
+            patch = self._load_trimmed_patch(patch_kwargs, joined, units)
+            patch, target_units = _match_merge_units(patch, merge_dim, target_units)
+            patches.append(patch)
+        for patch in patches:
+            if patch.dims != dims:
+                # the same member with its axes in the merge's order
+                patch = patch.transpose(*dims)
+            data.append(patch.data)
+            coords.append(patch.coords)
+            attrs.append(patch.attrs)
+        # Refused before anything is read or cast for them.
+        _refuse_mixed(data, "Merging patches")
+        dtypes = [_as_numpy_dtype(x.dtype) for x in data]
+        if len(set(dtypes)) > 1:
+            # Promoted a member at a time, rounding where the buffer of NumPy
+            # members rounds them, so both routes give the same values.
+            chain, casts = _cast_chain(dtypes)
+            data = [
+                _loaded_to(x, chain[-1], via)
+                for x, via in zip(data, casts, strict=True)
+            ]
+        try:
+            merged = join(data, axis=dims.index(merge_dim))
+        except (ParameterError, ValueError) as e:
+            msg = (
+                f"Cannot merge patches; their shapes are incompatible "
+                f"along the dimensions not being merged ({merge_dim})."
+            )
+            raise CoordMergeError(msg) from e
+        return self._assemble(merged, dims, merge_dim, coords, attrs, rows)
+
+    def _assemble(
+        self, data, dims, merge_dim, coords, attrs, rows, defaults=None, grid=None
+    ):
         """Build the merged patch from the members' data, coords and attrs."""
-        coords, attrs = self._merged_meta(merge_dim, coords, attrs)
+        coords, attrs = self._merged_meta(merge_dim, coords, attrs, rows, grid)
         # The merge drops empty and conflicting attrs, which the first
         # member's vendor model fills with its defaults; rows rebuild base
         # attrs, so restate them.
@@ -992,8 +1395,13 @@ class PatchAssembler:
         with operation_context():
             return dc.Patch(data=data, coords=coords, attrs=attrs, dims=list(dims))
 
-    def _merged_meta(self, merge_dim, coords, attrs):
-        """The coordinates and attrs members merged along ``merge_dim`` have."""
+    def _merged_meta(self, merge_dim, coords, attrs, rows, grid=None):
+        """
+        The coordinates and attrs members merged along ``merge_dim`` have.
+
+        ``grid`` is the merged coordinate where the members are known to
+        hold it (`_stretch_held`), so their labels need not be joined.
+        """
         # Ensure the loaded patches only vary along the expected dimension,
         # the same requirement _force_patch_merge enforces.
         summary_df = pd.DataFrame([coord._get_dim_summary() for coord in coords])
@@ -1005,14 +1413,21 @@ class PatchAssembler:
             )
             raise CoordMergeError(msg)
         attr_kwargs, coord_kwargs = _split_coord_merge_kwargs(self.merge_kwargs)
-        conf = attr_kwargs.get("conflict", None)
-        drop_conflicting = conf in {"drop", "keep_first"}
-        new_coord = _get_merged_coord(
-            summary_df, merge_dim, coords, drop_conflicting, **coord_kwargs
-        )
+        if grid is None:
+            new_coord = _get_merged_coord(merge_dim, coords, **coord_kwargs)
+        else:
+            new_coord = merge_coord_managers(
+                coords, dim=merge_dim, dim_coord=grid, **coord_kwargs
+            )
         warn_if_histories_differ(attrs, "Merging")
+        lengths = [x.shape[x.dims.index(merge_dim)] for x in coords]
         new_attrs = combine_patch_attrs(
-            attrs, **attr_kwargs, merge_params=self.merge_kwargs
+            attrs,
+            **attr_kwargs,
+            drop_attrs=self.stamped,
+            merge_params=merge_layout(
+                merge_dim, [0, *accumulate(lengths)][:-1], coord_kwargs["conflict"]
+            ),
         )
         return new_coord, new_attrs
 
@@ -1150,8 +1565,16 @@ class PatchAssembler:
         Convert the dataframe to a list of dicts for iteration.
 
         This is significantly faster than iterating rows. Empty strings
-        (missing format fields on file rows) normalize to None; stored
-        relative paths pass through unchanged — the catalog's resolver
-        owns resolving them against the spool root.
+        (missing format fields on file rows) normalize to None, but not a
+        stamp's: a member which is another plan's output is stamped from
+        its row, which must say what its catalog presents. Stored relative
+        paths pass through unchanged — the catalog's resolver owns
+        resolving them against the spool root.
         """
-        return df.replace("", None).to_dict("records")
+        return [
+            {
+                k: None if isinstance(v, str) and not v and k not in self.stamped else v
+                for k, v in row.items()
+            }
+            for row in df.to_dict("records")
+        ]

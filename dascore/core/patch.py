@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final, Literal, Self
+from uuid import uuid4
 
 import numpy as np
 from numpy.typing import NDArray
@@ -13,15 +15,20 @@ import dascore.proc.basic
 import dascore.proc.coords
 import dascore.utils.io
 from dascore import transform
+from dascore._lazy.array import BaseLazyArray, LazyArray, lazy_array
+from dascore._lazy.recipe import Recipe
+from dascore.backends import ArrayBackend, LazyBackend, _settled, get_backend
 from dascore.compat import DataArray, array
 from dascore.core.attrs import PatchAttrs
-from dascore.core.coordmanager import CoordManager, get_coord_manager
+from dascore.core.coordmanager import BaseCoordManager, CoordManager
 from dascore.core.patch_meta import PatchMeta, _as_dtype
 from dascore.core.processor import check_patch_listings
+from dascore.core.provider import providing
 from dascore.core.source import ArraySource
 from dascore.models import ArrayLike
 from dascore.proc.adaptive_spectral_filter import AdaptiveSpectralFilter
-from dascore.proc.tile_apply import TileApply
+from dascore.proc.impulse import PatchImpulseWindow
+from dascore.proc.window import PatchWindow
 from dascore.transform.spectral_descriptors import (
     NegativeFrequencies,
     SpectralFormat,
@@ -49,6 +56,11 @@ from dascore.utils.identity import (
     operation_context,
 )
 from dascore.utils.namespace import NamespaceOwner
+
+
+def _is_lazy(data) -> bool:
+    """Whether an array's values are read only when asked for."""
+    return isinstance(data, BaseLazyArray) or backend_name(data) == "dask"
 
 
 def _handed_array_attrs(attrs):
@@ -109,6 +121,21 @@ class Patch(NamespaceOwner, PatchMeta):
     Coords and a dtype describe data without holding any, which is a
     [`PatchMeta`](`dascore.PatchMeta`); see
     [`drop_data`](`dascore.Patch.drop_data`).
+
+    NumPy ufuncs and most NumPy functions take patches and return patches,
+    with coordinates following the data:
+
+    - Reductions such as `np.mean(patch, axis=1)` keep the reduced dimension
+      at length one, with or without `keepdims`.
+    - `np.transpose`, `np.swapaxes`, `np.squeeze` and the `np.flip` family
+      call the matching patch methods.
+    - `np.diff` labels each difference with the midpoint of its two samples,
+      drops coordinates that depend on that dimension, and refuses
+      `prepend` and `append`.
+    - `np.gradient` returns one patch per axis.
+    - `np.sort`, `np.argsort`, `np.partition` and `numpy.fft` functions raise
+      a `ParameterError`; apply them to `patch.data`, or use
+      [`dft`](`dascore.Patch.dft`).
     """
 
     data: ArrayLike
@@ -135,6 +162,8 @@ class Patch(NamespaceOwner, PatchMeta):
             data = dascore.utils.io.xarray_to_patch(data)
         # Init Patch from Patch-like
         if isinstance(data, Patch):
+            # Of the backend the patch it is made from is of.
+            self._backend = data._backend
             data, attrs, coords = data._data, data.attrs, data.coords
         elif isinstance(data, PatchMeta):
             # Metadata describes data; it is not data, and no patch can be
@@ -149,7 +178,7 @@ class Patch(NamespaceOwner, PatchMeta):
             # operation nothing says the two belong together, so the array
             # is one of its own; where it came from still stands.
             attrs = _handed_array_attrs(attrs)
-        if dims is None and isinstance(coords, CoordManager):
+        if dims is None and isinstance(coords, BaseCoordManager):
             dims = coords.dims
         # By this point, everything should be defined.
         if data is None or coords is None or dims is None:
@@ -158,8 +187,13 @@ class Patch(NamespaceOwner, PatchMeta):
                 "coords and a dtype alone describe data, which is a PatchMeta."
             )
             raise ValueError(msg)
+        # A recipe is data nothing has been done to yet. Held bare it would
+        # read as numpy, and every operation would load it unasked.
+        if isinstance(data, Recipe):
+            with providing(self._provider):
+                data = lazy_array(data)
         data = array(data)
-        coords = get_coord_manager(coords, dims=dims, shape=data.shape)
+        coords = self._coord_manager(coords, dims=dims, shape=data.shape)
         data = array(coords.validate_data(data))
         if dtype is not None and _as_dtype(dtype) != _as_dtype(data.dtype):
             msg = f"The data are {data.dtype}, not the dtype given: {dtype}."
@@ -313,9 +347,101 @@ class Patch(NamespaceOwner, PatchMeta):
         return self._data.dtype
 
     @property
-    def backend(self) -> str:
-        """Return the array backend the data are in."""
+    def _kernel_key(self) -> str:
+        """Return what the data are, which their kernels are resolved under."""
         return backend_name(self._data)
+
+    @property
+    def backend(self) -> ArrayBackend | None:
+        """
+        Return the backend the patch is of, or None if it was given none.
+
+        A patch of a backend holds that backend's arrays, and its
+        operations run the kernels registered under the backend's name. One
+        of no backend holds whatever array it was given.
+
+        Examples
+        --------
+        >>> import dascore as dc
+        >>> from dascore.backends import NumpyBackend
+        >>>
+        >>> patch = dc.get_example_patch()
+        >>> assert patch.backend is None
+        >>> assert patch.set_backend("numpy").backend == NumpyBackend()
+        """
+        return self._backend
+
+    def set_backend(self, backend: str | ArrayBackend | None) -> Self:
+        """
+        Return the patch as one of a backend's.
+
+        The patch is what a spool which held it, set to the backend, would
+        hand out: its data are made the backend's own arrays, and every
+        patch made from it is of the backend too.
+
+        Parameters
+        ----------
+        backend
+            An [`ArrayBackend`](`dascore.backends.ArrayBackend`), or the
+            name of a registered one, as
+            [`Spool.set_backend`](`dascore.core.spool.Spool.set_backend`)
+            takes it. None leaves the data as they are, of no backend.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> import dascore as dc
+        >>>
+        >>> patch = dc.get_example_patch().set_backend("numpy")
+        >>> # Other data given to it are made its backend's.
+        >>> out = patch.new(data=patch.data.tolist())
+        >>> assert isinstance(out.data, np.ndarray) and out.backend == patch.backend
+
+        Notes
+        -----
+        - A patch in memory set to a lazy backend stays in memory, on the
+          backend the lazy one computes on: a lazy patch is a promise to
+          read, and there is nothing to read. Set a spool of the file to
+          the lazy backend for one.
+        - A lazy patch set to a backend in memory is loaded, computed on
+          that backend.
+        """
+        if backend is not None:
+            backend = get_backend(backend)
+            # Refused here, if it cannot be used.
+            backend._check()
+        return self._with_backend(backend)
+
+    def _with_backend(self, backend: ArrayBackend | None) -> Self:
+        """Return the patch as one of a backend's; see `set_backend`."""
+        data = self._data
+        eager = backend is not None and not isinstance(backend, LazyBackend)
+        if isinstance(data, LazyArray) and eager:
+            # Computed on the backend asked for, which its pending steps are
+            # asked about, so nothing is converted.
+            data = data._with_backend(backend).load()
+        elif isinstance(data, BaseLazyArray) and eager:
+            # Another package's lazy array is read into memory, then put on
+            # the backend as any array in memory is.
+            data = to_numpy(data)
+        new, kept = _settled(backend, data)
+        if new is self._data and kept == self._backend:
+            return self
+        # Of no backend while the data are put, so they are not made the
+        # old one's again.
+        out = copy.copy(self)
+        # Another patch than the one it was made from, which a spool
+        # holding both tells apart.
+        out._instance_id = uuid4().hex
+        out._backend = None
+        if new is not self._data:
+            # Inside an operation, so the attrs are taken to describe the array.
+            with operation_context():
+                out = out.update(data=new)
+            # Where its file is stands, so it can still say what it was read from.
+            out._source = self._source
+        out._backend = kept
+        return out
 
     def drop_data(self) -> PatchMeta:
         """
@@ -339,24 +465,72 @@ class Patch(NamespaceOwner, PatchMeta):
             coords=self.coords,
             attrs=self.attrs,
             dtype=self.dtype,
-            backend=self.backend,
             source=self._source,
         )
+        out._kernel_key = self._kernel_key
+        out._backend = self._backend
         # What `to_patch` builds: this patch's class, so an operation which
         # drops the data and fills them again keeps a subclass.
         out._patch_type = type(self)
         return out
+
+    def load(self) -> Self:
+        """
+        Return the patch with its data read into memory, keeping its id.
+
+        A patch whose data are already in memory is handed back as it is.
+        Otherwise its array is read, and every operation pending on it is
+        run, and the result holds that array under the same attrs and
+        `data_id`: the array read is the one the patch described.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> import dascore as dc
+        >>> from dascore.core.source import ArraySource
+        >>> from dascore._lazy.recipe import Recipe
+        >>>
+        >>> recipe = Recipe.from_source(ArraySource.full((3, 2), 1.0))
+        >>> lazy = dc.Patch(data=recipe, coords={"x": range(3), "y": range(2)},
+        ...                 dims=("x", "y"))
+        >>> loaded = lazy.load()
+        >>> assert loaded.attrs.data_id == lazy.attrs.data_id
+        >>> assert isinstance(loaded.data, np.ndarray)
+        >>> assert loaded.load() is loaded
+        """
+        data = self._data
+        if not _is_lazy(data):
+            return self
+        # Inside an operation, so the attrs are taken to describe the array.
+        with operation_context():
+            # A lazy array loads itself, so an error from one of its steps
+            # is the one raised.
+            if isinstance(data, LazyArray):
+                return self.update(data=data.load())
+            # Another kind of promise, which in memory is NumPy's: on the
+            # backend a lazy one computes on, or else of no backend, since
+            # its own would make a promise of it again.
+            lazy = isinstance(self._backend, LazyBackend)
+            patch = self if lazy else self._with_backend(None)
+            return patch.update(data=to_numpy(data))
 
     def _new_like(self, data, coords: CoordManager, attrs: PatchAttrs, dtype=None):
         """Return a patch of this one's class; without new data it keeps its own."""
         # A dtype is handed on only when one was asked for: a subclass's
         # `__init__` need not take one, and the data already state theirs.
         extra = {} if dtype is None else {"dtype": dtype}
-        data = self._data if data is None else data
+        backend = self._backend
+        if data is None:
+            data = self._data
+        else:
+            # A patch of a backend holds that backend's arrays.
+            data, backend = _settled(backend, data)
         # The ids were settled before this; the constructor names an array
         # nothing else has spoken for, which this is not.
         with operation_context():
-            return type(self)(data=data, coords=coords, attrs=attrs, **extra)
+            out = type(self)(data=data, coords=coords, attrs=attrs, **extra)
+        out._backend = backend
+        return out
 
     def _reattach(self, out: PatchMeta, attrs: PatchAttrs) -> Patch:
         """Return `out` under `attrs`, carrying this patch's unchanged data."""
@@ -407,9 +581,9 @@ class Patch(NamespaceOwner, PatchMeta):
     def radians_to_strain(
         self,
         gauge_length: Any = None,
-        wave_length: float = 1550.0 * 10 ** (-9),
+        wave_length: float | None = None,
         stress_constant: float = 0.79,
-        refractive_index: float = 1.445,
+        refractive_index: float | None = None,
     ) -> Self:
         """Convert phase data to strain or strain rate."""
         return transform.RadiansToStrain(
@@ -445,17 +619,17 @@ class Patch(NamespaceOwner, PatchMeta):
         """Transpose the data array to any dimension order."""
         return dascore.proc.coords.Transpose(dims=dims).run(self)
 
-    def snap_coords(self, *coords, reverse: bool = False) -> Self:
+    def snap_coords(
+        self, *coords, reverse: bool = False, step=None, max_shift=None
+    ) -> Self:
         """Snap coordinates to evenly sampled versions of themselves."""
-        return dascore.proc.coords.SnapCoords(coords=coords, reverse=reverse).run(self)
+        return dascore.proc.coords.SnapCoords(
+            coords=coords, reverse=reverse, step=step, max_shift=max_shift
+        ).run(self)
 
     def sort_coords(self, *coords, reverse: bool = False) -> Self:
         """Sort the patch along one or more coordinates."""
         return dascore.proc.coords.SortCoords(coords=coords, reverse=reverse).run(self)
-
-    def drop_private_coords(self) -> Self:
-        """Drop coordinates whose names start with an underscore."""
-        return dascore.proc.coords.DropPrivateCoords().run(self)
 
     def make_broadcastable_to(self, shape: tuple[int, ...], drop_coords=False) -> Self:
         """Make the patch broadcastable to a given shape."""
@@ -561,9 +735,19 @@ class Patch(NamespaceOwner, PatchMeta):
             copy=copy, relative=relative, samples=samples, **kwargs
         ).run(self)
 
-    def correlate(self, samples: bool = False, **kwargs) -> Self:
-        """Correlate source row/columns in a 2D patch with all other row/columns."""
-        return dascore.proc.Correlate(samples=samples, **kwargs).run(self)
+    def correlate(
+        self,
+        samples: bool = False,
+        *,
+        lag_dim: str | None = None,
+        normalize: bool = False,
+        other: Patch | None = None,
+        **kwargs,
+    ) -> Self:
+        """Correlate source row/columns in a patch with all other row/columns."""
+        return dascore.proc.Correlate(
+            samples=samples, lag_dim=lag_dim, normalize=normalize, other=other, **kwargs
+        ).run(self)
 
     def correlate_shift(self, dim: str, undo_weighting: bool = True) -> Self:
         """Apply a shift to the patch data to undo correlation in frequency domain."""
@@ -814,30 +998,204 @@ class Patch(NamespaceOwner, PatchMeta):
             **kwargs,
         ).run(self)
 
-    def tile_apply(
+    def window(
         self,
         /,
-        function: Callable,
         *,
-        mode: str = "overlap_add",
         overlap: Any = None,
+        step: Any = None,
+        samples: bool = False,
         taper: Any = None,
         analysis: Any = None,
-        samples: bool = False,
-        engine: str = "auto",
+        ends: str = "pad",
+        align: str = "center",
+        fill: Any = None,
         **kwargs,
-    ) -> Self:
-        """Apply a function to overlapping tiles of the patch."""
-        return TileApply(
-            function=function,
-            mode=mode,
+    ) -> PatchWindow:
+        """
+        Declare windows over the patch, to work in or to reduce.
+
+        Nothing is computed. A call on what this returns is one operation,
+        and gives back a patch:
+
+        - a patch operation, such as ``window(time=10).detrend("time")``,
+          runs in each window and the windows are blended back;
+        - [`apply`](`dascore.proc.window.PatchWindow.apply`) does the same
+          with any function, or stacks the windows instead;
+        - a reduction, such as ``mean``, gives one value for each window.
+
+        See [`PatchWindow`](`dascore.proc.window.PatchWindow`).
+
+        Parameters
+        ----------
+        overlap
+            How far each window reaches into the next, in coordinate units
+            or, with `samples`, in samples; a percent is a fraction of the
+            window; a mapping gives each dimension its own.
+        step
+            How far each window advances, given instead of `overlap`.
+        samples
+            If True, windows, overlaps and steps are sample counts.
+        taper
+            For windows which are blended: the shape of the ramps
+            neighbouring windows are blended under -- any name
+            `dascore.utils.signal.get_window` knows. Hann when not given;
+            ``"triang"`` blends linearly. The ramps are made complementary,
+            so windows left unchanged blend back to the input exactly. Not
+            applied in ``"stack"`` mode, where `Patch.reassemble` takes the
+            taper instead.
+        analysis
+            For windows which are blended: a window each one is multiplied
+            by before the operation or function sees it -- any name,
+            ``(name, parameter)`` tuple, or one-dimensional array
+            `get_window` knows, applied along every windowed dimension, or
+            a list with one per windowed dimension in the patch's dimension
+            order. The windows are then blended
+            back under its dual, so the blend is still exact. Exclusive
+            with `taper`.
+        ends
+            For a reduction: what becomes of a window which reaches past
+            either end of the data. ``"pad"`` keeps it, with a value of
+            NaN unless a `fill` is given; ``"drop"`` leaves it out;
+            ``"partial"`` keeps it, reduced over the samples it has, under
+            the label the whole window would have.
+        align
+            For a reduction: which sample of a window labels it:
+            ``"center"``, the middle one (the later of two for an even
+            window); ``"right"``, the last; ``"left"``, the first.
+            ``"middle"`` places windows as ``"left"`` does and labels each
+            halfway between its first and last sample, between two samples
+            for an even window.
+        fill
+            The value a window holds where it reaches beyond the data. For
+            windows which are blended, zero when not given. For a
+            reduction, giving one has the incomplete windows computed over
+            data filled out with it, rather than left as NaN.
+        **kwargs
+            The dimensions to window and the window along each, such as
+            ``time=0.5`` (seconds) or ``time=64, distance=16, samples=True``.
+            A dimension named as one of the options above cannot be given.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> import dascore as dc
+        >>> from dascore.units import percent
+        >>> patch = dc.get_example_patch()
+        >>>
+        >>> # A moving average over half a second, shaped like the patch.
+        >>> smooth = patch.window(time=0.5).mean()
+        >>>
+        >>> # One mean each quarter second, labelled where each window ends.
+        >>> means = patch.window(time=0.5, step=0.25, align="right").mean()
+        >>>
+        >>> # Means of pairs of channels, each labelled between its two.
+        >>> pairs = patch.window(distance=2, step=2, samples=True, align="middle")
+        >>> stacked = pairs.mean()
+        >>>
+        >>> # Windows overlapping by a quarter, blended linearly.
+        >>> window = patch.window(time=0.5, overlap=25 * percent, taper="triang")
+        >>> out = window.apply(lambda tiles: tiles - tiles.mean(axis=-1, keepdims=True))
+        >>>
+        >>> # A trend taken out of each second, not out of the whole patch.
+        >>> local = patch.window(time=1).detrend("time")
+
+        Notes
+        -----
+        - A window chosen here changes the result: the mean of each window
+          is not the mean of the patch, and an operation run in each window
+          and blended is not that operation run on the patch.
+        - One plan is worked out for the operation, from the first window,
+          and run in every window. A patch operation can therefore run in a
+          window only if it acts relative to its window, which its class
+          states (see [`Windowed`](`dascore.proc.window.Windowed`)); it
+          must also be written as a
+          [`PatchProcessor`](`dascore.core.processor.PatchProcessor`), give
+          back a window with the same coordinates, or every n-th sample
+          of them along a windowed dimension, take no other patch, and not
+          settle its result from the data it computed, and the window must
+          fit inside its dimension. Anything else is refused before any
+          data are touched; a function given to `apply` has no such limits.
+        - An operation may keep every n-th sample of a windowed dimension,
+          as ``decimate`` and ``fbe`` with a ``step`` do, when the windows
+          advance by a multiple of n samples; the result is n times
+          shorter. What an operation leaves empty at the start of each
+          window, as ``fbe`` and ``stalta`` do until a whole rolling
+          window is behind a sample, is discarded and the rest blended, so
+          the windows must overlap by at least as much; the first samples
+          of the patch stay empty, as they are without a window.
+        - For a patch operation, data on an array backend other than NumPy
+          stay where they are: a dask array is computed a piece at a time
+          when it is asked for, and on any other the windows are run and
+          blended there, unless the operation has no implementation for
+          it, when it is converted through NumPy as it is outside a window.
+          `apply` gives back NumPy data, and a reduction converts through
+          NumPy.
+        - On a lazy patch an operation in a window needs only the windows
+          a chunk overlaps, so a windowed dimension is computed in pieces
+          even where the operation alone would need it whole. `apply` and
+          the reductions do not run on a lazy patch yet.
+        """
+        return PatchWindow(
+            self,
+            kwargs,
             overlap=overlap,
-            taper=taper,
-            analysis=analysis,
+            step=step,
             samples=samples,
-            engine=engine,
-            **kwargs,
-        ).run(self)
+            blend_taper=taper,
+            analysis=analysis,
+            ends=ends,
+            align=align,
+            fill=fill,
+        )
+
+    def impulse_window(
+        self, /, *, on_unsettled: Literal["raise", "whole"] = "raise", **kwargs
+    ) -> PatchImpulseWindow:
+        """
+        Return the patch, to run a linear operation in pieces cut by its reach.
+
+        A recursive filter reaches across a whole axis in principle and a
+        short distance in practice: its response to one sample decays. An
+        operation called on what this returns measures that distance from
+        its response to an impulse and, on a lazy or dask patch, computes
+        a chunk at a time, each read with that much around it, which is
+        then discarded. The result differs from the operation's own by at
+        most about the tolerance, where the operation alone would need its
+        axis whole.
+
+        Parameters
+        ----------
+        on_unsettled
+            What to do when the response along a dimension does not fall
+            under its tolerance within the longest probe: ``"raise"``, the
+            default, or ``"whole"``, which needs that dimension whole.
+        **kwargs
+            A tolerance for each dimension the operation reaches along: the
+            fraction of the summed absolute response to an impulse which
+            may lie beyond the reach, such as ``time=1e-6``.
+
+        Examples
+        --------
+        >>> import dascore as dc
+        >>> patch = dc.get_example_patch()
+        >>> out = patch.impulse_window(time=1e-6).pass_filter(time=(1, 20))
+        >>> assert out.equals(patch.pass_filter(time=(1, 20)))
+
+        Notes
+        -----
+        - Only an operation which is linear and acts the same at every
+          position can be run so, which its class says by `linear` and
+          `position_free`: `pass_filter` and `notch_filter`.
+        - A NaN or infinity in data cut along an axis the operation reaches
+          is refused when that chunk is computed: a recursive filter carries
+          it to the end of the axis, which no finite reach can.
+        - Data in memory are computed whole, exactly as the operation
+          alone computes them: in memory nothing is gained by cutting.
+        - The measurement depends on the operation's plan alone, and is
+          kept for it.
+        """
+        return PatchImpulseWindow(self, kwargs, on_unsettled=on_unsettled)
 
     def pow_coord(self, relative: bool = True, **kwargs) -> Self:
         """Scale the data by coordinate values raised to a power."""
@@ -1100,12 +1458,20 @@ class Patch(NamespaceOwner, PatchMeta):
         phase_velocities: Sequence[float],
         approx_resolution: float | None = None,
         approx_freq: tuple[float, float] | None = None,
+        time_dim: str | None = None,
+        distance_dim: str = "distance",
+        source_distance: float | Quantity | None = None,
+        normalize: Literal["phase"] | None = "phase",
     ) -> Self:
         """Compute dispersion images using the phase-shift method."""
         return transform.DispersionPhaseShift(
             phase_velocities=phase_velocities,
             approx_resolution=approx_resolution,
             approx_freq=approx_freq,
+            time_dim=time_dim,
+            distance_dim=distance_dim,
+            source_distance=source_distance,
+            normalize=normalize,
         ).run(self)
 
     def tau_p(self, velocities: NDArray[np.floating]) -> Self:

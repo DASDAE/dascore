@@ -20,14 +20,19 @@ from pydantic import ValidationError
 
 import dascore as dc
 from dascore.compat import random_state
+from dascore.constants import ONE_SECOND
 from dascore.core.coords import (
     BaseCoord,
+    BaseNumericCoord,
     Blank,
     CoordString,
     CoordSummary,
+    Grid,
     NumericCoord,
     _blank_coord,
+    _CoordModel,
     concat_coords,
+    get_compatible_values,
     get_coord,
 )
 from dascore.exceptions import CoordError, ParameterError, TimeOverflowError
@@ -178,6 +183,15 @@ def two_d_coord():
     """Return a 2D coordinate."""
     ar = np.ones((10, 10))
     return get_coord(data=ar, units="m/s")
+
+
+def labels_unknown(coord) -> bool:
+    """Whether a coordinate's labels are unknown, so it answers only by samples."""
+    try:
+        coord.order(np.array([0]))
+    except Exception as err:
+        return "only by samples" in str(err) and pd.isnull(coord.values).all()
+    return False
 
 
 def assert_value_in_one_step(coord, index, value, greater=True):
@@ -341,6 +355,13 @@ class TestBasics:
         assert out.shape == f_array.shape
         assert np.allclose(f_array, out.values)
 
+    def test_convert_units_zero_dim(self):
+        """A zero-dimensional coordinate converts its one label (#1709)."""
+        out = get_coord(data=np.array(-5.0), units="cm").convert_units("m")
+        assert out.shape == ()
+        assert np.isclose(out.values, -0.05)
+        assert dc.get_unit(out.units) == dc.get_unit("m")
+
     def test_unit_str(self, evenly_sampled_coord):
         """Ensure the unit string returns a string."""
         coord = evenly_sampled_coord.set_units("m/s")
@@ -422,6 +443,101 @@ class TestCoordSummary:
         assert isinstance(out, CoordSummary)
         assert out.data_id == coord.data_id
 
+    @staticmethod
+    def _assert_matches_validated(coord):
+        """
+        The unvalidated summary equals the validated one, field by field.
+
+        An engine test (rule C): `to_summary` skips validation for speed,
+        and only the coordinate's own field builders say what validation
+        would have been given, so the expected summary is built from them
+        rather than from the summary under test.
+        """
+        out = coord.to_summary(dims=["x"])
+        fields = coord._summary_fields(["x"])
+        validated = CoordSummary(**fields).model_copy(update=coord._summary_update())
+        assert out.model_fields_set == validated.model_fields_set
+        for name in CoordSummary.model_fields:
+            mine, theirs = getattr(out, name), getattr(validated, name)
+            assert type(mine) is type(theirs), name
+            assert repr(mine) == repr(theirs), name
+
+    def test_matches_validated_summary(self, coord):
+        """The summary built without validation is the one validation builds."""
+        self._assert_matches_validated(coord)
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda: get_coord(data=np.array(["a", "b", "c"])),
+            lambda: get_coord(data=np.arange(6.0).reshape(2, 3)),
+            lambda: concat_coords(
+                get_coord(start=0, stop=10, step=1),
+                get_coord(start=20, stop=30, step=1),
+            ),
+            lambda: get_coord(
+                data=(np.arange(100, dtype=np.int64) * 9999 // 10).astype("m8[us]")
+            ),
+            lambda: get_coord(start=0.0, stop=5.0, step=0.5, units="m"),
+        ],
+        ids=["string", "2d", "segmented", "coarse_fractional", "units"],
+    )
+    def test_matches_validated_summary_other_kinds(self, make):
+        """Coord kinds outside the fixture set match their validated summary too."""
+        self._assert_matches_validated(make())
+
+    def test_coarse_fractional_grid_states_no_step(self):
+        """A fractional grid in a coarse time unit summarizes with no step."""
+        data = (np.arange(1000, dtype=np.int64) * 9999 // 10).astype("timedelta64[us]")
+        assert get_coord(data=data).to_summary().step is None
+
+    @pytest.mark.parametrize("dtype", ["float32", "float64"])
+    @pytest.mark.parametrize("window", [slice(10003, 10103), slice(4, 504, 5)])
+    def test_cut_float_grid_rebuilds_its_labels(self, dtype, window):
+        """
+        A float grid cut from a longer one keeps that grid's terms, which
+        its summary states, so it rebuilds the labels it holds.
+        """
+        labels = (-1000.3 + np.arange(11000) * 0.1).astype(dtype)
+        coord = get_coord(data=labels)[window]
+        summary = coord.to_summary()
+        assert (summary.grid_count, summary.grid_first) == (11000, window.start)
+        rebuilt = summary.to_coord()
+        assert rebuilt.dtype == coord.dtype
+        assert rebuilt.data_id == coord.data_id
+        np.testing.assert_array_equal(rebuilt.values, coord.values)
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            # a step float32 can't hold
+            lambda: get_coord(start=np.float32(0), step=0.1, shape=(10,)),
+            # terms float32 holds, but python floats, which compute in double
+            lambda: get_coord(runs=(Grid(0.0, 0.5, 0, 4),), dtype=np.float32),
+            # a python step float32 holds, times a length it doesn't
+            lambda: get_coord(
+                start=np.float32(0), step=float(np.float32(0.1)), shape=(2**24 + 1,)
+            ),
+            # a length float32 holds, but not the one before it
+            lambda: get_coord(
+                start=np.float32(0), step=np.float32(0.1), shape=(2**24 + 2,)
+            ),
+            # a float32 step beside float64 labels
+            lambda: get_coord(start=np.float64(0), step=np.float32(0.1), shape=(9,)),
+        ],
+    )
+    def test_grid_computing_otherwise_states_none(self, make):
+        """No terms state a float grid computing other than in its own dtype."""
+        assert make().to_summary().grid_count is None
+
+    def test_empty_float_grid_states_none(self):
+        """An empty float grid states no terms, so a spool holding it builds."""
+        coord = get_coord(start=0.0, step=0.5, shape=(4,)).change_length(0)
+        assert coord.to_summary().grid_count is None
+        coords = {"x": coord, "y": np.arange(3)}
+        patch = dc.Patch(data=np.zeros((0, 3)), coords=coords, dims=("x", "y"))
+        assert len(dc.spool([patch])) == 1
+
     def test_coord_range_round_trip(self, coord):
         """Coord ranges should round-trip to summaries and back."""
         if not coord.evenly_sampled:
@@ -499,17 +615,15 @@ class TestCoordSummary:
         assert dumped["data_id"] == "abc123"
 
 
-class TestGetSliceTuple:
-    """Tests for getting slice tuples."""
+class TestSelectRange:
+    """Tests for selecting a range of values."""
 
-    def test_get_slice_tuple(self, coord):
-        """Basic tests for range of coords."""
+    def test_select_range(self, coord):
+        """A range spanning the coordinate, open or closed, keeps all of it."""
         start = coord.min()
         end = coord.max()
-        out = coord._get_slice_tuple((start, end))
-        assert out == (start, end)
-        assert coord._get_slice_tuple((start, None)) == (start, None)
-        assert coord._get_slice_tuple((None, end)) == (None, end)
+        for bounds in [(start, end), (start, None), (None, end)]:
+            assert coord.select(bounds)[0] == coord
         # if units aren't none, ensure they work.
         if not (unit := coord.units):
             return
@@ -518,19 +632,26 @@ class TestGetSliceTuple:
             start, end = to_float(start), to_float(end)
         start_unit = start * get_quantity(unit)
         end_unit = end * get_quantity(unit)
-        # check that first slice is close to original
-        sliced = coord._get_slice_tuple((start_unit, None))
-        lims = (coord.min(), None)
-        assert all_close([to_float(lims[0])], [to_float(sliced[0])])
-        # same for second slice.
         lims = to_float(np.array((coord.min(), coord.max())))
-        sliced = to_float(np.array(coord._get_slice_tuple((start_unit, end_unit))))
-        assert all_close(lims, sliced)
+        # bounds with units select close to the whole coordinate.
+        for bounds in [(start_unit, None), (None, end_unit), (start_unit, end_unit)]:
+            out, _ = coord.select(bounds)
+            assert len(out), bounds
+            assert all_close(lims, to_float(np.array((out.min(), out.max()))))
+        # And an interior range selects what the same range without units does,
+        # so a conversion which scales the bounds cannot hide at the ends.
+        values = coord.values
+        if dtype_time_like(coord) or values.ndim != 1 or len(values) < 4:
+            return
+        low, high = sorted(values[[len(values) // 4, 3 * len(values) // 4]])
+        quant = get_quantity(unit)
+        expected, _ = coord.select((low, high))
+        assert coord.select((low * quant, high * quant))[0] == expected
 
-    def test_get_slice_range_bad_values(self, evenly_sampled_coord):
+    def test_select_range_bad_values(self, evenly_sampled_coord):
         """Ensure bad values raise helpful error."""
         with pytest.raises(ParameterError, match="must be a length 2"):
-            evenly_sampled_coord._get_slice_tuple((1, 2, 3))
+            evenly_sampled_coord.select((1, 2, 3))
 
     def test_slice_with_step_raises(self, evenly_sampled_coord):
         """A slice with a step shouldn't work."""
@@ -542,18 +663,22 @@ class TestGetSliceTuple:
         """Ensure slice works like tuple."""
         coord = evenly_sampled_coord
         vmin, vmax = coord.min(), coord.max()
-        sli = slice(vmin, vmax + 1)
-        out_sli = evenly_sampled_coord._get_slice_tuple(sli)
-        assert out_sli == (None, None) or out_sli == (0, len(coord))
+        out, indexer = coord.select(slice(vmin, vmax + 1))
+        assert out == coord
+        assert coord.select((vmin, vmax + 1)) == (out, indexer)
 
 
 class TestCoordDataId:
     """Tests for coordinate data ids."""
 
-    def test_hash_scalar_none(self):
-        """The helper should preserve an explicit None sentinel."""
-        coord = get_coord(start=0.0, stop=10.0, step=1.0)
-        assert coord._hash_scalar(None) == ("none", None)
+    @pytest.mark.parametrize("dtype", ["float64", "int64", "datetime64[ns]"])
+    def test_unknown_ends_have_an_id(self, dtype):
+        """Unstated ends name no value: a stable id, apart from stated ends."""
+        unknown = get_coord(shape=(10,), dtype=dtype)
+        assert unknown.data_id == get_coord(shape=(10,), dtype=dtype).data_id
+        start = np.zeros(1, dtype=dtype)[0]
+        stated = get_coord(shape=(10,), start=start, dtype=dtype)
+        assert unknown.data_id != stated.data_id
 
     def test_spelling_of_a_scalar_is_not_its_identity(self):
         """Equal coordinates share an id however they were written."""
@@ -663,6 +788,14 @@ class TestCoordDataId:
         assert coord_1 != coord_2
         assert coord_1.data_id != coord_2.data_id
 
+    def test_partial_coord_data_id_respects_step(self):
+        """Blank coords stating different steps are different grids to build."""
+        coord_1 = get_coord(shape=(5,), step=1)
+        coord_2 = get_coord(shape=(5,), step=2)
+        assert coord_1.data_id != coord_2.data_id
+        assert coord_1.data_id == get_coord(shape=(5,), step=1).data_id
+        assert coord_1.new(start=0) != coord_2.new(start=0)
+
     def test_partial_unit_spelling_is_part_of_the_id(self):
         """Partial coords are hashed in the units they state."""
         numbers = {"shape": (3,), "start": 1.0, "stop": 4.0, "step": 1.0}
@@ -722,7 +855,7 @@ class TestCoordDataId:
             shape=(3,), start=1.0, stop=4.0, step=1.0, units="m", dtype="float64"
         )
         out = coord.convert_units("km")
-        assert out._partial
+        assert labels_unknown(out)
         assert out.units == get_quantity("km")
         assert out.min() == pytest.approx(0.001)
         assert out.max() == pytest.approx(0.004)
@@ -932,7 +1065,7 @@ class TestSelect:
     def test_crossed_segmented_relative_bounds(self, reverse):
         """A segment must not reorder relative bounds resolved by its parent."""
         coord = concat_coords(get_coord(data=np.arange(5)), get_coord(data=[8, 9]))
-        assert isinstance(coord, NumericCoord) and coord.runs_count > 1
+        assert isinstance(coord, BaseNumericCoord) and coord.runs_count > 1
         if reverse:
             coord = coord.sort(reverse=True)[0]
         selected, indexer = coord.select((3, -7), relative=True)
@@ -990,7 +1123,7 @@ class TestSelect:
         """Ensure an overlapping array works as well."""
         # Create an array which likely has values not contained in the original.
         values1 = long_coord.values[: len(long_coord) // 2]
-        values2 = long_coord._get_compatible_value(-to_float(values1))
+        values2 = get_compatible_values(-to_float(values1), long_coord.dtype)
         values = np.concatenate([values1, values2])
         # Ensure this still gets some output.
         in_coord = np.isin(long_coord.values, values)
@@ -1053,7 +1186,7 @@ class TestSelect:
         values1 = long_coord.values[: len(long_coord) // 2]
         rand = random_state.rand(len(values1))
         # try to make values that won't be in the coordinate.
-        values2 = long_coord._get_compatible_value(-to_float(values1) + rand)
+        values2 = get_compatible_values(-to_float(values1) + rand, long_coord.dtype)
         # if by some chance there are any overlaps just bail out.
         if np.any(np.isin(values2, long_coord.values)):
             return
@@ -1114,6 +1247,68 @@ class TestSelect:
             assert abs((len(out) / len(coord)) - 0.70) < len(coord) / 100.0
 
 
+class TestSelectLongFloatGrid:
+    """Label lookups on float grids where index arithmetic drifts."""
+
+    grids: ClassVar = {
+        "long": dict(start=0.0, stop=200_000.0, step=0.1),
+        "odd_step": dict(start=0.0, stop=6000.0, step=0.003),
+        "far_origin": dict(start=1.7e9, stop=1.7e9 + 20, step=1e-5),
+        "descending": dict(start=200_000.0, stop=0.0, step=-0.1),
+    }
+
+    @pytest.fixture(params=list(grids))
+    def grid_coord(self, request):
+        """A float grid of two million samples."""
+        return get_coord(**self.grids[request.param])
+
+    @staticmethod
+    def _selected(coord, first, last, low, high):
+        """True if selecting (low, high) gives exactly samples first..last."""
+        if coord.reverse_sorted:
+            low, high = high, low
+        _, index = coord.select((low, high))
+        return index.indices(len(coord))[:2] == (first, last + 1)
+
+    def test_label_bounds_inclusive(self, grid_coord):
+        """Bounds equal to labels select exactly the samples between them."""
+        coord, last = grid_coord, len(grid_coord) - 1
+        bad = [
+            k
+            for k in range(0, len(coord), 9973)
+            if not self._selected(coord, k, k, coord[k], coord[k])
+            or not self._selected(coord, 0, k, coord[0], coord[k])
+            or not self._selected(coord, k, last, coord[k], coord[last])
+        ]
+        assert not bad
+
+    def test_between_labels_exclusive(self, grid_coord):
+        """Bounds halfway between labels select only the sample inside."""
+        coord, values = grid_coord, grid_coord.values
+        mid = (values[:-1] + values[1:]) / 2  # mid[k] lies between k and k + 1
+        bad = [
+            k
+            for k in range(1, len(coord) - 1, 9973)
+            if not self._selected(coord, k, k, mid[k - 1], mid[k])
+        ]
+        assert not bad
+
+    @pytest.mark.parametrize("name", ["odd_step", "far_origin"])
+    def test_next_index_of_labels(self, name):
+        """The next index of an array of labels is their own positions."""
+        coord = get_coord(**self.grids[name])
+        positions = np.arange(0, len(coord), 997)
+        assert np.all(coord.get_next_index(coord.values[positions]) == positions)
+
+    def test_first_label_stays_first(self):
+        """An extrapolated label rounding onto the first does not shift it."""
+        coord = get_coord(
+            start=np.float32(-1048576), step=np.float32(0.0625), shape=(10,)
+        )
+        assert coord.get_next_index(coord.min()) == 0
+        assert self._selected(coord, 0, 0, coord.min(), coord.min())
+
+
 class TestOrder:
     """Tests for ordering coordinates."""
 
@@ -1134,7 +1329,7 @@ class TestOrder:
         """An array holding values the coordinate lacks raises."""
         # Create an array which likely has values not contained in the original.
         values1 = long_coord.values[: len(long_coord) // 2]
-        values2 = long_coord._get_compatible_value(-to_float(values1))
+        values2 = get_compatible_values(-to_float(values1), long_coord.dtype)
         values = np.concatenate([values1, values2])
         if np.isin(values, long_coord.values).all():
             return
@@ -1175,7 +1370,7 @@ class TestOrder:
         values1 = long_coord.values[: len(long_coord) // 2]
         rand = random_state.rand(len(values1))
         # try to make values that won't be in the coordinate.
-        values2 = long_coord._get_compatible_value(-to_float(values1) + rand)
+        values2 = get_compatible_values(-to_float(values1) + rand, long_coord.dtype)
         # if by some chance there are any overlaps just bail out.
         if np.any(np.isin(values2, long_coord.values)):
             return
@@ -1527,12 +1722,6 @@ class TestRangeCoord:
         assert out.shape == out.values.shape == (len(out),)
         assert out.step == step
 
-    def test_off_grid_values_with_step_raise(self):
-        """A declared step is a claim the values must meet."""
-        # linspace's spacing is 1/999, not the 1/1000 declared
-        with pytest.raises(CoordError, match="not on a grid"):
-            get_coord(data=np.linspace(0.0, 1, 1000), step=1 / 1_000)
-
     def test_len_one_array_like_start_no_deprecation(self):
         """Array-like scalar start should not emit numpy scalar conversion warning."""
         with suppress_warnings(
@@ -1849,6 +2038,78 @@ class TestMonotonicCoord:
         assert coord.sorted
         assert not coord.reverse_sorted
 
+    @pytest.mark.parametrize("unit", ["Y", "M"])
+    def test_select_calendar_durations_by_fixed_unit(self, unit):
+        """Durations in years or months selected by nanoseconds raise, as
+        comparing them does, rather than selecting nothing.
+        """
+        coord = get_coord(data=np.arange(5).astype(f"m8[{unit}]"))
+        bound = np.timedelta64(400, "D").astype("m8[ns]")
+        with pytest.raises(TypeError, match="incompatible nonlinear base time"):
+            coord.select((bound, None))
+
+    @pytest.mark.parametrize("unit", ["Y", "M"])
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize(
+        "low",
+        [np.datetime64(1, "D"), np.datetime64(86_400 * 10**9, "ns"), "1970-01-02"],
+    )
+    def test_select_calendar_instants(self, unit, reverse, low):
+        """Instants in years or months select by datetimes of any unit,
+        converted by the calendar, as comparing them does.
+        """
+        labels = np.arange(4).astype(f"M8[{unit}]")
+        labels = labels[::-1] if reverse else labels
+        high = np.datetime64(2, unit)
+        out, _ = get_coord(data=labels).select((low, high))
+        expected = labels[(labels >= np.datetime64(low)) & (labels <= high)]
+        assert len(expected) == 2
+        assert np.array_equal(out.values, expected)
+
+    @pytest.mark.parametrize("unit", ["Y", "M"])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_select_calendar_durations(self, unit, reverse):
+        """Durations in years or months select by each other, as comparing
+        them does.
+        """
+        labels = np.arange(5).astype("m8[Y]").astype(f"m8[{unit}]")
+        labels = labels[::-1] if reverse else labels
+        bounds = (np.timedelta64(13, "M"), np.timedelta64(3, "Y"))
+        out, _ = get_coord(data=labels).select(bounds)
+        expected = labels[(labels >= bounds[0]) & (labels <= bounds[1])]
+        assert len(expected) == 2
+        assert np.array_equal(out.values, expected)
+
+    @pytest.mark.parametrize("unit", ["Y", "M"])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_select_by_multiplied_calendar_unit(self, unit, reverse):
+        """A bound in a multiple of years or months, as 2M, selects the same
+        labels whichever way they are sorted.
+        """
+        labels = np.arange(4).astype(f"m8[{unit}]")
+        coord = get_coord(data=labels[::-1] if reverse else labels)
+        bound = np.timedelta64(1, f"2{unit}")
+        windows = {(bound, bound): [2], (bound, None): [2, 3], (None, bound): [0, 1, 2]}
+        for window, expected in windows.items():
+            out, _ = coord.select(window)
+            in_order = expected[::-1] if reverse else expected
+            assert out.values.astype(int).tolist() == in_order
+
+    @pytest.mark.parametrize(
+        "labels",
+        [
+            np.array(["2019", "2020", "2021"], dtype="M8[Y]"),
+            np.arange(3).astype("m8[M]"),
+        ],
+    )
+    def test_select_calendar_relative(self, labels):
+        """An offset in years or months moves along labels in them as adding
+        it does, not by an average year.
+        """
+        offset = np.timedelta64(1, np.datetime_data(labels.dtype)[0])
+        out, _ = get_coord(data=labels).select((offset, None), relative=True)
+        assert np.array_equal(out.values, labels[1:])
+
 
 class TestNonOrderedArrayCoords:
     """Tests for non-ordered array coords."""
@@ -1865,7 +2126,7 @@ class TestNonOrderedArrayCoords:
     def test_sort(self, random_coord):
         """Ensure the coord can be ordered."""
         new, _ordering = random_coord.sort()
-        assert isinstance(new, NumericCoord)
+        assert isinstance(new, BaseNumericCoord)
         assert new.sorted and not new.evenly_sampled
 
     def test_snap(self, random_coord):
@@ -1897,6 +2158,19 @@ class TestArrayCoord:
         out2 = two_d_coord.empty(axes=1)
         out3 = two_d_coord.empty(axes=0)
         assert out1.size == out2.size == out3.size == 0
+
+    def test_empty_axis_beyond_length(self):
+        """An axis is checked against the dimensions, not the first length."""
+        wide = get_coord(data=np.zeros((1, 5)))
+        assert wide.empty(axes=1).shape == (1, 0)
+        assert wide.empty(axes=-1).shape == (1, 0)
+
+    @pytest.mark.parametrize("axes", [3, -2, (0, 1)])
+    def test_empty_missing_axis_raises(self, axes):
+        """An axis the coordinate does not have is named in the error."""
+        coord = get_coord(start=0, stop=10, step=1)
+        with pytest.raises(CoordError, match="1-D"):
+            coord.empty(axes=axes)
 
 
 def _blank_after_end():
@@ -1948,14 +2222,14 @@ class TestPartialCoord:
     def test_dump_round_trips(self, make):
         """A blank rebuilds from its dump as the same blank."""
         coord = make()
-        assert coord._partial
+        assert labels_unknown(coord)
         out = get_coord(**coord.model_dump())
         assert out == coord
-        assert out._partial
+        assert labels_unknown(out)
         assert out.shape == coord.shape and out.dtype == coord.dtype
         assert out.units == coord.units
         assert out.step == coord.step
-        assert out._blank == coord._blank
+        assert out.runs == coord.runs
 
     def test_blank_beside_other_runs_raises(self):
         """Unknown labels cannot sit inside a coordinate of known ones."""
@@ -1991,7 +2265,7 @@ class TestPartialCoord:
         """Unstated, the dtype follows a time-like end."""
         start = np.datetime64("2020-01-01T00:00:00", "ns")
         coord = get_coord(shape=4, start=start)
-        assert coord._partial and coord.dtype == start.dtype
+        assert labels_unknown(coord) and coord.dtype == start.dtype
         assert coord.to_summary().min == start
 
     def test_timedelta_step_sets_dtype(self):
@@ -2017,6 +2291,36 @@ class TestPartialCoord:
         assert coord[:] is coord
         assert coord[::2].shape == (2,)
 
+    @pytest.mark.parametrize(
+        ("item", "ends"),
+        [
+            (slice(0, 5), (0.0, None)),
+            (slice(5, None), (None, 9.0)),
+            (slice(None, None, 3), (0.0, 9.0)),
+            (slice(None, None, -1), (9.0, 0.0)),
+            (slice(9, None), (9.0, 9.0)),
+            (slice(2, 7), (None, None)),
+        ],
+    )
+    def test_slice_keeps_known_ends(self, item, ends):
+        """A slice keeps the label of each end sample it keeps, where it lands."""
+        coord = get_coord(data=10, start=0.0, stop=9.0)
+        out = coord[item]
+        assert out.runs == (Blank(coord.values[item].shape, *ends),)
+
+    def test_change_length_keeps_ends(self):
+        """Its own length changes nothing; another length keeps the start."""
+        coord = get_coord(data=10, start=0.0, stop=9.0)
+        assert coord.change_length(10) is coord
+        out = coord.change_length(5)
+        assert out.min() == 0.0 and np.isnan(out.max())
+
+    @pytest.mark.parametrize("ends", [dict(start=9.0), dict(stop=9.0)])
+    def test_reversed_singleton_is_itself(self, ends):
+        """Reversing one sample changes nothing, whichever end it states."""
+        coord = get_coord(data=1, **ends)
+        assert coord[::-1] is coord
+
     def test_convert_units_widens_dtype(self):
         """An end which is no longer whole widens an integer dtype."""
         coord = get_coord(shape=3, start=1, dtype="int64", units="cm")
@@ -2033,7 +2337,7 @@ class TestPartialCoord:
 
     def test_init_non_coord(self, basic_non_coord):
         """Ensure a non-coord can be created."""
-        assert basic_non_coord._partial
+        assert labels_unknown(basic_non_coord)
 
     def test_str_repr(self, basic_non_coord):
         """Ensure NonCoord has a string repr."""
@@ -2044,7 +2348,7 @@ class TestPartialCoord:
         """Ensure update returns a new non coord."""
         out = basic_non_coord.update(shape=2)
         assert len(out) == 2
-        assert out._partial
+        assert labels_unknown(out)
 
     def test_non_coord_eq_self(self, basic_non_coord):
         """Ensure non coords are equal to themselves."""
@@ -2078,7 +2382,7 @@ class TestPartialCoord:
         """
         dtype = np.dtype(dtype)
         coord = get_coord(data=np.full(3, "NaT", dtype=dtype))
-        assert coord._partial
+        assert labels_unknown(coord)
         assert coord.dtype == dtype
         assert coord.values.dtype == dtype
 
@@ -2094,7 +2398,7 @@ class TestPartialCoord:
         """
         dtype = np.dtype(dtype)
         coord = get_coord(data=np.full(3, np.nan, dtype=dtype))
-        assert coord._partial
+        assert labels_unknown(coord)
         assert coord.dtype == dtype
         assert coord.values.dtype == dtype
 
@@ -2106,7 +2410,7 @@ class TestPartialCoord:
         saying "object" would state a dtype which `values` contradicts.
         """
         coord = get_coord(data=np.array([None, None, None]))
-        assert coord._partial
+        assert labels_unknown(coord)
         assert coord.values.dtype == np.dtype("float64")
         assert coord.dtype in (None, np.dtype("float64"))
 
@@ -2120,7 +2424,7 @@ class TestPartialCoord:
         """Units are set the same way as on any other coord."""
         out = basic_non_coord.set_units("m")
         assert out.units == dc.get_quantity("m")
-        assert out._partial
+        assert labels_unknown(out)
 
     def test_update_limits_only_touches_metadata(self):
         """There are no values to limit, so the stored scalars survive."""
@@ -2128,7 +2432,7 @@ class TestPartialCoord:
         out = coord.update_limits(units="m")
         assert out.units == dc.get_quantity("m")
         assert out.step == coord.step
-        assert out._partial
+        assert labels_unknown(out)
 
     def test_dimensionless_shape_survives_dump(self):
         """A partial coord keeps its shape when defaults are excluded."""
@@ -2220,16 +2524,16 @@ class TestPartialCoord:
         """An array of NaN should return uncoord."""
         array = np.empty(10) * np.nan
         out = get_coord(data=array)
-        assert out._partial
+        assert labels_unknown(out)
 
     def test_start_stop(self):
         """Ensure start/stop/step are maintained in NonCoords."""
         coord = get_coord(shape=10, step=1)
-        assert coord._partial
+        assert labels_unknown(coord)
         assert coord.step == 1
         # Test start/stop
         coord = get_coord(start=10, shape=10)
-        assert coord._partial
+        assert labels_unknown(coord)
         assert coord.min() == 10
         assert len(coord) == 10
 
@@ -2343,6 +2647,39 @@ class TestCoercion:
         assert out.dtype == coord.dtype
 
 
+class TestPandasTimes:
+    """Tests for coordinates built from pandas datetimes."""
+
+    @pytest.fixture()
+    def tz_index(self):
+        """A timezone-aware index, 5 s apart."""
+        start = "2018-03-28 02:00"
+        return pd.date_range(start, periods=5, freq="5s", tz="Europe/Amsterdam")
+
+    def test_tz_index_patch(self, tz_index):
+        """A tz-aware index becomes an evenly sampled UTC datetime64 coord."""
+        patch = dc.Patch(data=np.arange(5.0), coords={"time": tz_index}, dims=("time",))
+        coord = patch.get_coord("time")
+        expected = np.datetime64("2018-03-28T00:00:00") + np.arange(5) * ONE_SECOND * 5
+        assert np.all(coord.values == expected)
+        assert coord.step == ONE_SECOND * 5
+        out = patch.select(time=(np.datetime64("2018-03-28T00:00:05"), None))
+        assert out.shape == (4,)
+
+    @pytest.mark.parametrize("container", [pd.Series, lambda index: index.array])
+    def test_tz_series_and_array(self, tz_index, container):
+        """A tz-aware Series or pandas array converts the same way."""
+        with suppress_warnings(action="error"):
+            coord = get_coord(data=container(tz_index))
+        assert coord == get_coord(data=dc.to_datetime64(tz_index))
+        assert coord.step == ONE_SECOND * 5
+
+    def test_naive_index_unchanged(self, tz_index):
+        """A tz-naive index gives the coordinate it always did."""
+        naive = tz_index.tz_localize(None)
+        assert get_coord(data=naive) == get_coord(data=naive.values)
+
+
 class TestGetSampleCount:
     """Tests for getting the number of samples from a coordinate."""
 
@@ -2413,6 +2750,28 @@ class TestGetSampleCount:
         assert coord.get_sample_count(0.2) == 2
         assert coord.get_sample_count(1.00000000005 * coord.step) == 2
 
+    def test_negative_keeps_sign(self):
+        """A negative value counts backward, not from the coordinate's end."""
+        coord = get_coord(data=np.arange(10.0))
+        out = [coord.get_sample_count(x) for x in (1.0, 2.5, -1.0, -2.5)]
+        assert out == [1, 3, -1, -3]
+
+    @pytest.mark.parametrize(
+        "name",
+        (
+            "evenly_sampled_coord",
+            "evenly_sampled_reversed_coord",
+            "evenly_sampled_date_coord",
+            "evenly_sampled_time_delta_coord",
+        ),
+    )
+    def test_negative_mirrors_positive(self, request, name):
+        """Negating a value negates its count."""
+        coord = request.getfixturevalue(name)
+        step = abs(coord.step)
+        for value in (step, 3 * step, 10 * percent):
+            assert coord.get_sample_count(-value) == -coord.get_sample_count(value)
+
 
 class TestGetNextIndex:
     """Tests for finding the next index after a value."""
@@ -2423,6 +2782,27 @@ class TestGetNextIndex:
         "evenly_sampled_time_delta_coord",
         "monotonic_float_coord",
     ]
+
+    @pytest.mark.parametrize(
+        ("labels", "outside"),
+        [
+            (np.array([1.0, 2.5, 7.0]), np.array([0.0, 9.0])),
+            (
+                np.array(["2020", "2021", "2022"], dtype="M8[Y]"),
+                np.array(["2019", "2030"], dtype="M8[Y]"),
+            ),
+        ],
+    )
+    def test_keeps_input(self, labels, outside):
+        """Labels find their own indices, and clamping out-of-bounds values
+        leaves the array passed in alone.
+        """
+        coord = get_coord(data=labels)
+        assert np.array_equal(coord.get_next_index(coord.values), [0, 1, 2])
+        before = outside.copy()
+        out = coord.get_next_index(outside, allow_out_of_bounds=True)
+        assert np.array_equal(out, [0, 2])
+        assert np.array_equal(outside, before)
 
     def test_samples(self, evenly_sampled_coord):
         """Ensure samples argument allows samples to be passed in."""
@@ -2566,6 +2946,31 @@ class TestGetNextIndex:
         coord = get_coord(data=values)
         assert list(coord.get_next_index(values)) == [0, 1, 2, 3]
 
+    @pytest.mark.parametrize(
+        ("coord", "value"),
+        [
+            (get_coord(start=0.0, stop=1.0, step=0.25), np.nan),
+            (get_coord(start=0, stop=10, step=1), np.array([np.nan, 5])),
+            (get_coord(data=np.array([0.0, 0.3, 0.7, 2.0])), np.nan),
+            (get_coord(start=_DAY, stop=_DAY + 10 * _SECOND, step=_SECOND), "NaT"),
+        ],
+    )
+    def test_null_raises(self, coord, value):
+        """A NaN or NaT has no index (#1707)."""
+        with pytest.raises(ValueError, match="no index"):
+            coord.get_next_index(value)
+
+    def test_zero_step(self):
+        """A coordinate with a zero step finds its one label (#1708)."""
+        ints = get_coord(data=np.array([-2], dtype=np.int8), step=0)
+        assert ints.get_next_index(-2) == 0
+        assert list(ints.get_next_index([-2, -2])) == [0, 0]
+        floats = get_coord(data=np.array([1.5]), step=0)
+        assert floats.get_next_index(0, relative=True) == 0
+        assert list(floats.get_next_index([1.5, 1.5])) == [0, 0]
+        outside = floats.get_next_index([0.5, 2.5], allow_out_of_bounds=True)
+        assert list(outside) == [0, 0]
+
 
 class TestUpdate:
     """Tests for updating coordinates."""
@@ -2697,7 +3102,7 @@ class TestChangeLength:
         """Ensure Change coords is not implemented in base class."""
         coord = evenly_sampled_coord
         with pytest.raises(NotImplementedError):
-            BaseCoord.change_length(coord, 10)
+            _CoordModel.change_length(coord, 10)
 
     @pytest.mark.parametrize("length", [-1, -10])
     def test_negative_length_raises(
@@ -2812,15 +3217,29 @@ class TestIssues:
         dates = evenly_sampled_date_coord.values
         data = np.stack([dates, dates], axis=-1)
         coord = get_coord(data=data)
-        assert isinstance(coord, NumericCoord)
+        assert isinstance(coord, BaseNumericCoord)
+
+    @pytest.mark.parametrize("dtype", ["m8[us]", "M8[us]"])
+    def test_big_endian_labels_holding_nat_bytes(self, dtype):
+        """
+        Big-endian time labels whose bytes, read natively, are NaT (128 in
+        their unit) read as the same labels in native order do (#1646).
+        """
+        native = (np.arange(5) * 64).astype(dtype)
+        out = get_coord(data=native.astype(f">{dtype}"))
+        assert np.array_equal(out.values, native)
+        assert out.step == get_coord(data=native).step
+        repeated = np.array([128, 128]).astype(f">{dtype}")
+        assert np.array_equal(get_coord(data=repeated).values, repeated)
 
 
 class TestStringCoords:
     """Tests for string-backed coordinates."""
 
     def test_get_coord_returns_string_coord(self, string_coord):
-        """String arrays should create CoordString."""
-        assert isinstance(string_coord, CoordString)
+        """String arrays should create a coordinate of text, which globs select."""
+        assert string_coord.dtype.kind == "U"
+        assert string_coord.select("g*")[0].values.tolist() == ["gamma"]
 
     def test_exact_value_select(self, string_coord):
         """Exact scalar selection should return one value."""
@@ -2831,7 +3250,7 @@ class TestStringCoords:
     def test_exact_value_select_does_not_truncate_probe(self, string_coord):
         """Longer string probes should not be truncated to the coord dtype."""
         out, indexer = string_coord.select("alphabet")
-        assert isinstance(out, CoordString)
+        assert out.dtype.kind == "U"
         assert out.values.size == 0
         assert np.array_equal(indexer, np.array([False, False, False, False]))
 
@@ -2884,7 +3303,7 @@ class TestStringCoords:
     def test_wildcard_select_no_match_returns_empty(self, string_coord):
         """Wildcard selectors with no matches should return an empty coord."""
         out, indexer = string_coord.select("z*")
-        assert isinstance(out, CoordString)
+        assert out.dtype.kind == "U"
         assert out.values.size == 0
         assert np.array_equal(indexer, np.array([False, False, False, False]))
 
@@ -2954,21 +3373,22 @@ class TestStringCoords:
         """No-op unit conversions should return the same coord."""
         assert string_coord.convert_units(None) is string_coord
 
-    def test_direct_validation_accepts_array_input(self):
-        """The validator should pass non-dict inputs through unchanged."""
+    def test_direct_validation_leaves_array_input_to_pydantic(self):
+        """An input which is not a mapping is refused by pydantic, not the coord."""
         data = np.array(["alpha", "beta"])
-        assert CoordString._validate_values(data) is data
+        with pytest.raises(ValidationError, match="valid dictionary or instance"):
+            CoordString.model_validate(data)
 
     def test_direct_validation_normalizes_bytes_to_unicode(self):
         """Validation should decode byte arrays into unicode arrays."""
-        out = CoordString._validate_values({"values": np.array([b"alpha", b"beta"])})
-        assert out["dtype"].kind == "U"
-        assert np.array_equal(out["values"], np.array(["alpha", "beta"]))
+        out = CoordString(values=np.array([b"alpha", b"beta"]))
+        assert out.dtype.kind == "U" and out.shape == (2,)
+        assert np.array_equal(out.values, np.array(["alpha", "beta"]))
 
     def test_direct_validation_rejects_non_string_data(self):
         """The validator should reject non-string arrays."""
-        with pytest.raises(CoordError, match="string-like data"):
-            CoordString._validate_values({"values": np.array([1, 2, 3])})
+        with pytest.raises(ValidationError, match="string-like data"):
+            CoordString(values=np.array([1, 2, 3]))
 
     def test_select_slice_in_samples_mode(self, string_coord):
         """Sample selections should still allow slice indexers."""
@@ -2993,18 +3413,29 @@ class TestStringCoords:
         """A sole data kwarg should remain a no-op for API compatibility."""
         assert string_coord.update_limits(data=string_coord.values) is string_coord
 
-    def test_get_compatible_value_null_returns_none(self, string_coord):
-        """Null-like selectors should map to None."""
-        assert string_coord._get_compatible_value(np.nan) is None
+    @pytest.mark.parametrize("null", [np.nan, ...])
+    def test_null_label_bound_is_open(self, string_coord, null):
+        """A null slice bound leaves that end of a label selection open."""
+        coords = {"channel": string_coord, "time": np.arange(3)}
+        patch = dc.Patch(data=np.zeros((4, 3)), dims=("channel", "time"), coords=coords)
+        head = patch.sel(channel=slice(null, "beta"))
+        assert head.get_array("channel").tolist() == ["alpha", "beta"]
+        tail = patch.sel(channel=slice("beta", null))
+        assert tail == patch.sel(channel=slice("beta", None))
 
     def test_get_compatible_value_scalar_returns_scalar(self, string_coord):
-        """Scalar selectors should cast to the coord dtype."""
+        """
+        Scalar selectors should cast to the coord dtype.
+
+        An engine test: public selections hand this hook text unchanged
+        or arrays, so no public call shows how it treats a scalar.
+        """
         assert string_coord._get_compatible_value("alpha") == "alpha"
 
-    def test_get_compatible_value_relative_raises(self, string_coord):
-        """Relative coercion should fail for string coords."""
+    def test_relative_order_raises(self, string_coord):
+        """Relative ordering should fail for string coords."""
         with pytest.raises(CoordError, match="relative selection"):
-            string_coord._get_compatible_value("alpha", relative=True)
+            string_coord.order(np.array(["alpha"]), relative=True)
 
     def test_string_summary_is_lossy(self, string_coord):
         """String coordinates should produce lossy summaries."""
@@ -3019,27 +3450,24 @@ class TestStringCoords:
     def test_empty_string_coord(self):
         """Empty string arrays should preserve their string coord type."""
         out = get_coord(data=np.array([], dtype="U8"))
-        assert isinstance(out, CoordString)
+        assert out.dtype.kind == "U"
         assert len(out) == 0
 
     def test_empty_bytes_string_coord_normalizes_to_unicode(self):
         """Empty byte-backed string arrays should still become string coords."""
         out = get_coord(data=np.array([], dtype="S3"))
-        assert isinstance(out, CoordString)
         assert len(out) == 0
         assert out.dtype.kind == "U"
 
     def test_bytes_string_coord_normalizes_to_unicode(self):
         """Byte-backed string coords should decode to unicode internally."""
         out = get_coord(data=np.array([b"alpha", b"beta"], dtype="S5"))
-        assert isinstance(out, CoordString)
         assert out.dtype.kind == "U"
         assert np.array_equal(out.values, np.array(["alpha", "beta"]))
 
     def test_mixed_str_bytes_object_array_normalizes(self):
         """Mixed str/bytes object arrays should normalize to unicode strings."""
         coord = get_coord(data=np.array(["gamma", b"alpha", "delta"], dtype=object))
-        assert isinstance(coord, CoordString)
         assert coord.dtype.kind == "U"
         assert coord.min() == "alpha"
         assert coord.max() == "gamma"
@@ -3087,7 +3515,7 @@ class TestStringCoordUtilities:
             dtype=object,
         )
         out = get_coord(data=data)
-        assert isinstance(out, NumericCoord)
+        assert isinstance(out, BaseNumericCoord)
 
     def test_detect_string_like_array(self):
         """The helper should recognize string arrays only."""
@@ -3113,10 +3541,73 @@ class TestStringCoordUtilities:
         assert np.array_equal(out, np.array(["a", "bb"]))
 
     def test_get_coord_rejects_mixed_object_string_arrays(self):
-        """Mixed object arrays should stay generic arrays, not CoordString."""
+        """Mixed object arrays should stay generic arrays, not text."""
         data = np.array([*(str(i) for i in range(20)), 21], dtype=object)
         out = get_coord(data=data)
-        assert not isinstance(out, CoordString)
+        assert out.dtype == object
+
+
+class TestObjectLabels:
+    """Object labels: text with a missing value, or values of mixed types."""
+
+    @pytest.fixture(scope="class")
+    def stations(self):
+        """A patch whose station names, one missing, ride on time."""
+        names = pd.Series(["b", None, "a", "c"]).to_numpy()
+        coords = {"time": np.arange(4.0), "station": ("time", names)}
+        return dc.Patch(data=np.zeros(4), coords=coords, dims=("time",))
+
+    @pytest.mark.parametrize("key", [slice(0, 2), slice(1, 4), [0, 2], [3, 1]])
+    def test_part_keeps_labels(self, key):
+        """A part of object labels holds them as they are, never as a grid."""
+        labels = np.array(["b", None, "a", "c"], dtype=object)
+        out = get_coord(data=labels)[key]
+        assert out.values.tolist() == labels[key].tolist()
+        numbers = get_coord(data=np.array([1, "a", 2.5, 4], dtype=object))[[0, 2]]
+        assert [type(x) for x in numbers.values] == [int, float]
+        assert not numbers.evenly_sampled
+
+    def test_patch_selects(self, stations):
+        """A patch selects and indexes along the dimension the labels ride."""
+        selected = stations.select(time=(0.0, 1.0)).coords.get_array("station")
+        assert selected[0] == "b" and pd.isna(selected[1])
+        taken = stations.isel(time=[0, 2]).coords.get_array("station")
+        assert taken.tolist() == ["b", "a"]
+
+    def test_bounds_skip_missing(self, stations):
+        """Min and max skip missing labels, and the patch prints and lists."""
+        station = stations.get_coord("station")
+        assert (station.min(), station.max()) == ("a", "c")
+        assert "station" in str(stations)
+        assert len(dc.spool([stations]).get_contents()) == 1
+        missing = get_coord(data=np.array([None, np.nan], dtype=object))
+        assert pd.isna(missing.min()) and "min" not in str(missing)
+
+    def test_unordered_labels_state_no_bounds(self):
+        """
+        Labels which do not order state no bounds when printed or listed,
+        though min itself raises, as comparing them does.
+        """
+        coord = get_coord(data=np.array([1, "a"], dtype=object))
+        with pytest.raises(TypeError):
+            coord.min()
+        assert "min" not in str(coord)
+        assert pd.isna(coord.to_summary().min)
+        coords = {"time": np.arange(2.0), "x": ("time", coord.values)}
+        patch = dc.Patch(data=np.zeros(2), coords=coords, dims=("time",))
+        assert "x" in str(patch)
+        assert len(dc.spool([patch]).get_contents()) == 1
+
+    def test_runs_state_their_bounds(self):
+        """
+        Each run of object labels states its bounds, missing labels skipped,
+        or none where its labels do not order or are all missing.
+        """
+        labels = (["b", None], [1, "a"], [None, np.nan])
+        runs = tuple(np.array(x, dtype=object) for x in labels)
+        first, *others = get_coord(runs=runs).to_summary().runs
+        assert (first.min, first.max) == ("b", "b")
+        assert all(pd.isna(x.min) and pd.isna(x.max) for x in others)
 
 
 class TestDimensionalityErrors:
@@ -3135,7 +3626,7 @@ class TestDimensionalityErrors:
     def partial_2d(self):
         """A 2D partial coordinate."""
         coord = get_coord(start=0, step=1, shape=(2, 3))
-        assert coord._partial and coord.ndim == 2
+        assert labels_unknown(coord) and coord.ndim == 2
         return coord
 
     def test_select_sample_array_2d_raises(self, coord_2d):
@@ -3172,7 +3663,7 @@ class TestDimensionalityErrors:
         # coord is 1D by construction; the multidimensional case can only be
         # a partial coordinate.
         coord = get_coord(start=0, step=1, shape=(2, 3))
-        assert coord._partial
+        assert labels_unknown(coord)
         assert coord.shape == (2, 3)
 
 
@@ -3193,6 +3684,9 @@ class TestUnitNoOps:
         where `convert_units` was the abstract method, instantiable. That
         costs the abstract check which would have caught a coord class
         shipping without a conversion, so this asks the question instead.
+
+        An engine test: the hook is the interface coordinate classes
+        implement, and no public call enumerates the classes.
         """
 
         def _subclasses(cls):
@@ -3202,15 +3696,20 @@ class TestUnitNoOps:
 
         missing = [
             sub.__name__
-            for sub in _subclasses(BaseCoord)
-            if sub._convert_units is BaseCoord._convert_units
+            for sub in _subclasses(_CoordModel)
+            if sub._convert_units is _CoordModel._convert_units
         ]
         assert not missing
 
     def test_the_hook_says_so_when_it_is_not_implemented(self, evenly_sampled_coord):
-        """A class which did not implement it gets an error naming itself."""
+        """
+        A class which did not implement it gets an error naming itself.
+
+        An engine test: every DASCore class implements the hook, so only
+        calling the base one shows its error.
+        """
         with pytest.raises(NotImplementedError, match="unit conversion"):
-            BaseCoord._convert_units(evenly_sampled_coord, "m")
+            _CoordModel._convert_units(evenly_sampled_coord, "m")
 
 
 class TestIndexCoordinate:
@@ -3249,7 +3748,7 @@ class TestIndexCoordinate:
             get_coord(data=values[:4], snap=False),
             get_coord(data=values[4:], snap=False),
         )
-        assert isinstance(coord, NumericCoord) and coord.runs_count > 1
+        assert isinstance(coord, BaseNumericCoord) and coord.runs_count > 1
         indices = np.array([0, 2, 4, 6])
         if operation == "stride":
             out = coord.index(slice(None, None, 2))
@@ -3458,7 +3957,7 @@ class TestFractionalSnap:
         values[1:-1:7] += np.timedelta64(1, "ns")
         out = get_coord(data=values, snap=True)
         assert out == get_coord(start=self.t0, step=step, shape=(100,))
-        assert get_coord(data=values, snap=False).jittered
+        assert get_coord(data=values, snap=False).step is None
 
     def test_off_grid_label_falls_through(self):
         """Labels no fractional grid holds keep the rounded median step."""
@@ -3523,39 +4022,145 @@ class TestDeclaredStepSnap:
         with pytest.raises(CoordError, match="finite non-zero"):
             get_coord(data=np.array([0.0, 1.0, 2.0]), step=np.inf)
 
-    def test_unrepresentable_grid_is_not_snapped(self):
-        """A step floats cannot place labels on is not claimed for them."""
+    def test_grid_finer_than_float_precision(self):
+        """Labels rounded off a step finer than their precision are its grid."""
         values = 1e6 + np.arange(300) * 1.4e-10
-        with pytest.raises(CoordError):
-            get_coord(data=values, step=1.4e-10)
+        out = get_coord(data=values, step=1.4e-10)
+        assert out.evenly_sampled
+        ulps = 8 * np.spacing(values.max())
+        np.testing.assert_allclose(out.values, values, rtol=0, atol=ulps)
 
-    def test_labels_within_ulps_keep_the_step(self):
-        """Labels a few ulps off a far grid are on it, and are kept as stored."""
+    @pytest.mark.parametrize("snap", [None, True, False])
+    def test_labels_within_ulps_are_the_grid(self, snap):
+        """Labels a few ulps off a far grid are on it, within those ulps."""
         values = 1e12 + np.arange(300) * 1e-3
-        out = get_coord(data=values, step=1e-3)
-        assert out.evenly_sampled and np.array_equal(out.values, values)
+        out = get_coord(data=values, step=1e-3, snap=snap)
+        assert out.evenly_sampled and out.step == 1e-3
+        ulps = 8 * np.spacing(values.max())
+        np.testing.assert_allclose(out.values, values, rtol=0, atol=ulps)
 
-    def test_labels_off_the_grid_are_jittered(self):
-        """Labels further off the declared grid than rounding are jittered."""
+    def test_labels_off_the_grid_are_labels(self):
+        """Labels further off the declared grid than its allowance state no step."""
         values = np.arange(300) * 0.1
-        values[1::2] += 0.1 * 2e-6
+        values[1::2] += 0.1 * 4e-6
         out = get_coord(data=values, step=0.1)
-        assert out.jittered and out.step == 0.1
-        assert np.array_equal(out.values, values)
+        assert out.step is None and np.array_equal(out.values, values)
 
-    def test_labels_half_a_step_off_are_refused(self):
-        """Labels half a step off the declared grid raise."""
+    @pytest.mark.parametrize(("offset", "grid"), [(1.9e-6, True), (2.1e-6, False)])
+    def test_allowance_boundary(self, offset, grid):
+        """Labels move onto the grid by up to two millionths of a step, no more."""
+        values = np.arange(300) * 0.1
+        values[1::2] += 0.1 * offset
+        assert get_coord(data=values, step=0.1).evenly_sampled is grid
+
+    def test_labels_half_a_step_off_are_labels(self):
+        """Labels half a step off the declared grid state no step."""
         values = np.arange(300) * 0.1
         values[1::2] += 0.05
-        with pytest.raises(CoordError, match="not on a grid"):
-            get_coord(data=values, step=0.1)
+        out = get_coord(data=values, step=0.1)
+        assert out.step is None and np.array_equal(out.values, values)
 
-    def test_exact_read_does_not_snap(self):
-        """Without snapping, rounded labels are kept exactly."""
+    def test_exact_read_holds_rounding_as_the_grid(self):
+        """Without snapping, labels within float exactness are still the grid."""
         values = np.arange(300) * 0.1
         values[1::2] += 0.1 * 5e-7
         out = get_coord(data=values, step=0.1, snap=False)
-        assert np.array_equal(out.values, values)
+        assert out.evenly_sampled and out.step == 0.1
+        ulps = 8 * np.spacing(values.max())
+        np.testing.assert_allclose(out.values, np.arange(300) * 0.1, atol=ulps, rtol=0)
+
+
+class TestLookupOnRoundedGrid:
+    """The labels a float grid was built from find their samples on it."""
+
+    @pytest.fixture(params=["linspace", "arange", "cumsum", "float32", "stated"])
+    def built(self, request):
+        """Labels and the grid built from them, which moves some of them."""
+        if request.param == "stated":
+            values = np.array([0.0, 1.0, 2.0, 3.0000015])
+            return values, get_coord(data=values, step=1.0)
+        values = {
+            "linspace": np.linspace(0, 1, 1001),
+            "arange": np.arange(300) * 0.1,
+            "cumsum": np.cumsum(np.full(1000, 0.1)),
+            "float32": (np.float32(-365.64) + np.arange(2268) * 4.0838).astype(
+                np.float32
+            ),
+        }[request.param]
+        return values, get_coord(data=values)
+
+    def test_moved(self, built):
+        """Each grid is evenly sampled and does not hold every label exactly."""
+        values, coord = built
+        assert coord.evenly_sampled
+        assert not np.array_equal(coord.values, values)
+
+    def test_lookups(self, built):
+        """
+        Each label finds its own sample: by array select, by order (in the
+        order asked), by next index, and as the end of a range.
+        """
+        values, coord = built
+        asked = np.array([1, len(values) // 2, len(values) - 1], dtype=np.int64)
+        _, mask = coord.select(values[asked])
+        assert np.array_equal(np.flatnonzero(mask), asked)
+        for one in asked:  # one label alone takes the scalar path
+            _, mask = coord.select(values[[one]])
+            assert np.array_equal(np.flatnonzero(mask), [one])
+        _, inds = coord.order(values[asked[::-1]])
+        assert np.array_equal(np.arange(len(values))[inds], asked[::-1])
+        out = coord.get_next_index(values)
+        assert np.array_equal(out, np.arange(len(values)))
+        assert len(coord.select((values[-2], values[-1]))[0]) == 2
+        assert len(coord.select((values[-1], values[-1]))[0]) == 1
+
+
+class TestLookupSlack:
+    """
+    A float grid looks values up within its own dtype's allowance, however
+    its end labels happen to be held.
+    """
+
+    @pytest.fixture(
+        params=[
+            # end labels exactly held by float32, interior ones not
+            (np.arange(11) * 0.1, 0.5000005),
+            (np.arange(10001) * 0.1, 500.0001),
+            (np.arange(1001) * 0.001, 0.5000005),
+            (np.arange(1001) * 0.1, 1.00001),
+        ],
+        ids=["tenths", "wide_tenths", "thousandths", "wide"],
+    )
+    def absent(self, request):
+        """A float64 grid and a value near, but not within slack of, a label."""
+        values, value = request.param
+        coord = get_coord(data=values)
+        assert coord.evenly_sampled and coord.dtype == np.float64
+        return coord, value
+
+    def test_absent_value_not_found(self, absent):
+        """The value is no label: select, order and next index all say so."""
+        coord, value = absent
+        assert not coord.select(np.array([value]))[1].any()
+        assert not coord.select(np.array([value, value]))[1].any()
+        assert not len(coord.select((value, value))[0])
+        with pytest.raises(CoordError, match="does not hold"):
+            coord.order(np.array([value]))
+        index = int(np.searchsorted(coord.values, value))
+        assert coord.get_next_index(value) == index
+        assert np.array_equal(
+            coord.get_next_index(np.array([value, value])), [index] * 2
+        )
+
+    def test_float32_query(self):
+        """A float32 value of a float64 grid's label finds it."""
+        coord = get_coord(start=0.0, stop=1.0, step=0.1)
+        query = np.array([0.1, 0.5], dtype=np.float32)
+        _, inds = coord.order(query)
+        assert np.array_equal(inds, [1, 5])
+        assert np.array_equal(np.flatnonzero(coord.select(query)[1]), [1, 5])
+        assert np.array_equal(coord.order(query[:1])[1], [1])
+        assert np.array_equal(np.flatnonzero(coord.select(query[:1])[1]), [1])
 
 
 class TestSnapTimeUnits:

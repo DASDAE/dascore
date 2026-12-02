@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import functools
 import inspect
+import warnings
 from collections import namedtuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, Literal, Protocol, cast
+from itertools import accumulate
+from typing import Any, Literal, Protocol, cast, overload
 
 import numpy as np
 import pandas as pd
@@ -15,8 +17,10 @@ from pint import DimensionalityError
 from pydantic import TypeAdapter
 
 import dascore as dc
+from dascore.backends import _refuse_mixed
 from dascore.config import get_config
 from dascore.constants import (
+    _DASCORE_DIR,
     CONFLICT,
     WARN_LEVELS,
     PatchMetaType,
@@ -40,6 +44,7 @@ from dascore.utils.array_api import (
     backend_name,
     is_foreign,
     is_numpy,
+    refuse_lazy,
     to_numpy,
     warn_numpy_fallback,
 )
@@ -50,7 +55,6 @@ from dascore.utils.attrs import (
     warn_if_histories_differ,
 )
 from dascore.utils.coordmanager import merge_coord_managers
-from dascore.utils.gaps import GapTolerance
 from dascore.utils.identity import (
     _ID_FIELDS,
     ids_enabled,
@@ -67,7 +71,6 @@ from dascore.utils.misc import (
     _merge_tuples,
     get_parent_code_name,
     iterate,
-    to_object_array,
     validate_warn_level,
     warn_or_raise,
 )
@@ -78,6 +81,7 @@ from dascore.utils.patch_registry import (
 )
 from dascore.utils.paths import is_memory_uri
 from dascore.utils.time import to_float
+from dascore.warnings import DASCoreWarning
 
 _DimAxisValue = namedtuple("_DimAxisValue", ["dim", "axis", "value"])
 
@@ -206,6 +210,10 @@ def _format_values(val):
     elif isinstance(val, dc.Patch):
         # Truncate patch representations in history (issue #529)
         out = "Patch..."
+    elif isinstance(val, dc.Inventory):
+        # Named without drawing it: even an empty inventory's display is
+        # longer than the limit below, and drawing one is slow.
+        out = f"{type(val).__name__}..."
     elif callable(val):
         # By name: a repr would carry an address which changes every run. A
         # partial is named by the function it wraps, an object by its class.
@@ -218,8 +226,8 @@ def _format_values(val):
     else:
         out = str(val)
         if len(out) > _MAX_HISTORY_VALUE_LEN:
-            # An argument with a large repr (an inventory, say) would
-            # otherwise be pasted into the history of every patch it touches.
+            # An argument with a large repr would otherwise be pasted into
+            # the history of every patch it touches.
             out = f"{type(val).__name__}..."
     return out
 
@@ -386,7 +394,7 @@ def _record_members(out, patch, patch_func, args, kwargs):
         else x
         for index, x in enumerate(out)
     ]
-    if isinstance(out, dc.BaseSpool):
+    if isinstance(out, dc.Spool):
         return dc.spool(members)
     # A namedtuple takes its members one by one.
     return type(out)(*members) if hasattr(out, "_fields") else type(out)(members)
@@ -401,6 +409,12 @@ def _to_numpy_arg(obj):
     if is_foreign(obj):
         return to_numpy(obj)
     return obj
+
+
+def _operand_arrays(args, kwargs=None):
+    """Yield every operand, a patch as its data."""
+    for value in (*args, *(kwargs or {}).values()):
+        yield value.data if isinstance(value, dc.Patch) else value
 
 
 def numpy_fallback(name, data, func, args=(), kwargs=None, stacklevel=4):
@@ -426,7 +440,14 @@ def numpy_fallback(name, data, func, args=(), kwargs=None, stacklevel=4):
         Keyword arguments for func; patches and arrays are converted.
     stacklevel
         The stack level, as understood by warnings.warn, of the caller.
+
+    Raises
+    ------
+    LazyOperationError
+        If any operand is lazy: converting it would read it, which the lazy
+        backend never does behind the caller's back.
     """
+    refuse_lazy(name, (data, *_operand_arrays(args, kwargs)))
     warn_numpy_fallback(name, backend_name(data), stacklevel=stacklevel + 1)
     # Crossing the backend boundary is part of the operation being applied,
     # not data replacement: the same values are the same data, and what
@@ -542,7 +563,8 @@ def patch_function(
                 # is what it records.
                 if out is not patch and hasattr(out, "attrs"):
                     out = record_call(out, patch, patch_func, args, kwargs)
-                elif isinstance(out, dc.BaseSpool | list | tuple):
+                # dascore's spool is rebuilt; another package's is returned as it is
+                elif isinstance(out, dc.Spool | list | tuple):
                     out = _record_members(out, patch, patch_func, args, kwargs)
                 if attr_updates and hasattr(out, "attrs"):
                     out = out.update_attrs(**attr_updates)
@@ -565,50 +587,6 @@ def patch_function(
         return patch_func
 
     return _wrapper
-
-
-def patches_to_df(
-    patches: Sequence[dc.Patch] | dc.Spool | pd.DataFrame,
-) -> pd.DataFrame:
-    """
-    Return a dataframe.
-
-    Parameters
-    ----------
-    patches
-        A sequence of :class:`dascore.Patch`
-
-    Returns
-    -------
-    A dataframe with the attrs of each patch converted to a columns
-    plus a field called 'patch' which contains a reference to the patches.
-    """
-    # Handle spool case (or anything else exposing spool-style get_contents)
-    if callable(get_contents := getattr(patches, "get_contents", None)):
-        df = get_contents()
-        # get_contents() carries only metadata; embed the patches so the
-        # flat-dump path can serve them (the "patch" column is the point).
-        if "patch" not in df.columns:
-            df = df.assign(patch=to_object_array(list(patches)))
-    elif isinstance(patches, pd.DataFrame):
-        df = patches
-    else:
-        df = dc.scan_to_df(
-            patches,
-            exclude=(),
-        )
-        if df.empty:  # create empty df with appropriate columns
-            cols = list(dc.PatchAttrs().model_dump())
-            df = pd.DataFrame(columns=cols).assign(patch=None, history=None)
-        else:  # else populate with patches and concat history
-            history = df["history"].apply(lambda x: ",".join(x))
-            df = df.assign(patch=to_object_array(patches), history=history)
-    # Ensure history is in df
-    if "history" not in df.columns:
-        df = df.assign(history="")
-    if "patch" not in df.columns:
-        df["patch"] = None
-    return df
 
 
 def _get_merge_dim(df) -> str | None:
@@ -638,31 +616,41 @@ def _get_merge_dim(df) -> str | None:
 def _split_coord_merge_kwargs(merge_kwargs) -> tuple[dict, dict]:
     """Split spool merge kwargs into (attr kwargs, coord kwargs)."""
     merge_kwargs = dict(merge_kwargs or {})
-    coord_kwargs = {
-        "snap_coords": merge_kwargs.pop("snap_coords", True),
-        "tolerance": merge_kwargs.pop("tolerance", 1.5),
-    }
+    merge_kwargs.pop("tolerance", None)  # the plan's, which joined the members
+    # attrs and conflicting non-dimensional coords share one policy
+    coord_kwargs = {"conflict": merge_kwargs.get("conflict") or "raise"}
     # filling happens once the whole output is assembled, which is the
     # only point at which every missing sample is known
     merge_kwargs.pop("fill_value", None)
+    merge_kwargs.pop("max_shift", None)  # the plan's, which joined the members
     return merge_kwargs, coord_kwargs
 
 
-def _get_merged_coord(
-    df, merge_dim, coords, drop_conflicting=False, snap_coords=True, tolerance=1.5
-):
+def merge_layout(dim: str, offsets: Sequence[int], conflict: str = "raise") -> dict:
+    """
+    What a merge did, which its result's id records.
+
+    The members go along ``dim``, each from its sample offset in the result.
+    A `conflict` other than "raise" decides what members which disagree
+    keep, so it is part of what was done; the options which only decided
+    which members merge, or onto which grid, are not.
+    """
+    out: dict = {"dim": dim, "offsets": [int(x) for x in offsets]}
+    if conflict != "raise":
+        out["conflict"] = conflict
+    return out
+
+
+def _get_merged_coord(merge_dim, coords, **kwargs):
     """
     Get merged coordinates for patches combined along merge_dim.
 
-    The merged dimension coordinate is built by truth-preserving
-    concatenation of the member coords (exactly contiguous members fuse to
-    a plain range; recorded seams otherwise), then — when `snap_coords` —
-    simplified with bounded error: no value moves more than the tolerance
-    allows, `tolerance` steps for a count or the excess itself for a
-    quantity or timedelta (see `dascore.utils.gaps.GapTolerance`), and the
-    members' own step is kept, so a merge across a hole (only where a
-    caller bridges holes, as `to_xarray` does) stays segmented rather than
-    being relabeled at a slower rate.
+    The merged dimension coordinate is the truth-preserving concatenation
+    of the member coords (exactly contiguous members join to one grid;
+    recorded seams otherwise). A chunk output whose stretch has a grid then
+    takes its labels from that grid (see
+    `dascore.utils.patch_assembly.on_stretch_grid`). `kwargs` go to
+    `merge_coord_managers`.
     """
     from dascore.core.coords import concat_coords  # noqa: PLC0415
 
@@ -671,18 +659,10 @@ def _get_merged_coord(
     except CoordError:
         # Non-monotonic (or otherwise unsegmentable) member coordinates:
         # fall back to raw value concatenation of the dim coord.
-        return merge_coord_managers(
-            coords, dim=merge_dim, drop_conflicting=drop_conflicting
-        )
-    if snap_coords:
-        merged = merged.fuse(
-            GapTolerance.from_user(tolerance, merge_dim), keep_step=True
-        )
+        return merge_coord_managers(coords, dim=merge_dim, **kwargs)
     # Passing the pre-built dim coord avoids materializing the members'
     # concatenated values only to discard them.
-    return merge_coord_managers(
-        coords, dim=merge_dim, drop_conflicting=drop_conflicting, dim_coord=merged
-    )
+    return merge_coord_managers(coords, dim=merge_dim, dim_coord=merged, **kwargs)
 
 
 def _force_patch_merge(patch_dict_list, merge_kwargs, **kwargs):
@@ -711,29 +691,27 @@ def _force_patch_merge(patch_dict_list, merge_kwargs, **kwargs):
     data = [x.data for x in ordered]
     coords = [x.coords for x in patches]
     attrs = [x.attrs for x in patches]
-    new_data = np.concatenate(data, axis=axis)
-    # Determine if conflicting non-dimensional coords should be dropped.
-    conf = attr_kwargs.get("conflict", None)
-    drop_conf_coords = True if conf in {"drop", "keep_first"} else False
-    new_coord = _get_merged_coord(
-        df, merge_dim, coords, drop_conf_coords, **coord_kwargs
-    )
+    # Imported here: the lazy array reads files through modules built
+    # on the patch utilities.
+    from dascore._lazy.array import join  # noqa: PLC0415
+
+    new_data = join(data, axis=axis)
+    new_coord = _get_merged_coord(merge_dim, coords, **coord_kwargs)
     warn_if_histories_differ(attrs, "Merging")
-    new_attrs = combine_patch_attrs(attrs, **attr_kwargs, merge_params=merge_kwargs)
+    # each member's place in the data, which may run against the plan's order
+    sizes = [x.shape[axis] for x in ordered]
+    starts = dict(zip(map(id, ordered), [0, *accumulate(sizes)], strict=False))
+    layout = merge_layout(
+        merge_dim, [starts[id(x)] for x in patches], coord_kwargs["conflict"]
+    )
+    new_attrs = combine_patch_attrs(attrs, **attr_kwargs, merge_params=layout)
     # The fold named the result; building it is not another array.
     with operation_context():
         patch = dc.Patch(data=new_data, coords=new_coord, attrs=new_attrs, dims=dims)
+    # Made of several, it is of the first one's backend.
+    patch = patch._with_backend(patches[0]._backend)
     new_dict = {"patch": patch}
     return [new_dict]
-
-
-def drop_associated_coords(coords, dim: str, action: str):
-    """
-    Drop, with a warning, the non-dimensional coordinates along a dimension.
-
-    See [`CoordManager.drop_associated`](`dascore.core.CoordManager.drop_associated`).
-    """
-    return coords.drop_associated(dim, action)
 
 
 def get_start_stop_step(patch: PatchType, dim):
@@ -867,7 +845,7 @@ def get_patch_names(
     # names don't depend on which metadata engine produced the dataframe.
     coord_fields = zip([f"{x}_min" for x in coords], [f"{x}_max" for x in coords])
     fields = list(attrs) + [field for pair in coord_fields for field in pair]
-    sub = df.reindex(columns=fields).pipe(_format_time_columns).fillna("").astype(str)
+    sub = df.reindex(columns=fields).pipe(_format_time_columns).astype(str).fillna("")
     out = f"{prefix}_{sep}" + sub[fields[0]].str.cat(sub[fields[1:]], sep=sep)
     return out
 
@@ -933,8 +911,6 @@ def get_dim_axis_value(
 
     Examples
     --------
-    import dascore.proc.coord    >>> import dascore as dc
-    import dascore.proc.coords    >>> from dascore.utils.patch import get_dim_axis_value
     >>> import dascore as dc
     >>> from dascore.utils.patch import get_dim_axis_value
     >>> patch = dc.get_example_patch()
@@ -1065,13 +1041,33 @@ def _get_data_units_from_dims(patch, dims, operator):
     return data_units
 
 
+@overload
+def _get_dx_or_spacing_and_axes(
+    patch,
+    dim,
+    require_sorted: bool = ...,
+    *,
+    require_evenly_spaced: Literal[True],
+) -> tuple[tuple[float, ...], tuple[int, ...]]: ...
+
+
+@overload
+def _get_dx_or_spacing_and_axes(
+    patch,
+    dim,
+    require_sorted: bool = ...,
+    require_evenly_spaced: bool = ...,
+) -> tuple[tuple[float | np.ndarray, ...], tuple[int, ...]]: ...
+
+
 def _get_dx_or_spacing_and_axes(
     patch,
     dim,
     require_sorted=True,
-) -> tuple[tuple[float, ...], tuple[int, ...]]:
+    require_evenly_spaced=False,
+) -> tuple[tuple[float | np.ndarray, ...], tuple[int, ...]]:
     """
-    Return the spacing of evenly sampled dims and their axes.
+    Return dx (spacing) or values for a list of dims and corresponding axes.
 
     Parameters
     ----------
@@ -1081,18 +1077,30 @@ def _get_dx_or_spacing_and_axes(
         The dimension name or sequence of such
     require_sorted
         If True, raise an error if all requested dimensions are not sorted.
-
-    Raises a CoordError for a dimension which is not evenly sampled.
+    require_evenly_spaced
+        If True, raise an error if all requested dimensions are not evenly sampled.
+        Every returned value is then a scalar spacing rather than an array of
+        values, which the overloads above make visible to callers.
     """
     dims = iterate(dim if dim is not None else patch.dims)
     out = []
     axes = []
     for dim_ in dims:
         coord = patch.get_coord(
-            dim_, require_sorted=require_sorted, require_evenly_sampled=True
+            dim_,
+            require_sorted=require_sorted,
+            require_evenly_sampled=require_evenly_spaced,
         )
-        # need to convert the step to float so datetimes work
-        out.append(to_float(coord.step))
+        if coord.evenly_sampled:
+            val = coord.step
+        else:
+            val = coord.values
+            # Offsets from the first label keep a fine datetime spacing,
+            # which float seconds since 1970 would round away.
+            if val.dtype.kind == "M" and val.size:
+                val = val - val[0]
+        # need to convert val to float so datetimes work
+        out.append(to_float(val))
         axes.append(patch.get_axis(dim_))
 
     return tuple(out), tuple(axes)
@@ -1100,32 +1108,27 @@ def _get_dx_or_spacing_and_axes(
 
 def _uneven_message(name: str, coord, caller: str) -> str:
     """Why a coordinate is not evenly sampled for caller, and what fixes it."""
-    why = [
-        text
-        for text, applies in (
-            ("its labels sit off the grid of its step", coord.jittered),
-            ("it has missing samples", coord.gapped),
-        )
-        if applies
-    ]
-    split = ", Patch.split_gaps to split at them" if coord.gapped else ""
+    count = getattr(coord, "runs_count", 1)
+    why = f"it has {count} segments" if count > 1 else "it has no step"
+    split = ", Patch.split_gaps to split at them"
+    fix = snap = "Patch.snap_coords to put the labels on a grid"
+    if count > 1 and all(x.step is not None for x in coord.segments):
+        fix = f"Patch.fill_gaps to fill gaps{split}, or {snap}"
+    elif count > 1:  # fill_gaps needs every segment on a grid; snap first
+        fix = f"{snap}{split}"
     return (
         f"Coordinate {name} is not evenly sampled as required by {caller}: "
-        f"{' and '.join(why) or 'it has no step'}. Use Patch.fill_gaps to "
-        f"fill holes{split}, or Patch.snap_coords to put the labels on a grid."
+        f"{why}. Use {fix}."
     )
 
 
-def _require_evenly_sampled(patch, dims, operation: str) -> None:
+def _refuse_segments(patch, dims, operation: str) -> None:
     """
-    Require evenly sampled dims for an operation 0.1.24 ran on any labels.
-
-    Raises a CoordError naming the operation, as
-    ``patch.get_coord(dim, require_evenly_sampled=True)`` does its caller.
+    Refuse dims of several segments, whose gaps an operation computing
+    across samples would ignore; one list of labels is an irregular axis.
     """
     for dim in iterate(dims):
-        coord = patch.get_coord(dim)
-        if not coord.evenly_sampled:
+        if getattr(coord := patch.get_coord(dim), "runs_count", 1) > 1:
             raise CoordError(_uneven_message(dim, coord, operation))
 
 
@@ -1540,72 +1543,6 @@ def _merge_models(attrs1, attrs2):
     return merged.update(**fill) if fill else merged
 
 
-def merge_compatible_coords_attrs(
-    patch1: PatchType,
-    patch2: PatchType,
-    *,
-    dim_intersection: bool = False,
-    validate_coords: bool = True,
-) -> tuple[dc.core.CoordManager, dc.PatchAttrs]:
-    """
-    Merge the coordinates and attributes of patches or raise if incompatible.
-
-    The rules for compatibility are:
-
-    - The patches must be the same kind: no conflicting values for the
-      attributes named by the config option `patch_kind_attrs` (see
-      [`check_kind`](`dascore.utils.patch.check_kind`)).
-    - Patches must share the same dimensions unless dim_intersection == True.
-    - All shared dimensional coordinates must be strictly equal
-    - If patches share a non-dimensional coordinate they must be equal.
-
-    The remaining attributes never decide compatibility: the first patch's
-    values are kept and attributes only the second has are added. Any
-    coordinates contained by a single patch will be included in the output.
-
-    Parameters
-    ----------
-    patch1
-        The first patch
-    patch2
-        The second patch
-    dim_intersection
-        If True, merge if any dimensions overlap, else raise if all do not
-        overlap.
-    validate_coords
-        If True, ensure the coords are equal, else the responsibility for this
-        was handled upstream.
-    """
-
-    def _merge_coords(coords1, coords2):
-        out = {}
-        cmap1, cmap2 = coords1.coord_map, coords2.coord_map
-        coord_names = set(cmap1) | set(cmap2)
-        # fast path to update identical coordinates
-        if coord_names == set(cmap1):
-            return coords1
-        if coord_names == set(cmap2):
-            return coords2
-        # otherwise just squish coords from both managers together.
-        for name in coord_names:
-            coord = coords1 if name in coords1.coord_map else coords2
-            dims = coord.dim_map[name]
-            out[name] = (dims, coord.coord_map[name])
-        # Need to get coordinate that are in output, but preserve order.
-        dims = _merge_tuples(coords1.dims, coords2.dims)
-        return dc.core.coordmanager.get_coord_manager(out, dims=dims)
-
-    check_kind(patch1, patch2)
-    check_dims(patch1, patch2, intersection=dim_intersection)
-    if validate_coords:
-        check_coords(patch1, patch2)
-    coord1, coord2 = patch1.coords, patch2.coords
-    attrs1, attrs2 = patch1.attrs, patch2.attrs
-    coord_out = _merge_coords(coord1, coord2)
-    attrs = _merge_models(attrs1, attrs2)
-    return coord_out, attrs
-
-
 def _concatenate_group(
     patches: Sequence[dc.Patch],
     dim: str,
@@ -1626,8 +1563,13 @@ def _concatenate_group(
     new_dim = dim not in first.dims
     dims = (*first.dims, dim) if new_dim else first.dims
     axis = dims.index(dim)
-    arrays = [x.data[..., None] if new_dim else x.data for x in patches]
-    data = np.concatenate(arrays, axis=axis)
+    # Joined where the data are: lazy ones stay lazy where they can, and
+    # another library's are joined by that library.
+    # Imported here: the lazy array reads files through modules built
+    # on the patch utilities.
+    from dascore._lazy.array import join  # noqa: PLC0415
+
+    data = join([x.data for x in patches], axis=axis, new_axis=new_dim)
     if new_dim:
         coords = first.coords.update(**{dim: (dim, len(patches))})
     else:
@@ -1639,9 +1581,22 @@ def _concatenate_group(
             members = [
                 x if x.units is None else x.convert_units(units) for x in members
             ]
-        values = np.concatenate(_joinable(members, dim), axis=0)
-        # the released snap, until concatenation joins labels exactly
-        joined_dim = dc.core.coords.get_coord(data=values, units=units, snap=True)
+        try:  # members chaining in order join exactly, each its own segment
+            joined_dim = dc.core.coords.concat_coords(*members)
+            # segments, not members: one may sit in another's gap
+            lows = [s.min() for x in members if not x.degenerate for s in x.segments]  # ty: ignore[unresolved-attribute]
+            if lows != sorted(lows, reverse=joined_dim.reverse_sorted):
+                raise CoordError("concat_coords put the members in its own order")
+        except (CoordError, TypeError):  # others join by value, as released
+            values = np.concatenate(_joinable(members, dim), axis=0)
+            joined_dim = dc.core.coords.get_coord(data=values, units=units, snap=True)
+            ordered = joined_dim.sorted or joined_dim.reverse_sorted
+            if not (ordered or joined_dim._partial or pd.isnull(values).any()):
+                msg = (
+                    f"Concatenating along {dim!r} gave labels out of order, as "
+                    "the patches overlap or are not in order."
+                )
+                warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
         # coordinates riding the dimension which every member states the
         # same way join along it too; resizing the dimension drops the rest
         riders = {}
@@ -1676,7 +1631,9 @@ def _concatenate_group(
     attrs = _maybe_add_history_str(attrs, "concatenate")
     attrs = stamp(attrs, [x.attrs for x in patches], operation)
     with operation_context():
-        return dc.Patch(data=data, attrs=attrs, coords=coords, dims=dims)
+        out = dc.Patch(data=data, attrs=attrs, coords=coords, dims=dims)
+    # Made of several, it is of the first one's backend.
+    return out._with_backend(first._backend)
 
 
 def _joinable(coords, dim: str) -> list[np.ndarray]:
@@ -1804,7 +1761,15 @@ def concatenate_planned(
     stated = [x for x in units if not _is_missing(x)]
     if stated:
         kept = stated[0]
-        patches = [x.convert_units(kept) for x in patches]
+        # One already in them, spelled the same, has nothing to convert, and
+        # a lazy one is not asked to run what would do nothing.
+        same = str(get_quantity(kept))
+        patches = [
+            x
+            if str(get_quantity(x.attrs.data_units)) == same
+            else x.convert_units(kept)
+            for x in patches
+        ]
         attrs = attrs.update(data_units=kept)
     operation = operation_id(
         "Concatenate", {"arguments": ((dim, count),), "conflict": conflict}
@@ -1845,6 +1810,10 @@ def stack_patches(
     """
     # check the dims/coords of first patch (considered to be standard for rest)
     init_patch = patches[0]
+    # Adding arrays reads them, and zeros_like reads one for its shape. Each
+    # patch is checked as the loop meets it: a spool reads its files anew
+    # on every pass, so a pass made only to check would read them twice.
+    refuse_lazy("stack", (init_patch.data,))
     stack_arr = np.zeros_like(init_patch.data)
 
     # ensure dim_vary is in dims
@@ -1854,6 +1823,7 @@ def stack_patches(
 
     kept = []
     for p in patches:
+        refuse_lazy("stack", (p.data,))
         # check kind, then dimensions and coords of patch against init_patch.
         # Kind is compared strictly: a collection is being combined, so a
         # missing value is a value.
@@ -1862,6 +1832,9 @@ def stack_patches(
         coords_ok = dims_ok and check_coords(init_patch, p, check_behavior, dim_vary)
         # actually do the stacking of data
         if coords_ok and check_data_units(init_patch, p, check_behavior):
+            # Of one array library: none is put on another's to be added.
+            # Asked of a patch which is added, not of one passed over.
+            _refuse_mixed((init_patch.data, p.data), "Stacking patches")
             stack_arr = stack_arr + p.data
             kept.append(p.attrs)
 
@@ -1876,7 +1849,9 @@ def stack_patches(
     )
 
     with operation_context():
-        return dc.Patch(stack_arr, init_patch.coords, init_patch.dims, stack_attrs)
+        out = dc.Patch(stack_arr, init_patch.coords, init_patch.dims, stack_attrs)
+    # Made of several, it is of the first one's backend.
+    return out._with_backend(init_patch._backend)
 
 
 def swap_kwargs_dim_to_axis(patch, kwargs):

@@ -20,6 +20,7 @@ from collections.abc import (
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from functools import cache, cached_property, wraps
+from graphlib import CycleError, TopologicalSorter
 from math import prod
 from pathlib import Path
 from threading import RLock
@@ -37,18 +38,21 @@ import pandas as pd
 from h5py import Dataset as H5pyDataset
 
 import dascore as dc
+from dascore.backends import ArrayBackend, LazyBackend, read_backend, reading_onto
 from dascore.compat import Progress, UPath
 from dascore.constants import (
     INDEX_NAME,
     PROGRESS_LEVELS,
+    WARN_LEVELS,
     float_select_type,
     path_types,
     snap_type,
     time_select_type,
     windows_type,
 )
+from dascore.core.provider import active_readers
 from dascore.core.source import ArraySource
-from dascore.core.spool import Spool
+from dascore.core.spool import BaseSpool
 from dascore.core.summary import (
     PatchSummary,
     normalize_source_patch_key,
@@ -65,6 +69,7 @@ from dascore.exceptions import (
     PickleFormatDisabledError,
     RemoteCacheError,
     UnknownFiberFormatError,
+    UnknownFiberVersionError,
 )
 from dascore.io.utils import (
     _DASCORE_DIR,
@@ -72,6 +77,7 @@ from dascore.io.utils import (
     slice_dataset,
     validate_windows,
 )
+from dascore.utils.array_api import _as_numpy_dtype, decide_fallback
 from dascore.utils.downloader import resolve_example_uri
 from dascore.utils.hdf5 import H5Reader, _ManagedH5pyFile, stored_byte_layout
 from dascore.utils.identity import (
@@ -86,6 +92,7 @@ from dascore.utils.identity import (
     warn_random_id,
 )
 from dascore.utils.io import (
+    BinaryReader,
     IOResourceManager,
     get_handle_from_resource,
     release_handle,
@@ -100,6 +107,8 @@ from dascore.utils.misc import (
     _reinit_after_fork,
     cached_method,
     iterate,
+    report_skipped_source,
+    validate_warn_level,
     warn_or_raise,
 )
 from dascore.utils.paths import (
@@ -127,7 +136,7 @@ from dascore.warnings import DASCoreWarning
 ScanInput = (
     path_types
     | dc.PatchMeta
-    | dc.Spool
+    | dc.BaseSpool
     | IOResourceManager
     | Iterable[path_types | dc.PatchMeta | IOResourceManager]
 )
@@ -221,6 +230,54 @@ def _get_reloadable_source_path(
     return ""
 
 
+def _format_names(names: str | tuple[str, ...]) -> set[str]:
+    """Return the upper-cased format names a `before` or `after` gives."""
+    return {x.upper() for x in ((names,) if isinstance(names, str) else names)}
+
+
+def _order_fiber_ios(fiber_ios: list[FiberIO]) -> tuple[FiberIO, ...]:
+    """
+    Move each fiber_io just before or after the formats it names.
+
+    Readers naming nothing move only to make room. Constraints forming a
+    cycle are ignored with a warning, keeping the order given.
+    """
+    rank = {io: float(i) for i, io in enumerate(fiber_ios)}
+    shift = 0.5 / (len(fiber_ios) + 1)  # so a chain never passes a neighbour
+    graph = {io: set() for io in fiber_ios}  # each reader: those tried first
+    edges = []  # (reader, the reader it names, its offset from it)
+    for io in fiber_ios:
+        before, after = _format_names(io.before), _format_names(io.after)
+        for other in fiber_ios:
+            if (name := other.name.upper()) == io.name.upper():
+                if rank[other] < rank[io]:  # a format's versions keep their order
+                    graph[io].add(other)
+                continue
+            if name in before:
+                graph[other].add(io)
+                edges.append((io, other, -shift))
+            if name in after:
+                graph[io].add(other)
+                edges.append((io, other, shift))
+    key = dict(rank)
+    for _ in fiber_ios:  # each pass carries a move one link along a chain
+        for io, other, offset in edges:
+            pick = min if offset < 0 else max
+            key[io] = pick(key[io], key[other] + offset)
+    sorter, ready, out = TopologicalSorter(graph), [], []
+    try:
+        sorter.prepare()
+    except CycleError as exc:
+        msg = f"FiberIO before/after constraints form a cycle, ignored: {exc}"
+        warnings.warn(msg, UserWarning, stacklevel=2)
+        return tuple(fiber_ios)
+    while sorter.is_active():
+        ready = sorted([*ready, *sorter.get_ready()], key=lambda x: (key[x], rank[x]))
+        out.append(io := ready.pop(0))
+        sorter.done(io)
+    return tuple(out)
+
+
 class _FiberIOManager:
     """
     A structure for intelligently storing, loading, and return FiberIO objects.
@@ -252,7 +309,7 @@ class _FiberIOManager:
         # Kept as two dicts rather than one keyed by a discriminating
         # prefix so each stays a single value type.
         self._input_type_cache: dict[str, frozenset[FiberIO]] = {}
-        self._prioritized_cache: dict[str, tuple[FiberIO, ...]] = {}
+        self._prioritized_cache: dict[tuple, tuple[FiberIO, ...]] = {}
 
     def __getstate__(self) -> dict:
         """Return copy/pickle state without the process-local lock."""
@@ -300,30 +357,35 @@ class _FiberIOManager:
         return cached
 
     @_locked("_lock")
-    def _get_prioritized_list(self, input_type="file") -> tuple[FiberIO, ...]:
-        """Yield a prioritized list of fiber_ios."""
-        if (cached := self._prioritized_cache.get(input_type)) is not None:
-            return cached
-        # must load all plugins before getting list
+    def _get_prioritized_list(
+        self, input_type="file", extension: str | None = None
+    ) -> tuple[FiberIO, ...]:
+        """
+        Return the fiber_ios to try, in order.
+
+        Readers are sorted by, in turn: preferring ``extension`` first,
+        catch-alls (``fallback``) last, each format's highest version (as a
+        string) before any format's other versions, then format name. Each
+        is then moved before or after the formats it names.
+        """
+        # must load all plugins before reading their extensions
         self.load_plugins()
-        priority_fiber_ios = []
-        second_class_fiber_ios = []
-        for format_name in self.known_formats:
-            if not (unsorted := self._format_version.get(format_name)):
-                continue
-            keys = sorted(unsorted, reverse=True)
-            fiber_ios = [unsorted[key] for key in keys]
-            priority_fiber_ios.append(fiber_ios[0])
-            if len(fiber_ios) > 1:
-                second_class_fiber_ios.extend(fiber_ios[1:])
-        maybe_ios = sorted(
-            priority_fiber_ios + second_class_fiber_ios, key=lambda x: x.fallback
-        )
-        # Now filter to input_type
-        valid_fiberio_by_type = self._get_fiber_io_by_input_type(input_type)
-        out = tuple(x for x in maybe_ios if x in valid_fiberio_by_type)
-        # And return fiberIOs that much the input type.
-        self._prioritized_cache[input_type] = out
+        if extension not in self._extension_list:
+            extension = None  # same order; keeps the cache to known extensions
+        key = (input_type, extension)
+        if (cached := self._prioritized_cache.get(key)) is not None:
+            return cached
+        valid = self._get_fiber_io_by_input_type(input_type)
+        preferred = set(self._extension_list.get(extension, ()))
+        ranked = []
+        for name in sorted(self._format_version):
+            versions = self._format_version[name]
+            for age, ver in enumerate(sorted(versions, reverse=True)):
+                io = versions[ver]
+                if io in valid:
+                    ranked.append(((io not in preferred, io.fallback, age > 0), io))
+        fiber_ios = [io for _, io in sorted(ranked, key=lambda x: x[0])]
+        out = self._prioritized_cache[key] = _order_fiber_ios(fiber_ios)
         return out
 
     def load_plugins(self, format: str | None = None):
@@ -472,12 +534,13 @@ class _FiberIOManager:
             self.load_plugins(format)
             yield from self._yield_format_version(format, version)
             return
-        if input_type is not None and (out := fiber_io_hint.get(input_type)):
-            yield out
-        if extension is not None:
-            yield from self._yield_extensions(extension, input_type)
-        else:
-            yield from self._get_prioritized_list(input_type)
+        ordered = self._get_prioritized_list(input_type, extension)
+        hint = fiber_io_hint.get(input_type) if input_type is not None else None
+        # A hint first would pass over readers which must be tried before it.
+        if hint is not None and not hint.after:
+            if not any(hint.name.upper() in _format_names(x.before) for x in ordered):
+                yield hint
+        yield from ordered
 
     def _yield_format_version(self, format, version):
         """Yield file format/version prioritized fiber_ios."""
@@ -500,28 +563,13 @@ class _FiberIOManager:
                     f"Format {format} has no version: [{version}] "
                     f"known versions of this format are: {list(fiber_ios)}"
                 )
-                raise UnknownFiberFormatError(msg)
+                raise UnknownFiberVersionError(msg)
             yield fiber_io
             return
         # reverse sort fiber_ios and yield latest version first.
         for fiber_io in dict(sorted(fiber_ios.items(), reverse=True)).values():
             yield fiber_io
         return
-
-    def _yield_extensions(self, extension, input_type=None):
-        """Generator to get fiber_io prioritized by preferred extensions."""
-        has_yielded = set()
-        self.load_plugins()
-        potential_fiberios = self._get_fiber_io_by_input_type(input_type)
-        with self._lock:
-            extension_fiberios = tuple(self._extension_list.get(extension, ()))
-        for fiber_io in extension_fiberios:
-            if fiber_io in potential_fiberios:
-                yield fiber_io
-            has_yielded.add(fiber_io)
-        for fiber_io in self._get_prioritized_list(input_type):
-            if fiber_io not in has_yielded:
-                yield fiber_io
 
     def _get_format(
         self,
@@ -542,6 +590,13 @@ class _FiberIOManager:
         # would be caught by the robustness handler below and read as
         # "wrong format", silently skipping the reader which does match.
         with IOResourceManager(path) as man, suppress_gc_pause_warning():
+            # Another package's readers may find the format themselves.
+            if (readers := active_readers()) is not None and (
+                found := readers.get_format(
+                    man, file_format, file_version, fiber_io_hint
+                )
+            ) is not None:
+                return found
             # The source may still be an examples:// name if a manager was
             # handed in already wrapping one; the checks below need a path.
             path = resolve_example_uri(man.source)
@@ -651,6 +706,27 @@ class _TypeCasterMethod(Protocol):
     def __call__(self, *args, **kwargs): ...
 
 
+def _backend_data(fiber_io, source: ArraySource, backend: ArrayBackend):
+    """
+    Return the array a backend makes of a narrowed source, or None.
+
+    None says the data are to be read into memory after all, which for a
+    lazy backend the `numpy_fallback` setting allowed. A source is not
+    loadable when the selection was not one window of it; see
+    `ArraySource.narrow`.
+    """
+    if source.loadable:
+        return backend.from_source(source.anchored())
+    if isinstance(backend, LazyBackend):
+        decide_fallback(
+            f"A {fiber_io.name} patch cannot be read lazily here: it selects "
+            "samples which are not next to each other, or the format names "
+            "no stored array to read later",
+            "it was read into memory",
+        )
+    return None
+
+
 def _required_resource_type(method) -> type | None:
     """
     Return the resource type a FiberIO method's caster coerces its input to.
@@ -751,6 +827,12 @@ def _returns_stored_bytes(func: Callable) -> Callable:
     return func
 
 
+def _version_sort_key(version: str) -> list[tuple[int, int | str]]:
+    """Order version strings numerically, e.g. 0.100 after 0.0 and 10 after 9."""
+    # Tag each part so numbers and text never compare directly.
+    return [(0, int(x)) if x.isdigit() else (1, x) for x in version.split(".")]
+
+
 class FiberIO:
     """
     Interface for a fiber data format; subclass it to add format support.
@@ -766,6 +848,10 @@ class FiberIO:
     # True for a catch-all reader, tried after every other reader and never
     # as the next file's first guess.
     fallback: bool = False
+    # Format names this is tried before, or after, whatever the order
+    # otherwise; e.g. a plugin reading some zarr stores sets ("ZARR",).
+    before: tuple[str, ...] = ()
+    after: tuple[str, ...] = ()
 
     manager = _FiberIOManager(FIBER_IO_GROUP)
 
@@ -913,29 +999,41 @@ class FiberIO:
         if provenance_source is not None:
             identity = source_identity(provenance_source)
         with IOResourceManager(resource) as manager:
-            patches, load = _paired_hook(self, "_prepare_read")(
+            prepared = _prepared(self, manager, snap, wanted)
+            patches, load = prepared or _paired_hook(self, "_prepare_read")(
                 manager, snap, keys=wanted
             )
-            patches = [_validate_metadata(patch) for patch in patches]
-            _check_snap_names(patches, snap, self)
-            origins = [patch._source or ArraySource() for patch in patches]
+            # Filter before validating and stamping; ids and positional keys
+            # keep the whole-resource ordinal. A bad entry fails validation.
+            patches = list(patches)  # a reader may yield its metadata
+            indices = [
+                index
+                for index, patch in enumerate(patches)
+                if not wanted
+                or (
+                    (getattr(patch, "_source", None) or ArraySource()).key or str(index)
+                )
+                in wanted
+            ]
+            chosen = [_validate_metadata(patches[index]) for index in indices]
+            _check_snap_names(chosen, snap, self)
             if provenance_source is not None:
-                patches = _stamp_source_ids(
+                chosen = _stamp_source_ids(
                     patches,
                     self.name,
                     self.version,
                     provenance_source,
+                    indices=indices,
                     describe=self.input_type != "directory",
                     snap=snap,
                     default_snap=_default_snap(type(self)),
                     identity=identity,
                 )
             selected, requests = [], []
-            for index, (patch, origin) in enumerate(zip(patches, origins, strict=True)):
+            for index, patch in zip(indices, chosen, strict=True):
+                origin = patches[index]._source or ArraySource()
                 source = patch._source or ArraySource()
                 key = source.key or (str(index) if len(patches) > 1 else "")
-                if wanted and (source.key or str(index)) not in wanted:
-                    continue
                 queries = {
                     name: value
                     for name, value in select.items()
@@ -969,27 +1067,47 @@ class FiberIO:
                     else key
                 )
                 requests.append((windows, array_key))
+                index = tuple(indexers.get(x, slice(None)) for x in patch.dims)
                 # Only a contiguous read is what the source alone would load.
-                source = replace(source, key=key).narrow(
-                    tuple(indexers.get(x, slice(None)) for x in patch.dims)
+                source = replace(source, key=key).narrow(index)
+                selected.append(
+                    (patch, coords, source, windows, residual, queries, index)
                 )
-                selected.append((patch, coords, source, windows, residual, queries))
-            for selection, data in zip(selected, load(requests), strict=True):
-                patch, coords, source, windows, residual, queries = selection
+            backend = read_backend()
+            # Which arrays the backend made of a stored window, whole.
+            made = [False] * len(selected)
+            if backend is None:
+                arrays = load(requests)
+            else:
+                # What the backend cannot make of a stored array is read
+                # now, where the setting allows a lazy one to.
+                arrays: list[Any] = [
+                    _backend_data(self, x[2], backend) for x in selected
+                ]
+                made = [x is not None for x in arrays]
+                eager = [n for n, x in enumerate(arrays) if x is None]
+                loaded = load([requests[n] for n in eager]) if eager else ()
+                for n, data in zip(eager, loaded, strict=True):
+                    arrays[n] = data
+            for selection, data, whole in zip(selected, arrays, made, strict=True):
+                patch, coords, source, windows, residual, queries, index = selection
                 expected = (
                     tuple(stop - start for start, stop in windows)
                     if patch.dims
                     else patch.shape
                 )
-                if data.shape != expected or np.dtype(data.dtype) != np.dtype(
-                    patch.dtype
-                ):
+                # A backend which reads for itself states its library's dtype.
+                held = _as_numpy_dtype(data.dtype)
+                if data.shape != expected or held != np.dtype(patch.dtype):
                     msg = (
                         f"{self.name}.read_array returned {data.shape}/{data.dtype}; "
                         f"metadata declared {expected}/{patch.dtype}."
                     )
                     raise InvalidFiberIOError(msg)
-                data = _apply_union_indexers(residual, data)
+                # What a backend made is the window itself, and is its own
+                # to keep as it is: indexing it could read or convert it.
+                if not whole:
+                    data = _apply_union_indexers(residual, data)
                 attrs = _selected_read_attrs(
                     patch.attrs,
                     patch._source,
@@ -997,13 +1115,16 @@ class FiberIO:
                     queries,
                     coords=patch.coords,
                     new_coords=coords,
+                    indexer=index,
                     relative=relative,
                     samples=samples,
                 )
                 # The ids were worked out above; the read is the operation.
                 with operation_context():
                     new = patch.update(coords=coords, attrs=attrs).to_patch(data)
-                new._source = source
+                # A patch whose array a backend made keeps where its file
+                # is from wherever it was read, as the array itself does.
+                new._source = source if backend is None else source.anchored()
                 out.append(new)
         return dc.spool(out)
 
@@ -1020,18 +1141,27 @@ class FiberIO:
             resource = coerce_to_upath(resource)
             resource = resource if resource.is_dir() else resource.parent
         with IOResourceManager(resource) as manager:
+            found = _prepared(self, manager, snap)
             # Cast outside the best-effort scan handler: invalid input types
-            # are caller errors, not an unsupported file variant.
+            # are caller errors, not an unsupported file variant. A scan hands
+            # over the manager uncast where another package's readers read it.
+            cast = kwargs.get("_pre_cast") and not isinstance(
+                resource, IOResourceManager
+            )
             metadata_resource = (
                 resource
-                if kwargs.get("_pre_cast")
+                if cast or found is not None
                 else manager.get_resource(_required_resource_type(self.get_metadata))
             )
             metadata_kwargs = {"snap": snap}
             if getattr(self.get_metadata, "_type_caster_wrapped", False):
                 metadata_kwargs["_pre_cast"] = True
             try:
-                patches = self.get_metadata(metadata_resource, **metadata_kwargs)
+                patches = (
+                    self.get_metadata(metadata_resource, **metadata_kwargs)
+                    if found is None
+                    else list(found[0])
+                )
             except NotImplementedError as exc:
                 if _is_wrapped_func(self.get_metadata, FiberIO.get_metadata):
                     raise
@@ -1065,15 +1195,34 @@ class FiberIO:
         return not _is_wrapped_func(self.write, FiberIO.write)
 
     @classmethod
-    def get_supported_io_table(cls):
-        """Return the supported formats, versions, and optional write capability."""
+    def get_supported_io_table(cls, combine_versions: bool = False):
+        """
+        Return the supported formats, versions, and optional write capability.
+
+        Parameters
+        ----------
+        combine_versions
+            If True, return one row per format, sorted by name: its versions
+            joined in numeric order, and `write` True if any version writes.
+        """
         cls.manager.load_plugins()
-        return pd.DataFrame(
+        table = pd.DataFrame(
             [
                 {"name": name, "version": version, "write": io.implements_write}
                 for name, versions in cls.manager._format_version.items()
                 for version, io in versions.items()
             ]
+        )
+        if not combine_versions:
+            return table
+
+        def _join(versions):
+            return ", ".join(sorted(map(str, versions), key=_version_sort_key))
+
+        return (
+            table.groupby("name", sort=True)
+            .agg(version=("version", _join), write=("write", "any"))
+            .reset_index()
         )
 
     def _updated_after(self, resource, timestamp):
@@ -1181,10 +1330,24 @@ def _paired_hook(fiber_io: FiberIO, hook: str) -> Callable:
     return getattr(fiber_io, hook)
 
 
-@cache
+def _prepared(fiber_io: FiberIO, manager, snap, keys=frozenset()):
+    """What active readers of another package prepare to read, or None."""
+    readers = active_readers()
+    return (
+        None if readers is None else readers.prepare_read(fiber_io, manager, snap, keys)
+    )
+
+
 def _default_snap(cls: type[FiberIO]) -> snap_type:
     """The names a format snaps unless told otherwise: its hook's default."""
-    param = inspect.signature(cls.get_metadata).parameters.get("snap")
+    # Keyed on the hook, not the class: a class can swap its hook.
+    return _hook_default_snap(cls.get_metadata)
+
+
+@cache
+def _hook_default_snap(get_metadata) -> snap_type:
+    """The default of a metadata hook's snap parameter, True if it has none."""
+    param = inspect.signature(get_metadata).parameters.get("snap")
     if param is None or param.default is inspect.Parameter.empty:
         return True
     return param.default
@@ -1209,7 +1372,7 @@ def _resolve_snap(fiber_io: FiberIO, snap, snap_dims=None) -> snap_type:
 
 def _check_snap_names(patches, snap: snap_type, fiber_io: FiberIO) -> None:
     """Raise if `snap` names what a patch has no snappable dimension of."""
-    if isinstance(snap, bool):
+    if snap is None or isinstance(snap, bool):
         return
     for patch in patches:
         for name in iterate(snap):
@@ -1285,6 +1448,12 @@ def _reinit_manager_lock():
 # What a reader which keeps its own patch ids leaves behind for `read` to
 # find. Only a format which stores an id sets it; see the DASDAE reader.
 STORED_ORIGIN_ID = "_stored_origin_id"
+# A reader which knows exactly which dimensions it snapped states them in
+# this private attr, comma-separated ("" for none, and stated even then).
+# The read then derives an id only where labels moved: nothing moved reads
+# the stored thing however `snap` was spelled, and moved labels are an
+# operation on it. Attrs hold no sequences, hence the text.
+SNAPPED_DIMS = "_snapped_dims"
 
 
 def _source_stats(source) -> tuple[int | None, int | None]:
@@ -1586,6 +1755,7 @@ def _selected_read_attrs(
     *,
     coords=None,
     new_coords=None,
+    indexer=None,
     relative: bool = False,
     samples: bool = False,
 ):
@@ -1593,8 +1763,9 @@ def _selected_read_attrs(
     Return the attrs of a patch a read trimmed as it loaded.
 
     A selection pushed into the reader names what the same selection on
-    the loaded patch names: a window of the source while the source still
-    loads the result, and otherwise what `Patch.select` derives from it.
+    the loaded patch names: a window of it where the read kept one run of
+    samples along each dimension, and otherwise what `Patch.select`
+    derives from it.
 
     Parameters
     ----------
@@ -1604,13 +1775,16 @@ def _selected_read_attrs(
         The sources of the whole and the trimmed arrays, if any.
     queries
         The coordinate selections the reader carried out.
-    coords, new_coords
-        The coordinates before and after the trim; see
+    coords, new_coords, indexer
+        The coordinates before and after the trim, and what it took along
+        each dimension; see
         [`narrowed_data_id`](`dascore.utils.identity.narrowed_data_id`).
     relative, samples
         How those selections were meant.
     """
-    window = narrowed_data_id(attrs, before, after, coords, new_coords)
+    # Without a selection the read kept no window of the patch it described.
+    kept = indexer if queries else None
+    window = narrowed_data_id(attrs, before, after, coords, new_coords, kept)
     if window is None and not queries:
         return attrs
     if not ids_enabled():
@@ -1666,6 +1840,12 @@ def _stamp_source_ids(
     for index in indices:
         patch = patches[index]
         origin = patch._source or ArraySource()
+        snapped = patch.attrs.get(SNAPPED_DIMS)
+        patch_decode = (
+            decode
+            if snapped is None
+            else read_operation_id(filter(None, snapped.split(",")), default=False)
+        )
         stated = (tuple(patch.shape), size_bytes, mtime_ns)
         if (
             origin.offsets
@@ -1693,8 +1873,8 @@ def _stamp_source_ids(
             # was done before it was written, or it was decoded some other
             # way than the stored thing itself.
             data_id = (attrs.data_id if stored else "") or origin_id
-            if decode is not None:
-                data_id = derive([data_id], decode)
+            if patch_decode is not None:
+                data_id = derive([data_id], patch_decode)
             ids = {"origin_id": origin_id, "data_id": data_id}
             # Validate IDs supplied by a reader; derived IDs are trusted strings
             # and need no second validation of every scientific attribute.
@@ -1702,8 +1882,10 @@ def _stamp_source_ids(
             # The array the source loads is the one the patch holds, so a
             # window of it builds on that rather than on the whole file.
             origin = replace(origin, origin_id=data_id)
-        if hasattr(attrs, STORED_ORIGIN_ID):
-            attrs = attrs.drop(STORED_ORIGIN_ID)
+        if present := [
+            x for x in (STORED_ORIGIN_ID, SNAPPED_DIMS) if hasattr(attrs, x)
+        ]:
+            attrs = attrs.drop(*present)
         # Expose positional keys after deriving IDs with the original ordinal.
         if len(patches) > 1 and not origin.key:
             origin = replace(origin, key=str(index))
@@ -1773,16 +1955,28 @@ def read(
             fiber_io, file_version = _resolve_read_fiberio(
                 man, file_format, file_version
             )
-            out = fiber_io.read(
-                man,
-                file_version=file_version,
-                _provenance_source=source,
-                time=time,
-                distance=distance,
-                snap=snap,
-                _pre_cast=True,
-                **kwargs,
-            )
+            own_read = type(fiber_io).read is not FiberIO.read
+            backend = read_backend()
+            if isinstance(backend, LazyBackend) and own_read:
+                # Its own read is not known to read lazily, so it reads
+                # into memory, which the fallback setting must allow.
+                decide_fallback(
+                    f"A {fiber_io.name} patch cannot be read lazily: the format "
+                    "reads its files by a method of its own",
+                    "it was read into memory",
+                )
+            # And it does so with lazy reading off, whatever it calls.
+            with reading_onto(None if own_read else backend):
+                out = fiber_io.read(
+                    man,
+                    file_version=file_version,
+                    _provenance_source=source,
+                    time=time,
+                    distance=distance,
+                    snap=snap,
+                    _pre_cast=True,
+                    **kwargs,
+                )
             # The reader's own spelling of its format, not the caller's:
             # `dc.read(path, "netcdf_cf")` and `dc.read(path, "NETCDF_CF")`
             # resolve to one FiberIO and must name one datum.
@@ -1923,7 +2117,7 @@ def scan_to_df(
     """
     if isinstance(path, pd.DataFrame):
         return path
-    if isinstance(path, Spool):
+    if isinstance(path, BaseSpool):
         return path.get_contents()
     info = scan(
         path=path,
@@ -1942,7 +2136,7 @@ def scan_to_df(
     return df
 
 
-def _iterate_scan_inputs(patch_source, ext, mtime, **kwargs):
+def _iterate_scan_inputs(patch_source, ext, mtime, on_error="warn", **kwargs):
     """Yield scan candidates; send "skip" after a directory to skip its contents."""
     for el in iterate(patch_source):
         el = resolve_example_uri(el)
@@ -1956,6 +2150,7 @@ def _iterate_scan_inputs(patch_source, ext, mtime, **kwargs):
                     ext=ext,
                     timestamp=mtime,
                     include_directories=True,
+                    on_error=on_error,
                 )
                 try:
                     candidate = next(generator)
@@ -2000,18 +2195,50 @@ def _get_fiber_io_and_req_type(
     fiber_io_hint = FiberIO.manager.get_fiberio(
         format=file_format_, version=file_version_
     )
+    # Another package's readers which read the file themselves need no
+    # resource. Only FiberIO's own scan asks them, and casts the file if
+    # they leave it to the reader.
+    readers = active_readers()
+    asked = (
+        readers is not None
+        and fiber_io_hint.input_type != "directory"
+        and _is_wrapped_func(fiber_io_hint.scan, FiberIO.scan)
+    )
+    if asked and readers.reads(fiber_io_hint, manager):
+        return fiber_io_hint, manager
     req_type = _required_resource_type(fiber_io_hint.get_metadata)
     resource = manager.get_resource(req_type)
     # this will get the required resource type to pass to scan.
     return fiber_io_hint, resource
 
 
-def _warn_permission_denied(source):
-    """Warn that an inaccessible scan source is skipped."""
-    warnings.warn(f"Permission denied; skipping {source}", UserWarning)
+def _report_permission_denied(source, on_error, cause):
+    """Report that an inaccessible scan source is skipped."""
+    report_skipped_source(f"Permission denied; skipping {source}", on_error, cause)
 
 
-def _scan_candidates(path, file_format, file_version, ext, timestamp, hint) -> list:
+def _report_if_damaged_hdf5(manager, source, on_error):
+    """Report that a file with an HDF5 signature h5py cannot open is skipped."""
+    try:
+        header = manager.get_resource(BinaryReader).read(8)
+    except Exception:
+        return
+    if header != b"\x89HDF\r\n\x1a\n":
+        return
+    try:
+        # Cached, so not reopened, when format detection opened the file.
+        manager.get_resource(H5Reader)
+    except Exception as exc:
+        msg = (
+            f"Failed to scan {source}: it has an HDF5 signature but could not "
+            "be opened (likely truncated or damaged)"
+        )
+        report_skipped_source(msg, on_error, exc)
+
+
+def _scan_candidates(
+    path, file_format, file_version, ext, timestamp, hint, on_error="warn"
+) -> list:
     """
     Return the scan inputs, each with the format and version to read it as.
 
@@ -2020,7 +2247,7 @@ def _scan_candidates(path, file_format, file_version, ext, timestamp, hint) -> l
     other directory is dropped for its contents.
     """
     out = []
-    generator = _iterate_scan_inputs(path, ext=ext, mtime=timestamp)
+    generator = _iterate_scan_inputs(path, ext=ext, mtime=timestamp, on_error=on_error)
     signal = None
     while True:
         try:
@@ -2036,8 +2263,8 @@ def _scan_candidates(path, file_format, file_version, ext, timestamp, hint) -> l
                 found = get_format(candidate, file_format, file_version, hint)
             except UnknownFiberFormatError:
                 continue
-            except PermissionError:
-                _warn_permission_denied(candidate)
+            except PermissionError as exc:
+                _report_permission_denied(candidate, on_error, exc)
                 continue
             signal = "skip"
         out.append((candidate, found))
@@ -2097,6 +2324,7 @@ def _iter_scan_results(
     progress: PROGRESS_LEVELS | Progress = "standard",
     *,
     snap: snap_type | None = None,
+    on_error: WARN_LEVELS = "warn",
 ) -> Generator[tuple[dc.PatchMeta, int], None, None]:
     """
     Yield raw scan results with dispatcher-owned source information.
@@ -2116,7 +2344,7 @@ def _iter_scan_results(
     try:
         with remote_cache_scope("metadata"):
             candidates = _scan_candidates(
-                path, file_format, file_version, ext, timestamp, fiber_io_hint
+                path, file_format, file_version, ext, timestamp, fiber_io_hint, on_error
             )
             tracker = track(
                 candidates,
@@ -2147,12 +2375,20 @@ def _iter_scan_results(
                             fiber_io_hint=fiber_io_hint,
                         )
                     except PickleFormatDisabledError as exc:
-                        warnings.warn(f"Skipping {patch_source}: {exc}", UserWarning)
+                        msg = f"Skipping {patch_source}: {exc}"
+                        report_skipped_source(msg, on_error, exc)
+                        continue
+                    except UnknownFiberVersionError as exc:
+                        # Only a version read from the file is news to the caller.
+                        if file_version is None:
+                            msg = f"Skipping {patch_source}: {exc}"
+                            report_skipped_source(msg, on_error, exc)
                         continue
                     except UnknownFiberFormatError:  # skip bad entities
+                        _report_if_damaged_hdf5(man, patch_source, on_error)
                         continue
-                    except PermissionError:
-                        _warn_permission_denied(patch_source)
+                    except PermissionError as exc:
+                        _report_permission_denied(patch_source, on_error, exc)
                         continue
                     # Cache this fiber io to given preferential treatment next
                     # iteration. This speeds up the common case of many files
@@ -2172,7 +2408,7 @@ def _iter_scan_results(
                     # dependency/compatibility problems as warnings and keep
                     # scanning the remaining files.
                     except DependencyError as exc:
-                        warnings.warn(str(exc), UserWarning, stacklevel=2)
+                        report_skipped_source(str(exc), on_error, exc)
                         continue
                     # A caller's error, such as a snap naming no dimension or a
                     # warning filtered into an error, is not a broken file.
@@ -2184,8 +2420,8 @@ def _iter_scan_results(
                         MemoryError,
                     ):
                         raise
-                    except PermissionError:
-                        _warn_permission_denied(patch_source)
+                    except PermissionError as exc:
+                        _report_permission_denied(patch_source, on_error, exc)
                         continue
                     # A corrupt file (#346) or a reader bug on one file, such
                     # as an overflow, skips that file rather than ending the
@@ -2193,7 +2429,7 @@ def _iter_scan_results(
                     except Exception as exc:
                         error = f"{type(exc).__name__}: {exc}"
                         msg = f"Failed to scan {patch_source}: {error}"
-                        warnings.warn(msg, UserWarning)
+                        report_skipped_source(msg, on_error, exc)
                         continue
                     # Existing directory members can change without updating
                     # its mtime. Keep every member until source IDs and positional
@@ -2210,8 +2446,8 @@ def _iter_scan_results(
                                     timestamp,
                                 )
                             ]
-                        except PermissionError:
-                            _warn_permission_denied(patch_source)
+                        except PermissionError as exc:
+                            _report_permission_denied(patch_source, on_error, exc)
                             continue
                     patches = _stamp_source_ids(
                         members,
@@ -2243,6 +2479,7 @@ def scan_payloads(
     timestamp: float | None = None,
     progress: PROGRESS_LEVELS | Progress = "standard",
     snap: snap_type | None = None,
+    on_error: WARN_LEVELS = "warn",
 ) -> list[dc.PatchMeta]:
     """
     Scan a potential patch source and return full coordinate payloads.
@@ -2271,6 +2508,14 @@ def scan_payloads(
         `dascore.config.max_shift` steps off its grid, a reader keeps the
         labels as stored and warns, naming the file. See rule 3 of the
         [coordinate guidelines](`dascore/docs/notes/coordinates.qmd`).
+    on_error
+        What to do about a source that looks like fiber data but cannot be
+        scanned (damaged, truncated, inaccessible, an unsupported version,
+        or a reader error): "warn" (the default) skips it with a warning,
+        "raise" raises a [`ScanError`](`dascore.exceptions.ScanError`)
+        chained to the original error, and "ignore" skips it silently.
+        Files no reader recognizes are always skipped silently, and
+        missing optional dependencies are reported as before.
 
     Returns
     -------
@@ -2293,6 +2538,7 @@ def scan_payloads(
             timestamp=timestamp,
             progress=progress,
             snap=snap,
+            on_error=validate_warn_level(on_error, "on_error"),
         )
     ]
 
@@ -2305,11 +2551,12 @@ def scan(
     timestamp: float | None = None,
     progress: PROGRESS_LEVELS | Progress = "standard",
     snap: snap_type | None = None,
+    on_error: WARN_LEVELS = "warn",
 ) -> list[PatchSummary]:
     """
     Scan a potential patch source and return its patch summaries.
 
-    Inaccessible files and subdirectories are skipped with a warning.
+    Inaccessible files and subdirectories are skipped as `on_error` says.
     An inaccessible root directory raises PermissionError.
     Legacy DASDAE pickled coordinates raise DASDAEUnpickleError unless
     ``allow_dasdae_format_unpickle=True`` is enabled for trusted files.
@@ -2342,6 +2589,14 @@ def scan(
         `dascore.config.max_shift` steps off its grid, a reader keeps the
         labels as stored and warns, naming the file. See rule 3 of the
         [coordinate guidelines](`dascore/docs/notes/coordinates.qmd`).
+    on_error
+        What to do about a source that looks like fiber data but cannot be
+        scanned (damaged, truncated, inaccessible, an unsupported version,
+        or a reader error): "warn" (the default) skips it with a warning,
+        "raise" raises a [`ScanError`](`dascore.exceptions.ScanError`)
+        chained to the original error, and "ignore" skips it silently.
+        Files no reader recognizes are always skipped silently, and
+        missing optional dependencies are reported as before.
 
     Returns
     -------
@@ -2368,6 +2623,7 @@ def scan(
             timestamp=timestamp,
             progress=progress,
             snap=snap,
+            on_error=validate_warn_level(on_error, "on_error"),
         )
     ]
 
@@ -2488,12 +2744,12 @@ def write(
         - The path is an ``examples://`` name, which is read-only.
         - An option the format's writer does not accept.
     [`CoordError`](`dascore.exceptions.CoordError`)
-        - The format cannot store a coordinate's holes, jitter or step.
+        - The format cannot store a coordinate's segments or step.
 
     Notes
     -----
     A patch reaches the format's writer whole. Writers keep each
-    coordinate's step, holes and jitter, or refuse, saying to regularize
+    coordinate's segments and their steps, or refuse, saying to regularize
     ([`Patch.snap_coords`](`dascore.Patch.snap_coords`),
     [`Patch.fill_gaps`](`dascore.Patch.fill_gaps`)) or split
     ([`Patch.split_gaps`](`dascore.Patch.split_gaps`)) first.
@@ -2522,8 +2778,8 @@ def write(
         raise ParameterError(msg)
     fiber_io = FiberIO.manager.get_fiberio(format=file_format, version=file_version)
     _check_write_kwargs(fiber_io, kwargs)
-    if not isinstance(patch_or_spool, dc.Spool):
-        # a spool holds a patch with holes whole; its writer keeps or refuses them
+    if not isinstance(patch_or_spool, BaseSpool):
+        # a spool holds a patch with gaps whole; its writer keeps or refuses them
         patch_or_spool = dc.spool([patch_or_spool])
     if not fiber_io.multi_patch_write and (count := len(patch_or_spool)) > 1:
         msg = (

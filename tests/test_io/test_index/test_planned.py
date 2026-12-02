@@ -12,19 +12,27 @@ import pandas as pd
 import pytest
 
 import dascore as dc
-from dascore.exceptions import MissingPatchError, ParameterError
+from dascore.exceptions import (
+    InvalidSpoolQueryError,
+    MissingPatchError,
+    ParameterError,
+)
 from dascore.io._index.planned import (
     PLAN_SCHEME,
     PlanResolver,
     _aux_coord_info,
     _coord_record_from_row,
+    _extrema,
+    _group_extreme,
     _ns,
+    _record_once,
     _stated_units,
     collapse_working_df,
     derived_catalog,
 )
 from dascore.units import m
-from dascore.utils._chunk_plan import ChunkPlan, patch_local_adjusted_envelopes
+from dascore.utils._chunk_plan import patch_local_adjusted_envelopes
+from dascore.utils.chunk import ChunkPlan
 
 
 @pytest.fixture(scope="module")
@@ -108,7 +116,11 @@ class TestHelpers:
             )
 
     def test_derived_catalog_adds_patch_rows(self, patches):
-        """source_rows without _patch_row get positional row numbers."""
+        """
+        source_rows without _patch_row get positional row numbers.
+
+        An engine test (rule E) of `derived_catalog`, handed rows no spool makes.
+        """
         spool = dc.spool(patches)
         rows = spool._df.drop(columns=["_patch_row"]).reset_index(drop=True)
         members = pd.DataFrame(
@@ -126,6 +138,7 @@ class TestHelpers:
         assert len(catalog) == 1
 
 
+@pytest.mark.wasm_skip
 class TestDerivedComposition:
     """Operation-order coverage over derived catalogs."""
 
@@ -228,6 +241,9 @@ class TestDerivedComposition:
     def test_missing_live_patch_getitem(self, patches):
         """A missing registry entry surfaces as MissingPatchError, not
         out-of-bounds.
+
+        Fault injection (rule B): a held patch never leaves its registry, so
+        the registry is emptied.
         """
         spool = dc.spool(patches[:1])
         _ = spool.get_contents()  # realize rows
@@ -272,8 +288,23 @@ class TestRemainingEdges:
         assert out.equals(df)
 
 
+@pytest.mark.wasm_skip
 class TestAuxiliaryCoords:
     """Derived catalogs keep non-dimension coords (2026-07-18 F2)."""
+
+    @pytest.mark.parametrize("held_first", [False, True])
+    def test_envelopes_are_not_attrs(self, held_first):
+        """An aux coord's envelope is no attr, beside outputs without it."""
+        p = dc.get_example_patch()
+        lat = np.arange(p.shape[p.get_axis("distance")], dtype=float)
+        held = p.update_attrs(station="B").update_coords(lat=("distance", lat))
+        patches = [held, p.update_attrs(station="A")]
+        chunked = dc.spool(patches if held_first else patches[::-1]).chunk(time=2)
+        envelope = [x for x in chunked.get_contents().columns if x.startswith("lat")]
+        assert len(chunked) and len(envelope) == 4
+        for name in envelope:
+            with pytest.raises(InvalidSpoolQueryError, match="not an attribute"):
+                chunked.select(_attrs={name: 0.0})
 
     @pytest.fixture()
     def sensor_spool(self):
@@ -303,7 +334,12 @@ class TestAuxiliaryCoords:
         assert coord.max() == 20.0
 
     def test_aux_identity_preserved_when_unchanged(self, sensor_spool):
-        """Members sharing one def key off the planned dim keep identity."""
+        """
+        Members sharing one def key off the planned dim keep identity.
+
+        An engine test (rule E): a def key is the index's own record of a
+        coordinate, which no public call shows.
+        """
         derived = sensor_spool.chunk(time=None, conflict="drop")
         source_key = sensor_spool._catalog.to_df()["_sensor_def_key"].iloc[0]
         derived_key = derived._catalog.to_df()["_sensor_def_key"].iloc[0]
@@ -311,7 +347,11 @@ class TestAuxiliaryCoords:
         assert str(derived_key).startswith("fp:")
 
     def test_aux_identity_dropped_when_riding_trimmed_dim(self, sensor_spool):
-        """A residual trim on distance voids sensor's identity claim."""
+        """
+        A residual trim on distance voids sensor's identity claim.
+
+        An engine test (rule E), for the reason the test above gives.
+        """
         d = sensor_spool[0].get_coord("distance")
         lo, hi = d.min() + 5 * d.step, d.min() + 50 * d.step
         selected = sensor_spool.select(distance=(lo, hi))
@@ -320,6 +360,91 @@ class TestAuxiliaryCoords:
         assert not str(key).startswith("fp:")
         # loading still yields the trimmed coord
         assert derived[0].get_coord("sensor").min() == 5.0
+
+    @pytest.fixture()
+    def lat_two_ways(self):
+        """Patches with `lat` along distance, then along time (high at its ends)."""
+        patch = dc.get_example_patch()
+        distance, time = patch.shape
+        along_distance = patch.update_coords(
+            lat=("distance", np.linspace(0, 1, distance))
+        )
+        later = patch.get_coord("time").values + np.timedelta64(100, "s")
+        along_time = patch.update_coords(time=later).update_coords(
+            lat=("time", np.abs(np.linspace(-1, 1, time)))
+        )
+        return along_distance, along_time
+
+    @pytest.mark.parametrize("method", ["select", "cut"])
+    @pytest.mark.parametrize("first", [0, 1])
+    def test_rider_dims_of_each_output(self, lat_two_ways, method, first):
+        """
+        An output states the dims `lat` rides in its own members, so a window
+        over the time the `lat` range removed keeps nothing (#1720).
+        """
+        along_time = lat_two_ways[1]
+        start = along_time.get_coord("time").min()
+        window = (start + np.timedelta64(3, "s"), start + np.timedelta64(5, "s"))
+        spool = dc.spool([lat_two_ways[first], lat_two_ways[1 - first]])
+        view = spool.select(distance=np.array([[0, 300]])).select(lat=(0.6, 1.0))
+        out = getattr(view, method)(time=np.array([window]))
+        assert len(out) == 0 and list(out) == []
+        # a window over samples the range kept loads them
+        window = (start, start + np.timedelta64(1, "s"))
+        (patch,) = getattr(view, method)(time=np.array([window]))
+        expected = along_time.select(lat=(0.6, 1.0), time=window)
+        assert patch.get_coord("time") == expected.get_coord("time")
+
+    @pytest.mark.parametrize("method", ["chunk", "concatenate"])
+    def test_rider_joined_along_the_plan_dim(self, method):
+        """
+        Where `lat` rides time in an output's members but distance in the
+        first patch, the time-joined output is judged on time, so a window
+        after a selection on `lat` finds its samples (#1720).
+        """
+
+        def make(times, along):
+            lat = np.arange(10.0) if along == "time" else np.arange(3.0)
+            coords = {"distance": np.arange(3.0), "time": times, "lat": (along, lat)}
+            dims = ("distance", "time")
+            return dc.Patch(data=np.zeros((3, 10)), coords=coords, dims=dims)
+
+        patches = [
+            make(np.arange(-100.0, -90), "distance"),
+            make(np.arange(10.0), "time"),
+            make(np.arange(10.0, 20), "time"),
+        ]
+        joined = getattr(dc.spool(patches).select(time=(5, 14)), method)(time=None)
+        (patch,) = joined.select(lat=(0, 4)).select(time=np.array([[10, 13]]))
+        assert patch.get_array("time").tolist() == [10, 11, 12, 13]
+
+    @pytest.mark.parametrize("first", ["distance", "time"])
+    def test_concatenated_rider_a_selection_trimmed(self, first):
+        """
+        A rider a selection on its dimension trimmed claims no joined step,
+        whichever dims the first patch has it on.
+        """
+
+        def make(times, along):
+            n = 10 if along == "time" else 3
+            sensor = np.abs(np.linspace(-1, 1, n))
+            coords = {
+                "distance": np.arange(3.0),
+                "time": times,
+                "lat": (along, np.arange(float(n))),
+                "sensor": (along, sensor),
+            }
+            dims = ("distance", "time")
+            return dc.Patch(data=np.zeros((3, 10)), coords=coords, dims=dims)
+
+        spool = dc.spool(
+            [make(np.arange(-100.0, -90), first), make(np.arange(10.0), "time")]
+        )
+        later = spool.select(time=(0, None)).select(sensor=(0.5, 1))
+        joined = later.concatenate(time=None)
+        (patch,) = joined
+        assert patch.get_coord("lat").step is None
+        assert pd.isnull(joined.get_contents()["lat_step"].iloc[0])
 
     def test_string_aux_coord(self):
         """String-valued aux coords survive with a lexicographic envelope."""
@@ -332,6 +457,167 @@ class TestAuxiliaryCoords:
         assert contents["station_min"].iloc[0] == "s000"
         assert contents["station_max"].iloc[0] == f"s{n - 1:03d}"
         assert "station" in derived[0].coords.coord_map
+
+
+def _bounds(contents, spool, name):
+    """Each row's advertised and each patch's loaded extent of a coordinate."""
+    advertised = list(zip(contents[f"{name}_min"], contents[f"{name}_max"]))
+    loaded = [(x.get_coord(name).min(), x.get_coord(name).max()) for x in spool]
+    return advertised, loaded
+
+
+def _assert_holds(advertised, loaded, tolerance=1e-5):
+    """
+    Each advertised range holds what loads, and no more than float rounding.
+
+    A float range may pass the loaded one by the float exactness of the
+    coordinate contract; anything else matches exactly.
+    """
+    assert len(advertised) == len(loaded)
+    for (low, high), (first, last) in zip(advertised, loaded, strict=True):
+        if np.asarray(first).dtype.kind != "f":
+            assert (low, high) == (first, last)
+            continue
+        assert 0 <= first - low <= tolerance
+        assert 0 <= high - last <= tolerance
+
+
+@pytest.mark.wasm_skip
+class TestWindowedRiders:
+    """A window on one coordinate trims every coordinate on its dimension."""
+
+    @pytest.fixture(scope="class")
+    def sensor_patch(self):
+        """The example patch with a sensor coordinate riding distance."""
+        patch = dc.get_example_patch()
+        sensor = 1000.0 + 2 * np.arange(patch.shape[patch.get_axis("distance")])
+        return patch.update_coords(sensor=("distance", sensor))
+
+    @pytest.fixture(scope="class", params=["memory", "directory"])
+    def sensor_spool(self, request, sensor_patch, tmp_path_factory):
+        """The sensor patch in an in-memory and in a directory spool."""
+        if request.param == "memory":
+            return dc.spool([sensor_patch])
+        path = tmp_path_factory.mktemp("windowed_riders")
+        dc.write(sensor_patch, path / "sensor.h5", "DASDAE")
+        return dc.spool(path).update()
+
+    @pytest.mark.parametrize(
+        "derive",
+        [
+            lambda x: x.chunk(distance=50),
+            lambda x: x.cut(distance=np.array([[10, 20], [50, 55]])),
+            lambda x: x.select(distance=np.array([[10, 20], [50, 55]])),
+            lambda x: x.select(sensor=np.array([[1020, 1040], [1100, 1110]])),
+        ],
+    )
+    def test_contents_match_patches(self, sensor_spool, derive):
+        """Each output advertises the samples it loads on the dimension."""
+        out = derive(sensor_spool)
+        contents = out.get_contents()
+        for name in ("distance", "sensor"):
+            _assert_holds(*_bounds(contents, out, name))
+
+    def test_windowed_identity(self, sensor_spool):
+        """
+        A trimmed coordinate no longer claims its source's identity.
+
+        An engine test (rule E): a def key is the index's own record of a
+        coordinate, which no public call shows.
+        """
+        source = sensor_spool._catalog.to_df()
+        out = sensor_spool.select(sensor=np.array([[1020, 1040]]))
+        key = out._catalog.to_df()["_distance_def_key"].iloc[0]
+        assert key != source["_distance_def_key"].iloc[0]
+        out = sensor_spool.select(distance=np.array([[10, 20]]))
+        assert pd.isnull(out._catalog.to_df()["_sensor_def_key"].iloc[0])
+
+    def test_trimmed_source_states_unknown(self, sensor_spool):
+        """A window over sources trimmed on its dimension states riders unknown."""
+        out = sensor_spool.select(distance=(10.5, 200)).chunk(distance=50)
+        assert out.get_contents()[["sensor_min", "sensor_max"]].isna().all(axis=None)
+        _assert_holds(*_bounds(out.load_coords().get_contents(), out, "sensor"))
+
+    def test_window_in_another_unit_keeps_superset(self, sensor_patch):
+        """A window in a unit the source does not use keeps its envelopes."""
+        feet = sensor_patch.update_coords(distance_min=1000).set_units(distance="ft")
+        spool = dc.spool([sensor_patch, feet])
+        # the feet part joins in metres, a unit its source does not use
+        out = spool.cut(distance=np.array([[290, 320]]) * m, conflict="drop")
+        advertised, loaded = _bounds(out.get_contents(), out, "sensor")
+        assert advertised[1] == (1000.0, 1598.0)
+        assert loaded[1] == (1000.0, 1098.0)
+        _assert_holds(advertised[:1], loaded[:1])
+        # a window cut converts into each source's own unit, so trims exactly
+        out = spool.cut(distance=np.array([[310, 320]]) * m, conflict="drop")
+        advertised, loaded = _bounds(out.get_contents(), out, "sensor")
+        assert loaded == [(1036.0, 1098.0)]
+        _assert_holds(advertised, loaded)
+
+    @pytest.fixture(scope="class", params=["memory", "directory"])
+    def halves(self, request, sensor_patch, tmp_path_factory):
+        """The sensor patch split across distance, in memory and in files."""
+        parts = [sensor_patch.select(distance=x) for x in ((0, 149), (150, 299))]
+        if request.param == "memory":
+            return dc.spool(parts)
+        path = tmp_path_factory.mktemp("windowed_halves")
+        for num, part in enumerate(parts):
+            dc.write(part, path / f"half_{num}.h5", "DASDAE")
+        return dc.spool(path).update()
+
+    @pytest.mark.parametrize(
+        "derive",
+        [
+            lambda x: x.cut(distance=np.array([[100, 200], [140, 145]])),
+            lambda x: x.select(distance=np.array([[100, 200], [140, 145]])),
+            lambda x: x.cut(
+                dc.AnnotationSet(
+                    pd.DataFrame({"distance": [100.0, 200.0]}),
+                    dims=("distance", "time"),
+                ),
+                distance=(-10, 10),
+            ),
+        ],
+    )
+    def test_joined_contents_match_patches(self, halves, derive):
+        """Windows joined across sources, or by annotation, advertise their loads."""
+        out = derive(halves)
+        contents = out.get_contents()
+        for name in ("distance", "sensor"):
+            _assert_holds(*_bounds(contents, out, name))
+
+
+class TestRecordOnce:
+    """Outputs stating one coordinate share the record built for it."""
+
+    def test_same_cells_share_a_record(self):
+        """A second row with the same cells reuses the first's record."""
+        cache = {}
+        row = {"distance_min": 10.0, "distance_max": 20.0, "distance_step": 1.0}
+        first = _record_once(cache, row, "distance")
+        assert _record_once(cache, dict(row), "distance") is first
+        assert first == _coord_record_from_row(row, "distance")
+
+    def test_negative_zero_is_its_own_cell(self):
+        """-0.0 equals 0.0 but is keyed apart, as its bits differ."""
+        cache = {}
+        row = {"distance_min": 0.0, "distance_max": 20.0, "distance_step": 1.0}
+        _record_once(cache, row, "distance")
+        _record_once(cache, {**row, "distance_min": -0.0}, "distance")
+        assert len(cache) == 2
+
+
+class TestExtrema:
+    """Whole-column envelope ends agree with each group reduced alone."""
+
+    @pytest.mark.parametrize("how", ["min", "max"])
+    def test_signed_zeros(self, how):
+        """A group holding 0.0 and -0.0 keeps the zero its own reduction picks."""
+        values = pd.Series([0.0, -0.0, 1.0, -0.0, 0.0])
+        keys = pd.Series([1, 1, 2, 2, 2])
+        out = _extrema(values, keys, how)
+        alone = [_group_extreme(x, how) for _, x in values.groupby(keys)]
+        assert [float(x).hex() for x in out] == [float(x).hex() for x in alone]
 
 
 class TestAuxInfoEdges:
@@ -364,7 +650,11 @@ class TestCollapseGuard:
     """collapse_working_df only applies to plan-backed catalogs."""
 
     def test_non_plan_catalog_returns_none(self):
-        """A live catalog has no plan to collapse."""
+        """
+        A live catalog has no plan to collapse.
+
+        An engine test (rule E) of `collapse_working_df`.
+        """
         catalog = dc.spool([dc.get_example_patch()])._catalog
         assert collapse_working_df(catalog) is None
 
@@ -373,7 +663,8 @@ class TestCollapseGuard:
         The flag says a member is a trim rather than a whole source.
 
         Losing it makes the next plan mark such a member "load whole",
-        and the loader then reads the entire file it was a slice of.
+        and the loader then reads the entire file it was a slice of. An
+        engine test (rule E): the read it saves changes no output.
         """
         chunked = dc.spool(dc.get_example_patch()).chunk(time=2)
         collapsed = collapse_working_df(chunked._catalog)
@@ -436,7 +727,7 @@ class TestRePlanKeepsTheTrim:
 class TestStatedUnits:
     """Row values arrive from dataframes, so absence is NaN."""
 
-    @pytest.mark.parametrize("value", [None, "", np.nan, pd.NaT])
+    @pytest.mark.parametrize("value", [None, "", np.nan, pd.NaT, pd.NA])
     def test_absent_units_read_as_none(self, value):
         """NaN never equals itself, so it must not look like a mismatch."""
         assert _stated_units(value) is None
@@ -447,7 +738,12 @@ class TestStatedUnits:
 
 
 class TestMemberArraySource:
-    """Tests for naming a member's stored array, and the gates before it."""
+    """
+    Tests for naming a member's stored array, and the gates before it.
+
+    Engine tests (rule E): the resolver's gates, on rows changed in ways no
+    index writes; through a spool only the route a merge takes shows them.
+    """
 
     @pytest.fixture(scope="class")
     def file_spool(self, tmp_path_factory):

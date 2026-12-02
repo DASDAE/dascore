@@ -11,22 +11,27 @@ import dascore as dc
 from dascore.constants import snap_type, windows_type
 from dascore.core.coords import get_coord
 from dascore.core.source import ArraySource
-from dascore.exceptions import CoordError, InvalidFiberFileError
+from dascore.exceptions import InvalidFiberFileError
+from dascore.io.dasdae.utils import read_grid_fields
 from dascore.io.utils import (
     resolve_keyed_source,
     should_snap,
     stored_coord,
     windows_to_slices,
+    written_step,
 )
-from dascore.utils.patch import _uneven_message
 from dascore.utils.time import to_int
 from dascore.xarray import patch_to_xarray
 from dascore.xarray.patch import _cf_attrs, _cf_units
 
 XDAS_PAYLOAD_VARIABLE = "__values__"
 # The attribute holding the step of labels which are not one grid, so they
-# read back with their holes and jitter (in nanoseconds for times).
+# read back as their segments (in nanoseconds for times).
 STEP_ATTR = "dascore_step"
+# The prefix of the attributes describing labels which are one grid, one per
+# field of a DASDAE ``CoordRange`` node (``_dascore_coord_start``, ...), so a
+# scan rebuilds them without reading them.
+COORD_PREFIX = "_dascore_coord_"
 
 
 def get_xarray_data_var_name(dataset) -> str | None:
@@ -59,6 +64,26 @@ def get_shared_payload_names(dataset) -> list[str]:
     tops = [x for x in variables.values() if x.ndim == rank]
     dims = set(max(tops, key=lambda x: x.size).dims)
     return [name for name, var in variables.items() if set(var.dims) == dims]
+
+
+def payload_datasets(dataset) -> dict:
+    """Map each payload's name to a dataset holding it as the only payload."""
+    try:
+        return {get_xarray_data_var_name(dataset): dataset}
+    except ValueError:
+        names = get_shared_payload_names(dataset)
+    # Siblings differ only by name, so it tags them unless their own tags
+    # already tell them apart; otherwise chunking would merge them.
+    tags = {x: dataset[x].attrs.get("tag") or x for x in names}
+    if len(set(tags.values())) < len(tags):
+        tags = {x: x for x in names}
+    out = {}
+    for name in names:
+        sub = dataset[[name]]
+        if len(names) > 1:
+            sub[name] = sub[name].assign_attrs(tag=tags[name])
+        out[name] = sub
+    return out
 
 
 def parse_cf_version(cf_version: str) -> tuple[int, int]:
@@ -126,16 +151,29 @@ def _get_tie_point_coord(h5file, coord_name: str, coord_len: int) -> np.ndarray 
     return values
 
 
-def _get_dim_coord(dataset, coord_name: str, coord_len: int) -> np.ndarray:
-    """Return one dimension coordinate for a coord-less payload variable."""
-    tied_values = _get_tie_point_coord(dataset, coord_name, coord_len)
-    if tied_values is not None:
-        return tied_values
-    return np.arange(coord_len)
+def stated_range(variable) -> dict | None:
+    """
+    Return the grid a variable's (xarray's or zarr's) attrs describe, else None.
+
+    A description of another length than the labels is stale (they were
+    appended to by another tool) and is ignored, so the labels are read.
+    """
+    attrs = variable.attrs.items()
+    size = len(COORD_PREFIX)
+    fields = {k[size:]: v for k, v in attrs if k.startswith(COORD_PREFIX)}
+    if not fields or (fields.get("length"),) != tuple(variable.shape):
+        return None
+    return fields
 
 
 def get_scan_coord(coord, snap: snap_type = False, where=""):
     """Return a coordinate for scanning, on a grid if `snap` names it."""
+    if (fields := stated_range(coord)) is not None:
+        # Already a grid, so snapping changes nothing. A time's "units" are
+        # its CF encoding, left undecoded so its labels are never read.
+        time_like = np.dtype(fields["dtype"]).kind in "mM"
+        units = None if time_like else _cf_units(coord.attrs.get("units"), coord.name)
+        return read_grid_fields(fields, units)
     values = coord.values
     if values.dtype == object:
         # e.g. times on a non-standard calendar, decoded as cftime objects
@@ -146,39 +184,11 @@ def get_scan_coord(coord, snap: snap_type = False, where=""):
     units = _cf_units(coord.attrs.get("units"), coord.name)
     step = coord.attrs.get(STEP_ATTR)
     if step is not None and not should_snap(snap, coord.name):
-        # labels written with their step: holes and jitter read back
+        # labels written with their step: their segments read back
         if values.dtype.kind in "mM":
             step = np.timedelta64(int(step), "ns")
         return get_coord(data=values, step=step, units=units)
     return stored_coord(values, snap, name=coord.name, where=where, units=units)
-
-
-def _stated_step(name, coord):
-    """
-    The step a coordinate's labels need written beside them, or None.
-
-    Labels which restate their coordinate (a grid of several samples, or
-    stepless labels) need none. Others, such as a lone sample or labels
-    with holes or jitter, store their step; where even that does not place
-    them back as they are (a 1024 Hz grid with holes, whose step is not a
-    whole tick), the writer refuses them (rule 13 of the coordinate
-    guidelines).
-    """
-    if coord.ndim != 1 or coord.step is None or coord._partial:
-        return None
-    flags = (coord.step, coord.jittered, coord.gapped)
-    inferred = get_coord(data=coord.values, units=coord.units, snap=False)
-    if (inferred.step, inferred.jittered, inferred.gapped) == flags:
-        return None
-    try:
-        back = get_coord(data=coord.values, step=coord.step, units=coord.units)
-    except CoordError:  # a long fractional grid drifts off its whole-tick step
-        back = None
-    if back is None or (back.step, back.jittered, back.gapped) != flags:
-        why = "NetCDF and Zarr, which store labels with one step"
-        raise CoordError(_uneven_message(name, coord, why))
-    step = coord.step
-    return to_int(step) if isinstance(step, np.timedelta64) else step
 
 
 def _get_patch_key(data_var_name):
@@ -198,11 +208,19 @@ def dataset_to_patch_meta(
         name: (coord.dims, get_scan_coord(coord, snap if name in dims else (), where))
         for name, coord in data_array.coords.items()
     }
-    # A dimension the dataset gives no coordinate is rebuilt on its own.
+    # A dimension the dataset gives no coordinate is rebuilt on its own:
+    # from XDAS tie points, else sample numbers; those of two or more are a
+    # range never built as an array (a store allocated ahead of its data
+    # can hold billions), and shorter ones keep the labels they always had.
     for dim, size in zip(dims, shape, strict=True):
-        if dim not in coords:
-            values = _get_dim_coord(dataset, dim, size)
-            coords[dim] = (dim, stored_coord(values, snap, name=dim, where=where))
+        if dim in coords:
+            continue
+        values = _get_tie_point_coord(dataset, dim, size)
+        if values is None and size > 1:
+            coords[dim] = (dim, get_coord(start=0, stop=size, step=1))
+            continue
+        values = np.arange(size) if values is None else values
+        coords[dim] = (dim, stored_coord(values, snap, name=dim, where=where))
     meta = dc.PatchMeta(
         attrs=_cf_attrs(data_array.attrs, data_var_name),
         coords=dc.get_coord_manager(coords=coords, dims=dims),
@@ -238,8 +256,10 @@ def spool_to_cf_dataset(spool):
         raise NotImplementedError(msg)
     patch = patches[0]
     dataset = patch_to_xarray(patch).rename("data").to_dataset()
+    why = "NetCDF and Zarr, which store labels with one step"
     for name, coord in patch.coords.coord_map.items():
-        if (step := _stated_step(name, coord)) is not None:
-            dataset[name].attrs[STEP_ATTR] = step
+        if (step := written_step(name, coord, why)) is not None:
+            timed = isinstance(step, np.timedelta64)
+            dataset[name].attrs[STEP_ATTR] = to_int(step) if timed else step
     dataset.attrs["Conventions"] = "CF-1.8"
     return dataset

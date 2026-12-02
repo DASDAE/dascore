@@ -1,9 +1,10 @@
-"""Tests for the DASCore Arrow patch format."""
+"""Tests for the DASARROW patch format."""
 
 from __future__ import annotations
 
 import datetime
 import json
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,7 @@ from dascore.exceptions import (
 )
 from dascore.io.arrow import ArrowV1
 from dascore.io.arrow import core as arrow_core
+from dascore.io.arrow import utils as arrow_utils
 from dascore.io.arrow.utils import METADATA_KEY, data_batches, patch_document
 from dascore.io.sr4731.utils import SR4731PatchAttrs
 from dascore.units import get_quantity
@@ -31,7 +33,7 @@ BIG = np.ones((5000, 1000), dtype=np.float32)
 def _roundtrip(patch, tmp_path, **kwargs):
     """Write a patch and read it back."""
     path = tmp_path / ("p.arrows" if kwargs.get("stream") else "p.arrow")
-    dc.write(patch, path, "ARROW", **kwargs)
+    dc.write(patch, path, "DASARROW", **kwargs)
     return dc.read(path)[0]
 
 
@@ -93,8 +95,8 @@ class TestRoundTrip:
     def test_compression_applies(self, tmp_path, compression):
         """Compressed files are smaller than uncompressed ones."""
         patch = _plain(BIG)
-        dc.write(patch, tmp_path / "plain.arrow", "ARROW")
-        dc.write(patch, tmp_path / "small.arrow", "ARROW", compression=compression)
+        dc.write(patch, tmp_path / "plain.arrow", "DASARROW")
+        dc.write(patch, tmp_path / "small.arrow", "DASARROW", compression=compression)
         sizes = [(tmp_path / x).stat().st_size for x in ("small.arrow", "plain.arrow")]
         assert sizes[0] < sizes[1] / 10
 
@@ -193,32 +195,25 @@ class TestRoundTrip:
             "unit": get_quantity("m/s").units,
             "millis": np.timedelta64(5, "ms"),
             "gap": np.timedelta64(3, "10ms"),
-            "nested": {"a": {"b": [1, 2.0]}},
             "f32": np.float32(0.1),
             "f64": np.float64(0.1),
             "flag": np.bool_(True),
             "big": 2**60,
         }
-        patch = dc.get_example_patch().update_attrs(
-            when=datetime.datetime(2020, 1, 1, 1, 2, 3),
-            nanos=pd.Timestamp("2020-01-01T00:00:00.123456789"),
-            span=pd.Timedelta(3, "s"),
-            missing=float("nan"),
-            **values,
-        )
+        patch = dc.get_example_patch().update_attrs(missing=float("nan"), **values)
         new = _roundtrip(patch, tmp_path).attrs.model_dump()
         old = patch.attrs.model_dump()
         for name in values:
             assert new[name] == old[name], name
             assert type(new[name]) is type(old[name]), name
         assert np.isnan(new["missing"])
-        # Python and pandas times come back as numpy times at their precision.
-        assert new["span"] == np.timedelta64(3_000_000_000, "ns")
-        assert new["when"] == np.datetime64("2020-01-01T01:02:03", "us")
-        assert new["nanos"] == np.datetime64("2020-01-01T00:00:00.123456789", "ns")
 
     def test_attrs_class(self, tmp_path):
-        """A registered attrs subclass comes back as itself."""
+        """
+        A registered attrs subclass comes back as itself.
+
+        The class is the promise here, and no attribute states it.
+        """
         patch = dc.get_example_patch()
         attrs = SR4731PatchAttrs.from_dict(patch.attrs.model_dump())
         patch = patch.update(attrs=attrs)
@@ -234,12 +229,33 @@ class TestRoundTrip:
         _assert_exact(_roundtrip(patch, tmp_path, stream=True), patch)
 
     def test_snap(self, tmp_path):
-        """Reading with snap puts a jittered dimension on its grid."""
+        """Reading with snap puts jittered labels on their grid."""
         coord = get_coord(data=np.array([0.0, 1.1, 1.95, 3.02]), step=1.0)
         path = tmp_path / "p.arrow"
-        dc.write(_with_coord(coord), path, "ARROW")
+        dc.write(_with_coord(coord), path, "DASARROW")
         assert dc.read(path, snap=True)[0].get_coord("time").evenly_sampled
-        assert dc.read(path)[0].get_coord("time").jittered
+        assert dc.read(path)[0].get_coord("time").step is None
+
+
+class _OddAttrs(dc.PatchAttrs):
+    """Declare a field which may hold anything, as a plugin's format may."""
+
+    thing: Any = None
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (datetime.datetime(2020, 1, 1, 1), np.datetime64("2020-01-01T01", "us")),
+        (pd.Timedelta(3, "s").as_unit("ms"), np.timedelta64(3_000, "ms")),
+        ({"a": {"b": [1, 2.0]}}, {"a": {"b": [1, 2.0]}}),
+    ],
+)
+def test_declared_field_codec(value, expected):
+    """A declared field skips the attr check, so the codec takes more."""
+    out = arrow_utils._decode(json.loads(json.dumps(arrow_utils._encode(value))))
+    assert out == expected
+    assert getattr(out, "dtype", None) == getattr(expected, "dtype", None)
 
 
 class TestRefuses:
@@ -251,10 +267,10 @@ class TestRefuses:
             _plain(np.ones((2, 2), dtype=complex)),
             _plain(np.array([[T0]]).astype("M8[D]")),
             dc.get_example_patch().update_coords(c=("distance", np.ones(300) * 1j)),
-            dc.get_example_patch().update_attrs(when=pd.Timestamp("2020", tz="UTC")),
-            dc.get_example_patch().update_attrs(thing={(1, 2): "pair"}),
-            dc.get_example_patch().update_attrs(thing=object()),
-            dc.get_example_patch().update_attrs(raw=b"xy"),
+            *[
+                dc.get_example_patch().update(attrs=_OddAttrs(thing=x))
+                for x in (object(), pd.Timestamp("2020", tz="UTC"), {(1, 2): 0})
+            ],
             _plain(np.ma.masked_array(np.ones((2, 2)), mask=[[0, 1], [0, 0]])),
             dc.get_example_patch().isel(distance=0, time=0),
         ],
@@ -262,10 +278,9 @@ class TestRefuses:
             "complex",
             "days",
             "complex-coord",
-            "tz-aware",
-            "tuple-key",
-            "object",
-            "bytes",
+            "odd-field",
+            "tz-aware-field",
+            "tuple-key-field",
             "masked",
             "no-dims",
         ],
@@ -273,7 +288,7 @@ class TestRefuses:
     def test_unsupported(self, tmp_path, patch):
         """Complex data, unsupported dtypes and unencodable attrs raise."""
         with pytest.raises(PatchError):
-            dc.write(patch, tmp_path / "p.arrow", "ARROW")
+            dc.write(patch, tmp_path / "p.arrow", "DASARROW")
 
     def test_several_patches(self, tmp_path):
         """One patch per file."""
@@ -388,7 +403,7 @@ class TestReadChecks:
     def test_truncated(self, tmp_path):
         """A file cut short is invalid."""
         path = tmp_path / "p.arrows"
-        dc.write(_plain(BIG), path, "ARROW", stream=True)
+        dc.write(_plain(BIG), path, "DASARROW", stream=True)
         path.write_bytes(path.read_bytes()[:1_000_000])
         with pytest.raises(InvalidFiberFileError):
             ArrowV1().read(path)
@@ -431,7 +446,7 @@ class TestReadChecks:
     def test_window_is_a_copy(self, tmp_path):
         """A windowed read doesn't hold the whole patch."""
         path = tmp_path / "p.arrow"
-        dc.write(_plain(BIG), path, "ARROW")
+        dc.write(_plain(BIG), path, "DASARROW")
         part = ArrowV1().read_array(path, windows=(slice(0, 2),))
         assert part.base is None or part.base.size == part.size
 
@@ -439,13 +454,19 @@ class TestReadChecks:
 class TestDetection:
     """Format detection."""
 
+    def test_registered_name(self):
+        """The format is registered as DASARROW, not ARROW."""
+        known = dc.io.FiberIO.manager.known_formats
+        assert "DASARROW" in known
+        assert "ARROW" not in known
+
     def test_detects_without_pyarrow(self, tmp_path, monkeypatch):
         """Without pyarrow, Arrow files are still claimed, so reading says why."""
         path = tmp_path / "p.arrow"
-        dc.write(dc.get_example_patch(), path, "ARROW")
+        dc.write(dc.get_example_patch(), path, "DASARROW")
 
         def missing(name, **kwargs):
             raise MissingOptionalDependencyError(f"{name} is not installed")
 
         monkeypatch.setattr(arrow_core, "optional_import", missing)
-        assert ArrowV1().get_format(path) == ("ARROW", "1")
+        assert ArrowV1().get_format(path) == ("DASARROW", "1")

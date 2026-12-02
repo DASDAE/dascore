@@ -19,7 +19,7 @@ PatchType = TypeVar("PatchType", bound="dc.Patch")
 # patch, or the metadata describing one.
 PatchMetaType = TypeVar("PatchMetaType", bound="dc.PatchMeta")
 
-SpoolType = TypeVar("SpoolType", bound="dc.Spool")
+SpoolType = TypeVar("SpoolType", bound="dc.BaseSpool")
 
 
 @runtime_checkable
@@ -30,6 +30,9 @@ class ExecutorType(Protocol):
     def map(self, fn: Callable, iterable: Iterable, /) -> Iterable:
         """Map function for applying concurrency of some flavor."""
 
+
+# Warnings point past DASCore's own files to the caller's line.
+_DASCORE_DIR = str(Path(dc.__file__).parent)
 
 # Bump this to force re-downloading of all data file
 DATA_VERSION = "0.0.0"
@@ -176,6 +179,13 @@ STORAGE_PROVENANCE_ATTRS = (
     "file_version",
 )
 
+# Index source columns a spool selects on like string attrs.
+SOURCE_ATTRS = frozenset({"source_path"})
+
+# Per-patch provenance attrs: merges never compare them and carry the first
+# patch's value, and the index does not store them.
+MERGE_EXEMPT_ATTRS = ("history", "segy_text_header")
+
 # Level of progress bar
 PROGRESS_LEVELS = Literal["standard", "basic", None, False]
 
@@ -237,11 +247,15 @@ Indicates how to handle attributes which hold conflicting values across
 the patches being combined (eg data_type, data_units, custom attrs). A
 missing value (None, NaN, "") is a value like any other: it equals
 another missing one and nothing else, so a patch which never stated an
-attribute conflicts with one which did. History and the ids are never
-compared. If "raise" (default) raise an
+attribute conflicts with one which did. History, the SEG-Y text header
+and the ids are never compared. If "raise" (default) raise an
 [AttributeMergeError](`dascore.exceptions.AttributeMergeError`) for
 conflicting values. If "drop", omit the conflicting attributes from the
-output. If "keep_first", keep the first patch's value of each.
+output. If "keep_first", keep the first patch's value of each. The same
+policy decides a non-dimensional coordinate on a dimension other than the
+combined one which the patches hold differently, or which some patch
+lacks: "keep_first" keeps the first patch's coordinate and "drop" leaves it
+out, each with a warning naming it.
 """
 
 
@@ -291,12 +305,13 @@ coords
     the resolved optical path, a tuple of names to add exactly those, or
     False to add none. The blanket form adds the geometry axes, named as
     the inventory's CRS names them (`x`, `y`, `z` when the inventory
-    keeps the default CRS), the label groups, and `coupling`, whose
-    values are the coupling type of each channel. Names may be `distance`
-    for optical distance, one of the axes the inventory's CRS names, a
-    label group, a typed track (`coupling`, `geometry`,
-    `optical_components`), or a qualified track field such as
-    `coupling.medium`.
+    keeps the default CRS), the label groups, `coupling`, whose
+    values are the coupling type of each channel, and `buffer_type`,
+    the fiber's buffer category, when the path states one. Names may be
+    `distance` for optical distance, one of the axes the inventory's CRS
+    names, a label group, a typed track (`coupling`, `geometry`,
+    `optical_components`), a qualified track field such as
+    `coupling.medium`, or `buffer_type`.
 """.strip()
 
 enrich_on_missing_description = """

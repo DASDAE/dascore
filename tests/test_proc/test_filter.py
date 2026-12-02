@@ -18,7 +18,7 @@ from dascore.exceptions import (
     ParameterError,
     UnitError,
 )
-from dascore.proc.filter import SlopeFilter
+from dascore.proc.filter import PassFilter, SlopeFilter
 from dascore.units import Hz, convert_units, get_unit, m, percent, s
 from dascore.utils.misc import broadcast_for_index
 from dascore.utils.patch import get_dim_sampling_rate
@@ -26,6 +26,26 @@ from dascore.utils.patch import get_dim_sampling_rate
 
 class TestPassFilterChecks:
     """Test that bad filter checks raise appropriate errors."""
+
+    @pytest.mark.parametrize("corners", (4.5, "4"))
+    def test_corners_are_not_coerced(self, random_patch, corners):
+        """A design remembered for 4 corners does not answer for what is not 4."""
+        random_patch.pass_filter(corners=4, time=(1, 10))
+        with pytest.raises(ValueError):
+            random_patch.pass_filter(corners=corners, time=(1, 10))
+
+    def test_corners_which_are_no_key(self, random_patch):
+        """An order given as an array is still the order."""
+        out = random_patch.pass_filter(corners=np.array(4), time=(1, 10))
+        expected = random_patch.pass_filter(corners=4, time=(1, 10))
+        assert np.allclose(out.data, expected.data)
+
+    def test_design_is_not_shared(self, random_patch):
+        """Each call gets its own filter, whatever a caller does to one."""
+        first = PassFilter(time=(1, 10)).get_metadata(random_patch)[1]["sos"]
+        first[:] = 0
+        again = PassFilter(time=(1, 10)).get_metadata(random_patch)[1]["sos"]
+        assert again.any()
 
     def test_no_kwargs_raises(self, random_patch):
         """Ensure ValueError is raised with no dim parameters."""
@@ -128,9 +148,10 @@ class TestPassFilter:
 
     def test_uneven_sampling_raises(self, wacky_dim_patch):
         """A nice error message should be raised if the samples aren't even."""
-        match = r"is not evenly sampled.*fill_gaps.*snap_coords"
-        with pytest.raises(CoordDataError, match=match):
+        match = r"is not evenly sampled.*no step\. Use Patch\.snap_coords"
+        with pytest.raises(CoordDataError, match=match) as error:
             wacky_dim_patch.pass_filter(time=(10, 100))
+        assert "fill_gaps" not in str(error.value)  # one list has no gaps
 
     def test_specify_units_simple(self, random_patch):
         """Ensure units can be specified in patch arguments."""
@@ -281,18 +302,24 @@ class TestSobelFilter:
         assert not np.any(pd.isnull(out.data))
 
     def test_holes_raise(self, holed_patch):
-        """Missing samples raise, naming the fixes."""
-        # the kernel smooths along every dimension, so each is checked
-        with pytest.raises(CoordError, match="not evenly sampled"):
+        """More than one segment raises, naming the fixes."""
+        with pytest.raises(CoordError, match=r"segments.*fill_gaps.*split_gaps"):
             holed_patch.sobel_filter("time")
         # the kernel also smooths along time when filtering distance
-        with pytest.raises(CoordError, match="not evenly sampled"):
+        with pytest.raises(CoordError, match="segments"):
             holed_patch.sobel_filter("distance")
 
+    def test_jitter_filters(self, jittered_patch):
+        """One list of jittered labels is filtered, not refused, as labels are."""
+        out = jittered_patch.sobel_filter("time")
+        assert out.get_coord("time") == jittered_patch.get_coord("time")
+        expected = ndimage.sobel(jittered_patch.data, axis=1, mode="reflect")
+        np.testing.assert_allclose(out.data, expected)
+
     def test_stepless_runs(self, stepless_seam_patch):
-        """Step-less labels raise."""
-        with pytest.raises(CoordError, match="sobel_filter"):
-            stepless_seam_patch.sobel_filter("time")
+        """Step-less labels are an irregular axis, which still filters."""
+        out = stepless_seam_patch.sobel_filter("time")
+        assert out.shape == stepless_seam_patch.shape
 
 
 @pytest.mark.parametrize("name", ["median_filter", "notch_filter", "savgol_filter"])

@@ -17,13 +17,17 @@ import warnings
 import weakref
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, NamedTuple
 
 import numpy as np
 import pandas as pd
 
 import dascore as dc
-from dascore.core.coords import _EXACT_GRID_FIELDS
+from dascore.core.coords import (
+    _EXACT_GRID_FIELDS,
+    _FLOAT_GRID_FIELDS,
+    Grid,
+    float_grid,
+)
 from dascore.exceptions import (
     InvalidIndexError,
     InvalidIndexVersionError,
@@ -44,6 +48,7 @@ from dascore.io._index.ingest import (
     index_runs,
 )
 from dascore.io._index.query import (
+    MetaRows,
     Query,
     _as_query_list,
     _normalize_unit,
@@ -51,6 +56,7 @@ from dascore.io._index.query import (
     build_sql,
 )
 from dascore.io._index.schema import (
+    COUNT_VARIANTS_ADDED,
     GRID_NEEDED,
     INDEX_VERSION,
     INDEXES,
@@ -60,6 +66,7 @@ from dascore.io._index.schema import (
     TABLES,
     TRIGGERS,
     WHAT_IS_THIS,
+    WIDEN_TIME_SPAN,
     CoordDefRow,
     CoordRunRow,
     MetaDataRow,
@@ -71,7 +78,6 @@ from dascore.io._index.schema import (
     quote,
 )
 from dascore.units import convert_units
-from dascore.utils.gaps import RunRecord
 
 # Structural columns whose ns-integer storage maps to pandas time types.
 _TIME_COLS = {"time_min": "datetime", "time_max": "datetime", "time_step": "timedelta"}
@@ -205,6 +211,10 @@ class SQLiteIndexBackend:
         self._lock = threading.RLock()
         # collision name-sets already warned about (see _apply_attr_columns)
         self._warned_attr_clobber: set[frozenset] = set()
+        # cached metadata reads and the state they were read at (see `_cached`)
+        self._writes = 0
+        self._meta_state: tuple | None = None
+        self._meta_cache: dict = {}
         try:
             self._ensure_schema()
         except Exception:
@@ -236,12 +246,14 @@ class SQLiteIndexBackend:
 
     def _execute(self, sql: str, params=()) -> None:
         with self._lock:
+            self._writes += 1
             self._con.execute(sql, _adapt(params))
 
     def _executemany(self, sql: str, seq_of_params) -> None:
         # sqlite3.executemany consumes an iterator, so adapt lazily rather
         # than materializing a second copy of each already-built batch.
         with self._lock:
+            self._writes += 1
             self._con.executemany(sql, (_adapt(p) for p in seq_of_params))
 
     def _fetch_df(self, sql: str, params=()) -> pd.DataFrame:
@@ -266,7 +278,28 @@ class SQLiteIndexBackend:
         self._con.execute("COMMIT")
 
     def _rollback(self) -> None:
+        self._writes += 1
         self._con.execute("ROLLBACK")
+
+    def _cached(self, key, compute):
+        """
+        Return ``compute()``, kept until what this connection reads may differ.
+
+        Any change to this connection's `_writes` (bumped by each write
+        statement and rollback), its `total_changes`, or `PRAGMA
+        data_version` (moved by another connection's commit) drops every
+        entry. Rollbacks count because they undo rows without moving
+        `total_changes`.
+        """
+        with self._lock:
+            version = self._con.execute("PRAGMA data_version").fetchone()[0]
+            state = (self._writes, self._con.total_changes, version)
+            if state != self._meta_state:
+                self._meta_cache.clear()
+                self._meta_state = state
+            if key not in self._meta_cache:
+                self._meta_cache[key] = compute()
+            return self._meta_cache[key]
 
     def _existing_tables(self) -> set[str]:
         rows = self._con.execute(
@@ -291,19 +324,22 @@ class SQLiteIndexBackend:
         """
         Run the wrapped body inside one transaction.
 
-        Commits on normal (or early-return) exit; on any error rolls back
-        without letting a failed rollback mask the original exception.
+        Commits on normal (or early-return) exit; on any error, an
+        interrupt included, rolls back without letting a failed rollback
+        mask the original exception.
         The statement lock is held for the whole transaction, so readers
         sharing the connection can never observe a half-applied write;
         being reentrant, it keeps the statement helpers inside the body
         working unchanged.
         """
         with self._lock:
-            self._begin()
             try:
+                # inside the try: an interrupt raised as a busy BEGIN
+                # finally returns would otherwise leave it open
+                self._begin()
                 yield
                 self._commit()
-            except Exception:
+            except BaseException:
                 with suppress(Exception):
                     self._rollback()
                 raise
@@ -334,13 +370,55 @@ class SQLiteIndexBackend:
         self._create_triggers()
         shift = dc.get_config().max_shift
         row = MetaDataRow(
-            WHAT_IS_THIS, INDEX_VERSION, dc.__version__, 0, 0, "null", shift
+            WHAT_IS_THIS, INDEX_VERSION, dc.__version__, 0, 0, "null", shift, 0
         )
         self._bulk_insert("meta_data", MetaDataRow._fields, [row])
 
     def _create_triggers(self) -> None:
         for name, body in TRIGGERS.items():
             self._execute(f"CREATE TRIGGER IF NOT EXISTS {name} {body}")
+
+    @contextmanager
+    def _counted_inserts(self, first: int, end: int):
+        """
+        Insert patch rows first..end-1 with triggers muted, then count them.
+
+        The insert triggers would count each row; this counts the block's
+        rows with one statement per table instead. Muting is a connection
+        setting, not DDL: other connections keep their triggers, and TEMP
+        triggers still fire. The counts land in the caller's transaction,
+        so a rollback discards the rows and their counts together.
+        """
+        option = sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER
+        try:
+            self._con.setconfig(option, False)
+            yield
+            self._execute(
+                "UPDATE meta_data SET patch_count = patch_count + ?", (end - first,)
+            )
+            self._execute(COUNT_VARIANTS_ADDED, (first, end))
+            self._execute(WIDEN_TIME_SPAN, (first, end))
+        finally:
+            self._con.setconfig(option, True)
+
+    @contextmanager
+    def _snapshot(self):
+        """
+        Run the wrapped reads in one read transaction, so they see one commit.
+
+        A time selection is built from max_time_span; another connection
+        committing between the two reads could add a patch longer than
+        the bound allows for, and the selection would see it but drop it.
+        """
+        with self._lock:
+            self._con.execute("BEGIN")
+            try:
+                yield
+            except BaseException:
+                with suppress(Exception):
+                    self._con.execute("ROLLBACK")
+                raise
+            self._con.execute("COMMIT")
 
     def _validate_schema(self, tables: set[str]) -> None:
         """
@@ -421,8 +499,24 @@ class SQLiteIndexBackend:
         with self._lock:
             return self._con.execute("SELECT patch_count FROM meta_data").fetchone()[0]
 
+    def _time_span(self) -> int:
+        """Return the most nanoseconds any patch's absolute times span."""
+        with self._lock:
+            sql = "SELECT max_time_span FROM meta_data"
+            return self._con.execute(sql).fetchone()[0]
+
     def _attr_meta(self) -> pd.DataFrame:
-        return self._fetch_df("SELECT * FROM attr_meta")
+        # a frame of its own, copied under the lock: a shared frame is not
+        # safe for pandas to work on from several threads at once
+        with self._lock:
+            return self._attr_rows().frame.copy()
+
+    def _attr_rows(self) -> MetaRows:
+        """Return the attr_meta table as rows grouped by attr name (cached)."""
+        return self._cached(
+            ("attr_meta",),
+            lambda: MetaRows(self._fetch_df("SELECT * FROM attr_meta"), "attr_name"),
+        )
 
     def coord_meta(self, names=None) -> pd.DataFrame:
         """
@@ -432,6 +526,18 @@ class SQLiteIndexBackend:
         Public because the catalog asks: deciding which selectors are
         numeric (and so unit-convertible) needs the stored kinds.
         """
+        with self._lock:  # a frame of its own, as `_attr_meta` gives
+            return self._coord_rows(names).frame.copy()
+
+    def _coord_rows(self, names=None) -> MetaRows:
+        """Return `coord_meta` as rows grouped by coord name (cached)."""
+        names = None if names is None else tuple(sorted(names))
+        return self._cached(
+            ("coord_meta", names),
+            lambda: MetaRows(self._coord_meta_frame(names), "coord_name"),
+        )
+
+    def _coord_meta_frame(self, names) -> pd.DataFrame:
         sql = (
             "SELECT DISTINCT coord_name, value_kind, units, is_relative "
             "FROM coord_variants"
@@ -579,12 +685,12 @@ class SQLiteIndexBackend:
         new_keys = [k for k in keys if k not in mapping]
         next_id = self._next_id("coord_defs", "coord_row")
         def_rows, run_rows = [], []
-        # CoordRecord names every def column after id, key, and data_id
-        columns = CoordDefRow._fields[3:]
+        # CoordRecord names every def column after id and key
+        columns = CoordDefRow._fields[2:]
         for key in new_keys:
             c = defs_needed[key]
             values = (getattr(c, name) for name in columns)
-            def_rows.append((next_id, key, c.data_id, *values))
+            def_rows.append((next_id, key, *values))
             run_rows.extend((next_id, num, *run) for num, run in enumerate(c.runs))
             mapping[key] = next_id
             next_id += 1
@@ -637,7 +743,7 @@ class SQLiteIndexBackend:
             max_df = self._fetch_df("SELECT max(ordinal) AS m FROM sources")
             max_ordinal = max_df["m"].iloc[0]
             next_ordinal = 0 if pd.isnull(max_ordinal) else int(max_ordinal) + 1
-            patch_row = self._patch_row_floor()
+            patch_row = first_row = self._patch_row_floor()
             for base_uri, paths in by_base.items():
                 self._delete_by_paths(paths, base_uri=base_uri)
             column_map, skip_units = self._ensure_attr_columns(records)
@@ -721,19 +827,20 @@ class SQLiteIndexBackend:
                     patch_row += 1
                 source_row += 1
             self._execute("UPDATE patch_row_floor SET next_row = ?", (patch_row,))
-            self._bulk_insert("sources", SourceRow._fields, source_rows)
-            self._bulk_insert("patches", PatchRow._fields, patch_rows)
-            for columns, rows in attr_groups.items():
-                self._bulk_insert("attrs", ("patch_row", *columns), rows)
-            def_ids = self._ensure_coord_defs(defs_needed)
-            self._bulk_insert(
-                "patch_coords",
-                PatchCoordRow._fields,
-                [
-                    (pid, name, dims, def_ids[key], dtype)
-                    for pid, name, dims, key, dtype in link_rows
-                ],
-            )
+            with self._counted_inserts(first_row, patch_row):
+                self._bulk_insert("sources", SourceRow._fields, source_rows)
+                self._bulk_insert("patches", PatchRow._fields, patch_rows)
+                for columns, rows in attr_groups.items():
+                    self._bulk_insert("attrs", ("patch_row", *columns), rows)
+                def_ids = self._ensure_coord_defs(defs_needed)
+                self._bulk_insert(
+                    "patch_coords",
+                    PatchCoordRow._fields,
+                    [
+                        (pid, name, dims, def_ids[key], dtype)
+                        for pid, name, dims, key, dtype in link_rows
+                    ],
+                )
             # meta_data.last_indexed_ns is the initial-update-complete
             # marker; only mark_initial_update_done (after renumbering
             # succeeds) may set it, or an interruption here would defeat
@@ -801,11 +908,9 @@ class SQLiteIndexBackend:
                 "  FROM patches GROUP BY source_row"
                 " ) t ON t.source_row = s2.source_row"
                 ")"
-                "UPDATE sources SET ordinal = ("
-                " SELECT rn FROM ranked WHERE sid = sources.source_row"
-                ") WHERE ordinal IS NOT ("
-                " SELECT rn FROM ranked WHERE sid = sources.source_row"
-                ")"
+                "UPDATE sources SET ordinal = ranked.rn FROM ranked"
+                " WHERE ranked.sid = sources.source_row"
+                " AND sources.ordinal IS NOT ranked.rn"
             )
 
     def _delete_by_paths(self, source_paths: list[str], base_uri: str = "") -> None:
@@ -854,14 +959,9 @@ class SQLiteIndexBackend:
         }
         with self._transaction():
             column_map, _ = self._ensure_attr_columns_for(attrs_by_old.values())
-            # attr name -> [(kind, column)] once; per-move dataframe
-            # filtering dominated large renames.
-            kinds_by_name: dict[str, list[tuple[str, str]]] = {}
-            meta = self._attr_meta()
-            for name, kind, column in zip(
-                meta["attr_name"], meta["value_kind"], meta["column_name"], strict=True
-            ):
-                kinds_by_name.setdefault(name, []).append((kind, column))
+            # each attr name's (kind, column) rows, read once; per-move
+            # dataframe filtering dominated large renames.
+            meta = self._attr_rows()
             now = time.time_ns()
             ids: dict[str, int] = {}
             for chunk, marks in self._iter_in_batches(list(moves)):
@@ -899,11 +999,9 @@ class SQLiteIndexBackend:
                 sig = []
                 for name, typed in attrs.items():
                     sig.append((column_map[(name, typed.kind)], typed.value))
-                    sig.extend(
-                        (column, None)
-                        for kind, column in kinds_by_name.get(name, ())
-                        if kind != typed.kind
-                    )
+                    rows = meta.named(name)
+                    kinds = zip(rows["value_kind"], rows["column_name"], strict=True)
+                    sig.extend((col, None) for kind, col in kinds if kind != typed.kind)
                 groups.setdefault(tuple(sorted(sig)), []).append(ids[old])
             for sig, source_rows in groups.items():
                 assignments = ", ".join(f"{quote(col)} = ?" for col, _ in sig)
@@ -945,8 +1043,7 @@ class SQLiteIndexBackend:
 
     def _attr_kinds(self, name: str) -> list[tuple[str, str]]:
         """Return the (kind, column) pairs an attr name is stored under."""
-        meta = self._attr_meta()
-        rows = meta[meta["attr_name"] == name]
+        rows = self._attr_rows().named(name)
         return list(zip(rows["value_kind"], rows["column_name"], strict=True))
 
     # --- queries -----------------------------------------------------
@@ -961,24 +1058,29 @@ class SQLiteIndexBackend:
         queries.
         """
         queries = _as_query_list(query if query is not None else Query())
-        attr_meta = self._attr_meta()
+        attr_meta = self._attr_rows()
         coord_names = {name for q in queries for name in q.coords}
         if order_by is not None and order_by[0] == "coord":
             coord_names.add(order_by[1])
-        coord_meta = self.coord_meta(coord_names) if coord_names else pd.DataFrame()
+        if coord_names:
+            coord_meta = self._coord_rows(coord_names)
+        else:
+            coord_meta = MetaRows(pd.DataFrame(), "coord_name")
         return queries, attr_meta, coord_meta
 
     def query(self, query=None, order_by=None, patch_rows=None) -> pd.DataFrame:
         """Return the flat patch-row relation for a query (or several)."""
         queries, attr_meta, coord_meta = self._query_context(query, order_by=order_by)
-        sql, params, residuals = build_sql(
-            queries,
-            attr_meta,
-            coord_meta,
-            order_by=order_by,
-            patch_rows=patch_rows,
-        )
-        df = self._fetch_df(sql, params)
+        with self._snapshot():
+            sql, params, residuals = build_sql(
+                queries,
+                attr_meta,
+                coord_meta,
+                order_by=order_by,
+                patch_rows=patch_rows,
+                time_span=self._time_span(),
+            )
+            df = self._fetch_df(sql, params)
         df, attr_columns = self._flatten(df, attr_meta)
         df = self._pivot_coords(df)
         # The row number goes private before the attrs land; residual queries
@@ -1003,23 +1105,25 @@ class SQLiteIndexBackend:
     ) -> list[int]:
         """Return ordered patch ids, optionally limited after exact filtering."""
         queries, attr_meta, coord_meta = self._query_context(query, order_by=order_by)
-        sql, params, residuals = build_sql(
-            queries,
-            attr_meta,
-            coord_meta,
-            order_by=order_by,
-            patch_rows=patch_rows,
-            ids_only=True,
-        )
-        if residuals:
-            # regex residuals need string values; realize the relation
-            df = self.query(queries, order_by=order_by, patch_rows=patch_rows)
-            stop = None if limit is None else offset + limit
-            return [int(x) for x in df["_patch_row"].iloc[offset:stop]]
-        if limit is not None or offset:
-            sql += " LIMIT ? OFFSET ?"
-            params.extend((-1 if limit is None else limit, offset))
-        return [int(x) for x in self._fetch_df(sql, params)["patch_row"]]
+        with self._snapshot():
+            sql, params, residuals = build_sql(
+                queries,
+                attr_meta,
+                coord_meta,
+                order_by=order_by,
+                patch_rows=patch_rows,
+                ids_only=True,
+                time_span=self._time_span(),
+            )
+            if not residuals:
+                if limit is not None or offset:
+                    sql += " LIMIT ? OFFSET ?"
+                    params.extend((-1 if limit is None else limit, offset))
+                return [int(x) for x in self._fetch_df(sql, params)["patch_row"]]
+        # regex residuals need string values; realize the relation
+        df = self.query(queries, order_by=order_by, patch_rows=patch_rows)
+        stop = None if limit is None else offset + limit
+        return [int(x) for x in df["_patch_row"].iloc[offset:stop]]
 
     def count(self, query=None, patch_rows=None) -> int:
         """Count matching patches without projecting or pivoting rows."""
@@ -1027,15 +1131,17 @@ class SQLiteIndexBackend:
         if patch_rows is None and not any(q.attrs or q.coords for q in queries):
             return self._patch_count()
         queries, attr_meta, coord_meta = self._query_context(queries)
-        sql, params, residuals = build_sql(
-            queries,
-            attr_meta,
-            coord_meta,
-            count=True,
-            patch_rows=patch_rows,
-        )
-        if not residuals:
-            return int(self._fetch_df(sql, params)["n"].iloc[0])
+        with self._snapshot():
+            sql, params, residuals = build_sql(
+                queries,
+                attr_meta,
+                coord_meta,
+                count=True,
+                patch_rows=patch_rows,
+                time_span=self._time_span(),
+            )
+            if not residuals:  # one integer: no frame needed
+                return int(self._con.execute(sql, _adapt(params)).fetchone()[0])
         # A regex residual must inspect string values, so a database count
         # cannot resolve it; the full relation already applies the residual.
         return len(self.query(queries, patch_rows=patch_rows))
@@ -1086,7 +1192,7 @@ class SQLiteIndexBackend:
         )
 
     def _flatten(
-        self, df: pd.DataFrame, attr_meta: pd.DataFrame
+        self, df: pd.DataFrame, attr_meta: MetaRows
     ) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
         """
         Post-process raw SQL output into the flat-relation contract.
@@ -1117,7 +1223,7 @@ class SQLiteIndexBackend:
         # the attr stays queryable through the _attrs namespace.
         cols_to_drop: list[str] = []
         new_columns: dict[str, pd.Series] = {}
-        for name, rows in attr_meta.groupby("attr_name", sort=False):
+        for name, rows in attr_meta.items():
             kinds = set(rows["value_kind"])
             multi_kind = len(rows) > 1
             series = None
@@ -1141,8 +1247,10 @@ class SQLiteIndexBackend:
                 cols_to_drop.append(column)
             if series is not None:
                 if kinds == {"str"}:
-                    # flat-contract convention: missing strings are ""
-                    series = series.fillna("")
+                    # flat-contract convention: missing strings are "". Left
+                    # to infer, pandas makes the column str or object from
+                    # whether the fetch held a value.
+                    series = series.fillna("").astype("str")
                 new_columns[str(name)] = series
         if cols_to_drop:
             out = out.drop(columns=cols_to_drop)
@@ -1257,22 +1365,27 @@ class SQLiteIndexBackend:
             coords[out_col] = pd.Series(values, index=coords.index, dtype=object)
         # Summary-only definitions are useful for indexing/dedup but cannot
         # prove coordinate value identity for merge grouping.
-        coords["_key"] = coords["def_key"].where(coords["data_id"].notna(), None)
+        is_value = coords["def_key"].str.startswith("fp:")
+        coords["_key"] = coords["def_key"].where(is_value, None)
         return coords
 
-    def _grids(self, def_keys=None) -> dict[str, tuple[int, ...]]:
+    def _grids(self, def_keys=None) -> dict[str, tuple[int, ...] | Grid]:
         """
-        The exact grid and length, by def key, where the envelope cannot restate it.
+        The grid, by def key, where the envelope cannot restate it.
 
-        An ascending grid of whole ticks on their tick is what the
-        envelope already states, so only the rest are fetched (see
-        GRID_NEEDED), from the deduplicated table rather than as four more
-        columns on every link row. ``def_keys`` narrows the fetch to the
-        definitions in hand; None reads them all, for a result covering
-        most of the archive.
+        An exact grid is its terms and length, and a float one its `Grid`,
+        whose labels are the file's bit for bit. An ascending grid of whole
+        ticks on their tick is what the envelope already states, so only
+        the rest are fetched (see GRID_NEEDED), from the deduplicated table
+        rather than as more columns on every link row. ``def_keys`` narrows
+        the fetch to the definitions in hand; None reads them all, for a
+        result covering most of the archive.
         """
-        columns = ", ".join(_EXACT_GRID_FIELDS)
-        sql = f"SELECT def_key, {columns}, length FROM coord_defs WHERE ({GRID_NEEDED})"
+        columns = ", ".join((*_EXACT_GRID_FIELDS, *_FLOAT_GRID_FIELDS))
+        sql = (
+            f"SELECT def_key, dtype, length, {columns} FROM coord_defs "
+            f"WHERE ({GRID_NEEDED})"
+        )
         if def_keys is None:
             rows = self._fetch_df(sql)
         else:
@@ -1281,10 +1394,14 @@ class SQLiteIndexBackend:
                 for chunk, marks in self._iter_in_batches(list(def_keys))
             ]
             rows = pd.concat(frames, ignore_index=True)
-        rows = rows.dropna()
-        return {
-            row[0]: tuple(int(x) for x in row[1:]) for row in rows.to_numpy().tolist()
-        }
+        out, size = {}, len(_EXACT_GRID_FIELDS)
+        for key, dtype, length, *terms in rows.to_numpy().tolist():
+            exact, floats = terms[:size], terms[size:]
+            if not any(pd.isnull(x) for x in (length, *floats)):
+                out[key] = float_grid(floats, length, dtype)
+            elif not any(pd.isnull(x) for x in (length, *exact)):
+                out[key] = (*(int(x) for x in exact), int(length))
+        return out
 
     def _pivot_coords(self, out: pd.DataFrame) -> pd.DataFrame:
         """
@@ -1303,7 +1420,6 @@ class SQLiteIndexBackend:
         ids = out["patch_row"].tolist()
         link_sql = (
             "SELECT pc.patch_row, pc.coord_name, pc.coord_dims, cd.def_key, "
-            "cd.data_id, "
             "cd.value_kind, pc.dtype, cd.is_relative, cd.units, cd.is_exact, "
             "cd.min_float, cd.max_float, cd.step_float, "
             "cd.min_int, cd.max_int, cd.step_int, cd.min_str, cd.max_str "
@@ -1321,8 +1437,7 @@ class SQLiteIndexBackend:
         if coords.empty:
             return out
         coords = self._add_envelope_objects(coords)
-        # the relation states the step of a range only; a jittered or
-        # gapped coordinate's step is the index's (see coord_runs)
+        # the relation states the step of a range only
         coords.loc[coords["is_exact"] == 0, "_env_step"] = None
         # the exact grid where the envelope cannot restate it (None
         # elsewhere), so a row rebuilds the coordinate the file holds
@@ -1365,16 +1480,23 @@ class SQLiteIndexBackend:
             out[f"_{name}_dims"] = out["patch_row"].map(dims)
             # the ORIGINAL unit spelling, matching the native envelope
             # values; chunk partitioning normalizes compatible spellings
-            # to one unit per dimensionality before using this
-            out[f"_{name}_units"] = out["patch_row"].map(units)
+            # to one unit per dimensionality before using this. Object
+            # with None where none is stated: left to infer, pandas makes
+            # it str or float from what the fetch happened to hold.
+            stated = out["patch_row"].map(units).astype(object)
+            out[f"_{name}_units"] = stated.where(stated.notna(), None)
             kinds = set(group["value_kind"])
             # time/distance envelopes already live on patches...
             if name in ("time", "distance"):
                 col = f"{name}_min"
                 # ...but relative-time and numeric-time patches leave them
-                # NULL; when the whole result does, serve the coord-link
-                # envelopes so chunking on them works (#553).
-                if not (col in out.columns and out[col].isnull().all() and mins):
+                # NULL; when the whole result does (#553), or a row's
+                # coordinate states what the patch row cannot (#1639), serve
+                # the coord-link envelopes, each row in its own kind.
+                blank = out[col].isnull() if col in out.columns else None
+                if blank is None or (
+                    not blank.all() and out["patch_row"][blank].map(mins).isna().all()
+                ):
                     continue
             out[f"{name}_min"] = out["patch_row"].map(mins)
             out[f"{name}_max"] = out["patch_row"].map(maxs)
@@ -1405,7 +1527,7 @@ class SQLiteIndexBackend:
 
     def attr_names(self) -> set[str]:
         """Return original attr names known to the index."""
-        return set(self._attr_meta()["attr_name"])
+        return set(self._attr_rows().all.get("attr_name", ()))
 
     def coord_names(self) -> set[str]:
         """Return the coord names a query may select on.
@@ -1416,15 +1538,19 @@ class SQLiteIndexBackend:
         nothing. `coord_dims_map` still reports it -- what a patch holds
         and what a query can reach are different questions.
         """
+        return set(self._cached(("coord_names",), self._coord_names))
+
+    def _coord_names(self) -> frozenset[str]:
         sql = "SELECT DISTINCT coord_name, dtype FROM coord_variants"
         with self._lock:
             rows = self._con.execute(sql).fetchall()
-        return {name for name, dtype in rows if coord_dtype_is_stateable(dtype)}
+        return frozenset(
+            name for name, dtype in rows if coord_dtype_is_stateable(dtype)
+        )
 
     def attr_units(self, name: str) -> dict[str, str | None]:
         """Return the canonical units the index stores one attr's kinds in."""
-        rows = self._attr_meta()
-        rows = rows[rows["attr_name"] == name]
+        rows = self._attr_rows().named(name)
         return {
             str(kind): _normalize_unit(unit)
             for kind, unit in zip(rows["value_kind"], rows["units"], strict=True)
@@ -1439,9 +1565,8 @@ class SQLiteIndexBackend:
         This answers without projecting the relation, so a caller can
         tell whether it needs to look anywhere else for the rest.
         """
-        rows = self._attr_meta()
-        columns = rows[rows["attr_name"] == name]["column_name"].unique()
-        if not len(columns):
+        columns = list(dict.fromkeys(self._attr_rows().named(name)["column_name"]))
+        if not columns:
             return set()
         stated = " OR ".join(f"{quote(x)} IS NOT NULL" for x in columns)
         sql = f"SELECT patch_row FROM attrs WHERE ({stated})"
@@ -1480,11 +1605,17 @@ class SQLiteIndexBackend:
         on the next reads as dimensional there; whether a name is
         associated anywhere is a question about every pair.
         """
+        # `+` keeps SQLite scanning the table, not looking up every row
+        # through idx_pcoords_name.
         sql = (
-            "SELECT DISTINCT coord_name FROM patch_coords "
+            "SELECT DISTINCT +coord_name AS coord_name FROM patch_coords "
             "WHERE coord_dims != coord_name"
         )
-        return set(self._fetch_df(sql)["coord_name"].astype(str))
+        names = self._cached(
+            ("associated_coord_names",),
+            lambda: frozenset(self._fetch_df(sql)["coord_name"].astype(str)),
+        )
+        return set(names)
 
     def patch_ids_by_key(self) -> dict[str, int]:
         """Each patch's row, by its source patch key (a plan's output id)."""
@@ -1504,13 +1635,30 @@ class SQLiteIndexBackend:
             self._execute("DELETE FROM sources")
             self._execute("DELETE FROM coord_runs")
             self._execute("DELETE FROM coord_defs")
-            self._execute("UPDATE meta_data SET last_indexed_ns = -1")
+            self._execute(
+                "UPDATE meta_data SET last_indexed_ns = -1, max_time_span = 0"
+            )
 
     def holds_runs(self) -> bool:
         """Whether any coordinate the index holds is several runs."""
         return not self._fetch_df(_SEVERAL_RUNS + " LIMIT 1").empty
 
-    def coord_runs(self, name: str, patch_rows) -> dict[int, IndexedRuns]:
+    def widest_steps(self, name: str) -> dict:
+        """The largest step a coordinate states per unit: a number, and ns (or None)."""
+        sql = (
+            "SELECT units, MAX(ABS(step_float)) AS f, MAX(ABS(step_int)) AS i "
+            "FROM coord_defs WHERE coord_row IN "
+            "(SELECT coord_row FROM patch_coords WHERE coord_name = ?) GROUP BY units"
+        )
+        # plain rows: `len` asks on every selection, and a frame costs far
+        # more than these few rows
+        rows = self._cached(
+            ("widest_steps", name),
+            lambda: tuple(self._con.execute(sql, (name,)).fetchall()),
+        )
+        return {unit: (number, ticks) for unit, number, ticks in rows}
+
+    def coord_runs(self, name: str, patch_rows) -> dict[int, tuple | None]:
         """
         The runs of coordinate ``name``, by patch row, where it holds several.
 
@@ -1523,8 +1671,7 @@ class SQLiteIndexBackend:
             return {}
         ids = [int(x) for x in patch_rows]
         sql = (
-            "SELECT pc.patch_row, cd.value_kind, cd.is_relative, cd.jittered, "
-            "cd.step_float AS coord_step_float, cd.step_int AS coord_step_int, "
+            "SELECT pc.patch_row, cd.value_kind, cd.is_relative, "
             f"cr.{', cr.'.join(CoordRunRow._fields[2:])} "
             "FROM patch_coords pc "
             "JOIN coord_defs cd ON cd.coord_row = pc.coord_row "
@@ -1542,14 +1689,9 @@ class SQLiteIndexBackend:
             grouped.setdefault(row[0], []).append(row)
         out = {}
         for patch_row, group in grouped.items():
-            _, kind, relative, jittered, step_float, step_int = group[0][:6]
-            if kind == "time":
-                step = None if step_int is None else np.timedelta64(step_int, "ns")
-            else:
-                step = step_float
-            stored = [x[6:] for x in group if x[6] is not None]
-            records = index_runs(stored, kind, not relative) if stored else None
-            out[patch_row] = IndexedRuns(records, step, bool(jittered))
+            _, kind, relative = group[0][:3]
+            stored = [x[3:] for x in group if x[3] is not None]
+            out[patch_row] = index_runs(stored, kind, not relative) if stored else None
         return out
 
     def patch_runs(self, patch_rows) -> dict[int, dict[str, CoordRecord]]:
@@ -1565,7 +1707,7 @@ class SQLiteIndexBackend:
         fields = ", ".join(f"cd.{x}" for x in _COORD_DEF_FIELDS if x != "dtype")
         sql = (
             "SELECT pc.patch_row, pc.coord_name, pc.coord_dims, pc.dtype, "
-            f"cd.coord_row, cd.data_id, {fields} FROM patch_coords pc "
+            f"cd.coord_row, cd.def_key, {fields} FROM patch_coords pc "
             "JOIN coord_defs cd ON cd.coord_row = pc.coord_row "
             "WHERE cd.run_count > 1 "
             "AND pc.patch_row IN (SELECT value FROM json_each(?))"
@@ -1586,7 +1728,12 @@ class SQLiteIndexBackend:
 
     def coord_dims_map(self) -> dict[str, str]:
         """Return each coord name's dims string (first observed wins)."""
-        df = self._fetch_df("SELECT DISTINCT coord_name, coord_dims FROM patch_coords")
+        return dict(self._cached(("coord_dims_map",), self._coord_dims_map))
+
+    def _coord_dims_map(self) -> dict[str, str]:
+        # `+` as in associated_coord_names: one table scan
+        sql = "SELECT DISTINCT +coord_name AS coord_name, coord_dims FROM patch_coords"
+        df = self._fetch_df(sql)
         out: dict[str, str] = {}
         for name, dims in zip(df["coord_name"], df["coord_dims"]):
             out.setdefault(str(name), str(dims))
@@ -1595,15 +1742,6 @@ class SQLiteIndexBackend:
 
 # The definitions holding several runs, which a partial index lists.
 _SEVERAL_RUNS = "SELECT 1 FROM coord_defs WHERE run_count > 1"
-
-
-class IndexedRuns(NamedTuple):
-    """A coordinate's runs as an index states them, with its step and jitter."""
-
-    # None where the coordinate was stored without them
-    records: tuple[RunRecord, ...] | None
-    step: Any
-    jittered: bool
 
 
 def get_backend(path: str | Path, read_only: bool = False) -> SQLiteIndexBackend:

@@ -11,6 +11,7 @@ import dascore as dc
 import dascore.core.spool as spool_module
 from dascore.core.coords import CoordSummary, concat_coords, get_coord
 from dascore.core.summary import PatchSummary
+from dascore.exceptions import ParameterError
 from dascore.io._index.backend import get_backend
 from dascore.io._index.ingest import (
     index_runs,
@@ -33,7 +34,7 @@ def gapped_patch():
     first = patch.select(time=(None, t0 + 1000 * MS))
     second = patch.select(time=(t0 + 1012 * MS, None))
     out = join_patches([first, second])
-    assert out.get_coord("time").gapped
+    assert out.get_coord("time").runs_count == 2
     return out
 
 
@@ -53,24 +54,22 @@ def _time_record(patch):
 
 
 class TestCoordinateRecords:
-    """A coordinate record states the step, flags, offsets and runs."""
+    """A coordinate record states the step of a grid and the segments as runs."""
 
     def test_gapped(self, gapped_patch):
-        """A gapped coordinate keeps its step and states its two runs."""
+        """Segments state no shared step; each run states its own."""
         time = _time_record(gapped_patch)
-        assert time.step_int == 4_000_000 and not time.is_exact
-        assert time.gapped and not time.jittered
+        assert time.step_int is None and not time.is_exact
         assert time.run_count == len(time.runs) == 2
-        assert time.offset_min == time.offset_max == 0.0
+        # (count, ..., step in ns): each run states its own step
+        assert [x[-1] for x in time.runs] == [4_000_000] * 2
 
     def test_jittered(self):
-        """A jittered coordinate keeps its step and its offset bounds."""
+        """Labels off the grid of a stated step are one run, with no step."""
         coord = get_coord(data=[0.0, 1.1, 1.95, 3.02], step=1.0)
         patch = dc.Patch(data=np.zeros(4), coords={"time": coord}, dims=("time",))
         time = _time_record(patch)
-        assert time.step_float == 1.0 and time.jittered and not time.gapped
-        assert time.offset_min == pytest.approx(-0.05)
-        assert time.offset_max == pytest.approx(0.1)
+        assert time.step_float is None and not time.is_exact
         assert time.run_count == 1 and time.runs == ()
 
     def test_contiguous_rows_store_no_runs(self):
@@ -111,12 +110,12 @@ class TestStoredRuns:
         backend.write_sources(_records(gapped_patch))
         runs = backend._fetch_df("SELECT * FROM coord_runs ORDER BY run")
         assert runs["run"].tolist() == [0, 1]
-        assert runs["position"].tolist() == [0, 253]
+        assert "position" not in runs.columns  # segments share no grid
         defs = backend._fetch_df("SELECT * FROM coord_defs WHERE run_count = 2")
-        assert defs["gapped"].tolist() == [1]
+        assert len(defs) == 1
 
     def test_export_keeps_runs(self, gapped_patch):
-        """Records exported for a union carry the runs and flags."""
+        """Records exported for a union carry the runs."""
         backend = get_backend(":memory:")
         backend.write_sources(_records(gapped_patch))
         (source,) = backend.export_records()
@@ -153,7 +152,7 @@ class TestRunCap:
         with pytest.warns(UserWarning, match=r"a\.h5.*257 runs.*max_index_runs"):
             records = _records(patch)
         (time,) = [x for x in records[0].patches[0].coords if x.coord_name == "time"]
-        assert time.run_count == 257 and time.runs == () and time.gapped
+        assert time.run_count == 257 and time.runs == ()
 
     def test_cap_is_configurable(self):
         """Raising the cap stores every run, silently."""
@@ -242,16 +241,16 @@ class TestPlans:
         """Each run is a trimmed member; runs in one output are read once."""
         members = gapped_directory.chunk_plan(time=None).members
         assert len(members) == 3 and members["_modified"].sum() == 2
-        bridged = gapped_directory.chunk_plan(time=None, tolerance=5, fill_value=np.nan)
-        assert len(bridged.members) == 2
+        with pytest.raises(ParameterError, match=r"Spool\.fill_gaps"):
+            gapped_directory.chunk_plan(time=None, tolerance=5, fill_value=np.nan)
 
     def test_chunk_outputs(self, gapped_directory):
         """Chunk splits at the hole, and its outputs report it as a gap."""
         chunked = gapped_directory.chunk(time=None)
         assert len(chunked) == 3
-        assert not any(x.get_coord("time").gapped for x in chunked)
+        assert all(x.get_coord("time").runs_count == 1 for x in chunked)
         assert chunked.get_gaps().sort_values("time_min")["gap_size"].iloc[0] == HOLE
-        joined = gapped_directory.chunk(time=None, tolerance=10_000, fill_value=np.nan)
+        joined = gapped_directory.fill_gaps("time")
         assert joined.get_gaps().empty
 
     def test_other_dimension_keeps_runs(self, gapped_patch):
@@ -273,7 +272,11 @@ class TestRunsPastTheCap:
     """A coordinate stored as its envelope is read when its runs are needed."""
 
     def test_reports_read_the_file(self, crowded):
-        """Reports and plans see every hole the index did not store."""
+        """
+        Reports and plans see every hole the index did not store.
+
+        That it stored none is asked of the index (rule E).
+        """
         backend = crowded._catalog.backend
         assert backend._fetch_df("SELECT * FROM coord_runs").empty
         assert len(crowded.get_gaps()) == 299
@@ -301,6 +304,7 @@ class TestSelections:
         assert row["time_max"] == patch.get_coord("time").max() == t0 + 1000 * MS
 
 
+@pytest.mark.wasm_skip
 class TestReviewFindings:
     """Runs and decodes survive what the review found losing them."""
 
@@ -310,7 +314,7 @@ class TestReviewFindings:
         patch = dc.Patch(data=np.zeros(6), coords={"time": time}, dims=("time",))
         view = dc.spool([patch]).select(time=(3, 6), samples=True)
         (loaded,) = view
-        assert not loaded.get_coord("time").gapped
+        assert loaded.get_coord("time").runs_count == 1
         assert view.get_gaps().empty
 
     def test_replanning_keeps_runs_of_another_dim(self, gapped_patch):
@@ -320,7 +324,12 @@ class TestReviewFindings:
         assert len(twice.get_gaps()) == len(once.get_gaps()) == len(once)
 
     def test_cap_applies_at_ingest(self):
-        """A summary taken under a larger cap still stores no more runs."""
+        """
+        A summary taken under a larger cap still stores no more runs.
+
+        An engine test (rule E): which runs the index stores is its own record;
+        the gaps come out the same either way.
+        """
         patch = _runs_patch(10)
         with dc.config_context(max_index_runs=20):
             assert len(patch.summary.coords["time"].runs) == 10
@@ -359,7 +368,12 @@ class TestReviewFindings:
         assert spool.chunk(distance=None).get_gaps().empty
 
     def test_unreadable_source_planned_whole(self, monkeypatch):
-        """A capped row whose coordinate cannot be read back is planned uncut."""
+        """
+        A capped row whose coordinate cannot be read back is planned uncut.
+
+        Fault injection (rule B): a held patch can always be read back, so the
+        spool is handed no source to read it from.
+        """
         monkeypatch.setattr(spool_module, "_source_manager", lambda *_, **__: None)
         many = _runs_patch(10).update_attrs(station="b")
         with dc.config_context(max_index_runs=5):
@@ -371,6 +385,12 @@ class TestReviewFindings:
         (capped,) = contents[contents["station"] == "b"].to_dict("records")
         assert capped["time_max"] - capped["time_min"] == pd.Timedelta(540_009, "ms")
 
+    def test_selection_on_a_dimension_without_runs(self, gapped_patch):
+        """A range on a dimension holding no runs keeps the envelope it trims."""
+        dist = gapped_patch.get_coord("distance")
+        spool = dc.spool([gapped_patch]).select(distance=(None, dist.values[10]))
+        assert spool.get_contents()["distance_max"].tolist() == [dist.values[10]]
+
     def test_runs_survive_a_summary_dump(self, gapped_patch):
         """A summary rebuilt from its dump, even as text, states the same runs."""
         summary = gapped_patch.get_coord("time").to_summary()
@@ -380,8 +400,12 @@ class TestReviewFindings:
         assert CoordSummary(**{**dumped, "runs": as_text}).runs == summary.runs
 
     def test_merged_outputs_state_no_parent_runs(self, gapped_directory):
-        """Outputs along the planned dimension hold no hole, and say so."""
+        """
+        Outputs along the planned dimension hold no hole, and say so.
+
+        An engine test (rule E) of the plan's stored definitions.
+        """
         chunked = gapped_directory.chunk(time=None)
         backend = chunked._catalog.backend
         assert backend._fetch_df("SELECT * FROM coord_runs").empty
-        assert backend._fetch_df("SELECT * FROM coord_defs WHERE gapped = 1").empty
+        assert backend._fetch_df("SELECT * FROM coord_defs WHERE run_count > 1").empty

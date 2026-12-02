@@ -53,9 +53,9 @@ class TestIndefiniteIntegrals:
             assert np.allclose(flat, np.sort(flat))
 
     def test_integrate_non_evenly_sampled(self, wacky_dim_patch):
-        """A dimension which is not evenly sampled raises."""
-        with pytest.raises(CoordError, match="integrate"):
-            wacky_dim_patch.integrate(dim="time", definite=False)
+        """Ensure we can integrate along non-evenly sampled dims."""
+        out = wacky_dim_patch.integrate(dim="time", definite=False)
+        assert isinstance(out, dc.Patch)
 
     def test_units(self, random_patch):
         """Ensure output units are as expected."""
@@ -134,9 +134,9 @@ class TestDefiniteIntegration:
         assert out.shape == tuple([1] * len(random_patch.shape))
 
     def test_integrate_non_evenly_sampled_dim(self, wacky_dim_patch):
-        """A definite integral along a dimension with no step raises."""
-        with pytest.raises(CoordError, match="integrate"):
-            wacky_dim_patch.integrate(dim="time", definite=True)
+        """Simple test to integrate along non-evenly sampled dimension."""
+        out = wacky_dim_patch.integrate(dim="time", definite=True)
+        assert isinstance(out, dc.Patch)
 
 
 class TestDataType:
@@ -240,20 +240,98 @@ class TestNumericalIntegrals:
         if not definite:
             assert out.data.dtype == dtype
 
+    @pytest.mark.parametrize("width", [2, 3])
+    @pytest.mark.parametrize("axis", [0, 1, 2])
+    def test_uneven_axis(self, width, axis):
+        """Uneven intervals weight the named axis in any array position."""
+        distance = np.array([0, 1, 3, 6])
+        patch = dc.Patch(
+            data=np.ones((4, 2, width)),
+            coords={"distance": distance, "x": np.arange(2), "y": np.arange(width)},
+            dims=("distance", "x", "y"),
+        )
+        dims = ["x", "y"]
+        dims.insert(axis, "distance")
+        out = patch.transpose(*dims).integrate("distance").transpose(*patch.dims)
+        expected = np.broadcast_to(distance[:, None, None], patch.shape)
+        np.testing.assert_array_equal(out.data, expected)
+        np.testing.assert_array_equal(out.data, patch.integrate("distance").data)
+
+    def test_multiple_uneven_axes(self):
+        """Integrating a constant over two uneven axes gives their product."""
+        x, y = np.array([0, 1, 3, 6]), np.array([0, 2, 5])
+        patch = dc.Patch(data=np.ones((4, 3)), coords={"x": x, "y": y}, dims=("x", "y"))
+        out = patch.integrate(None)
+        np.testing.assert_array_equal(out.data, x[:, None] * y[None, :])
+
+    def test_fine_datetime_spacing(self):
+        """Nanosecond spacing of irregular modern times is kept, not rounded."""
+        offsets = np.array([0, 100, 400, 900])
+        time = np.datetime64("2026-01-01", "ns") + offsets.astype("m8[ns]")
+        patch = dc.Patch(data=np.ones(4), coords={"time": time}, dims=("time",))
+        out = patch.integrate("time")
+        np.testing.assert_allclose(out.data, offsets / 1e9)
+
 
 class TestHoles:
     """Integration must not integrate across a coordinate hole."""
 
     @pytest.mark.parametrize("definite", [True, False])
     def test_holes_raise(self, holed_patch, definite):
-        """Missing samples raise, naming the fixes."""
-        with pytest.raises(CoordError, match=r"not evenly sampled.*split_gaps"):
+        """More than one segment raises, naming the fixes."""
+        with pytest.raises(CoordError, match=r"segments.*fill_gaps.*split_gaps"):
             holed_patch.integrate("time", definite=definite)
 
+    def test_jitter_computes(self, jittered_patch, jittered_grid):
+        """One list of labels is an irregular axis, computed on by its labels."""
+        out = jittered_patch.integrate("time")
+        labels = jittered_patch.get_array("time")
+        expected = np.trapezoid(jittered_patch.data[0], labels)
+        assert np.isclose(out.data[0, -1], expected)
+        # the spacing of the labels, not of the step, shows in the result
+        assert not np.allclose(out.data, jittered_grid.integrate("time").data)
+
     def test_stepless_runs(self, stepless_seam_patch):
-        """Step-less labels raise."""
-        with pytest.raises(CoordError, match="integrate"):
-            stepless_seam_patch.integrate("time", definite=True)
+        """Step-less labels are an irregular axis, integrated by label spacing."""
+        out = stepless_seam_patch.integrate("time", definite=True)
+        assert np.allclose(out.data, 79.5)
+
+
+class TestNaN:
+    """NaN samples are treated as missing, like nansum."""
+
+    @pytest.fixture()
+    def gap_patch(self):
+        """The example patch with a NaN gap in time and an all-NaN trace."""
+        patch = dc.get_example_patch()
+        data = patch.data.copy()
+        data[:, 100:110] = np.nan
+        data[0] = np.nan
+        return patch.update(data=data)
+
+    def test_definite(self, gap_patch):
+        """The definite integral is the sum of the integrals of the finite parts."""
+        data, dt = gap_patch.data, to_float(gap_patch.get_coord("time").step)
+        expected = np.trapezoid(data[:, :100], dx=dt, axis=1) + np.trapezoid(
+            data[:, 110:], dx=dt, axis=1
+        )
+        out = gap_patch.integrate("time", definite=True).data[:, 0]
+        np.testing.assert_allclose(out[1:], expected[1:])
+        assert out[0] == 0
+
+    def test_indefinite(self, gap_patch):
+        """Accumulation carries on past the gap and ends at the definite value."""
+        out = gap_patch.integrate("time").data
+        definite = gap_patch.integrate("time", definite=True).data
+        assert np.isnan(out[:, 100:110]).all()
+        assert np.isfinite(out[1:, 110:]).all()
+        assert np.isnan(out[0]).all()
+        np.testing.assert_allclose(out[1:, -1:], definite[1:])
+
+    def test_single_sample(self):
+        """A NaN sample on a one-sample axis stays NaN."""
+        patch = dc.Patch(data=np.array([np.nan]), coords={"time": [0.0]}, dims=["time"])
+        assert np.isnan(patch.integrate("time").data).all()
 
 
 class TestIntegrateMetadata:

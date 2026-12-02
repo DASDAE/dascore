@@ -2,10 +2,11 @@
 title: Notes
 ---
 
-This section provides understanding-oriented explanations of DASCore implementation and design decisions.
+These pages explain DASCore's implementation and design decisions.
 
 - [Coordinate Guidelines](coordinates.qmd) is the authoritative rule set for labels, steps, gaps, tolerance and joins; read it before changing coordinate behaviour.
 - [Coordinate Internals](coordinate_internals.qmd) explains coordinate families, segmented coordinates, summary envelopes, and exact scan payloads.
+- [Interfaces](interfaces.qmd) lists the members another package's classes give to stand in for DASCore's coordinates, managers, lazy arrays and spools.
 - [PatchAttrs](patch_attrs.qmd) explains non-coordinate metadata boundaries and `data_type` policy.
 - [Documentation Strategy](doc_strategy.qmd)
 - [Fourier Transforms](dft_notes.qmd)
@@ -14,3 +15,7 @@ This section provides understanding-oriented explanations of DASCore implementat
 - [Spool Selection](spool_selection.qmd)
 - [Spool Chunking](spool_chunking.qmd)
 - [Patch Compatibility](patch_compatibility.qmd)
+- [Lazy Operations](lazy_operations.qmd) states the rules an operation keeps on data not read yet: chunk invariance, metadata never lazy, no fallback unasked, and step identity, and how a spool is set to a backend.
+- [Windowed and Lazy Processing](windowed_processing.qmd) is the plan for `Patch.window`, `Patch.impulse_window`, lazy backends and a merge which stays lazy; its order of work says what is built.
+- [Keys, IDs and Rows](identity.qmd)
+- [Inventory Attachment](inventory_attachment.qmd)

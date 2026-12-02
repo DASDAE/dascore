@@ -8,7 +8,12 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import ParameterError, PatchAttributeError, UnitError
+from dascore.exceptions import (
+    CoordError,
+    ParameterError,
+    PatchAttributeError,
+    UnitError,
+)
 from dascore.transform.strain import VelocityToStrainRateEdgeless
 from dascore.units import get_quantity
 
@@ -235,6 +240,67 @@ class TestStaggeredStrainRateConversion:
             patch.velocity_to_strain_rate_edgeless(step_multiple=0)
 
 
+class TestUnevenDistance:
+    """Tests for strain rate on a distance coordinate with no step."""
+
+    @pytest.fixture(scope="class")
+    def uneven_patch(self):
+        """A velocity patch on unevenly spaced distance labels."""
+        rng = np.random.default_rng(0)
+        arc = np.r_[0, np.cumsum(rng.uniform(1, 3, 19))]
+        attrs = dict(data_type="velocity", data_units="m/s", gauge_length=10)
+        distance = dc.get_coord(data=arc, units="m")
+        coords = {"time": np.arange(30) * 0.01, "distance": distance}
+        data = rng.normal(size=(30, 20))
+        dims = ("time", "distance")
+        return dc.Patch(data=data, coords=coords, dims=dims, attrs=attrs)
+
+    def test_matches_differentiate(self, uneven_patch):
+        """The default form differentiates the labels, with no gauge length."""
+        out = uneven_patch.velocity_to_strain_rate()
+        expected = uneven_patch.differentiate("distance")
+        assert np.array_equal(out.data, expected.data)
+        assert out.attrs.data_type == "strain_rate"
+        assert get_quantity(out.attrs.data_units) == get_quantity("1/s")
+        assert out.attrs.get("gauge_length") is None
+
+    def test_larger_step_multiple_raises(self, uneven_patch):
+        """A step_multiple other than 2 points to differentiate."""
+        with pytest.raises(CoordError, match="differentiate"):
+            uneven_patch.velocity_to_strain_rate(step_multiple=4)
+
+    def test_two_runs_raise(self, two_run_patch):
+        """Two step-less distance segments raise, naming the fixes."""
+        distance = two_run_patch.get_coord("time")
+        patch = dc.Patch(
+            data=two_run_patch.data,
+            coords={"time": np.array([0.0]), "distance": distance},
+            dims=("time", "distance"),
+            attrs={"data_type": "velocity"},
+        )
+        with pytest.raises(CoordError, match=r"segments.*split_gaps"):
+            patch.velocity_to_strain_rate()
+
+    def test_edgeless_segments_raise(self, two_run_patch):
+        """The edgeless form names the fixes for segments, which it refuses."""
+        patch = dc.Patch(
+            data=two_run_patch.data,
+            coords={
+                "time": np.array([0.0]),
+                "distance": two_run_patch.get_coord("time"),
+            },
+            dims=("time", "distance"),
+            attrs={"data_type": "velocity"},
+        )
+        with pytest.raises(CoordError, match=r"segments.*split_gaps"):
+            patch.velocity_to_strain_rate_edgeless()
+
+    def test_edgeless_raises(self, uneven_patch):
+        """The edgeless form points to differentiate."""
+        with pytest.raises(CoordError, match="differentiate"):
+            uneven_patch.velocity_to_strain_rate_edgeless()
+
+
 class TestRadianToStrain:
     """Tests for converting from radian to strain (rate)."""
 
@@ -348,6 +414,20 @@ class TestRadianToStrain:
         overridden = normalized.radians_to_strain(gauge_length=100)
         np.testing.assert_array_equal(overridden.data, result.data)
 
+    def test_optical_attrs_used(self, rad_patch):
+        """The patch's refractive index and laser wavelength replace defaults."""
+        patch = rad_patch.update_attrs(refractive_index=1.4682, laser_wavelength=1e-6)
+        out = patch.radians_to_strain()
+        const = 1e-6 / (4 * np.pi * 1.4682 * 10 * 0.79)
+        np.testing.assert_allclose(out.data, patch.data * const)
+
+    def test_explicit_optical_values_win(self, rad_patch):
+        """Passed values win over the patch attrs."""
+        patch = rad_patch.update_attrs(refractive_index=1.4682, laser_wavelength=1e-6)
+        out = patch.radians_to_strain(wave_length=1.3e-6, refractive_index=1.5)
+        const = 1.3e-6 / (4 * np.pi * 1.5 * 10 * 0.79)
+        np.testing.assert_allclose(out.data, patch.data * const)
+
     @pytest.mark.parametrize("units", ["rad/m**2", "rad*m", "rad/s**2"])
     def test_unsupported_phase_units(self, rad_patch, units):
         """Unsupported dimensions must not silently produce non-strain units."""
@@ -364,3 +444,14 @@ class TestRadiansToStrainScale:
         rad = patch.update_attrs(data_units="rad").radians_to_strain()
         mrad = patch.update_attrs(data_units="mrad").radians_to_strain()
         assert np.allclose(mrad.data, np.asarray(rad.data) / 1000)
+
+    @pytest.mark.parametrize("units", ["Radians", "RADIANS", "Radian", "Radians/s"])
+    def test_radian_spellings(self, units):
+        """Other spellings of the radian convert as rad does."""
+        patch = dc.get_example_patch().update_attrs(gauge_length=10)
+        expected = patch.update_attrs(
+            data_units=units.lower().replace("radians", "rad").replace("radian", "rad")
+        ).radians_to_strain()
+        out = patch.update_attrs(data_units=units).radians_to_strain()
+        assert out.attrs.data_units == expected.attrs.data_units
+        np.testing.assert_array_equal(out.data, expected.data)

@@ -12,6 +12,7 @@ import dascore as dc
 from dascore.constants import snap_type, windows_type
 from dascore.io import FiberIO
 from dascore.io._index.catalog import LiveResolver
+from dascore.io.core import _returns_stored_bytes
 from dascore.io.utils import slice_dataset
 from dascore.utils.attrs import _is_missing
 from dascore.utils.hdf5 import H5Reader, H5Writer, h5_encoding
@@ -129,6 +130,7 @@ class DASDAEV1(FiberIO):
         """
         return self._prepare_array_reader(resource, key=key)(windows)
 
+    @_returns_stored_bytes
     def _prepare_array_reader(self, resource: H5Reader, *, key: str = ""):
         """Find the patch's data dataset once, for any number of windows."""
         return partial(slice_dataset, _get_patch_group(resource, key)["data"])
@@ -145,7 +147,7 @@ class DASDAEV1(FiberIO):
         return patches, load
 
     def get_metadata(
-        self, resource: H5Reader, *, snap: snap_type = True
+        self, resource: H5Reader, *, snap: snap_type | None = None
     ) -> list[dc.PatchMeta]:
         """
         Get patch info by iterating waveform groups in the file.
@@ -154,6 +156,9 @@ class DASDAEV1(FiberIO):
         ----------
         resource
             A path to the file.
+        snap
+            None (default) snaps one list of labels only where every label is
+            within `max_shift` of a grid, keeping others silently.
         """
         return _get_contents_from_patch_groups_generic(resource, snap=snap)
 

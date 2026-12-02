@@ -280,7 +280,7 @@ def _signature(block: _Block) -> _Signature:
     from the source on each of them, and how long the whole source is. Two
     members of one group read one sample wherever their boxes meet one
     output sample, so the region alone says what a group holds, and
-    [`_regions`](`dascore._lazy.identity._regions`) says what that is.
+    `dascore._lazy.identity._regions` says what that is.
     """
     ndim = block.ndim
     count = len(block)

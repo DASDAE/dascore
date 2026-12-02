@@ -17,6 +17,23 @@ from dascore.utils.array_api import to_numpy
 
 xr = pytest.importorskip("xarray")
 
+# More samples than the address space can hold as labels: expanding such a
+# grid fails at once, as 7 PiB on 64-bit or 8 GiB on 32-bit WebAssembly.
+HUGE = 10**15 if np.intp(0).itemsize == 8 else 1_000_000_007
+
+
+def _grid_patch(size, kind, reverse):
+    """A patch over an evenly sampled float or datetime grid of ``size`` labels."""
+    start, step = 0, 0.5
+    if kind == "datetime":
+        # small enough that the last label of the huge grid still fits in ns
+        start, step = np.datetime64("2020-01-01"), np.timedelta64(2, "us")
+    coord = get_coord(start=start, step=step, shape=(size,))
+    if reverse:
+        coord = coord[::-1]
+    data = np.broadcast_to(np.asarray(1), (size,))
+    return dc.Patch(data=data, coords={"x": coord}, dims=("x",))
+
 
 @pytest.fixture()
 def patch():
@@ -470,9 +487,9 @@ class TestCompactRangeIndexing:
 
     @pytest.mark.parametrize("kind", ["int", "float", "datetime", "timedelta"])
     @pytest.mark.parametrize("reverse", [False, True])
-    def test_large_range(self, monkeypatch, kind, reverse):
+    def test_large_range(self, kind, reverse):
         """Exact, nearest, strided, and empty selections allocate only their results."""
-        size = 1_000_000_007
+        size = HUGE
         start, step = 0, 2
         if kind == "float":
             start, step = 0.1, 0.25
@@ -482,29 +499,15 @@ class TestCompactRangeIndexing:
                 if kind == "datetime"
                 else np.timedelta64(0, "s")
             )
-            step = np.timedelta64(2, "s")
+            # Small enough that the last label of the huge grid still fits in ns.
+            step = np.timedelta64(2, "us")
         coord = get_coord(start=start, step=step, shape=(size,))
         if reverse:
             coord = coord[::-1]
         patch = dc.Patch(
             data=np.broadcast_to(np.array(1), (size,)), coords={"x": coord}, dims=("x",)
         )
-        original = NumericCoord.values.fget
-        original_index_values = NumericCoord._get_index_values
-
-        def bounded_index_values(self, indices):
-            """Refuse full-grid allocation through sparse evaluation as well."""
-            assert np.size(indices) < 1000, "Selection evaluated the original grid"
-            return original_index_values(self, indices)
-
-        def bounded_values(self):
-            """Allow output labels to materialize, but refuse a full input grid."""
-            assert self.size < 1000, "Selection expanded the original coordinate"
-            return original(self)
-
-        monkeypatch.setattr(NumericCoord, "values", property(bounded_values))
-        monkeypatch.setattr(NumericCoord, "_get_index_values", bounded_index_values)
-        labels = coord._get_index_values(np.array([50, 54]))
+        labels = patch.isel(x=[50, 54]).get_array("x")
         assert patch.sel(x=labels[0]).get_array("x") == labels[0]
         assert patch.sel(x=slice(None, labels[0])).shape == (51,)
         if kind == "datetime":
@@ -529,49 +532,49 @@ class TestCompactRangeIndexing:
         assert patch.isel(x=slice(0, 0)).shape == (0,)
         assert patch.select(x=(labels.min(), labels.max())).shape == (5,)
 
-    @pytest.mark.parametrize("size", [200_000, 1_000_000_007])
+    @pytest.mark.parametrize("size", [200_000, HUGE])
     @pytest.mark.parametrize("count", [1000, 20_000, 200_000])
     @pytest.mark.parametrize("kind", ["float", "datetime"])
     @pytest.mark.parametrize("reverse", [False, True])
     @pytest.mark.parametrize("method", [None, "nearest"])
-    def test_bulk_labels(self, monkeypatch, size, count, kind, reverse, method):
-        """Bulk queries neither expand the input nor search each label in Python."""
-        start, step = 0, 0.5
-        if kind == "datetime":
-            start, step = np.datetime64("2020-01-01"), np.timedelta64(1, "ms")
-        coord = get_coord(start=start, step=step, shape=(size,))
-        if reverse:
-            coord = coord[::-1]
-        patch = dc.Patch(
-            data=np.broadcast_to(np.asarray(1), (size,)),
-            coords={"x": coord},
-            dims=("x",),
-        )
+    def test_bulk_labels(self, size, count, kind, reverse, method):
+        """
+        Bulk queries find their labels without expanding the grid.
+
+        The huge grid has more labels than memory can hold, so expanding it,
+        or any temporary of its size, fails.
+        """
+        patch = _grid_patch(size, kind, reverse)
         indices = np.arange(count) * (size // count)
-        labels = coord._get_index_values(indices)
-        original = NumericCoord._get_index_values
-        original_values = NumericCoord.values.fget
-        calls = 0
-
-        def bounded_calls(self, indices):
-            """Require batched searches and query-sized temporary arrays."""
-            nonlocal calls
-            calls += 1
-            assert calls < 100, "Bulk lookup performed repeated scalar searches"
-            assert np.size(indices) <= 4 * count + 4
-            return original(self, indices)
-
-        def bounded_values(self):
-            """Only selected output coordinates may materialize."""
-            assert self is not coord, "Bulk lookup expanded the input coordinate"
-            assert self.size <= count
-            return original_values(self)
-
-        monkeypatch.setattr(NumericCoord, "_get_index_values", bounded_calls)
-        monkeypatch.setattr(NumericCoord, "values", property(bounded_values))
+        labels = patch.isel(x=indices).get_array("x")
         actual = patch.sel(x=labels, method=method)
         np.testing.assert_array_equal(actual.get_array("x"), labels)
         assert actual.shape == (count,)
+
+    @pytest.mark.parametrize("count", [1000, 200_000])
+    @pytest.mark.parametrize("kind", ["float", "datetime"])
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("method", [None, "nearest"])
+    def test_bulk_labels_are_searched_together(
+        self, monkeypatch, count, kind, reverse, method
+    ):
+        """
+        Bulk queries search their labels together, not one at a time.
+
+        A performance guard (rule C): a search per label gives the same
+        answer, only slowly, so the count of label reads is its witness.
+        """
+        patch = _grid_patch(HUGE, kind, reverse)
+        labels = patch.isel(x=np.arange(count) * (HUGE // count)).get_array("x")
+        original, calls = NumericCoord._get_index_values, []
+
+        def counted(self, indices):
+            calls.append(np.size(indices))
+            assert len(calls) < 100, "bulk lookup searched each label alone"
+            return original(self, indices)
+
+        monkeypatch.setattr(NumericCoord, "_get_index_values", counted)
+        assert patch.sel(x=labels, method=method).shape == (count,)
 
     def test_select_float_dependents(self):
         """DASCore filtering retains compact dependent grids just like the main grid."""
@@ -680,8 +683,8 @@ class TestCompactRangeIndexing:
 class TestRangeLookupPrecision:
     """Floating precision limits never trigger full-coordinate lookup."""
 
-    @pytest.mark.parametrize("size", [3, 30, 1_000_000_007])
-    def test_ambiguous_grid(self, monkeypatch, size):
+    @pytest.mark.parametrize("size", [3, 30, HUGE])
+    def test_ambiguous_grid(self, size):
         """Ambiguous array labels fail safely without expanding a huge grid."""
         coord = get_coord(start=1e16, step=1.8, shape=(size,)).change_length(size)
         patch = dc.Patch(
@@ -689,13 +692,6 @@ class TestRangeLookupPrecision:
             coords={"x": coord},
             dims=("x",),
         )
-        original = NumericCoord.values.fget
-
-        def bounded_values(self):
-            assert self.size < 3, "Precision checking expanded the input grid"
-            return original(self)
-
-        monkeypatch.setattr(NumericCoord, "values", property(bounded_values))
         if size == 3:
             assert patch.sel(x=[coord[0]]).shape == (1,)
         else:
@@ -712,7 +708,12 @@ class TestRangeLookupPrecision:
         ],
     )
     def test_unique_rounded_grid(self, monkeypatch, start, step, size):
-        """The effective linspace step can be unique despite a smaller stated step."""
+        """
+        The effective linspace step can be unique despite a smaller stated step.
+
+        A performance guard that keeps its spy: these grids must stay short to
+        round this way, and a short grid survives being expanded.
+        """
         coord = get_coord(start=start, step=step, shape=(size,)).change_length(size)
         patch = dc.Patch(data=np.arange(size), coords={"x": coord}, dims=("x",))
         labels = coord._get_index_values([0, size - 1, 1])

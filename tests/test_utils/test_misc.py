@@ -19,7 +19,11 @@ from upath import UPath
 
 import dascore as dc
 import dascore.utils.misc as misc
-from dascore.exceptions import MissingOptionalDependencyError, ParameterError
+from dascore.exceptions import (
+    MissingOptionalDependencyError,
+    ParameterError,
+    ScanError,
+)
 from dascore.utils.array_api import to_numpy
 from dascore.utils.misc import (
     _apply_union_indexers,
@@ -36,7 +40,6 @@ from dascore.utils.misc import (
     get_2d_line_intersection,
     get_buffer_size,
     get_parent_code_name,
-    get_stencil_coefs,
     is_strictly_monotonic,
     iterate,
     maybe_get_items,
@@ -164,6 +167,27 @@ class TestIterFS:
             ) as caught:
                 out = list(_iter_filesystem(simple_dir))
             assert str(denied) in str(caught[0].message)
+            assert {Path(x) for x in out} == {simple_dir / "A.txt"}
+
+    @pytest.mark.parametrize("on_error", ["raise", "ignore"])
+    def test_permission_denied_on_error(self, simple_dir, monkeypatch, on_error):
+        """on_error raises ScanError for, or silently skips, a denied subtree."""
+        denied = simple_dir / "B"
+        scandir = os.scandir
+
+        def guarded_scandir(path):
+            if Path(path) == denied:
+                raise PermissionError(f"Permission denied: {path}")
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", guarded_scandir)
+        if on_error == "raise":
+            with pytest.raises(ScanError, match="Permission denied; skipping"):
+                list(_iter_filesystem(simple_dir, on_error=on_error))
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                out = list(_iter_filesystem(simple_dir, on_error=on_error))
             assert {Path(x) for x in out} == {simple_dir / "A.txt"}
 
     def test_one_subdir(self, simple_dir):
@@ -553,28 +577,6 @@ class TestGetInstallName:
         assert _get_install_name("dascore.utils.misc") == "dascore"
         assert _get_install_name("google.protobuf.message") == "protobuf"
         assert _get_install_name("yaml") == "pyyaml"
-
-
-class TestGetStencilCoefficients:
-    """Tests for stencil coefficients."""
-
-    def test_3_point_1st_derivative(self):
-        """3 point 1st derivative."""
-        out = get_stencil_coefs(1, 1)
-        expected = np.array([-1 / 2, 0, 1 / 2])
-        assert np.allclose(out, expected)
-
-    def test_5_point_1st_derivative(self):
-        """5 point 1st derivative."""
-        out = get_stencil_coefs(2, 1)
-        expected = np.array([1, -8, 0, 8, -1]) / 12.0
-        assert np.allclose(out, expected)
-
-    def test_3_point_2and_derivative(self):
-        """3 point 2nd derivative."""
-        out = get_stencil_coefs(1, 2)
-        expected = np.array([1, -2, 1])
-        assert np.allclose(out, expected)
 
 
 class TestTukeyFence:

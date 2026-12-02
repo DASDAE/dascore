@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from upath import UPath
 
 import dascore as dc
-from dascore.core.spool import Spool
+from dascore.core.spool import BaseSpool, Spool
 from dascore.exceptions import PatchAttributeError
 
 
@@ -15,7 +17,7 @@ class TestBasic:
 
     def test_type(self, terra15_file_spool, terra15_v5_path):
         """Ensure a file spool was returned."""
-        assert isinstance(terra15_file_spool, Spool)
+        assert isinstance(terra15_file_spool, BaseSpool)
         assert len(terra15_file_spool) == len(dc.scan_to_df(terra15_v5_path))
 
     def test_get_patch(self, terra15_file_spool):
@@ -43,14 +45,27 @@ class TestBasic:
         new_contents = new_spool.get_contents()
         assert contents.equals(new_contents)
 
-    def test_raises_bad_file(self):
-        """Simply ensures a bad file will raise."""
+    @pytest.mark.skipif(os.sep != "/", reason="backslash is a path separator")
+    def test_backslash_in_file_name(self, tmp_path, random_patch):
+        """A backslash in a POSIX file name is kept, so the patch loads."""
+        path = tmp_path / "a\\b.h5"
+        random_patch.io.write(path, "DASDAE")
+        spool = dc.spool(path)
+        assert spool.get_contents()["source_path"][0].endswith("a\\b.h5")
+        assert isinstance(spool[0], dc.Patch)
+
+    def test_update_after_file_removed(self, tmp_path):
+        """Updating a file spool whose file is gone says so."""
+        path = tmp_path / "gone.h5"
+        dc.get_example_patch().io.write(path, "dasdae")
+        spool = dc.spool(path)
+        path.unlink()
         with pytest.raises(FileNotFoundError, match="does not exist"):
-            Spool._from_file("/not/a/directory")
+            spool.update()
 
     def test_local_upath_file(self, terra15_v5_path):
-        """Ensure _from_file accepts local UPath inputs."""
-        spool = Spool._from_file(UPath(terra15_v5_path))
+        """Ensure a local UPath opens as a file spool."""
+        spool = dc.spool(UPath(terra15_v5_path))
         assert isinstance(spool, Spool)
         assert len(spool)
 
@@ -72,7 +87,7 @@ class TestBasic:
         patch_2 = dc.get_example_patch()
         patch_1 = patch_2.update_coords(time=patch_2.coords.get_array("time") + 10)
         dc.write(dc.spool([patch_1, patch_2]), path, "dasdae", file_version="1")
-        spool = Spool._from_file(path).sort("time")
+        spool = dc.spool(path).sort("time")
         loaded_patch = spool[0]
         assert loaded_patch.get_coord("time").min() == patch_2.get_coord("time").min()
 

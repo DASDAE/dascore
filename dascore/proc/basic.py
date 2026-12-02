@@ -14,16 +14,21 @@ from scipy.fft import next_fast_len
 from scipy.ndimage import correlate1d
 
 import dascore as dc
+from dascore._lazy.contract import Pointwise, Unchanged
 from dascore.compat import array
 from dascore.constants import PatchType, samples_arg_description
 from dascore.core.attrs import PatchAttrs
 from dascore.core.coordmanager import (
+    BaseCoordManager,
     CoordManager,
     CoordManagerInput,
-    get_coord_manager,
 )
 from dascore.core.coords import get_coord
-from dascore.core.processor import PatchProcessor, register_kernel
+from dascore.core.processor import (
+    PatchProcessor,
+    _position_free_if_relative,
+    register_kernel,
+)
 from dascore.core.source import ArraySource
 from dascore.exceptions import ParameterError
 from dascore.models import ArrayLike
@@ -95,6 +100,16 @@ def _known_real(data) -> bool:
     return False
 
 
+def _pointwise_unless_real(dtype):
+    """
+    The contract of an operation which hands real data back as they are.
+
+    Read from the dtype, as `_known_real` reads it, so the lazy no-op is
+    the eager one: the patch itself, with its own id.
+    """
+    return Unchanged() if np.dtype(dtype).kind in _REAL_KINDS else Pointwise()
+
+
 def _as_float(data):
     """
     Promote data which cannot hold a fraction to floats.
@@ -106,6 +121,21 @@ def _as_float(data):
     if xp.isdtype(data.dtype, ("real floating", "complex floating")):
         return data
     return xp.astype(data, xp.float64)
+
+
+def _with_dtype(meta, dtype):
+    """
+    Return `meta` stating `dtype`, and an empty plan.
+
+    The metadata itself when it already states that dtype, so an operation
+    whose kernel hands the data back is still seen to change nothing.
+    """
+    return (meta if dtype == meta.dtype else meta.new(dtype=dtype)), {}
+
+
+def _real_dtype_metadata(meta):
+    """Return `meta` stating the real counterpart of its dtype; see `_with_dtype`."""
+    return _with_dtype(meta, _result_dtype(meta.dtype, real=True))
 
 
 def _data_id_given(patch, attrs) -> bool:
@@ -460,8 +490,8 @@ def update(
     """
     coords = coords if coords is not None else self.coords
     if dims is None:
-        dims = coords.dims if isinstance(coords, CoordManager) else self.dims
-    coords = get_coord_manager(coords, dims)
+        dims = coords.dims if isinstance(coords, BaseCoordManager) else self.dims
+    coords = self._coord_manager(coords, dims)
     if attrs is not None:
         attrs = PatchAttrs.from_dict(attrs)
     else:
@@ -490,6 +520,17 @@ class Abs(PatchProcessor):
     >>> out = patch.abs()
     """
 
+    # The plan never reads where the coordinates start.
+    position_free = True
+
+    def get_metadata(self, meta):
+        """Complex data have a real magnitude; every other dtype keeps its own."""
+        return _real_dtype_metadata(meta)
+
+    def chunk_contract(self, dtype, plan):
+        """Each sample's magnitude needs only that sample."""
+        return Pointwise()
+
     def kernel(self, data):
         """Return the magnitude of every sample."""
         return array_namespace(data).abs(data)
@@ -509,6 +550,10 @@ class Conj(PatchProcessor):
     >>> conj = dft.conj()
     """
 
+    def chunk_contract(self, dtype, plan):
+        """Pointwise, and nothing to do for real data."""
+        return _pointwise_unless_real(dtype)
+
     def kernel(self, data):
         """Return the conjugate; real data come back as the same array, a no-op."""
         if _known_real(data):
@@ -527,6 +572,17 @@ class Real(PatchProcessor):
     >>> out = pa.real()
     """
 
+    # The plan never reads where the coordinates start.
+    position_free = True
+
+    def get_metadata(self, meta):
+        """Complex data have a real part of the real dtype; real data are kept."""
+        return _real_dtype_metadata(meta)
+
+    def chunk_contract(self, dtype, plan):
+        """Pointwise, and nothing to do for real data."""
+        return _pointwise_unless_real(dtype)
+
     def kernel(self, data):
         """Return the real part, or the data which is already only that."""
         if _known_real(data):
@@ -544,6 +600,17 @@ class Imag(PatchProcessor):
     >>> pa = dascore.get_example_patch()
     >>> out = pa.imag()
     """
+
+    # The plan never reads where the coordinates start.
+    position_free = True
+
+    def get_metadata(self, meta):
+        """The imaginary part is real; real data give zeros of their own dtype."""
+        return _real_dtype_metadata(meta)
+
+    def chunk_contract(self, dtype, plan):
+        """Each sample's imaginary part needs only that sample."""
+        return Pointwise()
 
     def kernel(self, data):
         """
@@ -570,6 +637,23 @@ class Angle(PatchProcessor):
     """
 
     data_type = ""
+
+    # The plan never reads where the coordinates start.
+    position_free = True
+
+    def get_metadata(self, meta):
+        """
+        The angle is real, and floating point for integer and bool data.
+
+        Numpy's own promotion, worked out on an empty array of the dtype:
+        it is not one rule, since bool goes to float64 and int8 to float16.
+        """
+        empty = np.empty(0, _as_numpy_dtype(meta.dtype))
+        return _with_dtype(meta, _result_dtype(np.angle(empty).dtype, like=meta.dtype))
+
+    def chunk_contract(self, dtype, plan):
+        """Each sample's angle needs only that sample."""
+        return Pointwise()
 
     def numpy_kernel(self, data):
         """Return the phase angle of every sample."""
@@ -646,6 +730,9 @@ class Normalize(PatchProcessor):
     samples: bool = False
 
     data_type = ""
+
+    # The plan never reads where the coordinates start.
+    position_free = True
 
     def get_metadata(self, meta):
         """Return the metadata as it is, the axis, and any window in samples."""
@@ -819,6 +906,9 @@ class PowCoord(PatchProcessor):
 
     model_config = ConfigDict(extra="allow")
 
+    # Where its values are measured from decides; see the function.
+    position_free = _position_free_if_relative
+
     def get_metadata(self, meta):
         """Return metadata with the gained units, and each dimension's curve."""
         extras = self.model_extra or {}
@@ -969,6 +1059,9 @@ class Standardize(PatchProcessor):
     dim: str
 
     data_type = ""
+
+    # The plan never reads where the coordinates start.
+    position_free = True
 
     def get_metadata(self, meta):
         """Return the metadata as it is, and the axis to standardize along."""
@@ -1333,6 +1426,9 @@ class Roll(PatchProcessor):
 
     model_config = ConfigDict(extra="allow")
 
+    # The plan never reads where the coordinates start.
+    position_free = True
+
     def get_metadata(self, meta):
         """Return the rolled metadata and the shift in samples."""
         dim, axis, value = get_dim_axis_value(meta, kwargs=self.model_extra or {})[0]
@@ -1389,6 +1485,9 @@ class Where(PatchProcessor):
 
     cond: Any
     other: Any = np.nan
+
+    # The plan never reads where the coordinates start.
+    position_free = True
 
     def get_metadata(self, meta):
         """Return the metadata aligned with any patch given, and how each aligns."""
@@ -1477,6 +1576,9 @@ class Flip(PatchProcessor):
 
     dims: tuple[Any, ...] = ()
     flip_coords: bool = True
+
+    # The plan never reads where the coordinates start.
+    position_free = True
 
     def get_metadata(self, meta):
         """Return the flipped metadata and the axes to mirror."""
@@ -1586,6 +1688,9 @@ class Demedian(PatchProcessor):
 
     dim: str = "time"
 
+    # The plan never reads where the coordinates start.
+    position_free = True
+
     def get_metadata(self, meta):
         """Return the axis to remove the median along."""
         return meta, {"axis": meta.get_axis(self.dim)}
@@ -1648,6 +1753,9 @@ class Demean(PatchProcessor):
 
     dim: str = "time"
 
+    # The plan never reads where the coordinates start.
+    position_free = True
+
     def get_metadata(self, meta):
         """Return the metadata as it is, and the axis to demean along."""
         return meta, {"axis": meta.get_axis(self.dim)}
@@ -1658,5 +1766,5 @@ class Demean(PatchProcessor):
         return data - nan_reduce("mean", data, axis=axis, keepdims=True)
 
 
-# Dask and cupy implement nanmedian without copying to numpy.
-register_kernel(Demedian, ("dask", "cupy"))(Demedian.numpy_kernel)
+# Dask implements nanmedian without copying to numpy.
+register_kernel(Demedian, "dask")(Demedian.numpy_kernel)

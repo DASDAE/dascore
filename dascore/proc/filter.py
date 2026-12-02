@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import sys
+from functools import lru_cache
 from typing import Any, ClassVar
 
 import numpy as np
@@ -20,8 +21,9 @@ from scipy.ndimage import median_filter as nd_median_filter
 from scipy.ndimage import sobel as nd_sobel
 
 import dascore as dc
+from dascore._lazy.contract import Halo, WholeAxis
 from dascore.constants import samples_arg_description
-from dascore.core.processor import PatchProcessor
+from dascore.core.processor import PatchProcessor, _position_free_off_frequencies
 from dascore.exceptions import FilterValueError, ParameterError, UnitError
 from dascore.proc.basic import Real
 from dascore.transform.fourier import Dft, Idft, _dft_kernel, _idft_kernel
@@ -42,7 +44,7 @@ from dascore.utils.misc import (
     check_filter_range,
 )
 from dascore.utils.patch import (
-    _require_evenly_sampled,
+    _refuse_segments,
     get_dim_axis_value,
     get_dim_sampling_rate,
 )
@@ -64,8 +66,42 @@ _NDIMAGE_MODES = frozenset(
 )
 
 
+# The dtypes these filters hand back as they were given, so the metadata,
+# which keeps the input's dtype, states what the kernel returns.
+_KEPT_DTYPES = frozenset({np.dtype("float32"), np.dtype("float64")})
+# The boundary modes which read the far end of the array.
+_WRAPPING = frozenset({"wrap", "grid-wrap"})
+
+
+def _reach(mode, widths: dict[int, int], dtype):
+    """Return the contract of a filter reading `widths` samples either side."""
+    # A mode for each axis is refused rather than worked out axis by axis.
+    if dtype not in _KEPT_DTYPES or not isinstance(mode, str):
+        return None
+    reach = {axis: (width, width) for axis, width in widths.items() if width}
+    # A wrapping edge is filled from the other end, so no halo holds it.
+    return WholeAxis(tuple(reach)) if mode in _WRAPPING else Halo(reach)
+
+
 def _get_sos(sr, filt_min, filt_max, corners):
     """Get second order sections from sampling rate and filter bounds."""
+    try:
+        found = _designed(sr, filt_min, filt_max, corners)
+    except TypeError:  # an argument which is no key, such as an array
+        return _design(sr, filt_min, filt_max, corners)
+    # A copy, so nothing a caller does to it reaches the next one.
+    return found.copy()
+
+
+@lru_cache(maxsize=64)
+def _designed(sr, filt_min, filt_max, corners):
+    """Return a filter designed once for its arguments."""
+    # A filter in each of many windows is the same filter each time.
+    return _design(sr, filt_min, filt_max, corners)
+
+
+def _design(sr, filt_min, filt_max, corners):
+    """Design the second order sections."""
     nyquist = 0.5 * sr
     low = None if pd.isnull(filt_min) else filt_min / nyquist
     high = None if pd.isnull(filt_max) else filt_max / nyquist
@@ -141,6 +177,11 @@ class PassFilter(PatchProcessor):
 
     model_config = ConfigDict(extra="allow")
 
+    # The plan never reads where the coordinates start.
+    position_free = True
+    # A recursive filter: its response to an impulse is what it does.
+    linear = True
+
     def get_metadata(self, meta):
         """Return the axis and the filter's second-order sections."""
         dim, (arg1, arg2) = check_filter_kwargs(self.model_extra or {})
@@ -153,6 +194,10 @@ class PassFilter(PatchProcessor):
         if meta.dtype == np.float32:
             sos = sos.astype(np.float32, copy=False)
         return meta, {"axis": axis, "sos": sos}
+
+    def chunk_contract(self, dtype, plan):
+        """Return the filtered axis as needed whole: the filter is recursive."""
+        return WholeAxis((plan["axis"],)) if dtype in _KEPT_DTYPES else None
 
     def numpy_kernel(self, data, *, axis, sos):
         """Return the data filtered along the axis."""
@@ -178,10 +223,10 @@ class SobelFilter(PatchProcessor):
 
     Notes
     -----
-    The kernel smooths along every dimension, so missing samples (holes
-    in a step) in any of them raise; use
-    [split_gaps](`dascore.Patch.split_gaps`) or
-    [fill_gaps](`dascore.Patch.fill_gaps`) first.
+    The kernel smooths along every dimension, so any of them holding more
+    than one segment raises; use [fill_gaps](`dascore.Patch.fill_gaps`) or
+    [split_gaps](`dascore.Patch.split_gaps`) first. One list of labels is
+    filtered sample by sample, as an irregular axis.
 
     Examples
     --------
@@ -200,6 +245,9 @@ class SobelFilter(PatchProcessor):
     mode: Any = "reflect"
     cval: Any = 0.0
 
+    # The plan never reads where the coordinates start.
+    position_free = True
+
     def get_metadata(self, meta):
         """Return the axis to filter along, once the arguments are checked."""
         problems = {
@@ -215,7 +263,7 @@ class SobelFilter(PatchProcessor):
             )
             raise FilterValueError(msg)
         # the kernel smooths along every other axis too
-        _require_evenly_sampled(meta, meta.dims, "sobel_filter")
+        _refuse_segments(meta, meta.dims, "sobel_filter")
         return meta, {"axis": meta.get_axis(self.dim)}
 
     def numpy_kernel(self, data, *, axis):
@@ -230,6 +278,9 @@ class _WindowFilter(PatchProcessor):
     model_config = ConfigDict(extra="allow")
     # How `resolve_window` reads the window.
     _window_rules: ClassVar[dict[str, Any]] = {"min_samples": 0}
+
+    # The plan never reads where the coordinates start.
+    position_free = True
 
     def get_metadata(self, meta):
         """Return the window along every axis, and the axes it spans."""
@@ -296,6 +347,11 @@ class MedianFilter(_WindowFilter):
     mode: Any = "reflect"
     cval: Any = 0.0
 
+    def chunk_contract(self, dtype, plan):
+        """Return a reach of half the window along each axis."""
+        widths = {axis: size // 2 for axis, size in enumerate(plan["size"])}
+        return _reach(self.mode, widths, dtype)
+
     def numpy_kernel(self, data, *, size, axes):
         """Return the median of the window around each sample."""
         return nd_median_filter(data, size=size, mode=self.mode, cval=self.cval)
@@ -352,6 +408,11 @@ class NotchFilter(PatchProcessor):
     q: Any
 
     model_config = ConfigDict(extra="allow")
+
+    # The plan never reads where the coordinates start.
+    position_free = True
+    # A recursive filter: its response to an impulse is what it does.
+    linear = True
 
     def get_metadata(self, meta):
         """Return the axis and filter coefficients of each dimension."""
@@ -440,6 +501,15 @@ class SavgolFilter(_WindowFilter):
     mode: Any = "interp"
     cval: Any = 0.0
 
+    def chunk_contract(self, dtype, plan):
+        """Return a reach of half the window along each filtered axis."""
+        widths = {axis: plan["size"][axis] // 2 for axis in plan["axes"]}
+        # The default mode fits a polynomial to each end of whatever it is
+        # given, and refuses a NaN there, so a cut end is not one it can be
+        # handed: it needs the axis whole, as a wrapping mode does.
+        mode = "wrap" if self.mode == "interp" else self.mode
+        return _reach(mode, widths, dtype)
+
     def numpy_kernel(self, data, *, size, axes):
         """Return the data filtered along each axis in turn."""
         for ax in axes:
@@ -507,6 +577,9 @@ class GaussianFilter(_WindowFilter):
     cval: Any = 0.0
     truncate: Any = 4.0
 
+    # The plan never reads where the coordinates start.
+    position_free = True
+
     def get_metadata(self, meta):
         """Return each sigma in samples, unrounded: it is no window length."""
         size, axes = [0.0] * len(meta.dims), []
@@ -531,6 +604,14 @@ class GaussianFilter(_WindowFilter):
             axes.append(axis)
             size[axis] = count
         return meta, {"size": tuple(size), "axes": tuple(axes)}
+
+    def chunk_contract(self, dtype, plan):
+        """Return a reach of the truncated kernel's radius along each axis."""
+        # The radius scipy cuts the kernel off at.
+        widths = {
+            axis: int(self.truncate * plan["size"][axis] + 0.5) for axis in plan["axes"]
+        }
+        return _reach(self.mode, widths, dtype)
 
     def numpy_kernel(self, data, *, size, axes):
         """Return the data smoothed along the axes."""
@@ -698,6 +779,9 @@ class SlopeFilter(PatchProcessor):
             array, units = np.sort(1 / array), invert_quantity(units)
         out = convert_units(array, new_units, units)
         return out
+
+    # Away from a frequency dimension; see the function.
+    position_free = _position_free_off_frequencies
 
     def get_metadata(self, meta):
         """Return the filtered metadata, the transforms and the slope mask."""

@@ -1,5 +1,5 @@
 """
-One gap contract: a tolerance, its predicate, the sweep, and mesh edges.
+One gap contract: a tolerance, its predicate, and mesh edges.
 
 A gap is a spacing wider than a sampling step allows. Every place DASCore
 asks the question (a coordinate's discontinuities, a spool's chunk plan
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any
 
@@ -25,6 +25,7 @@ from dascore.units import (
     Quantity,
     convert_units,
     get_quantity,
+    get_quantity_str,
     is_data_size,
     is_percent,
 )
@@ -147,6 +148,11 @@ class GapTolerance:
     # exactly one is set: the allowed spacing in steps, or in units
     count: float | None = None
     excess: Any = None
+    # whether the excess is a seam's whole width, not its part past one step
+    seam: bool = False
+    # whether a spacing counts the missing positions a fill would write
+    # (the nearest whole steps), as `Patch.fill_gaps` measures a hole
+    nearest: bool = False
 
     def __post_init__(self):
         if (self.count is None) == (self.excess is None):
@@ -162,7 +168,7 @@ class GapTolerance:
     def __str__(self):
         if self.count is not None:
             return f"{self.count:g} samples"
-        return f"{self.excess} excess"
+        return f"{self.excess} {'seam' if self.seam else 'excess'}"
 
     @classmethod
     def samples(cls, count) -> GapTolerance:
@@ -175,18 +181,19 @@ class GapTolerance:
         return cls(excess=excess)
 
     @classmethod
-    def from_user(cls, tolerance, name: str = "tolerance") -> GapTolerance:
+    def from_user(cls, tolerance, name: str = "tolerance", seam=False) -> GapTolerance:
         """
         Read a tolerance as the public entry points spell it.
 
         A number is a multiple of the sampling interval; a quantity or
-        timedelta states an absolute excess in the coordinate's units. A
-        dimensionless quantity is the multiple it spells out.
+        timedelta states an absolute excess in the coordinate's units, or
+        the seam's whole width if ``seam``. A dimensionless quantity is the
+        multiple it spells out.
         """
         if isinstance(tolerance, GapTolerance):
             return tolerance
         if isinstance(tolerance, timedelta) or is_timedelta64(tolerance):
-            return cls(excess=to_timedelta64(tolerance))
+            return cls(excess=to_timedelta64(tolerance), seam=seam)
         if isinstance(tolerance, Quantity):
             if is_data_size(tolerance):
                 msg = (
@@ -202,7 +209,7 @@ class GapTolerance:
                 )
                 raise UnitError(msg)
             if not tolerance.dimensionless:
-                return cls(excess=tolerance)
+                return cls(excess=tolerance, seam=seam)
             tolerance = float(tolerance.m_as("dimensionless"))
         _check_tolerance_value(tolerance, name, allow_infinite=True)
         return cls(count=float(tolerance))
@@ -226,7 +233,7 @@ class GapTolerance:
             excess = _quantity_to_dim_value(excess, dtype, units, prefix)
         elif time_like:
             excess = to_timedelta64(excess)
-        return GapTolerance.absolute(excess)
+        return replace(self, excess=excess)
 
     def is_gap(self, delta, step):
         """
@@ -243,7 +250,7 @@ class GapTolerance:
             with np.errstate(invalid="ignore"):
                 margin = step * self.count
         else:
-            margin = np.where(pd.isnull(step), 0, step) + self.excess
+            margin = np.where(pd.isnull(step) | self.seam, 0, step) + self.excess
         if is_timedelta64(margin) and np.isfinite(self.count or 0):
             # Time labels floor exact positions to whole nanoseconds and a
             # stated step rounds to one, so allow a nanosecond per step, but
@@ -256,154 +263,21 @@ class GapTolerance:
         return delta > margin
 
 
-def gap_boundaries(start, stop, step, tolerance: GapTolerance):
-    """
-    Locate the gaps between value-ordered runs.
-
-    Each row is a run: its first and last value and its step. Returns
-    ``(order, reach, has_gap)`` over the start-ordered rows. ``reach`` is
-    the furthest stop seen *before* each row, so an overlapping or fully
-    nested row can never open a gap behind it, and ``has_gap`` marks each
-    row whose start clears that reach by more than the tolerance allows.
-    The first row has nothing behind it and never reports a gap.
-
-    Arrays rather than a frame, and an explicit first-row mask rather
-    than ``shift``, whose NaN fill would upcast integer values to float:
-    ``reach`` is a reported value, not just a comparand.
-    """
-    start, stop, step = (np.asarray(x) for x in (start, stop, step))
-    order = np.argsort(start)
-    starts, stops = start[order], stop[order]
-    # runs are value-ordered regardless of coordinate orientation, so
-    # the continuity margin uses the step magnitude
-    steps = np.abs(step[order])
-    reach = np.empty_like(stops)
-    reach[:1] = stops[:1]
-    np.maximum.accumulate(stops[:-1], out=reach[1:])
-    # Measure the distance from the reach rather than comparing against
-    # `reach + step * tolerance`: a float margin promotes that sum, and
-    # an integer coordinate past 2**53 rounds both endpoints together,
-    # hiding the gap. Only rows past the reach are measured: a row which
-    # starts at or before it cannot open a gap, and subtracting there
-    # would wrap an unsigned value into an enormous phantom one.
-    has_gap = np.zeros(len(starts), dtype=bool)
-    ahead = starts > reach
-    if ahead.any():
-        has_gap[ahead] = tolerance.is_gap(starts[ahead] - reach[ahead], steps[ahead])
-    has_gap[:1] = False
-    return order, reach, has_gap
-
-
 @dataclass(frozen=True, slots=True)
 class RunRecord:
     """
-    One run of a coordinate's labels, holding no hole.
+    One segment of a coordinate's labels.
 
-    A coordinate states its runs as these, and a spool index stores them
-    as rows, so the gap questions below get one answer whichever is asked.
-
-    ``count`` samples span the labels ``min`` to ``max``. ``step`` is the
-    spacing the run keeps: the coordinate's, or a grid run's own where the
-    coordinate has none; None where it keeps none. ``position`` is where
-    the run's first sample sits on the coordinate's grid, its first sample
-    being 0; None where the coordinate has no grid.
+    A coordinate states its segments as these, and a spool index stores
+    them as rows, so the gap questions below get one answer whichever is
+    asked. ``count`` samples span the labels ``min`` to ``max``; ``step``
+    is a grid segment's own, None for labels.
     """
 
     count: int
     min: Any
     max: Any
     step: Any = None
-    position: int | None = None
-
-
-def run_holes(records) -> list[int]:
-    """The positions missing before each run; 0 where none are or none are known."""
-    out, end = [], None
-    for record in records:
-        known = end is not None and record.position is not None
-        out.append(record.position - end if known else 0)
-        end = None if record.position is None else record.position + record.count
-    return out
-
-
-def _seam(before: RunRecord, after: RunRecord) -> float:
-    """How far one run starts from where the run before it ends."""
-    ascending = before.step > np.zeros_like(before.step)
-    end = before.max if ascending else before.min
-    start = after.min if ascending else after.max
-    return abs(to_float(start - end))
-
-
-def contiguous_runs(records, step=None, jittered: bool = False) -> list[RunRecord]:
-    """
-    Join a coordinate's runs into the stretches its holes leave.
-
-    On a coordinate with a step a stretch ends at each hole, and keeps the
-    step unless the labels are jittered. On one without, it ends where a
-    run changes step or starts further from its predecessor than the
-    default tolerance allows, and keeps a step only as one lone run; runs
-    holding labels with no step (e.g. an exact array of jittered times)
-    are irregular rather than gapped, so they make one stretch.
-
-    Examples
-    --------
-    >>> from dascore.utils.gaps import RunRecord, contiguous_runs
-    >>> runs = [RunRecord(3, 0, 2, 1, 0), RunRecord(2, 5, 6, 1, 5)]
-    >>> [(x.count, x.min, x.max) for x in contiguous_runs(runs, step=1)]
-    [(3, 0, 2), (2, 5, 6)]
-    """
-    if not records:
-        return []
-    stepless = pd.isnull(step)
-    if stepless and any(pd.isnull(x.step) for x in records):
-        groups = [list(records)]
-    else:
-        holes = run_holes(records)
-        groups = [[records[0]]]
-        for num in range(1, len(records)):
-            before, after = records[num - 1], records[num]
-            if stepless:
-                width = DEFAULT_TOLERANCE * to_float(abs(after.step))
-                split = after.step != before.step or _seam(before, after) > width
-            else:
-                split = holes[num] > 0
-            if split:
-                groups.append([after])
-            else:
-                groups[-1].append(after)
-    out = []
-    for group in groups:
-        if not stepless:
-            kept = None if jittered else step
-        else:
-            kept = group[0].step if len(group) == 1 else None
-        out.append(
-            RunRecord(
-                count=sum(x.count for x in group),
-                min=min(x.min for x in group),
-                max=max(x.max for x in group),
-                step=kept,
-                position=group[0].position,
-            )
-        )
-    return out
-
-
-def contiguous_windows(coord) -> list[tuple[int, int]]:
-    """
-    The positional ``(start, stop)`` windows over which a coordinate is contiguous.
-
-    One window per stretch
-    [`contiguous_runs`](`dascore.utils.gaps.contiguous_runs`) joins the
-    coordinate's runs into, so a window ends at every hole
-    [missing](`dascore.core.coords.BaseCoord.missing`) reports, and runs
-    joined by sub-sample jitter are one window.
-    """
-    if not hasattr(type(coord), "_run_records") or coord.evenly_sampled:
-        return [(0, len(coord))]
-    runs = contiguous_runs(coord._run_records(), coord.step, coord.jittered)
-    stops = np.cumsum([x.count for x in runs]).tolist()
-    return list(zip([0, *stops[:-1]], stops, strict=True))
 
 
 # --- mesh edges for plotting
@@ -449,9 +323,9 @@ def get_gap_edges(coord, tolerance: GapTolerance | None = None):
     Cells follow the centre convention: an edge sits halfway between
     neighbouring values, and across a gap each side gets a cell one step
     wide instead. The step is the coordinate's declared one when it has
-    one and the median spacing otherwise. Timedelta coordinates are
-    converted to seconds; datetimes are kept for plotting libraries which
-    convert them.
+    one, else its first segment's, and the median spacing otherwise.
+    Timedelta coordinates are converted to seconds; datetimes are kept for
+    plotting libraries which convert them.
 
     Parameters
     ----------
@@ -472,7 +346,12 @@ def get_gap_edges(coord, tolerance: GapTolerance | None = None):
     index rather than from a coordinate's values.
     """
     values = _normalize_coord_values(getattr(coord, "values", coord))
-    step = _cell_step(getattr(coord, "step", None), values)
+    declared = getattr(coord, "step", None)
+    if declared is None and len(getattr(coord, "runs", ())) > 1:
+        # segments share no step, so the first grid's own sizes cells
+        grids = (x for x in coord.runs if hasattr(x, "step_num"))
+        declared = next((x.step(coord.dtype) for x in grids), None)
+    step = _cell_step(declared, values)
     if len(values) == 1:
         if step is None:
             msg = "Singleton coordinate has no inferred cell width; using a default."
@@ -493,7 +372,8 @@ def get_gap_edges(coord, tolerance: GapTolerance | None = None):
         # time in whole nanoseconds, whose rounding the tolerance allows for
         raw = np.asarray(getattr(coord, "values", coord))
         raw_step = to_timedelta64(step) if raw.dtype.kind in "mM" else step
-        tolerance = tolerance.resolve(raw.dtype, getattr(coord, "unit_str", None))
+        units = get_quantity_str(getattr(coord, "units", None))
+        tolerance = tolerance.resolve(raw.dtype, units)
         gap_mask = tolerance.is_gap(np.diff(raw), raw_step)
     if not np.any(gap_mask):
         edges = np.concatenate(

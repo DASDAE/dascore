@@ -42,10 +42,9 @@ import inspect
 import numbers
 import sys
 import textwrap
-import warnings
+from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
-from importlib.metadata import entry_points
-from pathlib import Path
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, ClassVar, Self, overload
 
@@ -57,9 +56,11 @@ import dascore as dc
 from dascore.compat import is_array_like
 from dascore.config import get_config
 from dascore.constants import PatchMetaType, PatchType
-from dascore.exceptions import ParameterError
+from dascore.core.provider import providing
+from dascore.exceptions import LazyOperationError, ParameterError
 from dascore.models.base import DascoreBaseModel, model_values
 from dascore.utils.array_api import (
+    LAZY_BACKEND,
     asarray_like,
     backend_name,
     to_numpy,
@@ -87,22 +88,62 @@ from dascore.utils.patch import (
     check_patch_data,
 )
 from dascore.utils.patch_registry import (
+    _identifying_tag,
     _memoized_operation_id,
     _spell,
     is_default,
-    patch_function_tag,
     register_patch_function,
     resolve_patch_function,
 )
-from dascore.utils.plugins import KERNEL_GROUP
+from dascore.utils.plugins import load_backend_plugins
 
 if TYPE_CHECKING:
+    from dascore._lazy.contract import ChunkContract
+    from dascore.backends import ArrayBackend
     from dascore.core.attrs import PatchAttrs
 
 # Whether the next operation to run writes its call into history and ids.
 # A bypass (`patch_function.raw_function`) clears it for the one call it
 # wraps; `run` spends it, so nothing further down is affected.
 _RECORD: ContextVar[bool] = ContextVar("dascore_record_call", default=True)
+
+# Where an operation is put instead of being run, when something wants the
+# operation a patch method builds rather than its result; see
+# `captured_operation`.
+_CAPTURE: ContextVar[list | None] = ContextVar("dascore_capture", default=None)
+
+# The backend the operation now running is of, so that an operation it
+# runs inside itself, as a window does, can be resolved under it too; see
+# `running_under` and `running_name`.
+_UNDER: ContextVar[ArrayBackend | None] = ContextVar("dascore_running", default=None)
+# How many kernels have been registered, which a step's key holds: a kernel
+# resolved as a chain runs, as a window's operation's is, may be another
+# after a registration, and what was compiled before it is not reused.
+_REGISTERED = [0]
+
+
+@contextmanager
+def running_under(backend: ArrayBackend | None):
+    """Say which backend the operation run inside the block is of."""
+    token = _UNDER.set(backend)
+    try:
+        yield
+    finally:
+        _UNDER.reset(token)
+
+
+def running_name(data) -> str | None:
+    """
+    Return the name of the running operation's backend, if `data` are its arrays.
+
+    For an operation which runs another inside its own kernel, as a window
+    does: the name to resolve that other one's kernel under, so the
+    backend's kernels are not passed over. None where no backend is in
+    force, or the data at hand are not its arrays, as they are not once a
+    fallback has made NumPy arrays of them.
+    """
+    backend = _UNDER.get()
+    return backend.name if backend is not None and backend._owns(data) else None
 
 
 class PatchProcessor(DascoreBaseModel):
@@ -118,10 +159,34 @@ class PatchProcessor(DascoreBaseModel):
       patch, so a chain of kernels can be compiled.
     - `numpy_kernel(data, **plan)`: a numpy, scipy or numba computation.
       NumPy data prefer it; other backends use `kernel` if available,
-      otherwise convert through NumPy with a `NumpyFallbackWarning`.
+      otherwise convert through NumPy as the `numpy_fallback` setting
+      says: with a `NumpyFallbackWarning` unless it is changed.
     - `reconcile(result, out, meta)`: the one hook which sees both halves,
       given the input metadata as well. Return
       metadata to attach the result, or a patch holding the final data.
+    - `chunk_contract(dtype, plan)`: what a chunk of the output needs of
+      the input, which is what lets the operation run on a lazy array.
+      None, the default, says it cannot.
+    - `halo(plan)`: how many samples of the input a kernel reads before
+      and after a sample to fill it, where it leaves the sample empty for
+      want of them, as a rolling mean leaves its first. No axis by default.
+
+    A class whose `get_metadata` returns the same plan wherever the
+    patch's coordinates start sets `position_free = True`, beside the
+    method. Where its arguments decide, it writes a method instead,
+    `position_free(self, dims)`, given the dimensions whose start may move.
+    A class which writes `get_metadata` runs in the windows of
+    [`Patch.window`](`dascore.Patch.window`), where one plan is worked out
+    and run in every window, only if it says so; one which plans nothing
+    need not. A class which is linear as well, as a recursive filter is,
+    sets `linear = True`: its response to one impulse then says what it
+    does to any data, and it runs in an
+    [`Patch.impulse_window`](`dascore.Patch.impulse_window`). It promises
+    too that the response spreads from the impulse along each axis on its
+    own and decays away from it, as a filter's does; a probe of finite
+    length cannot see a response which starts far from the impulse, or off
+    the lines through it. The word is for the kernel of the class which
+    says it: a subclass with a kernel of its own says it again.
 
     Each subclass is registered under `name` (snake case of the class name
     unless set). One of DASCore's own is reached through a method of that
@@ -156,10 +221,31 @@ class PatchProcessor(DascoreBaseModel):
     required_attrs: ClassVar[attr_type] = None
     # The result's data_type: None keeps the input's, "" clears it.
     data_type: ClassVar[str | None] = None
+    # Whether `get_metadata` returns the same plan wherever the patch's
+    # coordinates start, as one which reads only axes, lengths, steps and
+    # units does. A class which writes `get_metadata` runs in the windows
+    # of `Patch.window`, where one plan is run in every window, only if it
+    # says so. Read from the
+    # class which writes `get_metadata`, so a subclass which overrides the
+    # method says so again. An operation whose arguments decide it writes
+    # a method of this name instead, `position_free(self, dims)`, given the
+    # dimensions whose start may move.
+    position_free: ClassVar[bool] = False
+    # Whether the operation is linear and acts the same at every position,
+    # so its response to one impulse says what it does to any data, which
+    # is what `Patch.impulse_window` measures its reach from.
+    linear: ClassVar[bool] = False
+    # Names of plan entries to hand a backend which compiles a chain as
+    # arrays though they are not, such as a float whose new values should
+    # not mean compiling again; see `dascore._lazy.execute.Step`.
+    plan_arrays: ClassVar[tuple[str, ...]] = ()
     # How a call is written into history: "full", "method_name" or None.
     history: ClassVar[str | None] = "full"
     # The fields a call may give positionally, in order; None for all.
     _positional_fields: ClassVar[tuple[str, ...] | None] = None
+    # Whether a plan whose `indexer` keeps one run of samples along each
+    # axis makes the result that window of its input, named as one.
+    _names_windows: ClassVar[bool] = False
     # Kernels registered per backend by `register_kernel`, looked up in each
     # class's own `__dict__` so a subclass never answers with its parent's.
     _kernels: ClassVar[dict[str, Any]] = {}
@@ -220,6 +306,29 @@ class PatchProcessor(DascoreBaseModel):
             kwargs = {**given, **kwargs}
         super().__init__(**kwargs)
 
+    def _is_position_free(self, dims: Sequence[str]) -> bool:
+        """
+        Whether the plan is known not to depend on where `dims` start.
+
+        The nearest class to say anything decides, and only True itself, or
+        a plain method which answers True, says yes. A class which writes
+        `get_metadata` and says nothing has not said so, whatever its
+        parents say of the plan they wrote; one with no plan of its own
+        anywhere has none which a position could change.
+        """
+        for klass in type(self).__mro__:
+            if klass is PatchProcessor:
+                break
+            contents = klass.__dict__
+            if "position_free" in contents:
+                declared = contents["position_free"]
+                if isinstance(declared, FunctionType):
+                    return declared(self, tuple(dims)) is True
+                return declared is True
+            if "get_metadata" in contents:
+                return False
+        return True
+
     @property
     def kwargs(self) -> dict[str, Any]:
         """Return the validated fields, extras included."""
@@ -228,16 +337,15 @@ class PatchProcessor(DascoreBaseModel):
     @property
     def tag(self) -> str:
         """Return the name this operation is identified by."""
-        cls = type(self)
+        return type(self)._class_tag()
+
+    @classmethod
+    def _class_tag(cls) -> str:
+        """Return the name the class's operations are identified by."""
         func = cls.patch_function
-        if func is not None and (tag := patch_function_tag(func)) is not None:
+        if func is not None and (tag := _identifying_tag(func)) is not None:
             return tag
-        # Unregistered or defined inside a call: named by its source, or --
-        # one with no source to read -- by which class object it is.
-        try:
-            return callable_name(cls)
-        except ParameterError:
-            return f"{_spell(cls)}#{id(cls):x}"
+        return _class_name(cls)
 
     def _inputs(self) -> tuple[dict, list]:
         """Return the non-default fields, and the patches found among them."""
@@ -306,7 +414,7 @@ class PatchProcessor(DascoreBaseModel):
         return self.run(patch)
 
     @classmethod
-    def kernel_for(cls, backend: str):
+    def kernel_for(cls, backend: str, name: str | None = None):
         """
         Return the kernel this class runs for a backend, or None.
 
@@ -316,13 +424,32 @@ class PatchProcessor(DascoreBaseModel):
         which wrote its own kernel means it, and a backend kernel
         registered against its parent must not answer for it. A backend
         other than NumPy first loads its `dascore.kernels` entry points, once.
+
+        `backend` is what the data are, as
+        [`backend_name`](`dascore.utils.array_api.backend_name`) reports
+        them, and `name` that of the backend their patch is of, if any. A
+        kernel a class has registered under the name answers before
+        whatever the class runs for the data as they are, which takes no
+        conversion. With no name, the kernel is the array's own.
+
+        The lazy backend never falls back unasked: the first class which
+        computes anything is answered by its own registered lazy kernel, or
+        else by `dascore._lazy.kernels.lazy_kernel`, which
+        runs the operation by its chunk contract, or refuses it unless the
+        `numpy_fallback` setting lets the data be read into memory.
         """
-        if backend != "numpy":
-            _load_kernel_plugin(backend)
+        _load_plugins(backend, name)
         for klass in cls.__mro__:
             contents = klass.__dict__
-            if (found := contents.get("_kernels", {}).get(backend)) is not None:
+            kernels = contents.get("_kernels", {})
+            if (found := kernels.get(name) or kernels.get(backend)) is not None:
                 return found
+            if backend == LAZY_BACKEND:
+                # Never the array api kernel or the numpy fallback; a kernel
+                # registered for any backend says the class computes too.
+                if _computes(klass):
+                    return _lazy_kernel()
+                continue
             numpy_only = contents.get("numpy_kernel")
             if numpy_only is not None and backend == "numpy":
                 return numpy_only
@@ -370,6 +497,39 @@ class PatchProcessor(DascoreBaseModel):
         """Return metadata or a patch holding the final data; default as is."""
         return out
 
+    def chunk_contract(self, dtype, plan: dict[str, Any]) -> ChunkContract | None:
+        """
+        Return what a chunk of the output needs of the input, or None.
+
+        Asked when the operation runs on a lazy array, with the input's
+        dtype and the plan `get_metadata` returned, before anything is read.
+        A contract from `dascore._lazy.contract`
+        lets it run there; None, the default, says it cannot, and the
+        operation is refused rather than the data loaded for it, unless
+        the `numpy_fallback` setting allows that.
+        """
+        return None
+
+    def halo(self, plan: dict[str, Any]) -> Mapping[int, tuple[int, int]]:
+        """
+        Return how far along an axis the kernel reads to fill a sample.
+
+        For each axis along which the kernel leaves a sample empty (NaN)
+        when the data it needs lie beyond the array: how many samples of
+        the input before and after that sample it reads. A rolling mean
+        over ten samples, labelled at the last, reads nine before and none
+        after, so its first nine samples are empty. Counted in samples of
+        the input, from the plan `get_metadata` returned, and the same
+        whatever the data hold. An axis not named has none, which is the
+        default.
+
+        [`Patch.window`](`dascore.Patch.window`) discards from every
+        window the samples which reach beyond it and blends what is left,
+        so the windows must overlap by at least as much; the samples which
+        reach beyond the patch itself are left NaN.
+        """
+        return {}
+
     @overload
     def run(self, patch: PatchType) -> PatchType: ...
 
@@ -385,16 +545,23 @@ class PatchProcessor(DascoreBaseModel):
         the metadata nor the data hands back what it was given, and records
         nothing.
         """
+        if (captured := _CAPTURE.get()) is not None:
+            # Wanted as an operation, not run: see `captured_operation`.
+            captured.append(self)
+            return patch
         record = _RECORD.get()
         if not record:
             # Spent on this one call, which is the one a bypass wrapped: an
             # operation running another inside itself records that one.
             _RECORD.set(True)
         # The body is an operation, which names itself; the replacements it
-        # makes on the way do not.
-        with operation_context():
-            out = self._run(patch, record=record)
-            return out if record else self._unrecorded(patch, out)
+        # makes on the way do not. It builds with the patch's provider.
+        with operation_context(), providing(patch._builds_with()):
+            return self._run(patch, record=record)
+
+    def _finished(self, patch, out, record: bool):
+        """Return a result, given the ids of a bypass if it was one."""
+        return out if record else self._unrecorded(patch, out)
 
     def _unrecorded(self, patch, out):
         """Return the result of a bypass, which records neither history nor ids."""
@@ -402,51 +569,82 @@ class PatchProcessor(DascoreBaseModel):
         # from still stands. The patch itself, handed back, is what it was.
         if out is patch or not isinstance(out, dc.Patch):
             return out
-        if not ids_enabled():
-            return out.update(attrs=_without_ids(out.attrs))
-        return out.update(attrs=out.attrs.update(data_id=new_id()))
+        return out.update(attrs=_unrecorded_attrs(out.attrs))
 
     def _run(self, patch: dc.PatchMeta, record: bool) -> dc.PatchMeta:
         """Run the operation; `record=False` writes no history or ids."""
         meta = patch.drop_data() if isinstance(patch, dc.Patch) else patch
         # Before the check, which asks whether the class has any kernel.
-        if meta.backend != "numpy":
-            _load_kernel_plugin(meta.backend)
+        name = None if meta._backend is None else meta._backend.name
+        _load_plugins(meta._kernel_key, name)
         self.check(patch)
         out, plan = self.get_metadata(meta)
         plan = _checked_plan(self, plan)
         # Resolved from the metadata, so an operation with no kernel is
         # settled before anything asks the patch for its data.
-        kernel = self.kernel_for(meta.backend)
+        kernel = self.kernel_for(meta._kernel_key, name)
         if kernel is None:
             if out is meta:
-                return self._unchanged(patch, record)
+                return self._finished(patch, self._unchanged(patch, record), record)
             # The hook which sees both halves runs whether or not a kernel
             # computed anything: the data are the ones which came in, and
             # metadata has none to show.
             unchanged = patch._data if isinstance(patch, dc.Patch) else None
             out = self.reconcile(unchanged, out, meta)
-            attrs = self._result_attrs(out) if not record else self._record(patch, out)
+            attrs = (
+                self._record(patch, out, plan) if record else self._result_attrs(out)
+            )
             # The data are whatever they were: a patch puts its own back,
             # and metadata has none to put.
-            return patch._reattach(out, attrs)
+            return self._finished(patch, patch._reattach(out, attrs), record)
         # `check` refused metadata for an operation with a kernel, so what
         # is left here holds data; the assert is what says so statically.
         assert isinstance(patch, dc.Patch)
         data = patch.data
         # A kernel says "nothing to do" by handing its argument back, so it
         # must not write into that argument and return it.
-        result = kernel(self, data, **plan)
+        # What it runs inside itself is of the patch's backend too.
+        with running_under(meta._backend):
+            result = kernel(self, data, **plan)
         if out is meta and result is data:
-            return self._unchanged(patch, record)
+            return self._finished(patch, self._unchanged(patch, record), record)
         out = self.reconcile(result, out, meta)
-        attrs = self._record(patch, out) if record else self._result_attrs(out)
+        reconciled = isinstance(out, dc.Patch)
+        attrs = self._record(patch, out, plan) if record else self._result_attrs(out)
+        if not (record or reconciled):
+            # The ids a bypass ends with, given before a lazy step is settled
+            # so the step is settled once, with them. A patch from reconcile
+            # gets them as any other result does, below.
+            attrs = _unrecorded_attrs(attrs)
         out = out.update(attrs=attrs)
-        new = out if isinstance(out, dc.Patch) else out.to_patch(result)
+        if meta._kernel_key == LAZY_BACKEND:
+            result = self._settled(result, out)
+        # A patch `reconcile` made is of the backend its input was of, as
+        # one made from the metadata is.
+        new = out._with_backend(patch._backend) if reconciled else out.to_patch(result)
         # Only an operation which set a source of its own says it loads the result.
         if out._source is not meta._source:
             new._source = out._source
-        return new
+        return self._finished(patch, new, record) if reconciled else new
+
+    def _settled(self, result, out: dc.PatchMeta):
+        """Give a step pending on lazy data the shape, dtype and id it made."""
+        # Imported here: dascore._lazy reads files through dascore.core.source,
+        # which imports the processors.
+        from dascore._lazy.array import LazyArray  # noqa: PLC0415
+
+        last = result.chain.last if isinstance(result, LazyArray) else None
+        if last is None or not last.pending:
+            return result
+        if isinstance(out, dc.Patch):
+            name = type(self).__name__
+            msg = (
+                f"{name}.reconcile returns a patch, which drops what its "
+                "kernel made, so it cannot run on a lazy patch. Call "
+                "patch.load() to read the data into memory first."
+            )
+            raise LazyOperationError(msg)
+        return result._settled(out.shape, out.dtype, out.attrs.data_id)
 
     def _unchanged(self, patch: dc.PatchMeta, record: bool) -> dc.PatchMeta:
         """Return the patch an operation did nothing to; nothing is recorded."""
@@ -463,13 +661,16 @@ class PatchProcessor(DascoreBaseModel):
             attrs if self.data_type is None else attrs.update(data_type=self.data_type)
         )
 
-    def _record(self, patch: dc.PatchMeta, out: dc.PatchMeta) -> PatchAttrs:
+    def _spelled(self, name: str) -> str:
+        """Return how this call is written into history."""
+        return _call_str(name, self.kwargs) if self.history == "full" else name
+
+    def _record(self, patch: dc.PatchMeta, out: dc.PatchMeta, plan) -> PatchAttrs:
         """Return attrs carrying the data_type, history and ids of this call."""
         attrs = self._result_attrs(out)
         name = self.name or type(self).__name__
         if self.history is not None and get_config().patch_history != "disabled":
-            spelled = _call_str(name, self.kwargs) if self.history == "full" else name
-            attrs = _maybe_add_history_str(attrs, spelled)
+            attrs = _maybe_add_history_str(attrs, self._spelled(name))
         if not ids_enabled():
             return stamp(attrs, (), None)
         try:
@@ -481,12 +682,14 @@ class PatchProcessor(DascoreBaseModel):
             # The patches it holds still say where the data came from.
             operation, others = None, self._inputs()[1]
         members = [patch.attrs, *(x.attrs for x in others)]
+        # A selection keeping one run of samples along each axis names a
+        # window of the same array rather than something derived from it.
         # Only a source the operation set itself says the result is still
-        # something that source loads; such a narrowing names a window of
-        # the same array rather than something derived from it.
+        # something that source loads, which counts the window from it.
         after = out._source if out._source is not patch._source else None
+        indexer = plan.get("indexer") if self._names_windows else None
         window = narrowed_data_id(
-            patch.attrs, patch._source, after, patch.coords, out.coords
+            patch.attrs, patch._source, after, patch.coords, out.coords, indexer
         )
         return attrs.update(**result_ids(members, operation, data_id=window))
 
@@ -512,14 +715,81 @@ _UNCHECKED: list[type[PatchProcessor]] = []
 _HOSTS: list[type] = []
 
 
+def _position_free_if_relative(self, dims) -> bool:
+    """
+    Say an operation given coordinate values ignores where `dims` start.
+
+    A `position_free` for a class which takes values along dimensions as
+    keywords, and a `relative` field. Values measured from the start of a
+    coordinate, or counted in samples, are the same wherever it starts;
+    absolute ones name a place, which matters only along a dimension they
+    are given for.
+    """
+    relative = self.relative or getattr(self, "samples", False)
+    return bool(relative or not set(dims) & set(self.model_extra or {}))
+
+
+def _position_free_off_frequencies(self, dims) -> bool:
+    """
+    Say an operation which works on a spectrum ignores where `dims` start.
+
+    A `position_free` for a class which transforms a patch itself, when
+    its plan is made of steps and lengths. Given a
+    patch already transformed it weights by the frequencies themselves,
+    which a window along a frequency dimension does not all hold.
+    """
+    return not any(x.startswith("ft_") for x in dims)
+
+
+def captured_operation(method, patch, /, *args, **kwargs) -> PatchProcessor:
+    """
+    Return the operation a patch method would run, without running it.
+
+    A method's body resolves its arguments and builds its processor, so
+    calling it is the one way to get the processor a call means. Nothing is
+    computed and the patch is not changed.
+
+    Raises
+    ------
+    ParameterError
+        If the method is not one operation: a function which is not a
+        processor, or a method which runs several.
+    """
+    token = _CAPTURE.set(found := [])
+    try:
+        method(patch, *args, **kwargs)
+    finally:
+        _CAPTURE.reset(token)
+    if len(found) != 1:
+        name = getattr(method, "__name__", repr(method))
+        msg = (
+            f"{name} is not a single patch operation, so it cannot be taken "
+            f"as one: calling it ran {len(found)} operations."
+        )
+        raise ParameterError(msg)
+    return found[0]
+
+
+def _unrecorded_attrs(attrs: PatchAttrs) -> PatchAttrs:
+    """Return the attrs a bypass leaves: a new id, or none with ids disabled."""
+    if not ids_enabled():
+        return _without_ids(attrs)
+    return attrs.update(data_id=new_id())
+
+
+def _computes(klass: type) -> bool:
+    """Whether a class's own body, or a registration on it, gives it a kernel."""
+    contents = klass.__dict__
+    return (
+        contents.get("kernel") is not None
+        or contents.get("numpy_kernel") is not None
+        or bool(contents.get("_kernels"))
+    )
+
+
 def _has_kernel(cls: type[PatchProcessor]) -> bool:
     """Whether anything in the MRO computes data; see `kernel_for`."""
-    return any(
-        x.__dict__.get("kernel") is not None
-        or x.__dict__.get("numpy_kernel") is not None
-        or x.__dict__.get("_kernels")
-        for x in cls.__mro__
-    )
+    return any(_computes(x) for x in cls.__mro__)
 
 
 def _is_dascores(cls) -> bool:
@@ -697,7 +967,9 @@ def register_kernel(cls: type[PatchProcessor] | str, backend: str | tuple[str, .
     backend
         The backend it is for, as
         [`backend_name`](`dascore.utils.array_api.backend_name`) spells
-        it -- "numpy", "cupy", "dask" -- or a tuple of them.
+        it -- "numpy", "cupy", "dask" -- or the name of an
+        [`ArrayBackend`](`dascore.backends.ArrayBackend`), or a tuple of
+        them.
     """
     owner = _processor_named(cls) if isinstance(cls, str) else cls
     backends = (backend,) if isinstance(backend, str) else tuple(backend)
@@ -710,9 +982,17 @@ def register_kernel(cls: type[PatchProcessor] | str, backend: str | tuple[str, .
         _recheck_for_kernel(owner)
         kernels = owner.__dict__.get("_kernels", {})
         owner._kernels = {**kernels, **dict.fromkeys(backends, func)}
+        _REGISTERED[0] += 1
         return func
 
     return decorate
+
+
+def _load_plugins(*names: str | None) -> None:
+    """Load the `dascore.kernels` entry points of each name but NumPy's, once."""
+    for name in names:
+        if name is not None and name != "numpy":
+            load_backend_plugins(name)
 
 
 def _processor_named(name: str) -> type[PatchProcessor]:
@@ -722,22 +1002,6 @@ def _processor_named(name: str) -> type[PatchProcessor]:
         msg = f"{name!r} is a patch function, not a PatchProcessor, so takes no kernel."
         raise ParameterError(msg)
     return owner
-
-
-@functools.cache
-def _load_kernel_plugin(backend: str) -> None:
-    """Load every `dascore.kernels` entry point named for a backend, once."""
-    for entry_point in entry_points(group=KERNEL_GROUP, name=backend):
-        # The error is caught inside the cache, so a broken plugin warns once.
-        try:
-            entry_point.load()
-        except Exception as error:
-            msg = (
-                f"Kernel plugin {entry_point.value!r} for backend {backend!r} "
-                f"failed to load, so its kernels are not used: {error!r}"
-            )
-            prefix = str(Path(__file__).parent.parent)
-            warnings.warn(msg, UserWarning, skip_file_prefixes=(prefix,))
 
 
 def _method_for(cls: type[PatchProcessor], host: type):
@@ -764,7 +1028,7 @@ def _check_signature(cls: type[PatchProcessor], func) -> None:
         )
         raise ParameterError(msg)
     # A class which takes extras needs somewhere for a call to spell them:
-    # `tile_apply(time=0.05)` is a window, not a field, and a method with no
+    # `median_filter(time=0.05)` is a window, not a field, and a method with no
     # var-keyword would refuse it before the class ever saw it.
     if cls.model_config.get("extra") == "allow" and not any(
         x.kind is x.VAR_KEYWORD for x in parameters.values()
@@ -857,6 +1121,16 @@ def _check_returns_self(cls: type[PatchProcessor], func) -> None:
         "which only `-> Self` says. Annotate it `-> Self`."
     )
     raise ParameterError(msg)
+
+
+# Cached: `inspect.getsource` of a class is slow. Holding it keeps its id unique.
+@functools.lru_cache(maxsize=2048)
+def _class_name(cls: type[PatchProcessor]) -> str:
+    """Name an untagged or script class by its source, else by its id."""
+    try:
+        return callable_name(cls)
+    except ParameterError:
+        return f"{_spell(cls)}#{id(cls):x}"
 
 
 def _make_bypass(func):
@@ -963,6 +1237,15 @@ def _is_plain(value) -> bool:
     return isinstance(value, np.ndarray) and not value.dtype.hasobject
 
 
+def _lazy_kernel():
+    """Return the kernel the lazy backend runs; see `dascore._lazy.kernels`."""
+    # Imported here: dascore._lazy reads files through dascore.core.source,
+    # which imports the processors.
+    from dascore._lazy.kernels import lazy_kernel  # noqa: PLC0415
+
+    return lazy_kernel
+
+
 def _via_numpy(numpy_kernel, name: str):
     """Return `numpy_kernel` run on numpy copies, its result sent back."""
 
@@ -973,7 +1256,12 @@ def _via_numpy(numpy_kernel, name: str):
         # Handed back unchanged is still "nothing to do".
         return data if result is numpy_data else _back_to(result, data)
 
-    return run_on_numpy
+    # Says that this is a conversion and not the backend's own kernel, and
+    # under what name the conversion is warned of. `Any`, because the
+    # attribute is one a plain function lacks.
+    out: Any = run_on_numpy
+    out._converts = name
+    return out
 
 
 def _back_to(result, like):

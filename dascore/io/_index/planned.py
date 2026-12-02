@@ -17,19 +17,27 @@ syncer, and views never write.
 from __future__ import annotations
 
 import secrets
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import replace
-from functools import cached_property
+from functools import cache, cached_property, partial
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 from upath import UPath
 
 import dascore as dc
-from dascore.core.coordmanager import CoordManager
-from dascore.core.coords import _EXACT_GRID_FIELDS, CoordSummary
+from dascore.core.coords import (
+    _EXACT_GRID_FIELDS,
+    _FLOAT_GRID_FIELDS,
+    CoordSummary,
+    Grid,
+    _float_grid_terms,
+)
 from dascore.core.source import ArraySource, _text_offsets
-from dascore.exceptions import UnknownFiberFormatError
+from dascore.exceptions import InvalidIndexError, UnknownFiberFormatError
 from dascore.io._index.backend import get_backend
 from dascore.io._index.catalog import (
     CompositeResolver,
@@ -39,37 +47,49 @@ from dascore.io._index.catalog import (
     _row_source_patch_key,
     apply_exact_residuals,
     directory_decodes,
+    resolve_texts_against_root,
 )
 from dascore.io._index.indexer import scan_unit_stats
 from dascore.io._index.ingest import (
     CoordRecord,
     PatchRecord,
     SourceRecord,
+    TypedValue,
     _coord_record,
+    def_key_data_id,
+    index_runs,
+    stored_runs,
     typed_value,
 )
 from dascore.io._index.schema import SOURCE_STAT_COLUMNS
 from dascore.io.core import FiberIO
-from dascore.units import get_quantity
+from dascore.units import convert_units, get_quantity
 from dascore.utils._chunk_plan import (
     _SOURCE_COLUMNS,
+    PIECE_COLUMNS,
     _concatenated_steps,
     _ensure_patch_row,
+    _forget,
+    _own_dtypes,
+    _SampleTracker,
     grid_fits,
     patch_local_adjusted_envelopes,
+    stretch_coordinate,
+    unknown_riders,
 )
-from dascore.utils._explicit_ranges import _select_manager, _source_manager
 from dascore.utils.attrs import _is_missing
+from dascore.utils.gaps import RunRecord
 from dascore.utils.misc import is_range
+from dascore.utils.misc import stated_units as _stated_units
 from dascore.utils.patch import concatenate_planned
 from dascore.utils.patch_assembly import (
     SOURCE_RANGE_ENDS,
     PatchAssembler,
-    fill_to_row,
-    patch_from_fill,
+    fill_on_grid,
     source_range_column,
 )
 from dascore.utils.paths import is_local_path, is_memory_uri
+from dascore.utils.time import to_float
 
 # Row columns which name dc.read's own keyword arguments; passing one along
 # as a trim hint would collide with the value the loader already supplies.
@@ -78,18 +98,6 @@ _READ_KWARGS = ("path", "file_format", "file_version")
 PLAN_SCHEME = "plan://"
 # columns that are structural/positional rather than patch attributes
 _NON_ATTR = {"output_id", "dims", "coord_names", "patch"}
-
-
-def _stated_units(value) -> str | None:
-    """Return a unit string, or None when the row states none.
-
-    Row values arrive from dataframes, so an absent unit is NaN rather
-    than None — and NaN never equals itself, which would make an unstated
-    unit look like a mismatch.
-    """
-    if value is None or value == "" or pd.isnull(value):
-        return None
-    return str(value)
 
 
 def _source_units_column(name: str) -> str:
@@ -101,17 +109,6 @@ def _source_units_column(name: str) -> str:
     ``_source`` instead can never be one.
     """
     return f"_{name}_units_source"
-
-
-def _def_key_data_id(key) -> str | None:
-    """Recover the coordinate's data_id from a stored def key.
-
-    Value-identity keys are ``fp:{data_id}`` (see CoordRecord.def_key);
-    any other prefix names a summary, not the values.
-    """
-    if not (isinstance(key, str) and key.startswith("fp:")):
-        return None
-    return key[3:]
 
 
 def _ns(value) -> int | None:
@@ -174,6 +171,7 @@ def _coord_record_from_row(
     dims: tuple[str, ...] | None = None,
     name_is_held: bool = False,
     planned: bool = False,
+    identified: bool = True,
 ) -> CoordRecord | None:
     """
     Build the envelope coord record for one output coordinate.
@@ -187,7 +185,8 @@ def _coord_record_from_row(
     written even when nothing about its values can be stated: the patch
     will carry it, and a catalog which omitted it would deny it.
     `planned` says the row is the plan's own output along ``name``, whose
-    grid describes its samples without a def key.
+    grid describes its samples without a def key. `identified` False
+    states a range without the identity its ends and step would rebuild.
     """
     dims = (name,) if dims is None else dims
     lo, hi = row.get(f"{name}_min"), row.get(f"{name}_max")
@@ -199,7 +198,7 @@ def _coord_record_from_row(
         # the same way, matching another output only when the members it
         # joined were the same.
         key = row.get(f"_{name}_def_key")
-        data_id = _def_key_data_id(key)
+        data_id = def_key_data_id(key)
         if data_id is None and isinstance(key, str) and key.startswith("cat:"):
             data_id = key[4:]
         if data_id is None and not name_is_held:
@@ -222,7 +221,7 @@ def _coord_record_from_row(
         # string coords have no range representation; store the
         # lexicographic envelope directly
         key = row.get(f"_{name}_def_key")
-        data_id = _def_key_data_id(key)
+        data_id = def_key_data_id(key)
         return CoordRecord(
             coord_name=name,
             value_kind="str",
@@ -274,7 +273,7 @@ def _coord_record_from_row(
         span = (hi - lo) / step  # ty: ignore[unsupported-operator]
         length = round(abs(span)) + 1
     key = row.get(f"_{name}_def_key")
-    data_id = _def_key_data_id(key)
+    data_id = def_key_data_id(key)
     # the grid is the source's; once the def key (value identity) is gone,
     # so are the values it described
     grid = row.get(f"_{name}_grid")
@@ -284,6 +283,8 @@ def _coord_record_from_row(
     if isinstance(grid, tuple):
         *terms, length = grid
         exact = dict(zip(_EXACT_GRID_FIELDS, terms))
+    elif isinstance(grid, Grid) and (terms := _float_grid_terms(grid, dtype)):
+        exact, length = dict(zip(_FLOAT_GRID_FIELDS, terms)), grid.count
     summary = CoordSummary(
         dtype=dtype,
         min=lo,
@@ -295,26 +296,134 @@ def _coord_record_from_row(
         data_id=data_id,
         **exact,
     )
-    return _coord_record(name, summary)
+    record = _coord_record(name, summary)
+    return record if identified or record is None else replace(record, data_id=None)
 
 
-def _extrema(grouped, how: str) -> np.ndarray:
+def _group_extreme(group: pd.Series, how: str):
+    """One end of one group's envelope, None where the values do not compare."""
+    stated = group.dropna()
+    try:
+        return getattr(stated, how)() if len(stated) else None
+    except TypeError:
+        # even within the output the values do not compare
+        return None
+
+
+def _extrema(values: pd.Series, keys: pd.Series, how: str) -> np.ndarray:
     """
     One end of each group's envelope, None where the values do not compare.
 
-    Groups are taken one at a time because the column may hold more than
-    one kind of value (a name numeric in one output and text in another),
-    which pandas cannot aggregate whole.
+    A float, signed-integer or time column aggregates whole. Any other
+    may hold more than one kind of value (a name numeric in one output
+    and text in another), which pandas cannot aggregate whole, so its
+    groups are taken one at a time.
     """
-    values: list = []
-    for _, group in grouped:
-        stated = group.dropna()
-        try:
-            values.append(getattr(stated, how)() if len(stated) else None)
-        except TypeError:
-            # even within the output the values do not compare
-            values.append(None)
-    return np.array(values, dtype=object)
+    grouped = values.groupby(keys, sort=True)
+    dtype = values.dtype
+    if not (isinstance(dtype, np.dtype) and dtype.kind in "fiMm"):
+        return np.array([_group_extreme(x, how) for _, x in grouped], dtype=object)
+    result = getattr(grouped, how)()
+    # tolist boxes as the reduction of one group does (floats, Timestamps)
+    out = np.array(result.tolist(), dtype=object)
+    out[result.isna().to_numpy()] = None
+    raw = values.to_numpy()
+    if dtype.kind == "f" and (negative := np.signbit(raw) & (raw == 0)).any():
+        # 0.0 and -0.0 tie, and which one wins is the reduction's own
+        # order (a def key spells which), so a group holding both is
+        # reduced as one group alone is
+        zero = raw == 0
+        signs = pd.DataFrame({"neg": negative, "pos": zero & ~negative})
+        held = signs.groupby(keys.to_numpy(), sort=True).any()
+        mixed = np.flatnonzero((held["neg"] & held["pos"]).to_numpy())
+        if len(mixed):
+            where = pd.Series(np.arange(len(values))).groupby(keys.to_numpy()).indices
+            for index in mixed:
+                group = values.iloc[where[result.index[index]]]
+                out[index] = _group_extreme(group, how)
+    return out
+
+
+def _trim_to_member_windows(
+    joined: pd.DataFrame,
+    members: pd.DataFrame,
+    coord_dims_map: Mapping[str, str],
+    source_trimmed: frozenset[str],
+) -> pd.DataFrame:
+    """
+    Trim each member's coordinates to the samples its windows keep.
+
+    A member cut to a window on one coordinate loads only those samples of
+    every coordinate on that coordinate's dimension. Only a source row
+    describing the whole of that dimension, in the unit the window is in,
+    says which samples those are; any other keeps its source envelopes as
+    candidacy supersets, but for the riders of a dimension a selection
+    trimmed first, which are unknown (`unknown_riders`) where a window
+    cuts them.
+    """
+    windows, blind = [], []
+    for x, dims in coord_dims_map.items():
+        ends = [f"{x}_min", f"{x}_max"]
+        if (
+            set(ends) <= set(members.columns)
+            and ends[0] in joined
+            and "," not in str(dims)
+        ):
+            (blind if str(dims) in source_trimmed else windows).append(x)
+    if not (windows or blind):
+        return joined
+    cut, whole = joined.copy(deep=False), joined.copy(deep=False)
+    for name in blind:
+        dim, ends = coord_dims_map[name], [f"{name}_min", f"{name}_max"]
+        moved = (members[ends].to_numpy() != joined[ends].to_numpy()).any(axis=1)
+        for rider in set(coord_dims_map) - {dim, name}:
+            # each member says which dimension its rider rides
+            if (dims := joined.get(f"_{rider}_dims")) is not None:
+                _forget(cut, rider, joined.index[moved & (dims == dim).to_numpy()])
+    for name in windows:
+        native = joined.get(_source_units_column(name), joined.get(f"_{name}_units"))
+        planned = members.get(f"_{name}_units")
+        same = np.ones(len(joined), dtype=bool)
+        if native is not None and planned is not None:
+            # positional, as the frames' indexes differ. A member stating no
+            # unit (stored as null, never "") takes the window as planned;
+            # a stated one only in the plan's own unit.
+            native = pd.Series(native.to_numpy(), dtype=object)
+            planned = pd.Series(planned.to_numpy(), dtype=object)
+            same = (native.isna() | native.eq(planned)).to_numpy()
+        for end, src in zip(("min", "max"), ("low", "high"), strict=True):
+            column, source = f"{name}_{end}", source_range_column(name, src)
+            window = pd.Series(members[column].to_numpy(), index=joined.index)
+            cut[column] = window.where(same, joined[column])
+            if source not in joined:
+                continue
+            # an earlier plan's member is cut from its source but states its
+            # riders whole, so its samples count from the source's range
+            if (use := same & joined[source].notna().to_numpy()).any():
+                whole[column] = joined[column].mask(use, joined[source])
+    if not windows:
+        return cut
+    tracker = _SampleTracker(whole)
+    tracker.follow_values(whole, cut, dict.fromkeys(windows), False, {})
+    return tracker.trim(cut, windows)
+
+
+def _fill_held(outputs: pd.DataFrame, members: pd.DataFrame, dim: str):
+    """Each fill output's samples its members hold (none in a gap), and size."""
+    spec = members[f"_{dim}_stretch"]
+    ids = members["output_id"]
+    bounds = outputs.set_index("output_id").reindex(ids.to_numpy())
+    lows, highs = (members[f"{dim}_{x}"].to_numpy() for x in ("min", "max"))
+    low = np.maximum(lows, bounds[f"{dim}_min"].to_numpy())
+    high = np.minimum(highs, bounds[f"{dim}_max"].to_numpy())
+    steps = members[f"{dim}_step"]
+    if low.dtype.kind in "Mm":
+        steps = pd.to_timedelta(steps)
+    spans = pd.Series(high - low, index=members.index) / steps.abs()
+    held = np.where(high >= low, np.rint(spans.to_numpy(np.float64)) + 1, 0)
+    size = spec.map(lambda x: x[6] if isinstance(x, tuple) else np.nan)
+    held = pd.Series(held, index=members.index).groupby(ids, sort=True).sum()
+    return held.to_numpy(), size.groupby(ids, sort=True).first().to_numpy()
 
 
 def _aux_coord_info(
@@ -324,29 +433,45 @@ def _aux_coord_info(
     coord_dims_map: Mapping[str, str],
     trimmed_dims: frozenset[str] = frozenset(),
     concat: bool = False,
+    conflict: str | None = None,
+    source_trimmed: frozenset[str] = frozenset(),
+    filled=None,
 ) -> dict[int, dict[str, dict]]:
     """
     Aggregate per-output envelope info for auxiliary coordinates.
 
     Aggregated from the *member source rows* (authoritative, unlike the
-    planner's carried columns). Structural identity (def key and step,
+    planner's carried columns), trimmed to the samples each member's
+    windows keep (see `_trim_to_member_windows`; ``source_trimmed`` names
+    the dimensions the source rows were already trimmed on). A coordinate
+    a window trims claims no identity. Structural identity (def key and step,
     which permit value-identity claims) is kept only when every member
     shares one def key and the values provably survive assembly: a
     coordinate riding the planned dimension is trimmed/merged with it,
-    so only a lone unmodified member keeps identity there. Envelopes
-    always aggregate — the catalog contract is candidacy, with exact
-    values re-established at load.
+    so only a lone unmodified member keeps identity there, though a lone
+    member's window keeps the rider's step. Envelopes always aggregate —
+    the catalog contract is candidacy, with exact values re-established
+    at load.
 
     A concatenation joins a rider's segments rather than merging them, so
     a rider whose members share one step and meet end to end keeps that
     step (its values still differ member by member, so not its identity).
 
+    A merge's `conflict` settles a coordinate the members do not hold
+    alike (see `merge_coord_managers`): "drop", or a rider some member
+    lacks, leaves it out; "keep_first" describes the first member's.
+
+    A fill (``filled``, from `_fill_held`) gives a rider NaN or NaT, so one
+    holding neither is left out of an output it fills.
     """
     out: dict[int, dict[str, dict]] = {}
     if not len(members) or not coord_dims_map:
         return out
     cols = [c for c in ("output_id", "_patch_row", "_modified") if c in members.columns]
-    joined = members[cols].merge(source_rows, on="_patch_row", how="left")
+    if "_modified" in cols:  # a re-plan's sources are members which state it too
+        source_rows = source_rows.drop(columns="_modified", errors="ignore")
+    whole = members[cols].merge(source_rows, on="_patch_row", how="left")
+    joined = _trim_to_member_windows(whole, members, coord_dims_map, source_trimmed)
     grouped = joined.groupby("output_id", sort=True)
     output_ids = grouped.size().index.to_numpy()
     single = (grouped.size() == 1).to_numpy()
@@ -355,7 +480,7 @@ def _aux_coord_info(
         if "_modified" in joined.columns
         else np.zeros(len(output_ids), dtype=bool)
     )
-    for name, dims_str in coord_dims_map.items():
+    for name, dims_str, stated in _dims_by_output(joined, grouped, coord_dims_map):
         cmin, cmax = f"{name}_min", f"{name}_max"
         if cmin not in joined.columns or name == plan_dim:
             # the planned dimension is described by its output row (a
@@ -368,8 +493,12 @@ def _aux_coord_info(
         trimmed = bool(set(dims) & trimmed_dims)
         key_col, step_col = f"_{name}_def_key", f"{name}_step"
         unit_col, grid_col = f"_{name}_units", f"_{name}_grid"
-        lows = _extrema(grouped[cmin], "min")
-        highs = _extrema(grouped[cmax], "max")
+        lows = _extrema(joined[cmin], joined["output_id"], "min")
+        highs = _extrema(joined[cmax], joined["output_id"], "max")
+        # a member holding the rider unknown leaves its output's unknown
+        lost = pd.Series(unknown_riders(joined, name), index=joined.index)
+        unknown = lost.groupby(joined["output_id"], sort=True).any().to_numpy()
+        lows[unknown], highs[unknown] = None, None
         # the *_first arrays are only read where their gate is True, and
         # a gate can only be True when its column exists
         no_gate = np.zeros(len(output_ids), dtype=bool)
@@ -381,15 +510,31 @@ def _aux_coord_info(
             if grid_col in joined.columns:
                 grid_first = grouped[grid_col].first().to_numpy()
         keep = keep & (not trimmed)
-        all_null = pd.isnull(lows) & pd.isnull(highs)
+        # a window cut the values the source's identity describes
+        windowed = (joined[cmin] != whole[cmin]) | (joined[cmax] != whole[cmax])
+        windowed &= joined[cmin].notna()
+        windowed = windowed.groupby(joined["output_id"], sort=True).any().to_numpy()
+        keep = keep & ~windowed & ~unknown
+        all_null = pd.isnull(lows) & pd.isnull(highs) & ~unknown
         if rides:
             # a rider's values differ member by member, so only a lone
             # member keeps identity — unless nobody states any values,
             # which every member says the same way
             keep = keep & ((single & ~modified) | all_null)
-        step_ok, step_first = no_gate, None
+        step_ok, step_first, bare = no_gate, None, no_gate
         if step_col in joined.columns:
-            step_ok = keep & (grouped[step_col].nunique().to_numpy() == 1)
+            one_step = grouped[step_col].nunique().to_numpy() == 1
+            step_ok = keep & one_step
+            if not (rides and (trimmed or concat)):
+                # a lone member's rider keeps the grid its row states, and
+                # so its step, as do members stating one rider of another
+                # dimension alike, though not the values its identity
+                # describes; a fractional grid's whole-tick step restates
+                # no labels
+                ends = grouped[[cmin, cmax]].nunique().to_numpy().max(axis=1) == 1
+                alike = single if rides else single | ends
+                bare = one_step & alike & ~step_ok & ~_fractional(joined, grid_col)
+                step_ok = (step_ok | bare) & ~unknown
             step_first = grouped[step_col].first().to_numpy()
             if rides and concat:
                 # the joined coordinate is a range when the segments are
@@ -397,7 +542,7 @@ def _aux_coord_info(
                 order = {v: i for i, v in enumerate(output_ids)}
                 codes = joined["output_id"].map(order).to_numpy()
                 step_first = _concatenated_steps(joined, codes, name)
-                step_ok = ~pd.isnull(step_first)
+                step_ok = ~pd.isnull(step_first) & (not trimmed)
         unit_ok, unit_first = no_gate, None
         if unit_col in joined.columns:
             unit_ok = grouped[unit_col].nunique().to_numpy() == 1
@@ -418,11 +563,36 @@ def _aux_coord_info(
         # a coordinate no member holds contributes nothing; one the members
         # do hold is always named, even when nothing about its values can
         # be stated — the patch will have it, so the catalog says so
-        held = grouped[cmin].count().to_numpy() > 0
+        holds = joined[cmin].notna() | lost
         if key_col in joined.columns:
-            held = held | (grouped[key_col].count().to_numpy() > 0)
-        absent = ~held
-        for index in np.flatnonzero(~absent):
+            holds = holds | joined[key_col].notna()
+        by_output = holds.groupby(joined["output_id"], sort=True)
+        absent = ~by_output.any().to_numpy()
+        if conflict in ("keep_first", "drop") and not concat:
+            ends = [c for c in (cmin, cmax, key_col, unit_col) if c in joined]
+            lacking = ~by_output.all().to_numpy()
+            differs = (grouped[ends].nunique(dropna=False) > 1).any(axis=1)
+            settled = lacking if rides else lacking | np.asarray(differs)
+            heads = joined.drop_duplicates("output_id").sort_values("output_id")
+            first = heads[ends].to_numpy().T
+            gone = ~holds[heads.index].to_numpy() | (conflict == "drop") | rides
+            absent |= settled & gone
+            lows = np.where(settled, first[0], lows)
+            highs = np.where(settled, first[1], highs)
+            keep, step_ok = keep & ~settled, step_ok & ~settled
+            if unit_col in joined:  # the kept coordinate carries its units
+                unit_first = np.where(settled, first[-1], unit_first)
+                unit_ok = unit_ok | settled
+        if rides and filled is not None:
+            held, size = filled
+            kind = joined.get(f"_{name}_coord_dtype", pd.Series(None, joined.index))
+            fills = kind.map(lambda x: pd.isnull(x) or np.dtype(x).kind in "fcMm")
+            lacks = (~fills.astype(bool)).groupby(joined["output_id"], sort=True).any()
+            absent |= (held < size) & lacks.to_numpy()  # per output
+            none = np.full(len(held), None, dtype=object)
+            lows, highs = (np.where(held > 0, x, none) for x in (lows, highs))
+            step_ok = step_ok & (held >= size)  # a filled sample has no label
+        for index in np.flatnonzero(~absent & stated):
             step = step_first[index] if step_first is not None else None
             key = key_first[index] if key_first is not None else None
             unit = unit_first[index] if unit_first is not None else None
@@ -435,9 +605,91 @@ def _aux_coord_info(
                 grid_col: grid if keep[index] else None,
                 unit_col: unit if unit_ok[index] else None,
                 "dims": dims,
+                "windowed": bool(windowed[index]),
+                "identified": not bare[index],
             }
             out.setdefault(int(output_ids[index]), {})[name] = info
     return out
+
+
+def _dims_by_output(joined: pd.DataFrame, grouped, coord_dims_map: Mapping):
+    """
+    Each coordinate, dims it rides, and the outputs whose members ride them.
+
+    A coordinate can ride other dims in other patches; the map's dims, the
+    first patch's, stand in where an output's members state none or
+    disagree.
+    """
+    for name, dims_str in coord_dims_map.items():
+        stated = np.full(grouped.ngroups, dims_str, dtype=object)
+        if (column := f"_{name}_dims") in joined.columns:
+            each = grouped[column]
+            stated = each.first().where(each.nunique() == 1, dims_str).to_numpy()
+        for dims in pd.unique(stated):
+            yield name, dims, stated == dims
+
+
+def _fractional(joined: pd.DataFrame, grid_col: str) -> np.ndarray:
+    """Per output, whether a member states a fractional exact grid."""
+    grids = joined.get(grid_col, pd.Series(None, index=joined.index, dtype=object))
+    found = grids.map(lambda x: isinstance(x, tuple) and x[1] > 1).astype(bool)
+    return found.groupby(joined["output_id"], sort=True).any().to_numpy()
+
+
+def _with_windowed_dims(outputs: pd.DataFrame, aux_info, plan_dim: str):
+    """
+    Give each output the envelopes its windows left on its other dimensions.
+
+    A window on a coordinate riding a dimension cuts that dimension too,
+    which the output row, carried from its sources, does not say; nor
+    can its identity still describe the values.
+    """
+    spans: dict[str, dict[int, tuple]] = {}
+    for output_id, info in aux_info.items():
+        for name, values in info.items():
+            if name != plan_dim and values["windowed"] and values["dims"] == (name,):
+                ends = (values[f"{name}_min"], values[f"{name}_max"])
+                spans.setdefault(name, {})[output_id] = ends
+    if not spans:
+        return outputs
+    outputs = outputs.copy(deep=False)
+    ids = outputs["output_id"].astype(int)
+    for name, ends in spans.items():
+        hit = ids.isin(list(ends)).to_numpy()
+        for position, end in enumerate(("min", "max")):
+            new = ids.map({k: v[position] for k, v in ends.items()})
+            outputs[f"{name}_{end}"] = outputs[f"{name}_{end}"].where(~hit, new)
+        if (key := f"_{name}_def_key") in outputs:
+            outputs[key] = outputs[key].astype(object).where(~hit, None)
+    return outputs
+
+
+def _cell_key(value):
+    """A cell as a cache key: a float by its bits, so -0.0 is not 0.0."""
+    return value.hex() if isinstance(value, float) else (type(value), value)
+
+
+@cache
+def _record_cells(name: str) -> tuple[str, ...]:
+    """The row cells `_coord_record_from_row` reads for coordinate ``name``."""
+    ends = tuple(f"{name}_{x}" for x in ("min", "max", "step"))
+    private = ("units", "coord_dtype", "def_key", "grid")
+    return ends + tuple(f"_{name}_{x}" for x in private)
+
+
+def _record_once(cache: dict, row: Mapping, name: str, **kwargs):
+    """
+    `_coord_record_from_row`, built once per distinct coordinate.
+
+    Outputs cut to the same window state the same coordinate, and
+    rebuilding a range's identity is the costly part. Records are frozen,
+    so outputs can share one. The key is every cell the record reads.
+    """
+    cells = [_cell_key(row.get(x)) for x in _record_cells(name)]
+    key = (name, *sorted(kwargs.items()), *cells)
+    if key not in cache:
+        cache[key] = _coord_record_from_row(row, name, **kwargs)
+    return cache[key]
 
 
 def _output_records(
@@ -460,14 +712,17 @@ def _output_records(
     # an attr that merely looks envelope-shaped (channel_step with no
     # channel coord) is ordinary metadata and must be preserved. The
     # def-key columns are frame-wide, so the envelope-key sets repeat
-    # across rows and are cached by (dims, aux coord names).
+    # across rows and the attr columns are cached by (dims, aux coord names).
     base_names = {
         key[1 : -len("_def_key")]
         for key in outputs.columns
         if key.startswith("_") and key.endswith("_def_key")
     }
     base_names |= {"time", "distance"}  # fixed patches-table envelopes
-    envelope_cache: dict[tuple, set[str]] = {}
+    public = [x for x in outputs.columns if not (x in _NON_ATTR or x.startswith("_"))]
+    attr_cache: dict[tuple, list[str]] = {}
+    coord_cache: dict[tuple, CoordRecord | None] = {}
+    texts: dict[str, TypedValue | None] = {}  # typed values are frozen
     for row in outputs.to_dict("records"):
         output_id = int(row["output_id"])
         dims = str(row.get("dims") or "")
@@ -475,7 +730,7 @@ def _output_records(
         aux = aux_info.get(output_id, {})
         coords = []
         for name in dim_names:
-            record = _coord_record_from_row(row, name, planned=name == plan_dim)
+            record = _record_once(coord_cache, row, name, planned=name == plan_dim)
             if record is not None:
                 coords.append(record)
         # auxiliary (non-dimension) coordinates remain on the assembled
@@ -483,32 +738,38 @@ def _output_records(
         for name, info in aux.items():
             if name in dim_names:
                 continue
-            record = _coord_record_from_row(
-                info, name, dims=info["dims"], name_is_held=True
+            record = _record_once(
+                coord_cache,
+                info,
+                name,
+                dims=info["dims"],
+                name_is_held=True,
+                identified=info["identified"],
             )
             if record is not None:
                 coords.append(record)
         cache_key = (dims, tuple(aux))
-        envelope_keys = envelope_cache.get(cache_key)
-        if envelope_keys is None:
+        attr_keys = attr_cache.get(cache_key)
+        if attr_keys is None:
             coord_names = set(dim_names) | set(aux) | base_names
             envelope_keys = {
                 f"{name}_{sfx}"
                 for name in coord_names
                 for sfx in ("min", "max", "step", "units")
             }
-            envelope_cache[cache_key] = envelope_keys
+            attr_keys = [x for x in public if x not in envelope_keys]
+            attr_cache[cache_key] = attr_keys
         attrs = {}
-        for key, value in row.items():
-            if (
-                key in _NON_ATTR
-                or key.startswith("_")
-                or key in envelope_keys
-                or value is None
-                or (np.isscalar(value) and pd.isnull(value))
-            ):
+        for key in attr_keys:
+            value = row[key]
+            if type(value) is str:  # the common attr, typed once per spelling
+                if value not in texts:
+                    texts[value] = typed_value(value)
+                typed = texts[value]
+            elif value is None or (np.isscalar(value) and pd.isnull(value)):
                 continue
-            typed = typed_value(value)
+            else:
+                typed = typed_value(value)
             if typed is not None:
                 attrs[key] = typed
         patch = PatchRecord(
@@ -542,18 +803,6 @@ def _output_records(
     return records
 
 
-def _trim_loaded_member(patch: dc.Patch, trim: Mapping) -> dc.Patch:
-    """Apply the plan's window to a member the reader loaded whole."""
-    ranges = {
-        key: tuple(value)
-        for key, value in trim.items()
-        if key in set(patch.dims)
-        and isinstance(value, list | tuple | np.ndarray)
-        and len(value) == 2
-    }
-    return patch.select(**ranges) if ranges else patch
-
-
 class PlanResolver(PatchResolver):
     """
     Assemble plan-output rows from their member source patches.
@@ -578,11 +827,10 @@ class PlanResolver(PatchResolver):
         mode: str = "chunk",
         aux_coords: frozenset[str] = frozenset(),
         origin_path=None,
-        stamped: tuple[str, ...] = (),
+        stamped: tuple[str, ...] | Mapping[str, str | None] = (),
         lossy: bool = False,
-        output_rows: pd.DataFrame | None = None,
-        anchor_rows: pd.DataFrame | None = None,
         trim_dims: tuple[str, ...] = (),
+        parent_backend=None,
     ):
         if "output_id" not in member_rows.columns:
             msg = "member_rows must carry an output_id column."
@@ -609,29 +857,33 @@ class PlanResolver(PatchResolver):
         self.mode = mode
         # informational only: the directory/file the plan derived from
         self.origin_path = origin_path
-        # attrs the outputs state about themselves rather than inherit
+        # attrs the outputs state about themselves rather than inherit, and
+        # the dtypes their catalog presents them in, where it states one
         self.stamped = tuple(stamped)
+        self.stamp_dtypes = dict(stamped) if isinstance(stamped, Mapping) else {}
         # Whether the outputs leave samples of their sources out. A lossy
         # plan must never be collapsed: its members do not cover their
         # sources, so re-planning over them would load back what it
         # dropped. See `collapse_working_df`.
         self.lossy = bool(lossy)
-        # What each output advertises about itself, which only a filling
-        # plan needs: the row reaching `resolve` is the caller's, and a
-        # nested plan loading this one's outputs passes its own member
-        # row instead -- trim instructions, with no envelope to fill to.
-        self._output_rows: dict[int, Mapping] = {}
-        # a sibling's coordinates per output which has none of its own
-        self._fill_coords: dict[int, CoordManager] = {}
-        self._anchor_rows = (
-            {}
-            if anchor_rows is None
-            else {row["_patch_row"]: row for row in anchor_rows.to_dict("records")}
-        )
-        if merge_kwargs.get("fill_value") is not None and output_rows is not None:
-            self._output_rows = {
-                int(row["output_id"]): row for row in output_rows.to_dict("records")
-            }
+        # The index the members' `_index_row` numbers rows of, which only
+        # equality consults: a file by its path, so no handle is held on
+        # it (one open blocks removing it on Windows), and one in memory
+        # as it is.
+        self.parent_index = _index_named(parent_backend)
+
+    def __getstate__(self) -> dict:
+        """
+        Pickle without an index held in memory, which cannot be pickled.
+
+        Without it a member a selection trimmed before planning compares
+        by metadata.
+        """
+        state = dict(self.__dict__)
+        for name in ("_stored_by_row", "_members_by_output", "_member_records"):
+            state.pop(name, None)
+        index = self.parent_index
+        return state | {"parent_index": index if isinstance(index, str) else None}
 
     def live_entries(self) -> dict[str, dc.Patch]:
         """Expose the loader's live registry (for absorption/transfer)."""
@@ -643,25 +895,20 @@ class PlanResolver(PatchResolver):
         nested[f"{PLAN_SCHEME}{self.token}/"] = self
         return nested
 
-    def _assembler(self, *, fill=True):
-        merge_kwargs = (
-            self.merge_kwargs
-            if fill
-            else {
-                key: value
-                for key, value in self.merge_kwargs.items()
-                if key != "fill_value"
-            }
-        )
+    def _assembler(self):
+        # the fill is written once the members merge (`resolve`), so the
+        # merge, and the ids it stamps, never see it
+        merge = {k: v for k, v in self.merge_kwargs.items() if k != "fill_value"}
         return PatchAssembler(
             load_patch=self._load_member,
-            merge_kwargs=merge_kwargs,
+            merge_kwargs=merge,
             plan_dim=self.dim,
             array_source=self._member_array_source,
             can_use_index=self._can_load_member_from_index,
             sources_unchanged=self._sources_unchanged,
             trim_dims=self.trim_dims,
             aux_coords=bool(self.aux_coords),
+            stamped=self.stamped,
         )
 
     def _can_load_member_from_index(self, row: Mapping) -> bool:
@@ -681,7 +928,7 @@ class PlanResolver(PatchResolver):
                     return False
         return self._array_read_info(row) is not None
 
-    def _sources_unchanged(self, rows: pd.DataFrame) -> bool:
+    def _sources_unchanged(self, rows: pd.DataFrame, strict=True) -> bool:
         """
         Whether every member source still is what the index recorded.
 
@@ -690,9 +937,10 @@ class PlanResolver(PatchResolver):
         back the shape its row predicted and go unnoticed. Only a source
         measured now and found to be what was recorded keeps the recipe:
         a source `changed_sources` cannot measure refuses it too, and sends
-        the merge down the patch path.
+        the merge down the patch path. Unless ``strict``, only a source
+        measured and found changed counts.
         """
-        return self.changed_sources(rows) == []
+        return self.changed_sources(rows, skip_unmeasured=not strict) == []
 
     def changed_sources(self, rows: pd.DataFrame, skip_unmeasured=False):
         """
@@ -735,13 +983,23 @@ class PlanResolver(PatchResolver):
         return changed
 
     def _nested_changes(self, rows: pd.DataFrame) -> list[str]:
-        """The changed sources of the plans whose outputs these rows load."""
+        """
+        The changed sources of the plans whose outputs these rows load.
+
+        A route which can't list its members (another library's loader,
+        routing reads of its own rows) has its sources unmeasured, and they
+        are left out, as ``skip_unmeasured`` asks; any route which can, a
+        plan or one wrapping a plan, is measured.
+        """
         paths = rows["source_path"].map(_row_str)
         changed = []
         for prefix, plan in getattr(self.loader, "plan_entries", dict)().items():
             ids = paths[paths.str.startswith(prefix)].str.removeprefix(prefix)
             if len(ids):
-                members = plan.member_rows
+                try:
+                    members = plan.member_rows
+                except (AttributeError, NotImplementedError):
+                    continue
                 members = members[members["output_id"].isin(ids.astype(int))]
                 changed += plan.changed_sources(members, skip_unmeasured=True)
         return changed
@@ -822,18 +1080,15 @@ class PlanResolver(PatchResolver):
             )
             if plan_units is not None and source_units != plan_units:
                 trim.pop(self.dim, None)
-        patch_local = any(s or r for _, s, r in self.parent_residuals)
-        if trim and patch_local:
+        if any(s or r for _, s, r in self.parent_residuals):
             # A patch-local residual resolves against the source patch, so
-            # the plan's window cannot narrow the member before it runs;
-            # otherwise select(time=(1, -1), relative=True).chunk(time=2)
-            # would trim a second off each chunk instead of each file.
-            patch = self.loader.resolve(kwargs)
-            patch = apply_exact_residuals(patch, self.parent_residuals)
-            patch = _trim_loaded_member(patch, trim)
-        else:
-            patch = self.loader.resolve(kwargs, **trim)
-            patch = apply_exact_residuals(patch, self.parent_residuals)
+            # no hint may narrow the member before it runs; otherwise
+            # select(time=(1, -1), relative=True).chunk(time=2) would trim
+            # a second off each chunk instead of each file. The assembler
+            # cuts the plan's window afterwards, on the plan's dimensions.
+            trim = {}
+        patch = self.loader.resolve(kwargs, **trim)
+        patch = apply_exact_residuals(patch, self.parent_residuals)
         return self._in_plan_units(patch, kwargs)
 
     def _array_read_info(self, row: Mapping):
@@ -898,89 +1153,94 @@ class PlanResolver(PatchResolver):
         """Assemble the output patch a plan row describes."""
         output_id = int(_row_source_patch_key(row))
         members = self.member_rows[self.member_rows["output_id"] == output_id]
-        fill_value = self.merge_kwargs.get("fill_value")
-        fill_row = self._output_rows.get(output_id) if fill_value is not None else None
-        can_fill = fill_row is not None and (
-            "_request_row" not in fill_row
-            or not pd.isnull(fill_row.get(f"{self.dim}_step"))
-        )
-        if not len(members):
-            # only a fill plan publishes an output no source feeds
-            assert fill_row is not None, "no plan members found for output row"
-            coords = self._sibling_coords(output_id)
-            filled = patch_from_fill(coords, fill_row, self.dim, fill_value)
-            return self._stamp(filled, row)
+        dim, merge = self.dim, self.merge_kwargs
         if self.mode == "identity":
             # one untouched member per output; residuals apply at load
             assert len(members) == 1
             patch = self._load_member(members.iloc[0].to_dict())
+            if (snap := merge.get("snap")) is not None:
+                patch = patch.snap_coords(*snap[0], **snap[1])
         elif self.mode == "concat":
             # the plan decided what fits together; assembly executes it
-            loaded = [
-                self._load_member(kwargs) for kwargs in members.to_dict("records")
-            ]
+            # each member trimmed as the plan cut it, as assembly trims one
+            load = self._assembler()._load_trimmed_patch
+            loaded = [load(x, members) for x in members.to_dict("records")]
+            # Joined where the members are: lazy ones stay lazy where they can.
             patch = concatenate_planned(
                 loaded,
-                self.dim,
-                count=self.merge_kwargs.get("count"),
-                conflict=self.merge_kwargs.get("conflict", "raise"),
+                dim,
+                count=merge.get("count"),
+                conflict=merge.get("conflict", "raise"),
             )
         else:
+            # one output's members are of one kind, which a plan of several
+            # holds as objects
+            members = _own_dtypes(members, dim)
+            # a fill's members fill onto their output's slice of the
+            # stretch's grid, or the part a trim asks for, loading only
+            # the members reaching it
+            if fill := (merge.get("fill_value") is not None):
+                spec = members[f"_{dim}_stretch"].iloc[0]
+                units = _stated_units(members[f"_{dim}_units"].iloc[0])
+                # a whole stretch keeps the grid its members fill onto themselves
+                whole = not isinstance(spec, tuple) or spec[5:7] == (0, spec[3])
+                grid = None if whole and not trim else stretch_coordinate(spec, units)
+                if (window := trim.get(dim)) is not None:
+                    # other policies settle attrs over every member
+                    if merge.get("conflict", "raise") == "raise":
+                        members = reached(members, dim, *window)
+                    grid = None if grid is None else grid.select(tuple(window))[0]
             joined = members.assign(current_index=output_id)
-            assembled = self._assembler(fill=can_fill)._patch_from_instruction_df(
-                joined
-            )
-            assert len(assembled) == 1
-            patch = assembled[0]
-            if can_fill:
-                patch = fill_to_row(
-                    patch,
-                    self.dim,
-                    fill_row,
-                    fill_value,
-                    self.merge_kwargs["tolerance"],
-                )
+            if fill and grid is not None and len(grid) == 1:
+                # a sample read beside a window inside a gap is no sample of
+                # it, so it is placed by position below, not relabelled
+                joined = joined.assign(**{f"_{dim}_stretch": None})
+            (patch,) = self._assembler()._patch_from_instruction_df(joined)
+            if fill:
+                patch = fill_on_grid(patch, dim, grid, merge, row.get("_dtype"))
         return self._stamp(patch, row)
 
-    def _sibling_coords(self, output_id: int):
+    def layout_data_id(self, output: int) -> str | None:
         """
-        The coordinates of the nearest output a source actually feeds.
+        The data id an output of files loads with, reading nothing.
 
-        An output with no members still has to look like the ones beside
-        it -- the same coordinates, values, dtypes and units on every
-        dimension but the chunked one -- and only a real patch states
-        those; an envelope cannot restate an arbitrary array, and the
-        frame holds every numeric one as float. Outputs are numbered in
-        order, so the nearest fed one is a neighbour in the same
-        partition. File, live, and nested-plan anchors supply coordinate
-        metadata; unsupported sources use the loader as a fallback.
+        See `PatchAssembler.layout_data_id`. A member a selection trimmed
+        before planning is named from its parent's index row. None for any
+        output but a chunk's, one holding a member which is not a file, one
+        whose selections name a coordinate beside its dimensions (loading
+        derives that select), and one which fills or restates attrs.
         """
-        output = self._output_rows.get(output_id, {})
-        anchor_id = output.get("_anchor_patch_row")
-        if anchor_id is not None and anchor_id in self._anchor_rows:
-            if output_id not in self._fill_coords:
-                anchor = self._anchor_rows[anchor_id]
-                coords = _source_manager(self.loader, anchor)
-                if coords is not None:
-                    coords = _select_manager(coords, self.parent_residuals)
-                if coords is None:
-                    # Unsupported metadata sources still have a patch loader.
-                    coords = self._load_member({**anchor, "_modified": False}).coords
-                # Fill bounds use the plan's unit, while either anchor path
-                # can return coordinates in the source's native unit.
-                units = _stated_units(output.get(f"_{self.dim}_units"))
-                if units is not None:
-                    coords = coords.convert_units(**{self.dim: units})
-                self._fill_coords[output_id] = coords
-            return self._fill_coords[output_id]
-        ids = self.member_rows["output_id"].to_numpy()
-        assert len(ids), "a fill plan with no members anywhere has no structure"
-        nearest = int(ids[np.argmin(np.abs(ids - output_id))])
-        if nearest not in self._fill_coords:
-            rows = self.member_rows[self.member_rows["output_id"] == nearest]
-            patch = self._load_member(rows.iloc[0].to_dict())
-            self._fill_coords[nearest] = patch.coords
-        return self._fill_coords[nearest]
+        fills = self.merge_kwargs.get("fill_value") is not None
+        if self.mode != "chunk" or self.stamped or fills:
+            return None
+        records = self._member_records
+        rows = [records[x] for x in self._members_by_output[output]]
+        paths = [_row_str(x.get("source_path")) for x in rows]
+        if any(is_memory_uri(x) or x.startswith(PLAN_SCHEME) for x in paths):
+            return None
+        named = {name for coords, _, _ in self.parent_residuals for name in coords}
+        if any(named - set(str(x["dims"]).split(",")) for x in rows):
+            return None
+        stored = [self._stored_by_row.get(_cut_index_row(x)) for x in rows]
+        return self._assembler().layout_data_id(rows, stored)
+
+    @cached_property
+    def _member_records(self) -> list[dict]:
+        """Every member row as a mapping, made once for every output."""
+        return self._assembler()._df_to_dict_list(self.member_rows)
+
+    @cached_property
+    def _members_by_output(self) -> dict:
+        """The positions of each output's member rows, found once."""
+        return self.member_rows.groupby("output_id", sort=False).indices
+
+    @cached_property
+    def _stored_by_row(self) -> dict:
+        """The parent's index rows of every cut member, queried once."""
+        rows = (_cut_index_row(x) for x in self._member_records)
+        wanted = sorted({x for x in rows if x is not None})
+        found = _index_rows(self.parent_index, wanted) if wanted else None
+        return {} if found is None else {x["_patch_row"]: x for x in found}
 
     def _stamp(self, patch: dc.Patch, row: Mapping) -> dc.Patch:
         """
@@ -998,15 +1258,80 @@ class PlanResolver(PatchResolver):
         """
         if not self.stamped:
             return patch
-        return patch.update_attrs(**{x: row[x] for x in self.stamped})
+        dtypes = self.stamp_dtypes
+        stamps = {x: _stamp_value(row.get(x), dtypes.get(x)) for x in self.stamped}
+        return patch.update_attrs(**stamps)
 
 
-def _trimmed_dims(residuals, coord_dims_map: Mapping) -> frozenset[str]:
-    """The dimensions a residual (load-time) selection trims."""
+def _stamp_value(value, dtype: str | None):
+    """
+    A stamp as its own catalog presents it, from a row of any catalog.
+
+    A union's row may lack the column (the index drops blanks) or widen it
+    (float for integers beside an unstated row, object beside other values).
+    """
+    if dtype is None:
+        return value
+    if pd.isna(value):
+        return "" if dtype == "str" else None
+    return int(value) if dtype == "Int64" else value
+
+
+def _index_named(backend):
+    """An index by what reopens it: its file's path, or itself if in memory."""
+    path = getattr(backend, "_path", ":memory:")
+    return backend if path == ":memory:" else path
+
+
+def _index_rows(index, patch_rows: list[int]) -> list[dict] | None:
+    """
+    The rows an index holds under these numbers, or None if it is gone.
+
+    An index file is opened read-only for the query and closed after.
+    """
+    if index is None or (isinstance(index, str) and not Path(index).is_file()):
+        return None
+    if not isinstance(index, str):
+        return index.query(patch_rows=patch_rows).to_dict("records")
+    backend = None
+    try:
+        backend = get_backend(index, read_only=True)
+        return backend.query(patch_rows=patch_rows).to_dict("records")
+    except (sqlite3.Error, pd.errors.DatabaseError, InvalidIndexError):
+        return None  # rewritten since, by another version, or damaged
+    finally:
+        if backend is not None:
+            backend.close()
+
+
+def _cut_index_row(member: Mapping) -> int | None:
+    """
+    The parent's index row of a member cut from its array, else None.
+
+    A member the plan cut, or one a selection cut before planning (which
+    states no id until it loads), is part of the array that row states.
+    """
+    row = member.get("_index_row")
+    cut = member.get("_modified") or _is_missing(member.get("data_id"))
+    if not cut or row is None or _is_missing(row):
+        return None
+    return int(row)
+
+
+def _trimmed_dims(
+    residuals, coord_dims_map: Mapping, rows: pd.DataFrame | None = None
+) -> frozenset[str]:
+    """
+    The dimensions a residual (load-time) selection trims.
+
+    With ``rows``, also those a selected coordinate rides in any of them.
+    """
     names = {n for coords, _, _ in residuals for n in coords}
-    return frozenset(
-        d for n in names for d in str(coord_dims_map.get(n, n)).split(",") if d
-    )
+    stated = [coord_dims_map.get(n, n) for n in names]
+    if rows is not None:
+        found = [f"_{n}_dims" for n in names if f"_{n}_dims" in rows.columns]
+        stated += [x for column in found for x in rows[column].dropna()]
+    return frozenset(d for x in stated for d in str(x).split(",") if d)
 
 
 def stale_def_keys(residuals, coord_dims_map: Mapping, columns) -> list[str]:
@@ -1024,6 +1349,23 @@ def stale_def_keys(residuals, coord_dims_map: Mapping, columns) -> list[str]:
         for c, dims_str in coord_dims_map.items()
         if set(str(dims_str).split(",")) & trimmed and f"_{c}_def_key" in columns
     ]
+
+
+def _member_residuals(parent: PatchCatalog, sources: pd.DataFrame) -> tuple:
+    """
+    The selections the source rows load under, which the parent view states.
+
+    A collapsed re-plan (`collapse_working_df`) plans over a plan's members
+    rather than its outputs, and they load under that plan's selections
+    first, as its outputs did: their trimmed envelopes reach the loader
+    only as hints, which a patch in memory ignores.
+    """
+    resolver = parent.resolver
+    if isinstance(resolver, PlanResolver) and "source_path" in sources.columns:
+        own = f"{PLAN_SCHEME}{resolver.token}/"
+        if not sources["source_path"].astype(str).str.startswith(own).any():
+            return (*resolver.parent_residuals, *parent.residuals)
+    return tuple(parent.residuals)
 
 
 def _whole_member_sizes(trims: pd.DataFrame, sources: pd.DataFrame) -> dict[int, int]:
@@ -1084,13 +1426,17 @@ def _with_source_range(sources: pd.DataFrame, name: str, residuals) -> pd.DataFr
     states one: a row a residual selection already trimmed no longer
     does, and neither does one which arrived trimmed for a reason this
     plan cannot name. A residual selection a window cannot stand for
-    takes the range from every row, cut or not.
+    takes the range from every row, cut or not, leaving where it starts.
     """
     columns = [source_range_column(name, x) for x in SOURCE_RANGE_ENDS]
     if residuals and not _value_residuals_on(residuals, name):
         # Such a residual re-trims whatever the member load returns, so
         # its trimmed rows must not take the recipe; dropping the range
-        # is what refuses them (`_can_load_member_from_index`).
+        # is what refuses them (`_can_load_member_from_index`). Its start
+        # still places the samples of a plan over the members.
+        low = _with_source_range(sources, name, ()).get(columns[0])
+        if low is not None:
+            sources = _with_grid_origins(sources, name, low)
         return sources.drop(columns=columns, errors="ignore")
     if set(columns).issubset(sources.columns):
         # already carried: these rows are the members of a plan on this
@@ -1108,6 +1454,42 @@ def _with_source_range(sources: pd.DataFrame, name: str, residuals) -> pd.DataFr
     return sources.assign(**values)
 
 
+def _with_grid_origins(rows: pd.DataFrame, name: str, first: pd.Series) -> pd.DataFrame:
+    """
+    The rows stating ``first`` as where their source's grid on ``name`` starts.
+
+    The planner places a trimmed row's samples on that grid (see
+    `_sample_lattices`); a row already stating where it starts keeps that.
+    """
+    column = f"_{name}_source_envelope"
+    held = rows.get(column, pd.Series(None, index=rows.index, dtype=object))
+    origins = [
+        old if isinstance(old, dict) or pd.isnull(new) else {f"{name}_min": new}
+        for new, old in zip(first.to_numpy(), held.to_numpy(), strict=True)
+    ]
+    return rows.assign(**{column: pd.Series(origins, index=rows.index, dtype=object)})
+
+
+def with_untrimmed_origins(
+    rows: pd.DataFrame, dim: str | None, catalog: PatchCatalog
+) -> pd.DataFrame:
+    """
+    A view's rows, stating where each one's grid on ``dim`` starts.
+
+    A selection on other dimensions marks the rows it cuts trimmed
+    (`_modified`) but leaves their labels on ``dim`` their source's own,
+    so each row's first label there still places its samples. A plan's
+    output counts too, as it does whole: a selection's envelope ends on
+    the samples it keeps (#1127).
+    """
+    residuals = catalog.residuals
+    if not residuals or dim is None or f"{dim}_min" not in rows.columns:
+        return rows
+    if dim in _trimmed_dims(residuals, catalog.backend.coord_dims_map()):
+        return rows
+    return _with_grid_origins(rows, dim, rows[f"{dim}_min"])
+
+
 def derived_catalog(
     *,
     source_rows: pd.DataFrame,
@@ -1118,6 +1500,7 @@ def derived_catalog(
     origin_path=None,
     stamped: tuple[str, ...] | Mapping[str, str] = (),
     lossy: bool = False,
+    snapped: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> PatchCatalog:
     """
     Materialize a plan into a fresh in-memory catalog.
@@ -1127,15 +1510,18 @@ def derived_catalog(
     ``plan.members``; ``parent`` supplies the resolver (live registry,
     file root, nested plans) and the residual selections its view
     carried, which member loading re-applies; ``stamped`` may map to dtypes.
+    ``snapped`` maps outputs to the coordinates a snap gives them at load.
     """
     token = secrets.token_hex(8)
     name = plan.dim
     # a plan over stamped rows keeps stating the stamps
     stamps = dict(parent._stamps) if parent is not None else {}
     stamps |= stamped if isinstance(stamped, Mapping) else {}
-    trims = plan.members
+    # a plan's diagnostics describe it; loading never reads them
+    trims = plan.members.drop(columns=list(PIECE_COLUMNS), errors="ignore")
     trim_cols = [c for c in trims.columns if c not in ("_patch_row",)]
-    sources = source_rows.copy(deep=False)
+    # rows re-planned from an earlier chunk's members carry its grid slices
+    sources = source_rows.drop(columns=[f"_{name}_stretch"], errors="ignore")
     if "_patch_row" not in sources.columns:
         sources = _ensure_patch_row(sources)
     # Trim magnitudes are in the plan's (partition-normalized) unit; the
@@ -1153,7 +1539,7 @@ def derived_catalog(
             sources = sources.drop(columns=[unit_col])
         else:
             sources = sources.rename(columns={unit_col: source_unit_col})
-    parent_residuals = () if parent is None else parent.residuals
+    parent_residuals = () if parent is None else _member_residuals(parent, source_rows)
     residuals = tuple(parent_residuals)
     if plan.trim_dims:  # explicit windows' trims act as residuals here
         residuals += ((dict.fromkeys(plan.trim_dims), False, False),)
@@ -1161,7 +1547,7 @@ def derived_catalog(
     # Resolve source paths once before deriving both members and fill anchors.
     root = getattr(parent.resolver, "_root", None) if parent is not None else None
     upaths = {}
-    if root is not None and "source_path" in sources.columns:
+    if isinstance(root, UPath) and "source_path" in sources.columns:
         file_resolver = FileResolver(root)
         resolved = [file_resolver.resolve_path(x) for x in sources["source_path"]]
         sources = sources.assign(source_path=[str(x) for x in resolved])
@@ -1170,34 +1556,38 @@ def derived_catalog(
         upaths = {
             str(x): x for x in resolved if isinstance(x, UPath) and not is_local_path(x)
         }
+    elif root is not None and "source_path" in sources.columns:
+        # a local root joins plain paths, which reopen without a UPath
+        texts = resolve_texts_against_root(sources["source_path"], root)
+        sources = sources.assign(source_path=texts)
     member_rows = trims[["_patch_row", *[c for c in trim_cols]]].merge(
         sources.drop(columns=[c for c in trim_cols if c in sources], errors="ignore"),
         on="_patch_row",
         how="left",
     )
+    # where a member states no start of its own (the frame held the column
+    # only for other rows' segments), its source's places its samples
+    origin = f"_{name}_source_envelope"
+    if origin in trim_cols and origin in sources:
+        stated = sources.drop_duplicates("_patch_row").set_index("_patch_row")[origin]
+        held = member_rows[origin]
+        fallback = member_rows["_patch_row"].map(stated)
+        member_rows[origin] = held.where(held.notna(), fallback)
     # the member's trimmed range replaces the source envelope for loading
     member_rows = member_rows.drop(columns=["_patch_row"])
-    anchors = (
-        sources[sources["_patch_row"].isin(plan.outputs["_anchor_patch_row"])]
-        if "_anchor_patch_row" in plan.outputs
-        else None
-    )
     loader = CompositeResolver()
     if parent is not None:
-        member_paths = set(
-            member_rows.get("source_path", pd.Series(dtype=str)).astype(str)
-        )
-        if anchors is not None:
-            member_paths.update(
-                anchors.get("source_path", pd.Series(dtype=str)).astype(str)
-            )
+        paths = member_rows.get("source_path", pd.Series(dtype=str)).astype(str)
+        # live patches and plans are named by URIs; a file path names neither
+        member_paths = set(paths[paths.str.contains("://", regex=False)])
         loader.absorb(parent.resolver, paths=member_paths)
         loader.file._upaths.update(upaths)
         # a directory's members read under the decode it scanned them with
-        rows = member_rows if anchors is None else pd.concat([member_rows, anchors])
         columns = ["source_path", "source_format", "source_version"]
-        if set(columns) <= set(rows.columns):
-            stated = rows[columns].drop_duplicates().itertuples(index=False)
+        if set(columns) <= set(member_rows.columns):
+            stated = member_rows[columns].drop_duplicates()
+            # whole columns as lists: a row at a time is slow for text
+            stated = zip(*(stated[x].tolist() for x in columns), strict=True)
             loader.file.hold_decodes(directory_decodes(parent.resolver, stated))
     coord_dims_map = {} if parent is None else parent.backend.coord_dims_map()
     # a coordinate riding a dimension it is not named for, on any member,
@@ -1215,27 +1605,32 @@ def derived_catalog(
         mode=mode,
         aux_coords=aux_coords,
         origin_path=origin_path,
-        stamped=tuple(dict.fromkeys([*stamped, *stamps])),
+        stamped={x: stamps.get(x) for x in dict.fromkeys([*stamped, *stamps])},
         lossy=lossy,
-        output_rows=plan.outputs,
-        anchor_rows=anchors,
         trim_dims=plan.trim_dims,
+        parent_backend=None if parent is None else parent.backend,
     )
     backend = get_backend(":memory:")
     # residual selections trim at load; identity claims (def keys) for
     # coordinates on the trimmed dims would describe the untrimmed values
-    trimmed_dims = _trimmed_dims(residuals, coord_dims_map)
+    trimmed_dims = _trimmed_dims(residuals, coord_dims_map, sources)
     outputs = plan.outputs
     stale_keys = stale_def_keys(residuals, coord_dims_map, outputs.columns)
     if stale_keys:
         outputs = outputs.drop(columns=stale_keys)
+    fills = merge_kwargs.get("fill_value") is not None
     aux_info = _aux_coord_info(
-        sources, trims, name, coord_dims_map, trimmed_dims, concat=mode == "concat"
+        sources,
+        trims,
+        name,
+        coord_dims_map,
+        trimmed_dims,
+        concat=mode == "concat",
+        conflict=merge_kwargs.get("conflict"),
+        source_trimmed=_trimmed_dims(parent_residuals, coord_dims_map),
+        filled=_fill_held(outputs, trims, name) if fills and len(trims) else None,
     )
-    if merge_kwargs.get("fill_value") is not None:
-        aux_info = _aux_info_for_unfed(
-            aux_info, outputs, sources, name, coord_dims_map, trimmed_dims
-        )
+    outputs = _with_windowed_dims(outputs, aux_info, name)
     records = _output_records(
         outputs,
         token,
@@ -1244,13 +1639,37 @@ def derived_catalog(
         plan_dim=name,
     )
     if parent is not None and "_index_row" in sources.columns:
-        records = _with_parent_runs(records, parent.backend, trims, sources, name)
+        concat = mode == "concat"
+        records = _with_parent_runs(
+            records, parent.backend, trims, sources, name, concat
+        )
+    if snapped:
+        records = _with_snapped(records, snapped)
     backend.write_sources(records)
     return PatchCatalog(backend=backend, resolver=resolver, stamps=stamps)
 
 
+def _with_snapped(records, snapped) -> list:
+    """The records with each output's snapped coordinates stated as they load."""
+    out = []
+    for source in records:
+        patches = []
+        for patch in source.patches:
+            new = snapped.get(int(patch.source_patch_key), {})
+            coords = []
+            for coord in patch.coords:
+                if (snap := new.get(coord.coord_name)) is not None:
+                    restated = _coord_record(coord.coord_name, snap.to_summary())
+                    assert restated is not None  # a snapped coordinate has a dtype
+                    coord = replace(restated, coord_dims=coord.coord_dims)
+                coords.append(coord)
+            patches.append(replace(patch, coords=tuple(coords)))
+        out.append(replace(source, patches=tuple(patches)))
+    return out
+
+
 def _with_parent_runs(
-    records, parent_backend, trims: pd.DataFrame, sources: pd.DataFrame, name: str
+    records, parent_backend, trims, sources, name: str, concat: bool = False
 ) -> list:
     """
     The records with the runs their members' coordinates hold in the parent.
@@ -1259,17 +1678,23 @@ def _with_parent_runs(
     so it takes the member's runs; the reports clip runs to each row's
     envelope. An output of several takes runs only for a coordinate which
     kept its identity, and so equals each member's. None takes runs along
-    the planned dimension, which the plan cut at its holes (or filled).
+    the planned dimension, which the plan cut at its holes (or filled),
+    except a concatenation's, which keeps each member's runs as segments.
     Members find their runs through the parent's patch rows (``_index_row``).
     """
-    index_rows = dict(zip(sources["_patch_row"], sources["_index_row"], strict=True))
+    # whole columns as lists, which box as iterating them does, only faster
+    index_rows = dict(
+        zip(sources["_patch_row"].tolist(), sources["_index_row"].tolist(), strict=True)
+    )
     members: dict[str, list] = {}
-    for output_id, patch_row in zip(trims["output_id"], trims["_patch_row"]):
+    pairs = zip(trims["output_id"].tolist(), trims["_patch_row"].tolist(), strict=True)
+    for output_id, patch_row in pairs:
         members.setdefault(str(int(output_id)), []).append(index_rows.get(patch_row))
     known = {x for ids in members.values() for x in ids if pd.notna(x)}
     runs = parent_backend.patch_runs(known)
-    if not runs:
+    if not runs and not concat:
         return records
+    rows = trims.groupby("output_id", sort=False)
     out = []
     for source in records:
         patches = []
@@ -1281,6 +1706,9 @@ def _with_parent_runs(
                 planned = name in str(coord.coord_dims).split(",")
                 parent = held.get(coord.coord_name)
                 several = len(ids) > 1 and not coord.data_id
+                if concat and coord.coord_name == name:
+                    group = rows.get_group(int(patch.source_patch_key))
+                    coord = _segment_runs(coord, group, runs, index_rows, name)
                 if parent is None or planned or several:
                     coords.append(coord)
                     continue
@@ -1293,52 +1721,59 @@ def _with_parent_runs(
     return out
 
 
+def _segment_runs(coord, members, runs, index_rows, name: str):
+    """A concatenated coordinate's runs: each member's, or the member as one."""
+    kind, absolute = coord.value_kind, not coord.is_relative
+    if f"{name}_step" not in members:  # a dimension the concatenation made
+        return coord
+    records = []
+    for row in members.to_dict("records"):
+        held = runs.get(index_rows.get(row["_patch_row"]), {}).get(coord.coord_name)
+        if held is not None and held.runs:
+            # a member in another spelling of the unit states its runs in it
+            to = partial(convert_units, to_units=coord.units, from_units=held.units)
+            for run in index_runs(held.runs, kind, absolute):
+                if kind == "num" and held.units != coord.units:
+                    step = run.step and to(run.min + run.step) - to(run.min)
+                    run = replace(run, min=to(run.min), max=to(run.max), step=step)
+                records.append(run)
+            continue
+        low, high, step = (row[f"{name}_{x}"] for x in ("min", "max", "step"))
+        if pd.isnull(step):  # its count is unknown, so its runs are too
+            return coord
+        count = round(to_float(high - low) / abs(to_float(step))) + 1
+        if records and (prev := records[-1]).step == step:
+            # it continues the grid before it exactly, above or below it
+            if (low - prev.max if to_float(step) > 0 else high - prev.min) == step:
+                count = records.pop().count + count
+                low, high = min(low, prev.min), max(high, prev.max)
+        records.append(RunRecord(count, low, high, step))
+    if len(records) < 2:
+        return coord
+    grid = dict.fromkeys(("step_float", "step_int", *_EXACT_GRID_FIELDS))
+    runs = stored_runs(records, kind, absolute)
+    return replace(coord, **grid, is_exact=False, run_count=len(records), runs=runs)
+
+
 # What a coordinate's runs say of it, beyond its envelope.
 _CARRIED_RUN_FIELDS = (
     "step_float",
     "step_int",
-    "jittered",
-    "gapped",
-    "offset_min",
-    "offset_max",
     "run_count",
     "runs",
 )
 
 
-def _aux_info_for_unfed(
-    aux_info: Mapping,
-    outputs: pd.DataFrame,
-    sources: pd.DataFrame,
-    plan_dim: str,
-    coord_dims_map: Mapping[str, str],
-    trimmed_dims: frozenset[str],
-) -> dict:
-    """Describe fill-only outputs from a sibling or their metadata anchor."""
-    out = dict(aux_info)
-    known = np.array(sorted(aux_info))
-    by_id = sources.set_index("_patch_row", drop=False)
-    for row in outputs.to_dict("records"):
-        output_id = int(row["output_id"])
-        if output_id in out:
-            continue
-        anchor_id = row.get("_anchor_patch_row")
-        if anchor_id in by_id.index:
-            anchor = by_id.loc[[anchor_id]].reset_index(drop=True)
-            pseudo = pd.DataFrame([{"output_id": output_id, "_patch_row": anchor_id}])
-            info = _aux_coord_info(
-                anchor, pseudo, plan_dim, coord_dims_map, trimmed_dims
-            )
-            if info:
-                out[output_id] = {
-                    name: value
-                    for name, value in info[output_id].items()
-                    if plan_dim not in value["dims"]
-                }
-                continue
-        if len(known):
-            out[output_id] = aux_info[int(known[np.argmin(np.abs(known - output_id))])]
-    return out
+def reached(members: pd.DataFrame, dim: str, start, stop) -> pd.DataFrame:
+    """The fill members within half a step of a window, or else the nearest."""
+    low, high = members[f"{dim}_min"], members[f"{dim}_max"]
+    start, stop = (
+        x if y is None else y for x, y in ((low.min(), start), (high.max(), stop))
+    )
+    half = members[f"{dim}_step"].abs().max() / 2
+    if not (reach := (high >= start - half) & (low <= stop + half)).any():
+        reach = (low - start).abs() == (low - start).abs().min()
+    return members[reach]
 
 
 def collapse_working_df(catalog: PatchCatalog) -> pd.DataFrame | None:
@@ -1371,13 +1806,23 @@ def collapse_working_df(catalog: PatchCatalog) -> pd.DataFrame | None:
         return None
     if any(samples or relative for _, samples, relative in catalog.residuals):
         return None
-    members = resolver.member_rows
+    # A selection on a coordinate riding the dimension, in any member,
+    # trims the dimension as each output loads, which its members'
+    # envelopes do not follow.
+    dim, members = resolver.dim, resolver.member_rows
+    riders = {x for coords, _, _ in catalog.residuals for x in coords} - {dim}
+    riding = ((dict.fromkeys(riders), False, False),)
+    if dim in _trimmed_dims(riding, catalog.backend.coord_dims_map(), members):
+        return None
     if catalog.is_view:
         present = {
             int(_row_source_patch_key(row))
             for row in catalog.to_df().to_dict("records")
         }
         members = members[members["output_id"].isin(present)]
+    # the outputs left may be of one kind, which a plan of several holds
+    # as objects
+    members = _own_dtypes(members, resolver.dim)
     # `_modified` carries: it says the member is a *trim* of its source
     # rather than the whole of it, which is exactly what the re-plan needs
     # to know. Dropping it left `_build_members` to assume no source was

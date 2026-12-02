@@ -11,15 +11,15 @@ import dataclasses
 import itertools
 import math
 import re
+import warnings
 from collections.abc import Mapping, Sequence, Sized
 from contextlib import suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from fractions import Fraction
 from functools import cache
 from types import EllipsisType
 from typing import (
-    TYPE_CHECKING,
     Any,
     NoReturn,
     Self,
@@ -40,7 +40,9 @@ from rich.text import Text
 
 import dascore as dc
 from dascore.compat import array, is_array
-from dascore.constants import _AGG_FUNCS, DIM_REDUCE_DOCS, dascore_styles
+from dascore.constants import _AGG_FUNCS, _DASCORE_DIR, DIM_REDUCE_DOCS, dascore_styles
+from dascore.core.interfaces import BaseCoord, BaseNumericCoord, BaseStringCoord
+from dascore.core.provider import provided, providing
 from dascore.exceptions import CoordError, ParameterError
 from dascore.models import (
     ArrayLike,
@@ -48,6 +50,7 @@ from dascore.models import (
     FrozenDictType,
     UnitQuantity,
     sensible_model_equals,
+    values_equal,
 )
 from dascore.units import (
     Quantity,
@@ -72,7 +75,7 @@ from dascore.utils.array import (
     hash_array,
 )
 from dascore.utils.docs import compose_docstring, get_docstring
-from dascore.utils.gaps import GapTolerance, RunRecord, run_holes
+from dascore.utils.gaps import GapTolerance, RunRecord
 from dascore.utils.identity import H
 from dascore.utils.mapping import FrozenDict
 from dascore.utils.misc import (
@@ -84,7 +87,6 @@ from dascore.utils.misc import (
     all_close,
     all_diffs_close_enough,
     cached_method,
-    get_middle_value,
     glob_to_regex,
     is_strictly_monotonic,
     iterate,
@@ -94,9 +96,11 @@ from dascore.utils.time import (
     dtype_time_like,
     is_datetime64,
     is_timedelta64,
+    to_datetime64,
     to_float,
     to_int,
 )
+from dascore.warnings import DASCoreWarning
 
 # Values for min/max/step. The CoordSummary validator coerces these to match
 # the summary dtype (datetime64, float, etc.) so they are open-ended here.
@@ -115,17 +119,18 @@ def ensure_consistent_dtype(value, name, dtype):
     # TODO: See if this is needed in a few version after pydantic 2.1.1
     if pd.isnull(value):
         return value
-    elif np.issubdtype(dtype, np.datetime64):
+    kind = np.dtype(dtype).kind
+    if kind == "M":
         if name == "step":
             value = dc.to_timedelta64(value)
         else:
             value = dc.to_datetime64(value)
-    elif np.issubdtype(dtype, np.timedelta64):
+    elif kind == "m":
         value = dc.to_timedelta64(value)
     # convert numpy numerics back to python
-    elif np.issubdtype(dtype, np.floating):
+    elif kind == "f":
         value = float(value) if value is not None else np.nan
-    elif np.issubdtype(dtype, np.integer):
+    elif kind in "iu":
         value = int(value)
     return value
 
@@ -250,10 +255,7 @@ def _conformed_run(run, dtype) -> RunRecord:
         name: ensure_consistent_dtype(fields.get(name), name, dtype)
         for name in ("min", "max", "step")
     }
-    position = fields.get("position")
-    if position is not None and not _is_null(position):
-        position = int(position)
-    return RunRecord(int(fields["count"]), position=position, **values)
+    return RunRecord(int(fields["count"]), **values)
 
 
 class CoordSummary(DascoreBaseModel):
@@ -261,10 +263,9 @@ class CoordSummary(DascoreBaseModel):
     A summary for coordinates.
 
     Provides enough information for indexing coordinates and creating range
-    coordinates. Like the coordinate, it states a `step` (None if it has
-    none) and whether the labels are `jittered` or `gapped` on it; `runs`
-    are the coordinate's run records, kept for a coordinate of more than
-    one and at most `max_index_runs`.
+    coordinates. Like the coordinate, it states a `step` only for one grid;
+    `runs` are the coordinate's segments as run records, kept for a
+    coordinate of more than one and at most `max_index_runs`.
     """
 
     # Defaulted because the before-validator below derives it from min
@@ -281,12 +282,13 @@ class CoordSummary(DascoreBaseModel):
     step_numerator: int | None = None
     step_denominator: int | None = None
     origin_offset: int | None = None
-    jittered: bool = False
-    gapped: bool = False
-    # How far, in steps, labels sit from the grid through the first one.
-    offset_min: float | None = None
-    offset_max: float | None = None
-    # How many runs the coordinate is, cut at its holes; None when unknown.
+    # A float grid's own terms (`_FLOAT_GRID_FIELDS`); None otherwise.
+    grid_origin: float | None = None
+    grid_step: float | None = None
+    grid_count: int | None = None
+    grid_first: int | None = None
+    grid_stride: int | None = None
+    # How many segments the coordinate is; None when unknown.
     run_count: int | None = None
     # Left out of the repr, which a long list would swamp.
     runs: tuple[RunRecord, ...] | None = Field(default=None, repr=False)
@@ -294,7 +296,7 @@ class CoordSummary(DascoreBaseModel):
     @property
     def is_range_like(self) -> bool:
         """Return True when the summary can reconstruct an evenly sampled coord."""
-        return not (pd.isnull(self.step) or self.jittered or self.gapped)
+        return not pd.isnull(self.step)
 
     @model_validator(mode="before")
     @classmethod
@@ -305,12 +307,7 @@ class CoordSummary(DascoreBaseModel):
         # derived from min. Copied because the input need not be mutable.
         if isinstance(data, Mapping):
             data = dict(data)
-            min_val = data["min"]
-            dtype = _get_dtype(min_val, data.get("dtype"))
-            data["dtype"] = str(dtype)
-            for name in ["min", "max", "step"]:
-                val = data.get(name)
-                data[name] = ensure_consistent_dtype(val, name, dtype)
+            dtype = _cast_summary_values(data)
             if runs := data.get("runs"):
                 data["runs"] = tuple(_conformed_run(x, dtype) for x in runs)
         return data
@@ -344,6 +341,10 @@ class CoordSummary(DascoreBaseModel):
             raise CoordError(msg)
         step = self.step
         assert step is not None  # is_range_like above rules out a null step
+        if self.grid_count is not None and self.len is not None:
+            terms = tuple(getattr(self, x) for x in _FLOAT_GRID_FIELDS)
+            run = float_grid(terms, self.len, self.dtype)
+            return get_coord(runs=(run,), dtype=self.dtype, units=self.units)
         if (num := self.step_numerator) is not None:
             if self.len is None:
                 msg = "An exact grid summary needs its length to rebuild a coord."
@@ -365,6 +366,30 @@ class CoordSummary(DascoreBaseModel):
             unit, count = np.datetime_data(dtype.str)
             step = np.asarray(step).astype(f"m8[{count}{unit}]")[()]
         return get_coord(start=start, stop=stop, step=step, units=self.units)
+
+
+def _cast_summary_values(data: dict[str, Any]):
+    """Set a summary's dtype from its fields and cast min, max and step to it."""
+    dtype = _get_dtype(data["min"], data.get("dtype"))
+    data["dtype"] = str(dtype)
+    for name in ("min", "max", "step"):
+        data[name] = ensure_consistent_dtype(data.get(name), name, dtype)
+    return dtype
+
+
+def _coord_summary(fields: dict[str, Any], update=None) -> CoordSummary:
+    """
+    Build a summary from a coordinate's fields without validation.
+
+    Indexing builds one summary per coordinate, and validation dominated
+    that cost. A coordinate's fields need only the casts the validator
+    makes, so those are applied here; ``update`` then overrides fields.
+    """
+    _cast_summary_values(fields)
+    fields["dims"] = tuple(fields.get("dims", ()))
+    if (length := fields.get("len")) is not None:
+        fields["len"] = int(length)
+    return CoordSummary.model_construct(**{**fields, **(update or {})})
 
 
 @cache
@@ -395,6 +420,24 @@ def _get_coord_filter_validators(dtype):
     return tuple(out)
 
 
+def _in_calendar_unit(dtype) -> bool:
+    """Whether a time dtype counts years or months, which have no fixed length."""
+    dtype = np.dtype(dtype)
+    return dtype.kind in "mM" and np.datetime_data(dtype.str)[0] in ("Y", "M")
+
+
+def _calendar_time(value, dtype, kind: str) -> bool:
+    """
+    Whether a numpy time of this kind meets labels in years or months as it is.
+
+    numpy relates instants in years or months to datetimes of any unit by
+    the calendar, and durations in them to each other; nanoseconds would
+    take a duration's year by its average length.
+    """
+    is_numpy = isinstance(value, np.generic | np.ndarray)
+    return is_numpy and value.dtype.kind == kind and _in_calendar_unit(dtype)
+
+
 def get_compatible_values(val, dtype):
     """
     Get values compatible with dtype.
@@ -410,93 +453,12 @@ def get_compatible_values(val, dtype):
         A numpy compatible datatype or string.
     """
     validators = _get_coord_filter_validators(dtype)
+    if validators and _calendar_time(val, dtype, np.dtype(dtype).kind):
+        return val
     for func in validators:
         if val is not None:
             val = func(val)
     return val
-
-
-@dataclass(frozen=True)
-class Missing:
-    """
-    The grid positions a coordinate has no sample at.
-
-    Built by [`missing`](`dascore.core.coords.BaseCoord.missing`) from run
-    arithmetic, so it costs one entry per hole rather than one per
-    position; `positions` spells the labels out, up to a limit.
-
-    Examples
-    --------
-    >>> from dascore.core.coords import get_coord
-    >>> coord = get_coord(data=[1, 3, 4, 10, 11, 12], step=1)
-    >>> missing = coord.missing()
-    >>> missing.count, missing.complete
-    (6, False)
-    >>> list(missing.iter_runs())
-    [(np.int64(2), np.int64(2)), (np.int64(5), np.int64(9))]
-    >>> missing.positions().tolist()
-    [2, 5, 6, 7, 8, 9]
-    """
-
-    step: Any
-    # each hole as (first missing label, last missing label, how many)
-    runs: tuple[tuple[Any, Any, int], ...]
-    dtype: Any = None
-    # the exact grid of each hole, where one is known
-    _grids: tuple = field(default=(), compare=False, repr=False)
-
-    @property
-    def count(self) -> int:
-        """How many grid positions have no sample."""
-        return sum(n for _, _, n in self.runs)
-
-    @property
-    def complete(self) -> bool:
-        """Whether every grid position between the first and last has a sample."""
-        return not self.runs
-
-    def iter_runs(self):
-        """Yield each hole as its first and last missing label."""
-        for first, last, _ in self.runs:
-            yield first, last
-
-    def positions(self, limit: int = 10_000) -> np.ndarray:
-        """
-        Every missing label, or raise when there are more than ``limit``.
-
-        A long outage on a fast grid is millions of positions; the runs say
-        as much without allocating them.
-        """
-        if self.count > limit:
-            msg = (
-                f"{self.count} missing positions exceed the limit of {limit}; "
-                "raise the limit or use iter_runs."
-            )
-            raise ParameterError(msg)
-        if not self.runs:
-            return np.array([], dtype=self.dtype)
-        grids = self._grids or (None,) * len(self.runs)
-        return np.concatenate(
-            [
-                first + np.arange(n) * self.step
-                if grid is None
-                else grid.labels(np.arange(n), self.dtype)
-                for (first, _, n), grid in zip(self.runs, grids)
-            ]
-        )
-
-    def __str__(self):
-        holes = " | ".join(
-            f"[{first}]" if n == 1 else f"[{first} … {last}]"
-            for first, last, n in self.runs
-        )
-        return f"Missing(step={self.step})  missing {self.count}\n  {holes}"
-
-
-def _hole(before, step, count: int) -> tuple:
-    """A hole of ``count`` positions after ``before``, both ends from one anchor."""
-    first = before + step
-    return (first, first + (count - 1) * step, count)
 
 
 def _discontinuity_frame(rows, kind: str, tolerance) -> pd.DataFrame:
@@ -526,9 +488,9 @@ def _discontinuity_frame(rows, kind: str, tolerance) -> pd.DataFrame:
     return df[columns].reset_index(drop=True)
 
 
-class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
+class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
     """
-    Coordinate interface.
+    The model dascore's coordinate classes share.
 
     Coordinates are used to manage labels and indexing along a single
     data dimension.
@@ -546,16 +508,6 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
     # otherwise want shape passed at every construction site.
     shape: tuple[int, ...] = ()
     dtype: Any = None
-
-    if TYPE_CHECKING:
-        # Every coord exposes its values, but the array-backed coords store
-        # them in a pydantic field while the rest compute them in a property.
-        # Pydantic refuses to let a field shadow an inherited property (and a
-        # field here would make values a required init argument), so the
-        # shared interface is only declared for type checkers.
-        @property
-        def values(self) -> ArrayLike:
-            """The coordinate's values."""
 
     _rich_style = dascore_styles["default_coord"]
     _evenly_sampled = False
@@ -625,7 +577,7 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
 
     def _order_by_value_array(self, values_to_find):
         """Select values based on an array of values."""
-        coord_array = self.values
+        coord_array, values_to_find = self.values, _onto_grid(self, values_to_find)
         _refuse_order_missing(values_to_find[~np.isin(values_to_find, coord_array)])
         # Handle fast cases for sorted and reverse sorted coords.
         if self.sorted:
@@ -657,7 +609,7 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
         """Select values based on an array of values."""
         values = self.values
         # First simply filter arg values to only include those in the index
-        valid_values = np.isin(values, array)
+        valid_values = np.isin(values, _onto_grid(self, array))
         return self[valid_values], valid_values
 
     def _select_by_sample_array(self, array):
@@ -818,15 +770,16 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
 
         # Drawn as one range: the two ends state the same blocks, and
         # the second states only what the first did not already.
-        near, far = range_texts(self.min(), self.max())
-        if not pd.isnull(self.min()):
+        low, high = self._stated_bounds()
+        near, far = range_texts(low, high)
+        if not pd.isnull(low):
             fields.append(("min", measured(near), True))
-        if not pd.isnull(self.max()):
+        if not pd.isnull(high):
             fields.append(("max", measured(far), True))
         # How far the two ends lie apart, which they do not otherwise
         # say: a fiber run from 1212.4 m to 1636.7 m is 424.3 m of it.
-        if not (pd.isnull(self.min()) or pd.isnull(self.max())):
-            if (span := span_text(self.min(), self.max(), stated)) is not None:
+        if not (pd.isnull(low) or pd.isnull(high)):
+            if (span := span_text(low, high, stated)) is not None:
                 # The brackets say what it is, so a line does not
                 # need the label a column heading gives it.
                 fields.append(("span", span, False))
@@ -927,6 +880,14 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
         """Return max value."""
         return self._max()
 
+    def _stated_bounds(self) -> tuple[Any, Any]:
+        """Min and max, or null for both where the labels do not order."""
+        try:
+            return self.min(), self.max()
+        except TypeError:  # objects of types which do not compare, as 1 and "a"
+            null = _get_nullish(self.dtype)
+            return null, null
+
     @property
     def unit_str(self) -> str | None:
         """Return a unit string, or None for a coord carrying no units."""
@@ -972,16 +933,6 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
     def evenly_sampled(self) -> bool:
         """Returns True if the coord is evenly sampled."""
         return self._evenly_sampled
-
-    @property
-    def jittered(self) -> bool:
-        """Whether some label sits off the coordinate's grid by under half a step."""
-        return False
-
-    @property
-    def gapped(self) -> bool:
-        """Whether a position of the coordinate's grid holds no sample."""
-        return False
 
     @property
     @abc.abstractmethod
@@ -1038,40 +989,12 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
     def sort(self, reverse=False) -> tuple[BaseCoord, slice | ArrayLike]:
         """Sort the contents of the coord. Return new coord and slice for sorting."""
 
-    def snap(self) -> BaseCoord:
+    def snap(self, step=None, max_shift=None, warn=False) -> BaseCoord:
         """
         Snap the coordinates to evenly sampled grid points.
 
         This will cause some loss of precision but often makes the data much
         easier to work with.
-        """
-        return self
-
-    def fuse(self, tolerance=None, keep_step: bool = False) -> BaseCoord:
-        """
-        Return the simplest coordinate representing the same values.
-
-        Unlike [`snap`](`dascore.core.coords.BaseCoord.snap`), which forces a
-        uniform coordinate with unbounded interior error, fuse never moves
-        any value by more than `tolerance`.
-
-        Parameters
-        ----------
-        tolerance
-            The maximum amount any coordinate value may change. For time-like
-            coordinates this is a timedelta (numeric values interpreted as
-            seconds). None or 0 permit only exact (lossless) simplifications.
-        keep_step
-            If True, only re-fit at the segments' own step, so missing
-            samples stay missing however large the tolerance. Merging uses
-            this: a hole is data that is absent, not a slower sampling rate.
-
-        Notes
-        -----
-        Most coordinates are already in their simplest form and return
-        themselves. A coordinate holding several runs re-fits them as evenly
-        sampled grids wherever the fit error stays within tolerance, possibly
-        collapsing to a single grid.
         """
         return self
 
@@ -1097,8 +1020,8 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
         `delta` (after - before) and `excess` (delta minus the expected local
         sampling interval, NaN when no sampling interval is defined).
 
-        A monotonic array reports every spacing which is not its declared
-        step (or its median spacing when it declares none); a segmented
+        A monotonic list of labels reports every spacing which is not its
+        median spacing, within float rounding for float labels; a segmented
         coordinate reports the seams between its runs; every other
         coordinate (a range, an unordered array, a partial or string
         coordinate) returns an empty dataframe. ``tolerance`` may also be a
@@ -1119,8 +1042,7 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
         The gap tolerance a public argument spells.
 
         A number is an absolute excess in coordinate units (seconds for
-        time), as [`fuse`](`dascore.core.coords.BaseCoord.fuse`)
-        reads it; a quantity or timedelta converts to those units; a
+        time); a quantity or timedelta converts to those units; a
         `GapTolerance` counting samples is returned unchanged, and one
         stating an excess has that excess converted likewise.
         """
@@ -1129,34 +1051,6 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
                 tolerance = dc.to_timedelta64(tolerance)
             tolerance = GapTolerance.absolute(0 if tolerance is None else tolerance)
         return tolerance.resolve(self.dtype, self.unit_str)
-
-    def missing(self) -> Missing:
-        """
-        The grid positions between the first and last sample with no sample.
-
-        Missing is relative to a declared step: labels ``[0, 2, 4]`` fill a
-        step-2 grid and miss positions 1 and 3 of a step-1 grid. A
-        coordinate with no step -- an unordered array, or runs which share
-        none -- names no grid to be missing from, so nothing is missing.
-
-        Examples
-        --------
-        >>> from dascore.core.coords import get_coord
-        >>> coord = get_coord(data=[1, 3, 4, 10, 11, 12], step=1)
-        >>> coord.missing().count
-        6
-        >>> get_coord(start=0, stop=10, step=1).missing().complete
-        True
-        >>> assert get_coord(data=[1.0, 2.5, 7.0]).missing().complete
-        """
-        holes = () if _is_null(self.step) else tuple(self._holes())
-        grids = tuple(x[3] if len(x) > 3 else None for x in holes)
-        runs = tuple(x[:3] for x in holes)
-        return Missing(step=self.step, runs=runs, dtype=self.dtype, _grids=grids)
-
-    def _holes(self) -> list[tuple]:
-        """Each hole as ``(first missing label, last missing label, count)``."""
-        return []
 
     @abc.abstractmethod
     def update_limits(self, min=None, max=None, step=None, **kwargs) -> BaseCoord:
@@ -1196,12 +1090,14 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
         """The labels at these (possibly negative) sample indices."""
         return np.asarray(self.values)[np.asarray(indices)]
 
-    def _get_compatible_value(self, value, relative=False):
+    def _get_compatible_value(self, value, relative=False, from_end=True):
         """
         Return values that are compatible with dtype/units of coord.
 
         This is used, for example, to coerce values in select tuple
-        so direct comparison with coord values is possible.
+        so direct comparison with coord values is possible. A negative
+        relative value is an offset from the end, or with from_end=False
+        one before the start.
         """
         # strip units and v
         if hasattr(value, "units"):
@@ -1217,9 +1113,13 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
         # special case for datetime/timedelta and relative
         if relative:
             # A relative offset into any time-like coord is a duration.
-            if dtype_time_like(self.dtype):
+            kept = _calendar_time(value, self.dtype, "m")
+            if dtype_time_like(self.dtype) and not kept:
                 value = dc.to_timedelta64(value)
-            value = self._get_relative_values(value)
+            if from_end:
+                value = self._get_relative_values(value)
+            else:
+                value = self.min() + value
         # apply validators. These can, eg, coerce to correct dtype.
         out = get_compatible_values(value, self.dtype)
         return out
@@ -1285,9 +1185,11 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
         if axes is None:
             new_shape = np.zeros(len(self.shape), dtype=np.int_)
         else:
-            assert np.max(axes) <= (len(self) - 1)
             new_shape = np.asarray(self.shape)
             for ind in iterate(axes):
+                if not -self.ndim <= ind < self.ndim:
+                    msg = f"Axis {ind} is not an axis of a {self.ndim}-D coordinate."
+                    raise CoordError(msg)
                 new_shape[ind] = 0
         data = np.empty(tuple(new_shape), dtype=self.dtype)
         return get_coord(data=data)
@@ -1319,9 +1221,18 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
 
     def to_summary(self, dims=()) -> CoordSummary:
         """Get the summary info about the coord."""
-        return CoordSummary(
-            min=self.min(),
-            max=self.max(),
+        return _coord_summary(self._summary_fields(dims), self._summary_update())
+
+    def _summary_update(self) -> dict[str, Any]:
+        """Fields overriding the summary's, already in the coordinate's dtype."""
+        return {}
+
+    def _summary_fields(self, dims) -> dict[str, Any]:
+        """The fields a summary of this coordinate is built from."""
+        low, high = self._stated_bounds()
+        return dict(
+            min=low,
+            max=high,
             # a summary with a step rebuilds a range; a step declared on
             # arrays or shared by runs describes their grid, not a range
             step=self.step if self.evenly_sampled else None,
@@ -1356,8 +1267,9 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
         """
         Return the number of samples represented by a value.
 
-        This is calculated by dividing the value by dt and rounding up.
-        Therefore, the output will always be greater or equal to 1.
+        The value is divided by the step and rounded away from zero, so a
+        positive value spans at least one sample and a negative value
+        counts backward: ``get_sample_count(-x) == -get_sample_count(x)``.
 
         Parameters
         ----------
@@ -1381,7 +1293,9 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
                 raise ParameterError(msg)
             samples = int(value)
         else:
-            compat_val = self._get_compatible_value(value, relative=True)
+            compat_val = self._get_compatible_value(
+                value, relative=True, from_end=False
+            )
             duration = compat_val - self.min()
             ratio = self._samples_in(duration)
             if np.issubdtype(self.dtype, np.floating):
@@ -1392,7 +1306,7 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
                 tol = 10 * abs(np.spacing(self.min()) / self.step)
                 if abs(ratio - nearest) <= tol:
                     ratio = nearest
-            samples = math.ceil(ratio)
+            samples = math.floor(ratio) if ratio < 0 else math.ceil(ratio)
         if enforce_lt_coord and samples > len(self):
             msg = (
                 f"value of {value} with samples={samples} results in a window "
@@ -1463,7 +1377,8 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
             msg = f"Coords must be sorted to use get_next_index, {self} is not."
             raise CoordError(msg)
         input_array_like = isinstance(value, Sized)
-        array = np.atleast_1d(value)
+        # a copy, since clamping below writes into it
+        array = np.atleast_1d(value).copy()
 
         # handle samples
         if samples:
@@ -1475,7 +1390,12 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
                 array[wrap_around] = array[wrap_around] + max_val + 1
         else:
             min_val, max_val = self.min(), self.max()
-            array = self._get_compatible_value(array, relative=relative)
+            array = self._get_compatible_value(array, relative)
+            # NaN compares false with both ends, so it would pass the bounds check
+            if np.any(pd.isnull(array)):
+                msg = f"A NaN or NaT value has no index in {self}"
+                raise ValueError(msg)
+            array = _onto_grid(self, array)
         # handle out of bounds cases
         is_gt, is_lt = array > max_val, array < min_val
         if not allow_out_of_bounds and np.any(is_gt | is_lt):
@@ -1488,8 +1408,8 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
             # For samples mode, just return the raw indices (no clamping)
             if samples:
                 return array if input_array_like else array[0]
-            # For absolute mode with evenly sampled coords, compute index from value
-            if hasattr(self, "step") and self.step is not None:
+            # A nonzero step places values past either end; a zero step clamps
+            if getattr(self, "step", None):
                 indices = self._out_of_bounds_indices(array)
                 return indices if input_array_like else indices[0]
 
@@ -1589,6 +1509,17 @@ class BaseCoord(RichRepr, DascoreBaseModel, abc.ABC):
 
 
 _EXACT_GRID_FIELDS = ("step_numerator", "step_denominator", "origin_offset")
+# A float grid's own terms (see `Grid`): the first label and step of the
+# grid its labels are spaced on and that grid's length, and where in it the
+# labels start and how far apart they are, which a slice keeps from a
+# longer grid. Its labels rebuild bit for bit from them, not from its ends.
+_FLOAT_GRID_FIELDS = (
+    "grid_origin",
+    "grid_step",
+    "grid_count",
+    "grid_first",
+    "grid_stride",
+)
 # Nanoseconds per second: the tick of every exact time grid.
 _NS_PER_S = 10**9
 # A float spacing this close to a whole number of steps is on the grid;
@@ -1661,32 +1592,17 @@ def _diffs(values) -> np.ndarray:
     return np.diff(values)
 
 
-def _on_grid(deltas, step, jitter: bool = False) -> np.ndarray:
+def _on_grid(deltas, step) -> np.ndarray | None:
     """
-    The whole number of steps in each spacing, raising when one is not whole.
-
-    Ticks (time and integer) must divide exactly; floats within a relative
-    tolerance of the step. With ``jitter`` a spacing is the nearest whole
-    number of steps, at least one, and may miss it by under half a step.
+    The nearest whole number of steps in each spacing, or None where one is
+    under one step or misses a whole number of steps by half a step or more.
     """
     deltas, step = np.asarray(deltas), np.asarray(step)
     if deltas.dtype.kind in "mM":
         deltas, step = deltas.astype("timedelta64[ns]").astype(np.int64), _to_tick(step)
-    exact = np.issubdtype(deltas.dtype, np.integer)
-    if exact and not jitter:
-        counts, remainder = np.divmod(deltas, step)
-        off = remainder != 0
-    else:
-        counts = np.round(deltas / step)
-        miss = np.abs(deltas - counts * step)
-        off = 2 * miss >= np.abs(step) if jitter else miss > np.abs(step) * _GRID_RTOL
-    if jitter and np.any(counts < 1):
-        msg = f"Values are not on a grid of step {step}: two sit on one position."
-        raise CoordError(msg)
-    if np.any(off):
-        msg = f"Values are not on a grid of step {step}: spacing {deltas[off][0]}"
-        msg += ", half a step or more off it." if jitter else "."
-        raise CoordError(msg)
+    counts = np.round(deltas / step)
+    if np.any(counts < 1) or np.any(2 * np.abs(deltas - counts * step) >= np.abs(step)):
+        return None
     return counts.astype(np.int64)
 
 
@@ -1700,99 +1616,42 @@ def _stored_float_dtype(values) -> np.dtype:
     return values.dtype
 
 
-def _float_allowance(values, step) -> float:
-    """How far a float label may sit from its grid position and be on it."""
-    dtype = _stored_float_dtype(values)
+def _float_allowance(values, step, dtype=None) -> float:
+    """
+    How far a float label may sit from its grid position and be on it, in
+    units of `dtype`, else of the dtype the labels were stored in.
+    """
+    dtype = np.dtype(dtype or _stored_float_dtype(values))
     scale = dtype.type(np.max(np.abs(values)))
     ulps = _GRID_ULPS * float(np.spacing(scale))
     return max(_GRID_RTOL * abs(float(step)), ulps)
 
 
-def _grid_offsets(values, counts, step) -> tuple[np.ndarray, float]:
-    """
-    Each label's offset from its position on the grid through the first.
-
-    Positions are the running total of ``counts``. Offsets are in ticks
-    (time and integer) or units, returned with the step's size in the same,
-    so integer offsets stay exact until divided.
-    """
-    positions = np.concatenate([[0], np.cumsum(counts)])
-    if values.dtype.kind in "iumM":
-        ticks = _diffs(values)
-        if ticks.dtype.kind == "m":
-            ticks = ticks.astype("timedelta64[ns]").astype(np.int64)
-        size = abs(_to_tick(step))
-        rel = np.concatenate([[0], np.cumsum(ticks)])
-        return rel - positions * _to_tick(step), size
-    size = abs(float(step))
-    rel = np.asarray(values, dtype=np.float64) - float(values[0])
-    return rel - positions * float(step), size
-
-
-def _grid_spread(values, counts, step) -> float:
-    """
-    How far apart the labels' offsets from their grid positions spread, in steps.
-
-    Every label is checked, so drift shows even where each spacing is close
-    to a whole number of steps.
-    """
-    offsets, size = _grid_offsets(values, counts, step)
-    return float(np.max(offsets) - np.min(offsets)) / size
-
-
-def _check_drift(values, counts, step) -> None:
-    """Raise where labels at these positions drift half a step from the grid."""
-    if _grid_spread(values, counts, step) >= 1:
-        msg = (
-            f"Values are not on a grid of step {step}: they drift half a step "
-            "or more from it. State the step they follow, or snap them with "
-            "snap_coords."
-        )
-        raise CoordError(msg)
-
-
-def _on_step_grid(values, counts, step) -> bool:
-    """Whether labels at these positions sit on the step's grid, as stored."""
-    spread = _grid_spread(values, counts, step)
-    if values.dtype.kind == "f":
-        return spread * abs(float(step)) <= 2 * _float_allowance(values, step)
-    return spread == 0
-
-
-def _fitted_step(values):
-    """
-    The step fitted over the labels' span, or None where they have none.
-
-    Every label must sit within half a step of the grid fitted through the
-    end labels, and of a grid of the step kept (whole ticks of the labels'
-    own unit for integers and time), and every spacing within half a step
-    of one step, so a skipped position is never read as jitter.
-    """
-    if values.dtype.kind == "u" and int(np.max(values)) > np.iinfo(np.int64).max:
-        return None  # their spacings would wrap in int64
-    if values.dtype.kind in "mM" and _tick_scale(values.dtype) is None:
-        return None  # months and years have no fixed length
-    rel = np.concatenate([[0], np.cumsum(_diffs(values).astype(np.float64))])
-    fit = rel[-1] / (len(values) - 1)
-    if not fit or not np.isfinite(fit):
-        return None
-    # every label against the grid fitted through the end labels
-    if np.max(np.abs(rel / fit - np.arange(len(values)))) >= 0.5:
-        return None
-    if values.dtype.kind == "f":
-        step = fit
-    elif values.dtype.kind in "mM":
-        unit, count = np.datetime_data(values.dtype.str)
-        step = np.timedelta64(round(fit) * count, cast("Any", unit))
-    else:
-        step = round(fit)
-    try:
-        counts = _on_grid(_diffs(values), step, jitter=True)
-    except CoordError:
-        return None
-    if np.any(counts != 1) or _grid_spread(values, counts, step) >= 1:
-        return None
-    return step
+def _onto_grid(coord, values):
+    """Float values within a float grid's building allowance of a label, as it."""
+    grid, array = getattr(coord, "_grid", None), np.asarray(values)
+    if grid is None or grid.exact or array.dtype.kind != "f" or not array.size:
+        return values
+    first, step, slack, spacing, last = coord._lookup_terms()
+    if not step:  # every label is the first
+        return values
+    if spacing and array.size == 1:  # one value on a float64 grid, in python
+        value = float(array.item())
+        index = (value - first) / step
+        index = round(index) if math.isfinite(index) else -1
+        # the label as Grid.labels computes it, far faster for one value
+        label = last if index == grid.count - 1 else index * spacing + first
+        if not (0 <= index < grid.count and abs(label - value) <= slack):
+            return values
+        out = np.full(array.shape, label, np.promote_types(array.dtype, coord.dtype))
+        return label if isinstance(values, float) else out[()]
+    with np.errstate(all="ignore"):
+        index = np.nan_to_num(np.round((array - first) / step))
+        index = np.clip(index, 0, grid.count - 1).astype(np.int64)
+        labels = grid.labels(index, coord.dtype)
+        out = np.where(np.abs(labels - array) <= slack, labels, array)
+    # in a dtype holding both the matched labels and the unmatched values
+    return out.astype(np.promote_types(array.dtype, coord.dtype))[()]
 
 
 def _ticks_as(ticks, dtype) -> np.ndarray:
@@ -1984,22 +1843,17 @@ class Grid:
         """The labels at these indices, which may lie outside the run."""
         indices = np.asarray(indices)
         if self.exact:
-            offset = self.phase
-            ticks = (offset + indices.astype(np.int64) * self.step_num) // self.step_den
+            # whole and fractional parts, so only count * den need fit int64
+            whole, part = divmod(self.step_num, self.step_den)
+            indices = indices.astype(np.int64)
+            ticks = indices * whole + (self.phase + indices * part) // self.step_den
             return _ticks_as(self.origin + ticks, dtype)
         indices = self.k0 + indices * self.stride
         start, step = self.origin, self.step_num
         num = self.count if self.parent_count is None else self.parent_count
         if num == 1 or np.dtype(dtype).kind in "mMO":
             return np.asarray(start + indices * step, dtype=dtype)
-        # Match linspace's inferred floating dtype, rounding, and exact endpoint.
-        last = (start + step * num) - step
-        wide = np.result_type(start, last, 0.0)
-        delta = np.subtract(last, start, dtype=wide)
-        spacing = delta / (num - 1)
-        scaled = indices.astype(wide)
-        scaled = scaled / (num - 1) * delta if spacing == 0 else scaled * spacing
-        return np.where(indices == num - 1, last, scaled + start).astype(dtype)
+        return _linspace_labels(start, step, num, indices, dtype)
 
     def sliced(self, first: int, stride: int, count: int) -> Grid:
         """The run of the samples first, first + stride, ... (count of them)."""
@@ -2220,7 +2074,7 @@ def _check_grid(grid: Grid, dtype) -> None:
     num, den, count = grid.step_num, grid.step_den, grid.count
     first, last = grid.end_ticks
     wraps = min(first, last) < info.min or max(first, last) > info.max
-    if abs(count * num) + den >= 2**63 or wraps:
+    if count * den >= 2**63 or wraps:
         msg = (
             f"A grid of {count} samples with step {num}/{den} ticks from "
             f"{grid.origin} exceeds the {dtype} range."
@@ -2231,8 +2085,7 @@ def _check_grid(grid: Grid, dtype) -> None:
 def _exact_run(values, dtype: np.dtype) -> Grid:
     """Resolve the exact grid a set of range inputs describes."""
     start, stop, step = (
-        None if _is_null(v := values.get(x)) else _maybe_unpack(v)
-        for x in ("start", "stop", "step")
+        None if _is_null(v := values.get(x)) else v for x in ("start", "stop", "step")
     )
     shape = values.get("shape")
     start_tick = None if start is None else _to_tick(start)
@@ -2338,6 +2191,7 @@ def _float_run(values) -> tuple[Grid, np.dtype]:
 
 def _range_run(values) -> tuple[Grid, np.dtype]:
     """The single run, and its dtype, that a set of range inputs describes."""
+    values = {name: _maybe_unpack(value) for name, value in values.items()}
     get = values.get
     dtype = _exact_dtype(get("start"), get("stop"), get("step"), get("shape"))
     if dtype is None:
@@ -2363,9 +2217,23 @@ def _coerce_run(run, sources: dict) -> Grid | Labels | Blank:
     return run
 
 
+def _label_ends(values) -> np.ndarray | None:
+    """The least and greatest labels, missing objects skipped; None for none."""
+    if values.dtype == object:  # nanmin skips no None, nor NaN by text
+        values = values[~pd.isna(values)]
+    if not values.size:
+        return None
+    return np.asarray([np.nanmin(values), np.nanmax(values)], dtype=values.dtype)
+
+
 def _promoted(values, dtype) -> Grid | None:
     """The grid these labels are exactly, or None where no grid is."""
-    if values.ndim != 1 or len(values) < 2:
+    # Labels in years or months stay labels, as get_coord leaves them; a
+    # grid's arithmetic can't place bounds among their uneven lengths. So do
+    # labels which need not subtract, such as objects.
+    if values.ndim != 1 or len(values) < 2 or _in_calendar_unit(dtype):
+        return None
+    if np.dtype(dtype).kind not in "iufmM":
         return None
     diffs = _diffs(values)
     # A zero step would make one label answer for every sample, which
@@ -2525,18 +2393,22 @@ def _continues(prev: Grid, run: Grid) -> bool:
     return run.ideal_origin == prev.ideal_origin + prev.count * step
 
 
-def _lattice_gap(prev, run) -> int | None:
-    """Positions missing between two exact grids of one lattice, else None."""
-    if not (isinstance(prev, Grid) and isinstance(run, Grid) and prev.exact):
-        return None
-    step = Fraction(prev.step_num, prev.step_den)
-    if not step or (run.step_num, run.step_den) != (prev.step_num, prev.step_den):
-        return None
-    position = (run.ideal_origin - prev.ideal_origin) / step
-    return int(position) - len(prev) if position.denominator == 1 else None
+def _too_many_segments(count: int) -> bool:
+    """Whether ``count`` segments pass `max_index_runs`, warning if so."""
+    if count <= (limit := dc.get_config().max_index_runs):
+        return False
+    msg = (
+        f"These labels would make {count} segments, more than "
+        f"dascore.config.max_index_runs ({limit}), so they are kept as one list "
+        "with no step: fill_gaps, split_gaps, get_gaps and the refusal of "
+        "several segments no longer see those gaps. Raise "
+        "dascore.config.max_index_runs to keep them as segments."
+    )
+    warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
+    return True
 
 
-class NumericCoord(BaseCoord):
+class NumericCoord(_CoordModel, BaseNumericCoord):
     """
     A coordinate whose labels are held as an ordered sequence of runs.
 
@@ -2544,14 +2416,11 @@ class NumericCoord(BaseCoord):
     evenly sampled stretch in a handful of numbers, or
     [`Labels`](`dascore.core.coords.Labels`), which stores them. One grid is
     the evenly sampled case and answers every question by arithmetic; one
-    stored run is an arbitrary (or N-dimensional) array; several runs are a
-    coordinate with holes in it, where each boundary records a break in
-    sampling without changing any label.
-
-    How the labels are sampled is said by `step` (None where they have no
-    grid) and two independent flags: `gapped`, where positions of the grid
-    hold no sample, and `jittered`, where labels sit off it by under half a
-    step. `evenly_sampled` means a step, neither jittered nor gapped.
+    stored run is an arbitrary (or N-dimensional) array; several runs are
+    segments, each its own grid or labels, so each boundary records a break
+    in sampling without changing any label. Segments share no grid: only a
+    coordinate of one grid has a `step`, and is `evenly_sampled`. Equal
+    labels make equal coordinates, however they are split into segments.
 
     Coordinates are normally built with
     [`get_coord`](`dascore.core.coords.get_coord`) rather than directly.
@@ -2565,11 +2434,11 @@ class NumericCoord(BaseCoord):
     >>> coord = get_coord(start=0.0, stop=10.0, step=1.0)
     >>> assert coord.runs_count == 1 and coord.evenly_sampled
     >>>
-    >>> # Two runs separated by a gap.
+    >>> # Two segments separated by a gap.
     >>> other = get_coord(start=15.0, stop=25.0, step=1.0)
     >>> gappy = concat_coords(coord, other)
-    >>> assert gappy.runs_count == 2 and gappy.missing().count == 5
-    >>> assert gappy.gapped and gappy.step == 1.0
+    >>> assert gappy.runs_count == 2 and gappy.step is None
+    >>> assert gappy == get_coord(data=gappy.values)
     >>>
     >>> # Runs which continue exactly fuse back into one.
     >>> assert concat_coords(coord, get_coord(start=10.0, stop=20.0, step=1.0)) == \
@@ -2587,17 +2456,46 @@ get_coord(start=0.0, stop=20.0, step=1.0)
     dtype: Any = ""
 
     def __eq__(self, other) -> bool:
-        """Whether two coordinates hold the same labels and say the same of them."""
-        first, second = (
-            x._label_fields() if isinstance(x, NumericCoord) else x
-            for x in (self, other)
-        )
-        return sensible_model_equals(first, second)
+        """Whether two coordinates hold equal labels and units, however split."""
+        if not isinstance(other, NumericCoord):
+            return sensible_model_equals(self._label_fields(), other)
+        a, b = self._grid, other._grid
+        if a is not None and b is not None and a != b and self.shape == other.shape:
+            ends, kind = np.array([0, len(self) - 1]), self.dtype  # where most differ
+            if not np.array_equal(a.labels(ends, kind), b.labels(ends, kind)):
+                return False
+        mine, theirs = self._label_fields(), other._label_fields()
+        if sensible_model_equals(mine, theirs):
+            return True
+        if self.shape != other.shape or self.ndim != 1 or self._partial:
+            return False
+        if other._partial:
+            return False
+        for fields in (mine, theirs):  # the labels say all a step or runs do
+            fields.pop("runs"), fields.pop("step")
+        if not sensible_model_equals(mine, theirs):
+            return False
+        # the end labels first, then run by run where both split alike (equal
+        # runs hold equal labels), elsewhere a few megabytes of float64 at a
+        # time, so no grid is spelled out whole
+        size, starts = int(self.shape[0]), self._run_offsets()
+        spans = [(0, size)]
+        if np.array_equal(starts, other._run_offsets()):
+            stops = [*starts.tolist()[1:], size]
+            pairs = zip(starts.tolist(), stops, self.runs, other.runs, strict=True)
+            spans = [(a, b) for a, b, x, y in pairs if x != y]
+        for start, stop in [(0, min(size, 1)), (max(size - 1, 0), size), *spans]:
+            for low in range(start, stop, 2**18):
+                high = min(low + 2**18, stop)
+                mine, theirs = self[low:high].values, other[low:high].values
+                if not (np.array_equal(mine, theirs) or values_equal(mine, theirs)):
+                    return False
+        return True
 
     # Defined together, as the base class defines them: a class which states
     # __eq__ and not __hash__ is unhashable by a rule of python's, which
     # would replace the error the base class raises with a duller one.
-    __hash__ = BaseCoord.__hash__
+    __hash__ = _CoordModel.__hash__
 
     def __deepcopy__(self, memo=None) -> Self:
         """Copy the coordinate, keeping its sources sealed."""
@@ -2694,27 +2592,16 @@ get_coord(start=0.0, stop=20.0, step=1.0)
                 msg = "An N-dimensional coordinate holds exactly one run."
                 raise CoordError(msg)
             data["shape"] = (sum(len(x) for x in runs),)
-        data["step"] = _runs_step(runs, data.get("step"), dtype, sources)
+        # only one grid has a step; labels and segments state none
+        grid = len(runs) == 1 and isinstance(runs[0], Grid)
+        data["step"] = runs[0].step(dtype) if grid else None
         return data
 
     @classmethod
-    def from_labels(cls, values, step=None, units=None) -> Self:
-        """
-        Build a coordinate holding these labels exactly, as one stored run.
-
-        Parameters
-        ----------
-        values
-            The labels, of any shape.
-        step
-            The grid the labels sit on; every spacing is then within half a
-            step of a whole number of steps. Labels off the grid make the
-            coordinate jittered, and skipped positions make it gapped.
-        units
-            Units for the coordinate.
-        """
+    def from_labels(cls, values, units=None) -> Self:
+        """Build a coordinate holding these labels exactly, as one stored run."""
         values = np.asarray(values)
-        return cls(runs=(values,), step=step, units=units, dtype=values.dtype)
+        return cls(runs=(values,), units=units, dtype=values.dtype)
 
     # --- runs
 
@@ -2727,6 +2614,18 @@ get_coord(start=0.0, stop=20.0, step=1.0)
     def segments(self) -> tuple[NumericCoord, ...]:
         """Each run as a coordinate of its own, in order."""
         return tuple(self._with_runs((x,)) for x in self.runs)
+
+    @cached_method
+    def _lookup_terms(self) -> tuple:
+        """A float grid's first label, step and lookup slack (`_onto_grid`)."""
+        grid = cast("Grid", self._grid)
+        ends = grid.labels([0, grid.count - 1], self.dtype)
+        first, last, step = float(ends[0]), float(ends[1]), grid.step(self.dtype)
+        simple = (grid.k0, grid.stride, grid.parent_count) == (0, 1, None)
+        simple = simple and self.dtype == np.float64  # labels python can compute
+        spacing = (last - first) / max(grid.count - 1, 1) if simple else 0.0
+        slack = 2 * _float_allowance(ends, step, self.dtype)
+        return first, float(step), slack, spacing, last
 
     @property
     def _grid(self) -> Grid | None:  # type: ignore[override]
@@ -2762,15 +2661,14 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             indices = np.arange(run.count)
         return run.labels(indices, self.dtype)
 
-    def _with_runs(self, runs, dtype=None, step: Any = ...) -> Self:
+    def _with_runs(self, runs, dtype=None) -> Self:
         """A coordinate holding these runs, with this one's metadata."""
         runs = tuple(runs)
         return self.__class__(
             runs=runs,
             units=self.units,
             dtype=self.dtype if dtype is None else dtype,
-            # a step passed here is a caller saying what the runs now sit on
-            step=self.step if step is ... else step,
+            step=self.step,
             # only the arrays these runs read, so a segment copies no others
             sources={x.id: self.sources[x.id] for x in runs if isinstance(x, Labels)},
         )
@@ -2822,8 +2720,8 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         for run in self.runs:
             if isinstance(run, Grid):
                 out.append(run.labels([0, run.count - 1], self.dtype))
-            elif (values := self._run_labels(run)).size:
-                out.append(np.asarray([np.nanmin(values), np.nanmax(values)]))
+            elif (ends := _label_ends(self._run_labels(run))) is not None:
+                out.append(ends)
         return np.concatenate(out) if out else np.empty(0, dtype=self.dtype)
 
     def _min(self):
@@ -2887,75 +2785,47 @@ get_coord(start=0.0, stop=20.0, step=1.0)
     @property
     def evenly_sampled(self) -> bool:
         """
-        Whether the coordinate has a step and is neither jittered nor gapped.
+        Whether the coordinate is one grid.
 
         Examples
         --------
         >>> from dascore.core.coords import get_coord
         >>> assert get_coord(start=0, stop=10, step=1).evenly_sampled
         >>> holes = get_coord(data=[0, 1, 2, 5, 6], step=1)
-        >>> assert holes.gapped and not holes.evenly_sampled
+        >>> assert holes.runs_count == 2 and not holes.evenly_sampled
         >>> jitter = get_coord(data=[0.0, 1.1, 1.95, 3.02], step=1.0)
-        >>> assert jitter.jittered and jitter.step == 1.0
+        >>> assert jitter.step is None and not jitter.evenly_sampled
         """
-        if self._grid is not None:
-            return True
-        if _is_null(self.step) or self._partial:
-            return False
-        return not (self.jittered or self.gapped)
-
-    @property
-    def jittered(self) -> bool:
-        """Whether some label sits off the step's grid, by under half a step."""
-        return self._offset_bounds() not in (None, (0.0, 0.0))
-
-    @property
-    def gapped(self) -> bool:
-        """Whether a position of the step's grid holds no sample."""
-        if _is_null(self.step) or self._partial:
-            return False
-        return any(run_holes(self._run_records()))
-
-    @cached_method
-    def _offset_bounds(self) -> tuple[float, float] | None:
-        """
-        How far, in steps, the labels sit from the grid through the first.
-
-        None without a step; zeros where every label sits on the grid.
-        """
-        if _is_null(self.step) or self._partial:
-            return None
-        if not any(isinstance(x, Labels) for x in self.runs):
-            # grids, and seams between them, sit on the step
-            return (0.0, 0.0)
-        values = np.asarray(self.values)
-        counts = _on_grid(_diffs(values), self.step, jitter=True)
-        if _on_step_grid(values, counts, self.step):
-            return (0.0, 0.0)
-        offsets, size = _grid_offsets(values, counts, self.step)
-        return (float(np.min(offsets)) / size, float(np.max(offsets)) / size)
+        return self._grid is not None
 
     @property
     def step_exact(self) -> Fraction | None:
         """The exact spacing in coordinate units (seconds for time), or None."""
-        grid = self._grid or _common_grid(self.runs)
-        if grid is not None and grid.exact and grid.step(self.dtype) == self.step:
+        if (grid := self._grid) is not None and grid.exact:
             return grid.step_exact(self.dtype)
         return super().step_exact
 
     # --- indexing and selection
 
     def __getitem__(self, item):
-        if self._partial:
+        if (blank := self._blank) is not None:
             # Index the broadcast view without allocating the full coordinate.
             shape = self.values[item].shape
             if (
                 shape == self.shape
                 and isinstance(item, slice)
-                and item.step in (None, 1)
+                and (item.step in (None, 1) or len(self) == 1)
             ):
-                return self  # every sample, in order
-            return self._with_runs((Blank(shape),), step=None)
+                return self  # every sample, in order (one sample is either way)
+            start = stop = None
+            if isinstance(item, slice) and self.ndim == 1 and shape[0]:
+                # a kept end sample keeps its label, wherever it now sits
+                ends = {len(self) - 1: blank.stop, 0: blank.start}
+                kept = range(len(self))[item]
+                start, stop = ends.get(kept[0]), ends.get(kept[-1])
+            return self.__class__(
+                runs=(Blank(shape, start, stop),), units=self.units, dtype=self.dtype
+            )
         if isinstance(item, int | np.integer) and self.ndim == 1:
             if item >= len(self) or item < -len(self):
                 raise IndexError(f"{item} exceeds coord length of {self}")
@@ -2983,11 +2853,11 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         """
         The samples at an array of positions, evaluating only those.
 
-        Strictly monotonic positions keep the step: removing samples leaves
-        holes, not a coarser step, unless the positions are one stride
-        apart, as a strided slice is. Others (a reorder or a repeat) have
-        none.
-        None where ``item`` is not an array of positions within the coord.
+        Strictly monotonic positions leave each stretch of consecutive
+        positions its own segment on the original step, or past
+        `max_index_runs` segments one list with no step; only positions one
+        stride apart give a coarser step. Others (a reorder or a repeat) are
+        read as labels. None where ``item`` is no array of positions in it.
         """
         indices = np.asarray(item)
         if indices.dtype == np.bool_ and indices.shape == self.shape:
@@ -3008,55 +2878,28 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             )
             return self._slice_runs(span)
         stride = 1 if np.all(diffs > 0) else -1 if np.all(diffs < 0) else 0
-        if not stride or _is_null(self.step):
-            # a reorder has no step, and labels with none gain none
+        lone = len(self.runs) == 1 and isinstance(self.runs[0], Labels)
+        if not stride or not self._direction() or lone:
+            # a reorder, labels in no order, or one list of labels (an
+            # irregular axis, as dev kept it) holds no segments
             values = self._get_index_values(indices)
             return get_coord(data=values, units=self.units, snap=False)
-        edges = np.flatnonzero(diffs != stride) + 1
-        fractional = any(isinstance(x, Grid) and x.step_den > 1 for x in self.runs)
-        if len(edges) >= 64 and len(edges) * 100 >= len(indices) and not fractional:
-            # many short stretches: their labels are stored, not a run each
-            runs = [self._get_index_values(indices)]
-        else:
-            runs = []
-            for first, stop in zip(np.r_[0, edges], np.r_[edges, len(indices)]):
-                span = range(
-                    int(indices[first]), int(indices[stop - 1]) + stride, stride
-                )
-                runs.extend(self._window_runs(span, self.step))
-        with suppress(CoordError, ValidationError):
-            out = self._with_runs(runs)
-            if not self.jittered or self._kept_positions(out, indices):
-                return out
-        return self._with_runs(runs, step=None)
+        # a segment per stretch within a run, or one list past the limit
+        which = np.searchsorted(self._run_offsets(), indices, side="right")
+        edges = np.flatnonzero((diffs != stride) | (np.diff(which) != 0)) + 1
+        if _too_many_segments(len(edges) + 1):
+            return self._with_runs((self._get_index_values(indices),))
+        runs = []
+        for first, stop in zip(np.r_[0, edges], np.r_[edges, len(indices)]):
+            span = range(int(indices[first]), int(indices[stop - 1]) + stride, stride)
+            runs.extend(self._window_runs(span))
+        return self._with_runs(runs)
 
-    def _kept_positions(self, out, indices) -> bool:
-        """
-        Whether jittered labels taken at these indices keep their positions.
-
-        Positions are read back from the spacings, so jitter wider than half
-        a step between two kept labels can place them a position off; their
-        step then states nothing true.
-        """
-        values = np.asarray(self.values)
-        counts = _on_grid(_diffs(values), self.step, jitter=True)
-        kept = np.concatenate([[0], np.cumsum(counts)])[indices]
-        read = _on_grid(_diffs(out.values), out.step, jitter=True)
-        return bool(np.array_equal(np.abs(np.diff(kept)), read))
-
-    def _slice_runs(self, indices: range) -> BaseCoord:
+    def _slice_runs(self, indices: range) -> Self:
         """The coordinate holding the samples a range of positions names."""
-        # a stride multiplies every spacing, the declared step included
-        step = None if _is_null(self.step) else self.step * abs(indices.step)
-        runs = self._window_runs(indices, step)
-        # the widened step holds where the kept samples sit on it, else the
-        # runs restate one
-        if step is not None:
-            with suppress(CoordError, ValidationError):
-                return self._with_runs(runs, step=step)
-        return self._with_runs(runs, step=None)
+        return self._with_runs(self._window_runs(indices))
 
-    def _window_runs(self, indices: range, step) -> list:
+    def _window_runs(self, indices: range) -> list:
         """The runs holding the samples a range of positions names, in order."""
         stride = indices.step
         out = []
@@ -3078,22 +2921,10 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             else:
                 assert isinstance(run, Labels)  # a blank is indexed whole
                 window = run.window(first, stride, count)
-                out.append(self._promoted_labels(window, step))
+                # a trimmed window may be the grid it is
+                out.append(_promoted(self._run_labels(window), self.dtype) or window)
         # a backwards range reads the runs from the last one
         return out if stride > 0 else out[::-1]
-
-    def _promoted_labels(self, window: Labels, step) -> Grid | Labels:
-        """A trimmed window as the grid it is, unless it contradicts the step."""
-        run = _promoted(self._run_labels(window), self.dtype)
-        if run is None:
-            return window
-        if step is not None:
-            # a grid on another spacing would restate the step and swallow
-            # the positions the declared one says are missing
-            spacing = abs(_maybe_unpack(run.step(self.dtype)))
-            if spacing != abs(_maybe_unpack(step)):
-                return window
-        return run
 
     def index(self, indexer, axis: int | None = None) -> BaseCoord:
         """Index the coordinate; a slice keeps the runs, as ``coord[slice]`` does."""
@@ -3141,6 +2972,10 @@ get_coord(start=0.0, stop=20.0, step=1.0)
     def _window(self, value_1, value_2) -> slice:
         """The samples of a monotonic coordinate inside [value_1, value_2]."""
         values = self.values
+        # Promote as a comparison does; numpy's search takes durations in
+        # years or months beside fixed units by their raw ticks instead.
+        bounds = (x for x in (value_1, value_2) if x is not None)
+        np.result_type(self.dtype, *(np.asarray(x).dtype for x in bounds))
         if self.reverse_sorted:
             value_1, value_2 = value_2, value_1
             values = _negate_for_search(values)
@@ -3216,7 +3051,7 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         if (grid := self._grid) is None:
             return self._searched_index(value, forward)
         if not grid.exact:
-            return self._get_float_index(grid, value, forward)
+            return self._get_float_index(grid, _onto_grid(self, value), forward)
         if grid.step_num == 0:
             return self._get_zero_step_index(value, forward)
         if isinstance(value, Sized):
@@ -3258,9 +3093,11 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         sample or one just outside the coord.
         """
         start = self.min()
-        if forward:  # index of the first sample >= value
-            return 0 if value <= start else len(self)
-        return 0 if value >= start else -1
+        # forward: the first sample >= value; backward: the last <= value
+        hit = value <= start if forward else value >= start
+        miss = len(self) if forward else -1
+        out = np.where(hit, 0, miss)
+        return out if isinstance(value, Sized) else int(out)
 
     def _bound_ticks(self, values, forward: bool) -> np.ndarray:
         """
@@ -3301,12 +3138,16 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             return out if isinstance(value, Sized) else int(out[0])
         start, step = grid.origin, grid.step_num
         if isinstance(value, Sized):
+            if not step:
+                return self._get_zero_step_index(value, forward)
             func = np.ceil if forward else np.floor
             # Due to float weirdness we need a little bit of a fudge factor here.
             fraction = func(
                 np.round((np.atleast_1d(value) - start) / step, decimals=10)
             )
-            return fraction.astype(np.int64)
+            return self._include_reached(
+                grid, value, fraction.astype(np.int64), forward
+            )
         # Scalar fast path. A zero step is caught after the division: python
         # scalars raise, numpy scalars give inf/nan, and testing a numpy step
         # for truthiness up front costs ~10x more on this hot path.
@@ -3321,9 +3162,26 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             out = len(self) if fraction > 0 else -1
         else:
             out = math.ceil(fraction) if forward else math.floor(fraction)
+            # Drift under one sample cannot round onto the wrong whole index,
+            # so only a fractional estimate needs its neighbor checked.
+            if fraction != out:
+                out = int(self._include_reached(grid, value, out, forward))
         if (forward and out < 0) or (not forward and out >= len(self)):
             return None
         return out
+
+    def _include_reached(self, grid: Grid, value, out, forward):
+        """
+        Step an index one sample toward the bound if that label meets it.
+
+        Corrects index-arithmetic drift on long or float32 grids.
+        """
+        neighbor = out - 1 if forward else out + 1
+        labels = grid.labels(neighbor, self.dtype)
+        reached = labels >= value if forward != self.reverse_sorted else labels <= value
+        # labels past either end are extrapolated and may round onto an end
+        inside = (neighbor >= 0) & (neighbor < len(self))
+        return np.where(reached & inside, neighbor, out)
 
     def _samples_in(self, duration):
         """How many steps a duration spans, unrounded."""
@@ -3364,7 +3222,7 @@ get_coord(start=0.0, stop=20.0, step=1.0)
 
     # --- updates
 
-    @compose_docstring(doc=get_docstring(BaseCoord.change_length))
+    @compose_docstring(doc=get_docstring(_CoordModel.change_length))
     def change_length(self, length: int) -> Self:
         """
         {doc}
@@ -3373,8 +3231,9 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             if self.ndim != 1:
                 msg = "change_length only works on 1D coords."
                 raise CoordError(msg)
-            new = Blank((_validate_new_length(length),), blank.start)
-            return self._with_runs((new,))
+            if (length := _validate_new_length(length)) == len(self):
+                return self
+            return self._with_runs((Blank((length,), blank.start),))
         if (grid := self._grid) is None:
             return super().change_length(length)
         length = _validate_new_length(length)
@@ -3391,16 +3250,49 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         span = np.abs(end - first)
         return np.timedelta64(span, "ns") if dtype_time_like(self.dtype) else span
 
-    def snap(self) -> BaseCoord:
+    def snap(self, step=None, max_shift=None, warn=False) -> BaseCoord:
         """
         Snap the coordinates to evenly sampled grid points.
 
-        The min and max remain unchanged; every interior value may move
-        without bound. Stored labels on their step's grid within float
-        rounding become that grid.
+        The labels spread evenly between the min and max, or with ``step``
+        go to the nearest positions of its grid through the first. A move
+        over ``max_shift`` steps raises; one over one step warns if ``warn``
+        (`snap_coords` asks, operations snapping for their own use do not).
         """
-        if self._grid is not None or self._partial:
+        if self._partial or (self._grid is not None and step is None):
             return self
+        out = self._spread() if step is None else self._on_step(step)
+        if len(self) < 2 or (max_shift is None and not warn):
+            return out
+        moved = _shift(out, np.asarray(self.values), out.step if step is None else step)
+        if max_shift is not None and moved > max_shift:
+            msg = (
+                f"Snapping would move labels by up to {moved:.3g} steps, more "
+                f"than max_shift ({max_shift})."
+            )
+            raise CoordError(msg)
+        if warn and moved > 1:
+            msg = (
+                f"Snapping moved labels by up to {moved:.3g} steps; a gap in "
+                "them is spread over the grid. Use fill_gaps to keep it."
+            )
+            warnings.warn(msg, UserWarning, skip_file_prefixes=(_DASCORE_DIR,))
+        return out
+
+    def _on_step(self, step) -> BaseCoord:
+        """Every label at the nearest position of a step's grid through the first."""
+        values = np.asarray(self.values)
+        if dtype_time_like(self.dtype) and not is_timedelta64(step):
+            step = dc.to_timedelta64(step)
+        step = abs(step) if self._direction() >= 0 else -abs(step)
+        positions = np.rint(to_float((values - values[0]) / step)).astype(np.int64)
+        if np.any(np.diff(positions) == 0):
+            msg = f"Two labels snap onto one position of a grid of step {step}."
+            raise CoordError(msg)
+        return get_coord(data=values[0] + positions * step, step=step, units=self.units)
+
+    def _spread(self) -> BaseCoord:
+        """The labels spread evenly from the min to the max, as released."""
         min_v, max_v = self.min(), self.max()
         if len(self) == 1:
             # time deltas need to be generated for dt case, hence the subtract
@@ -3414,9 +3306,16 @@ get_coord(start=0.0, stop=20.0, step=1.0)
                     dur = max_v.astype("M8[D]") - min_v.astype("M8[D]")
                 raw = float(dc.to_timedelta64(dur).astype(np.int64)) / (len(self) - 1)
                 step = np.timedelta64(int(np.round(raw)), "ns")
+                small = raw < 1  # judged before rounding: a step is a whole tick
             else:
                 step = dur / (len(self) - 1)
-            assert step > (_TD64_ZERO if is_timedelta64(step) else 0)
+                small = not step > 0
+            if small:
+                msg = (
+                    f"The labels span {dur}, too little to spread {len(self)} "
+                    "samples over evenly, so no step can be inferred to snap them."
+                )
+                raise CoordError(msg)
         if self.reverse_sorted:
             step = -step
             start, stop = max_v, min_v + step
@@ -3425,142 +3324,7 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         out = get_coord(start=start, stop=stop, step=step, units=self.units)
         return out.change_length(len(self))
 
-    @compose_docstring(doc=get_docstring(BaseCoord.fuse))
-    def fuse(self, tolerance=None, keep_step: bool = False) -> BaseCoord:
-        """
-        {doc}
-        """
-        if self.evenly_sampled or self.ndim != 1 or not self._direction():
-            return self
-        tol = self._fit_tolerance(tolerance)
-        result, run = [], [self.runs[0]]
-        fit = self._fit_run(run, tol, keep_step)
-        for nxt in self.runs[1:]:
-            trial = [*run, nxt]
-            if (new_fit := self._fit_run(trial, tol, keep_step)) is not None:
-                run, fit = trial, new_fit
-            else:
-                result.extend(self._settled(run, fit, nxt, keep_step))
-                run, fit = [nxt], self._fit_run([nxt], tol, keep_step)
-        result.extend(self._settled(run, fit))
-        runs, dtypes = zip(*result)
-        # A re-fit spaces its labels evenly, which integers and coarse
-        # times cannot always hold; the fit says what dtype they need.
-        # a run re-fit at another cadence no longer sits on the old step
-        refits = [x for x in runs if isinstance(x, Grid) and x not in self.runs]
-        kept = all(_same_step(x.step(self.dtype), self.step) for x in refits)
-        dtype = np.result_type(*dtypes)
-        if kept:
-            # refitting jittered runs need not leave their seams on one grid
-            with suppress(CoordError, ValidationError):
-                return self._with_runs(runs, dtype=dtype)
-        return self._with_runs(runs, dtype=dtype, step=None)
-
-    def _settled(self, run, fit, nxt=None, keep_step=False) -> list[tuple]:
-        """
-        The runs a stretch becomes, with their dtypes: its fit if it has one.
-
-        A fit holding its step can end within half a step of where the next
-        run starts, or past it; the stretch then keeps its own runs, so the
-        labels stay in order and no two crowd one position. Any other fit
-        ends on the stretch's own last label.
-        """
-        if fit is None:
-            return [(run[0], self.dtype)]
-        if nxt is not None and keep_step:
-            grid, dtype = fit
-            last = grid.labels(np.array([len(grid) - 1]), dtype)[0]
-            first = self._run_labels(nxt, [0])[0]
-            ahead = first - last if self.sorted else last - first
-            if ahead * 2 < abs(grid.step(dtype)):
-                return [(x, self.dtype) for x in run]
-        return [fit]
-
-    def _fit_tolerance(self, tolerance):
-        """
-        Coerce the tolerance to the dtype expected for value deviations.
-
-        None is no bound at all, which is what an infinite count asks for.
-        """
-        if isinstance(tolerance, GapTolerance) and tolerance.count is not None:
-            if not np.isfinite(tolerance.count):
-                return None
-            # a count of steps is measured against the runs' own step
-            steps = [abs(x.step(self.dtype)) for x in self.runs if isinstance(x, Grid)]
-            tolerance = tolerance.count * get_middle_value(steps) if steps else 0
-        return self._gap_tolerance(tolerance).excess
-
-    def _fit_run(self, runs, tol, keep_step: bool = False) -> tuple | None:
-        """Fit a stretch of runs to one grid within tol, with its dtype."""
-        if len(runs) == 1 and isinstance(runs[0], Grid):
-            return runs[0], self.dtype
-        count = sum(len(x) for x in runs)
-        if count < 2:
-            return None
-        ascending = self.sorted
-        labels = [self._run_labels(x, [0, len(x) - 1]) for x in runs]
-        first = labels[0][0]
-        last = labels[-1][-1]
-        span = last - first
-        if is_timedelta64(span) or is_datetime64(first):
-            span_ns = dc.to_timedelta64(span).astype(np.int64)
-            step = np.timedelta64(int(np.round(span_ns / (count - 1))), "ns")
-            zero = dc.to_timedelta64(0)
-        else:
-            step = span / (count - 1)
-            zero = 0
-        # a lone label states no step, so it cannot disagree with one
-        stating = [x for x in runs if isinstance(x, Grid) or len(x) > 1]
-        if keep_step and stating and all(isinstance(x, Grid) for x in stating):
-            steps = [x.step(self.dtype) for x in stating]
-            shared = steps[0]
-            if shared != zero and (shared > zero) == ascending:
-                if all(_same_step(x, shared) for x in steps):
-                    step = shared
-        # Strictly monotonic runs guarantee a nonzero step matching the
-        # sort direction.
-        assert step != zero and (step > zero) == ascending
-        candidate = get_coord(
-            start=first, stop=last + step, step=step, units=self.units
-        ).change_length(count)
-        assert isinstance(candidate, NumericCoord)
-        actual = np.concatenate([self._run_labels(x) for x in runs])
-        deviation = np.max(np.abs(candidate.values - actual))
-        if tol is not None and deviation > tol:
-            return None
-        if keep_step and not self._keeps_step(runs, labels, step):
-            return None
-        # two labels within half a step would share one position, and
-        # re-fitting would push every later sample a step along
-        if keep_step and np.any(np.abs(np.diff(actual)) * 2 < abs(step)):
-            return None
-        fit = candidate.runs[0]
-        assert isinstance(fit, Grid)  # a re-fit is evenly sampled by construction
-        return fit, candidate.dtype
-
-    def _keeps_step(self, runs, labels, step) -> bool:
-        """
-        Whether any seam between these runs skips a position of their grid.
-
-        A seam two steps wide or more skips a position, whether or not the
-        later run sits on the earlier one's lattice, so it is a hole which
-        re-fitting would spread over the run. The slack absorbs nanosecond
-        rounding of fractional-rate steps and starts. A narrower seam is
-        misalignment, and stays the tolerance's business. A run of stored
-        labels is measured by the coordinate's step, or the fit's if none.
-        """
-        stored = step if _is_null(self.step) else self.step
-        steps = [x.step(self.dtype) if isinstance(x, Grid) else stored for x in runs]
-        for num in range(1, len(runs)):
-            seam = steps[num - 1] if not _is_null(steps[num - 1]) else steps[num]
-            if _is_null(seam) or not seam:
-                continue  # no grid stated, so no position to have skipped
-            span = abs(labels[num][0] - labels[num - 1][-1]) / abs(seam)
-            if span >= 2 - 1e-3:
-                return False
-        return True
-
-    @compose_docstring(doc=get_docstring(BaseCoord.update_limits))
+    @compose_docstring(doc=get_docstring(_CoordModel.update_limits))
     def update_limits(self, min=None, max=None, step=None, **kwargs) -> BaseCoord:
         """
         {doc}
@@ -3580,8 +3344,8 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         if not pd.isnull(step) and len(self):
             if self.runs_count > 1:
                 msg = (
-                    "A coordinate with holes has no single step; use fuse or "
-                    "snap to get an evenly sampled coordinate first."
+                    "A coordinate of several segments has no single step; use "
+                    "fill_gaps or snap_coords to put it on one grid first."
                 )
                 raise ParameterError(msg)
             out = self.snap().update_limits(step=step)
@@ -3609,7 +3373,10 @@ get_coord(start=0.0, stop=20.0, step=1.0)
                 out = self._with_runs((new,))
             else:
                 new_step = (max - min) / len(self)
-                out = get_coord(start=min, stop=max, step=new_step, units=self.units)
+                with providing(None):  # arithmetic on this coordinate is dascore's
+                    out = get_coord(
+                        start=min, stop=max, step=new_step, units=self.units
+                    )
             return out.new(**kwargs) if kwargs else out
         if step is not None:
             out = self._with_step(grid, step)
@@ -3626,12 +3393,13 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             step = get_compatible_values(step, type(self.step))
         # Re-resolve: the inputs pick the representation the step needs,
         # and the start comes from the grid rather than from every label.
-        out = get_coord(
-            start=grid.labels(0, self.dtype)[()],
-            step=step,
-            shape=self.shape,
-            units=self.units,
-        )
+        with providing(None):  # arithmetic on this coordinate is dascore's
+            out = get_coord(
+                start=grid.labels(0, self.dtype)[()],
+                step=step,
+                shape=self.shape,
+                units=self.units,
+            )
         assert isinstance(out, NumericCoord)
         return out
 
@@ -3691,10 +3459,7 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             info.update(shape=self.shape, dtype=self.dtype, **known)
             return get_coord(**{**info, **kwargs})
         if (grid := self._grid) is None:
-            # floored labels do not sit on a fractional lattice's rounded step
-            common = _common_grid(self.runs)
-            fractional = common is not None and common.step_den != 1
-            info.update(data=self.values, step=None if fractional else self.step)
+            info.update(data=self.values)
             return get_coord(**{**info, **kwargs})
         info["start"] = grid.labels(0, self.dtype)[()]
         info["stop"] = grid.labels(len(self), self.dtype)[()]
@@ -3745,7 +3510,8 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             return Blank(run.shape, *ends), np.result_type(self.dtype, *known)
         if isinstance(run, Labels):
             # a genuinely new array: it enters a store of its own, hashed once
-            values = convert_units(self._run_labels(run), units, self.units)
+            # asarray, since a 0-d array's label converts to a numpy scalar
+            values = np.asarray(convert_units(self._run_labels(run), units, self.units))
             return values, values.dtype
         if run.exact and run.step_den != 1:
             msg = (
@@ -3764,9 +3530,7 @@ get_coord(start=0.0, stop=20.0, step=1.0)
     # --- discontinuities
 
     def _expected_spacing(self):
-        """The spacing stored labels are held to: the step, else the median."""
-        if not _is_null(self.step):
-            return self.step
+        """The spacing stored labels are held to: their median one."""
         diffs = _diffs(self.values)
         # the median magnitude, signed with the labels' direction, so
         # either orientation judges the same spacings
@@ -3783,9 +3547,12 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             values = self.values
             diffs = _diffs(values)
             expected = self._expected_spacing()
+            off = diffs != expected
+            if values.dtype.kind == "f":  # spacings within float rounding agree
+                off = np.abs(diffs - expected) > _float_allowance(values, expected)
             return [
                 (int(i) + 1, values[i], values[i + 1], expected)
-                for i in np.flatnonzero(diffs != expected)
+                for i in np.flatnonzero(off)
             ]
         rows, offsets = [], self._run_offsets()
         for num in range(1, self.runs_count):
@@ -3799,74 +3566,34 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         """The spacing a run expects after itself, or None."""
         if isinstance(run, Grid):
             return run.step(self.dtype)
-        if not _is_null(self.step):
-            return self.step
         if len(run) > 1:
             values = self._run_labels(run, [-2, -1])
             return values[-1] - values[0]
         return None
 
-    def _holes(self) -> list[tuple]:
-        """Each hole as ``(first missing label, last missing label, count)``."""
-        step, rows = self.step, []  # signed with the runs' direction
-        skips = _skips(self.runs, step, self.dtype, self.sources)
-        for _, _, before, count, grid in skips:
-            if count and grid is None:
-                rows.append(_hole(before, step, count))
-            elif count:
-                grid = grid.sliced(len(grid), 1, count)
-                # Python integers, as a long outage overflows int64 ticks
-                ends = _ticks_as(grid.end_ticks, self.dtype)
-                rows.append((*ends, count, grid))
-        return rows
-
     @cached_method
     def _run_records(self) -> tuple[RunRecord, ...]:
-        """
-        Each run, cut at the holes inside it, as a spool index stores it.
-
-        With a step, positions count steps from the first sample, so the
-        positions between two records are holes; without one, each run is
-        a record keeping its own step, if any.
-        """
-        step, dtype = self.step, self.dtype
+        """Each segment as a spool index stores it, with a grid's step."""
         if self._partial or self.ndim != 1 or not len(self):
             count = self.shape[0] if self.ndim else 1
-            return (RunRecord(count, self.min(), self.max()),)
-        if _is_null(step):
-            return tuple(
-                RunRecord(
-                    len(run),
-                    *self._run_extent(run, 0, len(run)),
-                    step=run.step(dtype) if isinstance(run, Grid) else None,
-                )
-                for run in self.runs
-            )
-        holes: dict[int, list[tuple[int, int]]] = {}
-        for num, index, _, count, _ in _skips(self.runs, step, dtype, self.sources):
-            holes.setdefault(num, []).append((index, count))
-        out, position = [], 0
-        for num, run in enumerate(self.runs):
-            start = 0
-            for index, count in holes.get(num, ()):
-                if index:  # a hole inside a run ends a record there
-                    extent = self._run_extent(run, start, index)
-                    out.append(RunRecord(index - start, *extent, step, position))
-                    position += index - start
-                    start = index
-                position += count
-            extent = self._run_extent(run, start, len(run))
-            out.append(RunRecord(len(run) - start, *extent, step, position))
-            position += len(run) - start
+            return (RunRecord(count, *self._stated_bounds()),)
+        if len(self.runs) == 1:
+            # one run's ends are the coordinate's, which min and max cache
+            run = self.runs[0]
+            step = run.step(self.dtype) if isinstance(run, Grid) else None
+            return (RunRecord(len(run), *self._stated_bounds(), step),)
+        out = []
+        for run in self.runs:
+            grid = isinstance(run, Grid)
+            ends = self._run_labels(run, [0, run.count - 1] if grid else None)
+            step = run.step(self.dtype) if grid else None
+            try:  # objects of types which do not compare, as 1 and "a", state none
+                bounds = _label_ends(ends)
+            except TypeError:
+                bounds = None
+            low, high = (_get_nullish(self.dtype),) * 2 if bounds is None else bounds
+            out.append(RunRecord(len(run), low, high, step))
         return tuple(out)
-
-    def _run_extent(self, run, start: int, stop: int) -> tuple[Any, Any]:
-        """The least and greatest label of samples start to stop of one run."""
-        if isinstance(run, Grid):
-            ends = run.labels([start, stop - 1], self.dtype)
-        else:
-            ends = self._run_labels(run)[start:stop]
-        return np.nanmin(ends), np.nanmax(ends)
 
     # --- identity, summary and display
 
@@ -3889,31 +3616,22 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         return ("grid", origin, num, den, extra, int(run.count))
 
     def _id_components(self) -> tuple[Any, ...]:
-        """The runs, the grid they declare, and the dtype they are read as."""
+        """The runs, the dtype they are read as, and a blank one's step."""
         components: tuple[Any, ...] = (
             tuple(int(x) for x in self.shape),
             str(np.dtype(self.dtype)),
             tuple(self._run_identity(x) for x in self.runs),
         )
-        if self._grid is None and not _is_null(self.step):
+        if self._blank is not None and not _is_null(self.step):
             components += (("step", self._hash_scalar(self.step, "step")),)
         return components
 
-    def to_summary(self, dims=()) -> CoordSummary:
-        """Get the summary info about the coord: its grid, flags and runs."""
-        summary = super().to_summary(dims=dims)
+    def _summary_update(self) -> dict[str, Any]:
+        """The coordinate's grid and segments, for its summary."""
         records = self._run_records()
         update: dict[str, Any] = {"run_count": len(records)}
         if 1 < len(records) <= dc.get_config().max_index_runs:
             update["runs"] = records
-        if (bounds := self._offset_bounds()) is not None:
-            update.update(
-                step=self.step,
-                jittered=self.jittered,
-                gapped=self.gapped,
-                offset_min=bounds[0],
-                offset_max=bounds[1],
-            )
         if (grid := self._grid) is not None and grid.exact:
             if _tick_scale(self.dtype) != 1:
                 # Labels in a coarser time unit floor a nanosecond grid, which
@@ -3923,7 +3641,9 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             else:
                 terms = grid.canonical()[1:]
                 update.update(zip(_EXACT_GRID_FIELDS, terms, strict=True))
-        return summary.model_copy(update=update)
+        elif grid is not None and (terms := _float_grid_terms(grid, self.dtype)):
+            update.update(zip(_FLOAT_GRID_FIELDS, terms, strict=True))
+        return update
 
     def _repr_fields(self) -> tuple[tuple[str, Text, bool], ...]:
         fields = super()._repr_fields()
@@ -3943,123 +3663,6 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             ("step", text, True) if name == "step" else (name, value, labelled)
             for name, value, labelled in fields
         )
-
-
-def _common_grid(runs) -> Grid | None:
-    """The first run when every run is an exact grid continuing its lattice."""
-    first = runs[0]
-    if not (isinstance(first, Grid) and first.exact and first.step_num):
-        return None
-    gaps = (_lattice_gap(prev, run) for prev, run in itertools.pairwise(runs))
-    return first if all(x is not None and x >= 0 for x in gaps) else None
-
-
-def _runs_step(runs, declared, dtype, sources):
-    """
-    The grid every label of a coordinate sits on, or None.
-
-    One grid states its own step. Otherwise a declared step is checked
-    against every run and every seam, and raises where it does not hold; a
-    step the runs merely share is dropped rather than raising.
-    """
-    if len(runs) == 1 and isinstance(runs[0], Grid):
-        return runs[0].step(dtype)
-    strict = not _is_null(declared)
-    if strict:
-        step = _declared_step(declared, dtype)
-    else:
-        steps = [x.step(dtype) for x in runs if isinstance(x, Grid)]
-        if len(steps) != len(runs) or len({_maybe_unpack(x) for x in steps}) != 1:
-            return None
-        step = steps[0]
-    stored = [(x, _source(sources, x, dtype)) for x in runs if isinstance(x, Labels)]
-    if strict and any(x.ndim != 1 for _, x in stored):
-        msg = "A declared step needs one-dimensional, monotonic values."
-        raise CoordError(msg)
-    # a declared step is the grid the labels sit on, not their spacing; its
-    # sign follows the labels, as a grid's does
-    magnitude = np.abs(np.asarray(step))[()]
-    edges = np.concatenate(
-        [_run_edges(x, dtype, sources) for x in runs if len(x)] or [np.empty(0)]
-    )
-    ascending = (
-        step == magnitude
-        if len(edges) < 2 or edges[-1] == edges[0]
-        else edges[-1] > edges[0]
-    )
-    step = magnitude if ascending else -magnitude
-    try:
-        # a shared step is kept only where it could also be declared
-        _check_grid_spacings(runs, step, dtype)
-        for run, values in stored:
-            if len(run) > 1 and not is_strictly_monotonic(values):
-                msg = "A declared step needs one-dimensional, monotonic values."
-                raise CoordError(msg)
-        list(_skips(runs, step, dtype, sources))
-        if stored and len(runs) > 1:  # offsets may drift across the seams too
-            values = np.concatenate(
-                [
-                    _source(sources, x, dtype)
-                    if isinstance(x, Labels)
-                    else x.labels(np.arange(len(x)), dtype)
-                    for x in runs
-                ]
-            )
-            _check_drift(values, _on_grid(_diffs(values), step, jitter=True), step)
-    except CoordError:
-        if strict:
-            raise
-        return None
-    return step
-
-
-def _check_grid_spacings(runs, step, dtype):
-    """Raise where a grid run of several samples is spaced other than the step."""
-    grids = [x for x in runs if isinstance(x, Grid) and len(x) > 1]
-    spacings = [x.step(dtype) for x in grids]
-    # a fractional grid holds only its own rounded step, on one shared lattice
-    fractional = any(x.exact and x.step_num % x.step_den for x in grids) and (
-        (grid := _common_grid(runs)) is None
-        or not _same_step(np.abs(grid.step(dtype)), np.abs(step))
-    )
-    if fractional or (
-        spacings and np.any(np.abs(_on_grid(np.asarray(spacings), step)) != 1)
-    ):
-        msg = f"The declared step {step} contradicts a grid run's spacing."
-        raise CoordError(msg)
-
-
-def _skips(runs, step, dtype, sources):
-    """
-    Yield ``(run, index, label before, count, lattice run)`` per stretch skipped.
-
-    ``run`` and ``index`` place the first sample after the stretch: the
-    run it is in and its index there, 0 for the seam before a run. Raises
-    where a spacing is not a whole number of steps. Stored labels
-    may be jittered: each of their spacings, and a seam beside them, is
-    the nearest whole number of steps, missed by under half a step. A seam
-    between runs of one lattice counts on that lattice (the run before
-    it), since floored labels of a fractional one need not divide it.
-    """
-    for num, run in enumerate(runs):
-        if num:
-            prev = runs[num - 1]
-            gap = _lattice_gap(prev, run)
-            if gap is not None and gap >= 0 and prev.step(dtype) == step:
-                yield num, 0, None, gap, prev
-            else:
-                before = _run_edges(prev, dtype, sources)[-1]
-                after = _run_edges(run, dtype, sources)[0]
-                stored = isinstance(prev, Labels) or isinstance(run, Labels)
-                deltas = _diffs([before, after])
-                count = _on_grid(deltas, step, jitter=stored)[0]
-                yield num, 0, before, int(count) - 1, None
-        if isinstance(run, Labels) and len(run) > 1:
-            values = _source(sources, run, dtype)
-            counts = _on_grid(_diffs(values), step, jitter=True)
-            _check_drift(values, counts, step)
-            for i in np.flatnonzero(counts > 1):
-                yield num, int(i) + 1, values[i], int(counts[i]) - 1, None
 
 
 def _run_edges(run, dtype, sources) -> np.ndarray:
@@ -4083,14 +3686,19 @@ def _run_span(indices: range, offset: int, length: int) -> tuple[int, int]:
     return indices.start + first * step - offset, max(stop - first, 0)
 
 
-def concat_coords(*coords, units=None) -> BaseCoord:
+def concat_coords(*coords, units=None) -> NumericCoord:
     """
     Concatenate monotonic coordinates into a single coordinate.
 
-    This operation is truth-preserving: no value is ever altered, and every
-    boundary between inputs that does not continue exactly is kept as a run
-    boundary. Use [`fuse`](`dascore.core.coords.NumericCoord.fuse`) on the
-    result for tolerance-bounded gap absorption.
+    Every boundary between inputs that does not continue exactly is kept as
+    a boundary between segments. Float grids that continue exactly fuse into
+    one grid, whose labels may differ from the inputs' by float rounding.
+    Each input label still selects its sample, unless the step is within a
+    few ulp of the labels, where a float grid cannot tell its own labels
+    apart. Other values are never altered. Segments say
+    where gaps are, never what the labels are, so equal labels make equal
+    coordinates however split; `Patch.fill_gaps` and `Patch.split_gaps` act
+    on the gaps.
 
     Parameters
     ----------
@@ -4110,8 +3718,10 @@ def concat_coords(*coords, units=None) -> BaseCoord:
     >>> c2 = get_coord(start=15.0, stop=25.0, step=1.0)
     >>> coord = concat_coords(c1, c2)
     >>> assert len(coord) == len(c1) + len(c2)
+    >>> assert coord.runs_count == 2 and coord.step is None
+    >>> assert coord == get_coord(data=coord.values)
     """
-    flat: list[NumericCoord] = []
+    flat: list[BaseNumericCoord] = []
     for coord in coords:
         if isinstance(coord, Mapping):  # model_dump round-trip payloads
             coord = get_coord(**coord)
@@ -4120,7 +3730,7 @@ def concat_coords(*coords, units=None) -> BaseCoord:
             raise CoordError(msg)
         if coord.degenerate:
             continue
-        if not isinstance(coord, NumericCoord):
+        if not isinstance(coord, BaseNumericCoord):
             msg = (
                 "concat_coords only supports numeric, monotonic coordinates, "
                 f"got {type(coord)}."
@@ -4136,9 +3746,7 @@ def concat_coords(*coords, units=None) -> BaseCoord:
     # they were given in states it.
     bounds = [x.min() for x in flat]
     ascending = multi[0].sorted if multi else len(flat) < 2 or bounds[-1] > bounds[0]
-    step = flat[0].step
     dtype = np.result_type(*[x.dtype for x in flat])
-    steps = {_maybe_unpack(x.step) for x in flat}
     sources = _union_sources(x.sources for x in flat)
     # Runs, not whole coordinates, are what may not overlap: an input can
     # hold samples which belong inside another's gap.
@@ -4150,15 +3758,7 @@ def concat_coords(*coords, units=None) -> BaseCoord:
     )
     _check_chain(parts, ascending)
     runs = tuple(itertools.chain.from_iterable(x.runs for x in parts))
-    # stored runs carry no step of their own, so the one the inputs shared
-    # is restated; it is dropped if the seams do not meet it
-    try:
-        step = _runs_step(runs, step if len(steps) == 1 else None, dtype, sources)
-    except CoordError:
-        step = None
-    return NumericCoord(
-        runs=runs, sources=sources, dtype=dtype, units=flat[0].units, step=step
-    )
+    return NumericCoord(runs=runs, sources=sources, dtype=dtype, units=flat[0].units)
 
 
 def _check_concat(coords) -> None:
@@ -4199,194 +3799,174 @@ def _check_chain(coords, ascending: bool) -> None:
             raise CoordError(msg)
 
 
-def _labels_to_runs(values, step) -> tuple[tuple, np.dtype, Any]:
-    """
-    The runs labels state, their dtype, and the step they sit on.
-
-    A declared step places them on its grid. Otherwise they are one grid
-    where one restates them, else one stored run, whose step is fitted
-    where every label sits within half a step of it.
-    """
-    if not _is_null(step):
-        return (*_step_runs(values, step), step)
+def _labels_to_runs(values) -> tuple[tuple, np.dtype]:
+    """Labels as one grid restating them (floats within the allowance), or stored."""
     if values.dtype.kind not in "iufmM":  # labels which need not subtract
-        return (values,), values.dtype, None
+        return (values,), values.dtype
     if (grid := _fractional_grid(values)) is not None and _grid_holds(
         grid, values, values.dtype
     ):
-        return (grid,), values.dtype, None
+        return (grid,), values.dtype
     steps = [_diffs(values)[0]]
     if values.dtype.kind == "f":
         steps.append((values[-1] - values[0]) / (len(values) - 1))
+    grids = []
     for spacing in steps:
         errors = (CoordError, OverflowError, TypeError, ValueError)
         with suppress(*errors), np.errstate(all="ignore"):
-            grid, _ = _range_run(
-                dict(start=values[0], step=spacing, shape=values.shape)
+            grids.append(
+                _range_run(dict(start=values[0], step=spacing, shape=values.shape))[0]
             )
-            if _grid_holds(grid, values, values.dtype):
-                return (grid,), values.dtype, None
-    return (values,), values.dtype, _fitted_step(values)
+    # a grid holding the labels exactly first, else the one spanning them
+    # if it holds them within float exactness
+    for grid in grids:
+        if _grid_holds(grid, values, values.dtype):
+            return (grid,), values.dtype
+    if grids and _restated(grids[-1], values, values.dtype):
+        return (grids[-1],), values.dtype
+    return (values,), values.dtype
+
+
+def _restated(grid: Grid, values, dtype) -> bool:
+    """Whether a grid holds these labels, float ones within twice the allowance."""
+    if _grid_holds(grid, values, dtype):
+        return True
+    if values.dtype.kind != "f" or len(grid) != len(values):
+        return False
+    with np.errstate(all="ignore"):
+        labels = grid.labels(np.arange(len(values)), dtype)
+        allowance = _float_allowance(values, grid.step(dtype))
+        return bool(np.max(np.abs(labels - values)) <= 2 * allowance)
 
 
 def _step_runs(values, step) -> tuple[tuple, np.dtype]:
     """
-    Labels placed on a declared step's grid.
-
-    Each spacing is the nearest whole number of steps; more than one is a
-    hole. Labels on the grid make one grid per stretch of consecutive
-    positions, jittered ones stay one stored run, and two labels on one
-    position, or labels drifting half a step from the grid, raise.
+    Labels placed on a declared step's grid: a grid (segment) per stretch of
+    consecutive positions where grids restate every stretch (within float
+    exactness), else one stored run with no step, as also past
+    `max_index_runs` stretches and for integers on a non-integer step.
     """
     magnitude = np.abs(np.asarray(step))[()]
     signed = magnitude if values[-1] > values[0] else -magnitude
-    counts = _on_grid(_diffs(values), signed, jitter=True)
-    if not _on_step_grid(values, counts, signed):
-        _check_drift(values, counts, signed)
+    counts = _on_grid(_diffs(values), signed)
+    fractional = values.dtype.kind in "iu" and not float(magnitude).is_integer()
+    if counts is None or fractional:
         return (values,), values.dtype
     splits = np.flatnonzero(counts != 1) + 1
-    # past a thousand samples, holes in more than a tenth of them stay stored
-    if len(values) >= 1_000 and len(splits) + 1 > len(values) // 10:
+    if _too_many_segments(len(splits) + 1):
         return (values,), values.dtype
     runs: list[Any] = []
     dtypes = [values.dtype]
     for block in np.split(values, splits):
         grid, dtype = _range_run(dict(start=block[0], step=signed, shape=block.shape))
-        # a grid of the step need not restate the labels; keep them if not
-        holds = _grid_holds(grid, block, dtype)
-        runs.append(grid if holds else block)
-        dtypes += [dtype] if holds else []
+        if not _restated(grid, block, dtype):
+            return (values,), values.dtype
+        runs.append(grid)
+        dtypes.append(dtype)
     return tuple(runs), np.result_type(*dtypes)
 
 
-def _fill_layout(
-    coord: BaseCoord, limit=None, samples: bool = False
-) -> tuple[BaseCoord, tuple[tuple[int, int, int], ...]] | None:
+def _fill_layout(coord: BaseCoord, limit=None, samples: bool = False) -> tuple | None:
     """
-    Place every run of a coordinate on one grid, filling the holes between.
+    Join a coordinate's segments onto one grid, filling the gaps between.
 
-    Returns the filled coordinate and, per run, its ``(source start, source
-    stop, target start)``, or None when there is nothing to fill. `limit`
-    and `samples` are read as in `Patch.fill_gaps`; holes past the limit
-    stay as seams. An off-grid run moves to the nearest position, and two
-    runs on one position raise.
+    Returns the filled coordinate, each piece's ``(source start, source stop,
+    target start)`` and the furthest move beyond label rounding, in steps;
+    None with nothing to fill. A gap up to `limit` joins the piece after it
+    onto the grid before it, at its nearest positions, raising where they
+    are half a step off or either side has no step.
     """
     if (
-        not isinstance(coord, NumericCoord)
+        not isinstance(coord, BaseNumericCoord)
         or coord.evenly_sampled
         or coord._partial
         or len(coord) < 2
     ):
         return None
-    pieces = _fill_pieces(coord)
-    first = pieces[0][1]
-    for _, piece in pieces[1:]:
-        if not _fill_same_step(coord, first, piece):
-            msg = (
-                f"Runs are sampled at different steps ({first.step(coord.dtype)} "
-                f"and {piece.step(coord.dtype)}); resample them to one step "
-                "before filling gaps."
-            )
-            raise CoordError(msg)
-    max_missing = _fill_limit(coord, first, limit, samples)
-    # each group: its anchor run, its filled length, and its runs' blocks
+    # each group: its anchor grid, its filled length, and its pieces' blocks
     groups: list[list] = []
-    for source, piece in pieces:
-        stop = source + len(piece)
-        if groups:
+    moved, ends = 0.0, np.array([coord.min(), coord.max()])
+    runs = cast("tuple[Any, ...]", coord.runs)  # grids and labels; no blank
+    for source, piece in zip(coord._run_offsets().tolist(), runs):
+        stop = source + piece.count
+        before = groups[-1][0] if groups else None
+        gridded = Grid in (type(piece), type(before))
+        if before is not None and gridded:
             anchor, length, blocks = groups[-1]
-            position = _fill_position(coord, anchor, piece)
+            if labels := not isinstance(anchor, Grid):
+                # labels state no step, so the gap counts on the later grid's,
+                # onto which a lone sample before it goes
+                start = coord._run_labels(anchor, [anchor.count - 1])[0]
+                spec = dict(start=start, step=piece.step(coord.dtype), shape=(1,))
+                anchor, length = _range_run(spec)[0], 1
+            position, shift = _fill_position(coord, anchor, piece)
             missing = position - length
-            if missing < 0:
-                label = coord._run_labels(piece, [0])[0]
-                msg = (
-                    f"Samples near {label} land on the same grid position "
-                    f"as the ones before them, so the gap cannot be filled."
-                )
-                raise CoordError(msg)
+            max_missing = _fill_limit(coord, anchor, limit, samples)
             if max_missing is None or missing <= max_missing:
+                if missing < 0 or shift >= 0.5 or (labels and groups[-1][1] > 1):
+                    label = coord._run_labels(piece, [0])[0]
+                    msg = (
+                        f"Cannot fill the gap before {label}: its samples "
+                        "land on the same grid position as those "
+                        "before, or are not within half a step of new ones "
+                        f"(step {anchor.step(coord.dtype)}), or follow labels "
+                        "with no step. Resample or snap first."
+                    )
+                    raise CoordError(msg)
+                step = abs(anchor.step(coord.dtype))
+                # a move within a float label's rounding is no move
+                rounding = _GRID_RTOL if coord.dtype.kind != "f" else None
+                rounding = rounding or _float_allowance(ends, step) / step
+                moved = max(moved, shift if shift > rounding else 0.0)
+                groups[-1][0] = anchor
                 blocks.append((source, stop, position))
-                groups[-1][1] = position + len(piece)
+                groups[-1][1] = position + piece.count
                 continue
-        groups.append([piece, len(piece), [(source, stop, 0)]])
+        if before is not None and not gridded and (limit is None or not samples):
+            # no step on either side: the whole seam is the gap, as a spool
+            # measures one, and no count of samples is known
+            last = coord._run_labels(before, [before.count - 1])[0]
+            seam = abs(coord._run_labels(piece, [0])[0] - last)
+            if limit is None or seam <= coord._gap_tolerance(limit).excess:
+                msg = "Filling gaps after labels with no step needs a grid; snap first."
+                raise CoordError(msg)
+        groups.append([piece, piece.count, [(source, stop, 0)]])
     if all(len(blocks) == 1 for *_, blocks in groups):
         return None
     runs, out, offset = [], [], 0
     for anchor, length, blocks in groups:
         if len(blocks) == 1:  # untouched: keep the labels as they are
             kept = coord._slice_runs(range(blocks[0][0], blocks[0][1]))
-            assert isinstance(kept, NumericCoord)
             runs.extend(kept.runs)
         else:
             runs.append(anchor.resized(length, coord.dtype))
         out.extend((start, stop, offset + pos) for start, stop, pos in blocks)
         offset += length
-    return coord._with_runs(runs), tuple(out)
+    return coord._with_runs(runs), tuple(out), moved
 
 
-def _fill_pieces(coord: NumericCoord) -> list[tuple[int, Grid]]:
-    """The runs of consecutive grid positions, each with its source offset."""
-    if coord.jittered:
-        msg = (
-            "Filling gaps needs labels on their step's grid; these sit off it. "
-            "Use snap_coords to put them on a grid first."
-        )
-        raise CoordError(msg)
-    pieces: list[tuple[int, Grid]] = []
-    grids = [x.step(coord.dtype) for x in coord.runs if isinstance(x, Grid)]
-    for run, offset in zip(coord.runs, coord._run_offsets()):
-        if isinstance(run, Grid):
-            pieces.append((int(offset), run))
-            continue
-        step = coord.step
-        if _is_null(step) and len(run) == 1 and grids:
-            step = grids[0]  # a lone sample takes the other runs' step
-        if _is_null(step):
-            msg = (
-                "Filling gaps needs a coordinate with a declared step; this one "
-                "has none. Use snap_coords or resample to put it on a grid first."
-            )
-            raise CoordError(msg)
-        values = coord._run_labels(run)
-        counts = _on_grid(_diffs(values), step)
-        edges = np.flatnonzero(counts != 1) + 1
-        for first, stop in itertools.pairwise([0, *edges.tolist(), len(values)]):
-            grid, _ = _range_run(
-                dict(start=values[first], step=step, shape=(stop - first,))
-            )
-            # a jittered coordinate, whose labels could drift, raised above
-            pieces.append((int(offset) + first, grid))
-    return pieces
-
-
-def _fill_same_step(coord: NumericCoord, first: Grid, other: Grid) -> bool:
-    """
-    Whether a run shares the first run's step.
-
-    Exactly for ticks; for floats, closely enough that the run drifts from
-    the first run's grid by a negligible fraction of a step.
-    """
-    if first.exact and other.exact:
-        return first.step_exact(coord.dtype) == other.step_exact(coord.dtype)
-    ratio = float(np.divide(other.step(coord.dtype), first.step(coord.dtype)))
-    return bool(abs(ratio - 1) * max(len(other) - 1, 1) <= _GRID_RTOL)
-
-
-def _fill_position(coord: NumericCoord, anchor: Grid, piece: Grid) -> int:
-    """The position on the anchor's grid nearest the piece's first label."""
-    label = coord._run_labels(piece, [0])[0]
-    if not anchor.exact:
+def _fill_position(coord: BaseNumericCoord, anchor: Grid, piece) -> tuple[int, float]:
+    """The anchor position nearest a piece, and its move in steps (inf: no fit)."""
+    # a grid's offsets change evenly along it, so its ends bound them
+    ends = isinstance(piece, Grid)
+    labels = coord._run_labels(piece, [0, piece.count - 1] if ends else None)
+    step = anchor.step(coord.dtype)
+    if anchor.exact:  # from the ideal positions, in ticks
+        kind = labels.dtype.kind
+        ticks = labels.astype(f"{kind}8[ns]").view(np.int64) if kind in "mM" else labels
+        rel = (ticks.astype(np.int64) - anchor.origin).astype(np.float64)
+        rel = (rel * anchor.step_den - anchor.phase) / anchor.step_num
+    else:
         start = anchor.labels(0, coord.dtype)[()]
-        return int(np.round((label - start) / anchor.step(coord.dtype)))
-    tick = _to_tick(label)
-    after = int(anchor.index_of([tick], forward=True)[0])
-    # the labels either side as the integer ticks the grid casts to dtype,
-    # so the comparison stays in Python integers and cannot wrap
-    ticks = [_to_tick(anchor.labels(pos, coord.dtype)) for pos in (after - 1, after)]
-    return after - 1 if abs(ticks[0] - tick) <= abs(ticks[1] - tick) else after
+        rel = np.asarray((labels - start) / step, dtype=np.float64)
+    positions = np.rint(rel)
+    index = [0, piece.count - 1] if ends else np.arange(piece.count)
+    consecutive = np.array_equal(positions - positions[0], index)
+    shift = float(np.max(np.abs(rel - positions))) if consecutive else math.inf
+    return int(positions[0]), shift
 
 
-def _fill_limit(coord: NumericCoord, step: Grid, limit, samples: bool):
+def _fill_limit(coord: BaseNumericCoord, step: Grid, limit, samples: bool):
     """The most missing positions a filled hole may have, or None for any."""
     if limit is None:
         return None
@@ -4405,9 +3985,11 @@ def _fill_limit(coord: NumericCoord, step: Grid, limit, samples: bool):
         if is_timedelta64(excess):
             # the limit was rounded to whole nanoseconds; allow that rounding
             excess = Fraction(2 * int(to_int(excess)) + 1, 2 * _NS_PER_S)
-        return int(Fraction(excess) // abs(exact))
-    scalar = step.step(coord.dtype)
-    return math.floor(float(np.divide(excess, np.abs(scalar))) * (1 + _GRID_RTOL))
+        whole = int(Fraction(excess) // abs(exact))
+    else:
+        ratio = float(np.divide(excess, np.abs(step.step(coord.dtype))))
+        whole = math.floor(ratio * (1 + _GRID_RTOL))
+    return max(whole - tolerance.seam, 0)  # a seam's width includes its step
 
 
 def _raise_string_coord_error(operation: str) -> NoReturn:
@@ -4416,7 +3998,7 @@ def _raise_string_coord_error(operation: str) -> NoReturn:
     raise CoordError(msg)
 
 
-class CoordString(BaseCoord):
+class CoordString(_CoordModel, BaseStringCoord):
     """A coordinate implementation for string/categorical values.
 
     See ['Coordinate Internals'](`dascore/docs/notes/coordinate_internals.qmd`) for the
@@ -4468,7 +4050,7 @@ class CoordString(BaseCoord):
         """Reject setting units on string coordinates."""
         return self.convert_units(units)
 
-    def _get_compatible_value(self, value, relative=False):
+    def _get_compatible_value(self, value, relative=False, from_end=True):
         """Normalize selectors without truncating longer string probes."""
         if relative:
             _raise_string_coord_error("relative selection")
@@ -4537,19 +4119,6 @@ class CoordString(BaseCoord):
             _raise_string_coord_error("limit updates")
         return self
 
-    def to_summary(self, dims=()) -> CoordSummary:
-        """Return a lossy summary for string coordinates."""
-        return CoordSummary(
-            min=self.min(),
-            max=self.max(),
-            step=None,
-            dtype=self.dtype,
-            units=None,
-            dims=dims,
-            len=self.shape[0] if self.ndim else 1,
-            data_id=self.data_id,
-        )
-
     def _id_components(self) -> tuple[Any, ...]:
         """Return the array payload identifying string coords."""
         return (("array", hash_array(self.values)),)
@@ -4572,6 +4141,7 @@ class CoordString(BaseCoord):
         return None if not values.size else max(values)
 
 
+@provided
 def get_coord(
     *,
     # An int names a length, producing a partial coord of that shape.
@@ -4636,16 +4206,15 @@ def get_coord(
         than recomputed, so a dump is a contract: pass back the arrays it
         named, not arrays of your own under its keys.
     snap
-        How labels without a stated step are read. False reads them exactly:
-        labels on a fitted grid, at consecutive positions, are evenly
-        sampled; labels within half a step of it (offsets and spacings) keep
-        that step and are jittered; anything else has no step. Integer and
-        time labels are judged exactly in their own tick unit, floats within
-        a few units in the last place of the dtype they were stored in. No
-        label is moved. None (default) reads them exactly too; DASCore 0.1.24
-        instead snapped labels within 0.1% of one spacing onto a grid, which
-        True still does. Unless snap is False, float labels with a declared
-        step still snap onto that step's grid within rounding.
+        How labels are read. None (default) or False reads them exactly:
+        labels a fitted grid restates at consecutive positions are that grid,
+        float ones moving by up to twice the float allowance (a millionth of
+        a step or 4 ulp in their stored dtype, whichever is larger); anything
+        else is labels with no step. False differs only in making a
+        zero-dimensional array one label. DASCore 0.1.24 instead snapped
+        labels within 0.1% of one spacing onto a grid, which True still does.
+        A declared step places labels on its grid likewise, a segment per
+        stretch of consecutive positions, up to `max_index_runs` segments.
 
     Notes
     -----
@@ -4658,6 +4227,10 @@ def get_coord(
         (data, step) - useful for length 1 arrays.
         (values)
         (values, step) - useful for length 1 arrays.
+
+    A patch class's [`Provider`](`dascore.core.provider.Provider`) can
+    build the coordinate instead; see
+    [Interfaces](`dascore/docs/notes/interfaces.qmd`).
 
     Examples
     --------
@@ -4766,8 +4339,9 @@ def get_coord(
             msg = "segments cannot be combined with other coordinate value inputs."
             raise CoordError(msg)
         out = concat_coords(*segments, units=units)
-        if not _is_null(step) and not _is_null(out.step) and step != out.step:
-            msg = f"step {step} contradicts the segments' step {out.step}."
+        steps = {abs(x.step) for x in out.segments if not _is_null(x.step)}
+        if step is not None and not _is_null(step) and steps - {abs(step)}:
+            msg = f"step {step} contradicts the segments' steps {steps}."
             raise CoordError(msg)
         return out
     if runs is not None:
@@ -4829,11 +4403,15 @@ def get_coord(
             units=units,
             dtype=dtype,
         )
-    if isinstance(data, BaseCoord):  # just return coordinate
+    if isinstance(data, _CoordModel):  # dascore's own is returned as it is
         return data
-    released = snap is not False  # a declared step forgives float rounding
+    if isinstance(data, BaseCoord):  # another package's is rebuilt as dascore's
+        return get_coord(**data.model_dump(exclude_defaults=True))
+    if isinstance(getattr(data, "dtype", None), pd.DatetimeTZDtype):
+        # timezone-aware pandas times (index, series or array) become UTC
+        data = to_datetime64(pd.DatetimeIndex(data))
     # An exact read takes a squeezed sample as one label, as readers did
-    if not isinstance(data, np.ndarray) or not (released or data.ndim):
+    if not isinstance(data, np.ndarray) or not (snap is not False or data.ndim):
         data = np.atleast_1d(data)
     if _is_text_coercible_array(data):
         if units not in (None, ""):
@@ -4850,20 +4428,7 @@ def get_coord(
         if not _is_null(step):
             return _range_coord(dict(start=data[0], step=step, shape=(1,)), units)
         return NumericCoord.from_labels(data, units=units)
-    if not _is_null(step):
-        # a declared step is a claim about the grid; snapping forgives the
-        # rounding by which float labels such as arange(n) * step miss it
-        step = _declared_step(step, data.dtype)
-        step = step[()] if isinstance(step, np.ndarray) and not step.ndim else step
-        real_step = isinstance(step, float | int | np.floating | np.integer)
-        if released and real_step and data.dtype.kind == "f" and data.ndim == 1:
-            # the labels' order gives the grid's direction
-            signed = abs(step) if data[-1] >= data[0] else -abs(step)
-            spec = dict(start=data[0], step=signed, shape=data.shape)
-            out = _range_coord(spec, units)
-            tol = abs(step) * _GRID_RTOL
-            if len(out) == len(data) and np.allclose(out.values, data, 0, tol):
-                return out
+    if not _is_null(step):  # a declared step is a claim about the grid
         return _exact_coord(data, step=step, units=units)
     if snap:  # the 0.1% snap DASCore 0.1.24 applied by default
         start, stop, step, monotonic, uniform = _maybe_get_start_stop_step(data)
@@ -4880,10 +4445,12 @@ def get_coord(
             return _released_or_exact(out, data, units)
     else:
         monotonic = data.ndim == 1 and is_strictly_monotonic(data)
-    # labels the 0.1% snap leaves alone may still be jittered
-    if monotonic and data.ndim == 1 and not pd.isnull(data).any():
+    # pandas reads time-like bytes in native order, so a big-endian label
+    # whose bytes are NaT read that way would count as null (#1646)
+    null = np.isnat(data) if dtype_time_like(data.dtype) else pd.isnull(data)
+    if monotonic and data.ndim == 1 and not null.any():
         return _exact_coord(data, units=units)
-    if not monotonic and np.all(pd.isnull(data)):
+    if not monotonic and np.all(null):
         # The values say nothing, but their type still does: an array of
         # NaT came from datetimes and should stay datetimes, as the empty
         # case above also keeps. Only a kind whose null the values can
@@ -4896,13 +4463,14 @@ def get_coord(
     return NumericCoord.from_labels(data, units=units)
 
 
-def _shift(coord, data) -> float:
+def _shift(coord, data, step=None) -> float:
     """The furthest a coordinate's label sits from the data's, in steps."""
+    step = coord.step if step is None else step
     if dtype_time_like(data.dtype):
         moved = np.abs(to_int(coord.values) - to_int(data)).astype(np.float64)
-        return float(np.max(moved)) / abs(to_int(coord.step))
+        return float(np.max(moved)) / abs(to_int(dc.to_timedelta64(step)))
     moved = np.abs(coord.values.astype(np.float64) - data.astype(np.float64))
-    return float(np.max(moved)) / abs(float(coord.step))
+    return float(np.max(moved)) / abs(float(step))
 
 
 def _released_or_exact(snapped, data, units) -> BaseCoord:
@@ -4912,25 +4480,22 @@ def _released_or_exact(snapped, data, units) -> BaseCoord:
     DASCore 0.1.24 snapped such labels onto a grid by default; ``snap=True``
     still does, unless the exact coordinate is evenly sampled too. Its
     median step can move a label half a step or more, relabelling samples
-    (#1419); jittered labels are then snapped from their end labels and
-    count instead, as `snap` does, and others keep no step.
+    (#1419); the labels are then spread evenly from their end labels, as
+    `snap` does, and kept on that grid where it moves none half a step;
+    others keep no step.
     """
     # integer and time labels the snap restates were one spacing apart,
     # which get_coord kept already; floats may round
     if data.dtype.kind == "f":
         moved = np.max(np.abs(snapped.values - data))
-        # the cheap bound first; the allowance looks at the stored dtype
-        if moved <= _GRID_RTOL * abs(snapped.step) or (
-            moved <= _float_allowance(data, snapped.step)
-        ):
+        if moved <= _float_allowance(data, snapped.step):
             return snapped
     exact = _exact_coord(data, units=units)
-    if exact.evenly_sampled:  # as a grid, which the released result was
-        return exact if exact._grid is not None else exact.snap()
+    if exact.evenly_sampled:  # float labels within float exactness of a grid
+        return exact
     if _shift(snapped, data) >= 0.5:
-        if not exact.jittered:
-            return exact
-        snapped = exact.snap()
+        spread = exact.snap()
+        return spread if _shift(spread, data) < 0.5 else exact
     return snapped
 
 
@@ -4966,6 +4531,64 @@ def _grid_terms(grid: Grid, dtype) -> tuple[int, int, int]:
     return grid.step_num, grid.step_den, offset
 
 
+def _linspace_labels(start, step, num, indices, dtype) -> np.ndarray:
+    """
+    A float grid's labels at ``indices``, as `Grid.labels` makes them.
+
+    They match linspace's inferred floating dtype, rounding and exact last
+    label. The terms may be arrays, each element a grid of more than one
+    label; ``num`` is then in the grids' dtype, as a python int would be.
+    """
+    last = (start + step * num) - step
+    wide = np.result_type(start, last, 0.0)
+    delta = np.subtract(last, start, dtype=wide)
+    spacing = delta / (num - 1)
+    scaled = np.asarray(indices).astype(wide)
+    if np.ndim(spacing):
+        scaled = np.where(spacing == 0, scaled / (num - 1) * delta, scaled * spacing)
+    else:
+        scaled = scaled / (num - 1) * delta if spacing == 0 else scaled * spacing
+    return np.where(indices == num - 1, last, scaled + start).astype(dtype)
+
+
+def _float_grid_terms(grid: Grid, dtype) -> tuple | None:
+    """
+    The ``_FLOAT_GRID_FIELDS`` terms of a float grid, or None.
+
+    Only a grid whose terms compute as the dtype's own scalars would has
+    them: numpy scalars of the dtype, or python numbers it holds beside
+    one, and a length, not zero, it counts exactly to. A python float step of 0.1
+    beside float32 labels, or a float32 step beside float64 ones, rounds
+    otherwise. Only float32 and float64 labels are placed from their grid.
+    """
+    dtype, terms = np.dtype(dtype), (grid.origin, grid.step_num)
+    count = grid.count if grid.parent_count is None else grid.parent_count
+    if grid.exact or dtype not in (np.float32, np.float64):
+        return None
+    own = (isinstance(x, int | float) or np.asarray(x).dtype == dtype for x in terms)
+    if np.result_type(*terms) != dtype or not all(own):
+        return None
+    held = (float(dtype.type(x)) == float(x) for x in terms)
+    if not 0 < count <= 2 ** (np.finfo(dtype).nmant + 1) or not all(held):
+        return None
+    return float(grid.origin), float(grid.step_num), count, grid.k0, grid.stride
+
+
+def float_grid(terms, count: int, dtype) -> Grid:
+    """The grid of ``count`` labels that ``_FLOAT_GRID_FIELDS`` terms state."""
+    origin, step, parent, first, stride = terms
+    kind = np.dtype(dtype).type
+    return Grid(
+        kind(origin),
+        kind(step),
+        0,
+        int(count),
+        k0=int(first),
+        parent_count=int(parent),
+        stride=int(stride),
+    )
+
+
 def _grid_coord(terms, units=None, dtype=None, **spec) -> BaseCoord:
     """
     The range ``spec`` states on an exact grid of ``_EXACT_GRID_FIELDS`` terms.
@@ -4989,12 +4612,14 @@ def _grid_coord(terms, units=None, dtype=None, **spec) -> BaseCoord:
 
 
 def _exact_coord(values, step=None, units=None) -> BaseCoord:
-    """The coordinate holding these labels exactly as one run."""
+    """The coordinate holding these labels, on a declared step's grids if any."""
     values = np.asarray(values)
     if not _is_null(step):
         step = _declared_step(step, values.dtype)
         if values.ndim != 1 or not is_strictly_monotonic(values):
             msg = "A declared step needs one-dimensional, monotonic values."
             raise CoordError(msg)
-    runs, dtype, step = _labels_to_runs(values, step)
-    return NumericCoord(runs=runs, units=units, dtype=dtype, step=step)
+        runs, dtype = _step_runs(values, step)
+    else:
+        runs, dtype = _labels_to_runs(values)
+    return NumericCoord(runs=runs, units=units, dtype=dtype)

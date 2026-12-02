@@ -10,8 +10,10 @@ explicitly.
 from __future__ import annotations
 
 import pickle
+from unittest import mock
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import dascore as dc
@@ -22,7 +24,10 @@ from dascore.exceptions import (
 )
 from dascore.io._index.catalog import PatchCatalog
 from dascore.io._index.planned import PlanResolver
-from dascore.units import get_quantity, m, percent, s
+from dascore.units import get_quantity, get_unit, m, percent, s
+from dascore.utils.downloader import fetch
+from dascore.utils.misc import suppress_warnings
+from dascore.warnings import DASCoreWarning
 
 
 @pytest.fixture(
@@ -36,7 +41,10 @@ def spool(request, tmp_path_factory):
     The ``*_derived`` params run every spec test over a derived
     (plan-backed) catalog via a content-preserving concatenate — the
     parity net proving one selector engine serves identity and
-    restructured spools alike.
+    restructured spools alike. That they are plan-backed shows only in the
+    catalog's resolver, which nothing public names, so it is checked there
+    (rule E): a derived spool's history would not tell a plan from an eager
+    concatenation, and checking it reads every output.
     """
     # Use 8,000 samples over 8 seconds to keep time windows narrower than a patch.
     # Distance must exceed the 10-sample selection to make that trim meaningful.
@@ -54,6 +62,14 @@ def spool(request, tmp_path_factory):
         out = out.concatenate(time=1)
         assert isinstance(out._catalog.resolver, PlanResolver)
     return out
+
+
+def _assert_as_loaded(selected, method, kwargs):
+    """The plan's outputs are those of the same plan over the loaded patches."""
+    got = list(getattr(selected, method)(**kwargs))
+    expected = list(getattr(dc.spool(list(selected)), method)(**kwargs))
+    assert len(got) == len(expected)
+    assert all(x.equals(y) for x, y in zip(got, expected, strict=True))
 
 
 class TestUnknownNames:
@@ -99,7 +115,12 @@ class TestCatalogPushdown:
     """Public spool selection composes a lazy SQLite query."""
 
     def test_coord_predicate_reaches_backend(self, spool, monkeypatch):
-        """Selection does not query all rows before applying its predicate."""
+        """
+        Selection does not query all rows before applying its predicate.
+
+        A performance guard (rule C): the queries the catalog's backend runs
+        are not public, so its backend is watched.
+        """
         catalog = spool._catalog
         backend = catalog.backend
         calls = []
@@ -143,7 +164,12 @@ class TestLazySelection:
         return _arm
 
     def test_cold_directory_select(self, tmp_path_factory, forbid_realization):
-        """A cold directory spool selects without touching the relation."""
+        """
+        A cold directory spool selects without touching the relation.
+
+        A performance guard (rule C): nothing public tells whether a
+        selection stayed a lazy view, so the catalog is asked.
+        """
         path = dc.examples.spool_to_directory(
             dc.get_example_spool("random_das"),
             path=tmp_path_factory.mktemp("lazy_select_dir"),
@@ -155,7 +181,12 @@ class TestLazySelection:
         assert selected._catalog.is_view
 
     def test_cold_memory_select(self, forbid_realization):
-        """A fresh patch-list spool selects via the catalog, lazily."""
+        """
+        A fresh patch-list spool selects via the catalog, lazily.
+
+        A performance guard (rule C): nothing public tells whether a
+        selection stayed a lazy view, so the catalog is asked.
+        """
         patches = list(dc.get_example_spool("random_das"))
         forbid_realization()
         fresh = dc.spool(patches)
@@ -163,7 +194,12 @@ class TestLazySelection:
         assert selected._catalog.is_view
 
     def test_cold_relative_select(self, forbid_realization):
-        """Relative selection defers each patch-local coordinate envelope."""
+        """
+        Relative selection defers each patch-local coordinate envelope.
+
+        A performance guard (rule C): nothing public tells whether a
+        selection stayed a lazy view, so the catalog is asked.
+        """
         patches = list(dc.get_example_spool("random_das"))
         fresh = dc.spool(patches)
         forbid_realization()
@@ -259,6 +295,20 @@ class TestSamples:
             coord = patch.get_coord("time")
             assert coord.min() == row.time_min
             assert coord.max() == row.time_max
+
+    def test_chunk_output_of_one_label_beside_a_rider(self):
+        """An output holding one label with no step selects as alone (#1679)."""
+        stepless = {"time": np.array([2.0, 5.0, 6.0])}
+        ridden = {"time": np.array([10.0, 11.0]), "label": ("time", np.array([0, 2.0]))}
+        patches = [
+            dc.Patch(data=np.zeros(len(x["time"])), coords=x, dims=("time",))
+            for x in (stepless, ridden)
+        ]
+        chunked = dc.spool(patches).chunk(time=2, keep_partial=True)
+        selected = chunked.select(time=(-2, None), samples=True)
+        expected = [x.select(time=(-2, None), samples=True) for x in chunked]
+        assert len(selected.get_contents()) == len(expected) == 4
+        assert all(x.equals(y) for x, y in zip(selected, expected, strict=True))
 
     def test_union_keeps_emptied_members(self, spool):
         """An emptied sample window keeps its members."""
@@ -427,6 +477,7 @@ class TestRelative:
         assert out.get_contents().empty
         assert list(out) == []
 
+    @pytest.mark.wasm_skip
     def test_mixed_lengths_and_positions(self, spool):
         """Counts and positional views use surviving rows before and after caching."""
         short = spool[:1].select(time=(0, 3), relative=True)
@@ -478,10 +529,14 @@ class TestRelative:
             )
             assert selected.equals(expected)
 
+    @pytest.mark.parametrize("dtype", ["int64", "float32", "float16"])
     @pytest.mark.parametrize("first_relative", [False, True])
-    def test_relative_drops_off_sample_window(self, first_relative):
-        """A later relative trim drops a regular window that fell between samples."""
-        coord = dc.get_coord(data=np.arange(4), units="m")
+    def test_relative_drops_off_sample_window(self, first_relative, dtype):
+        """
+        A later relative trim drops a regular window that fell between samples,
+        including on float32 labels.
+        """
+        coord = dc.get_coord(data=np.arange(4).astype(dtype), units="m")
         patch = dc.Patch(
             data=np.arange(4), coords={"distance": coord}, dims=("distance",)
         )
@@ -639,6 +694,399 @@ class TestRelative:
         out = spool.select(distance=(500, 600), relative=True)
         out = out.select(distance=(0, 10))
         assert len(out) == len(out.get_contents()) == len(list(out))
+
+
+class TestPlansOverLocalSelections:
+    """A plan over a sample or relative view cuts members on its own dimensions."""
+
+    @pytest.mark.parametrize(
+        "method, kwargs",
+        [
+            ("concatenate", {"rank": None}),
+            ("concatenate", {"distance": None}),
+            ("chunk", {"distance": 1}),
+        ],
+        ids=["concatenate-new", "concatenate-distance", "chunk-distance"],
+    )
+    def test_emptied_member(self, method, kwargs):
+        """A member the selection emptied is left out of the plan (#1640, #1668)."""
+        patch = dc.Patch(
+            data=np.ones((2, 5)),
+            coords={"distance": [0.0, 1.0], "time": np.arange(5) * 2.0},
+            dims=("distance", "time"),
+        )
+        # no sample lies one second in
+        selected = dc.spool([patch]).select(time=(1, 1), relative=True)
+        assert not list(getattr(selected, method)(**kwargs))
+
+    @pytest.mark.parametrize(
+        "selection",
+        [{"time": (1, 9), "samples": True}, {"time": (1, -1), "relative": True}],
+        ids=["samples", "relative"],
+    )
+    def test_other_dimension_kept_whole(self, selection):
+        """A chunk along time keeps every channel, one labelled NaN included."""
+        patch = dc.Patch(
+            data=np.arange(30.0).reshape(3, 10),
+            coords={"distance": [0.0, np.nan, 2.0], "time": np.arange(10.0)},
+            dims=("distance", "time"),
+        )
+        selected = dc.spool([patch]).select(**selection)
+        _assert_as_loaded(selected, "chunk", {"time": 4})
+
+
+@pytest.mark.wasm_skip
+class TestBoundBetweenSamples:
+    """A range bound between samples states the samples it keeps (#1127)."""
+
+    @pytest.fixture(params=["float", "integer", "datetime"])
+    def kind(self, request):
+        """Labels, a chunk of three samples, and bounds 2.5 and 10.5 samples in."""
+        start, ms = np.datetime64("2020-01-01"), np.timedelta64(1, "ms")
+        return {
+            "float": (np.arange(24.0), 3.0, (2.5, 10.5)),
+            "integer": (np.arange(24) * 10, 30, (25, 105)),
+            "datetime": (
+                start + np.arange(24) * 1000 * ms,
+                3000 * ms,
+                (start + 2500 * ms, start + 10500 * ms),
+            ),
+        }[request.param]
+
+    @staticmethod
+    def _patches(labels, count=1):
+        """``count`` contiguous patches of twelve samples on two channels."""
+        return [
+            dc.Patch(
+                data=np.arange(24.0).reshape(2, 12),
+                coords={"distance": [0.0, 1.0], "time": labels[12 * x : 12 * x + 12]},
+                dims=("distance", "time"),
+            )
+            for x in range(count)
+        ]
+
+    @staticmethod
+    def _select(spool, labels, bounds, relative):
+        """The spool selected to ``bounds``, as values or from its start."""
+        if relative:
+            bounds = tuple(x - labels[0] for x in bounds)
+        return spool.select(time=bounds, relative=relative)
+
+    @pytest.mark.parametrize("relative", [False, True])
+    def test_contents_state_kept_samples(self, kind, relative):
+        """Contents state the first and last samples loaded, not the bounds."""
+        labels, _, bounds = kind
+        out = self._select(dc.spool(self._patches(labels)), labels, bounds, relative)
+        (row,) = out.get_contents().itertuples()
+        coord = out[0].get_coord("time")
+        assert (row.time_min, row.time_max) == (coord.min(), coord.max())
+        assert (coord.min(), coord.max()) == (labels[3], labels[10])
+
+    @pytest.mark.parametrize("relative", [False, True])
+    @pytest.mark.parametrize("first", [None, {"distance": None}])
+    def test_chunk_as_loaded(self, kind, relative, first):
+        """Chunks count from the first kept sample, holding each once (#1658)."""
+        labels, length, bounds = kind
+        out = self._select(dc.spool(self._patches(labels)), labels, bounds, relative)
+        out = out if first is None else out.chunk(**first)
+        kwargs = {"time": length, "keep_partial": True}
+        _assert_as_loaded(out, "chunk", kwargs)
+
+    @pytest.mark.parametrize("relative", [False, True])
+    @pytest.mark.parametrize("on_disk", [False, True])
+    def test_holding_no_sample_left_out(self, kind, relative, on_disk, tmp_path):
+        """A range between two samples leaves the patch out (#1703)."""
+        labels, _, (low, _) = kind
+        spool = dc.spool(self._patches(labels, count=2))
+        if on_disk:
+            path = dc.examples.spool_to_directory(spool, path=tmp_path)
+            spool = dc.spool(path).update()
+        step = labels[1] - labels[0]
+        out = self._select(spool, labels, (low, low + step / 5), relative)
+        assert len(out) == len(out.get_contents()) == len(list(out)) == 0
+
+    @pytest.mark.parametrize("on_disk", [False, True])
+    def test_positions_count_patches_held(self, kind, on_disk, tmp_path):
+        """Items, slices and masks skip the patch a range holds no sample of."""
+        labels, _, (low, _) = kind
+        (first,) = self._patches(labels)
+        # half a step later, so it holds the label the range is about
+        second = first.update_coords(time=labels[:12] + (low - labels[2]))
+        spool = dc.spool([first, second])
+        if on_disk:
+            path = dc.examples.spool_to_directory(spool, path=tmp_path)
+            spool = dc.spool(path).update()
+        step = labels[1] - labels[0]
+        out = spool.select(time=(low - step / 5, low + step / 5))
+        assert len(out) == 1
+        held = [out[0], out[-1], out[0:1][0], out[np.ones(1, dtype=bool)][0]]
+        assert all(x.get_coord("time").values.tolist() == [low] for x in held)
+
+    @pytest.mark.parametrize("on_disk", [False, True])
+    def test_ranges_on_one_dimension(self, on_disk, tmp_path):
+        """Ranges on two coordinates of a dimension, holding no sample together."""
+        coords = {"x": np.arange(10.0), "y": ("x", 2 * np.arange(10.0))}
+        spool = dc.spool([dc.Patch(data=np.arange(10.0), coords=coords, dims=("x",))])
+        if on_disk:
+            path = dc.examples.spool_to_directory(spool, path=tmp_path)
+            spool = dc.spool(path).update()
+        out = spool.select(x=(0, 3)).select(y=(12, 18))
+        assert len(out) == len(out.get_contents()) == len(list(out)) == 0
+
+    @pytest.mark.parametrize("on_disk", [False, True])
+    @pytest.mark.parametrize("riding_first", [False, True])
+    def test_one_dimension_in_one_layout(self, riding_first, on_disk, tmp_path):
+        """Ranges on two coordinates sharing a dimension in one patch only."""
+        x, y = np.arange(10.0), 2 * np.arange(10.0)
+        coords = {"x": x, "y": y}
+        apart = dc.Patch(data=np.ones((10, 10)), coords=coords, dims=("x", "y"))
+        riding = dc.Patch(data=x, coords={**coords, "y": ("x", y)}, dims=("x",))
+        patches = [riding, apart] if riding_first else [apart, riding]
+        spool = dc.spool(patches)
+        if on_disk:
+            for num, patch in enumerate(patches):
+                patch.io.write(tmp_path / f"{num}.h5", "DASDAE")
+            spool = dc.spool(tmp_path).update()
+        out = spool.select(x=(0, 3)).select(y=(12, 18))
+        assert len(out) == len(out.get_contents()) == len(list(out)) == 1
+
+    def test_two_kinds_left_out(self):
+        """Beside another kind of the coordinate, the patch is still left out."""
+        dated = np.datetime64("2020-01-01") + np.arange(5) * np.timedelta64(1, "s")
+        patches = [
+            dc.Patch(data=np.zeros(5), coords={"time": x}, dims=("time",))
+            for x in (np.arange(5.0), dated)
+        ]
+        out = dc.spool(patches).select(time=(1.2, 1.4))
+        assert len(out) == len(list(out)) == 0
+
+    def test_text_range_counts_in_sql(self):
+        """
+        Text labels have no lattice to fall between, so a range counts in SQL.
+
+        A performance guard (rule C): how the catalog's backend counts is
+        not public, so its coordinate projection is watched.
+        """
+        coords = {"station": ["a", "b", "c"], "time": np.arange(4.0)}
+        patch = dc.Patch(data=np.zeros((3, 4)), coords=coords, dims=("station", "time"))
+        out = dc.spool([patch]).select(station=("a", "b"))
+        backend = out._catalog.backend
+        with mock.patch.object(backend, "_pivot_coords") as pivot:
+            assert len(out) == 1
+        pivot.assert_not_called()
+
+    def test_wide_range_counts_in_sql(self, kind):
+        """
+        A range a step wide holds a sample, so counting it projects nothing.
+
+        A performance guard (rule C): how the catalog's backend counts is
+        not public, so its coordinate projection is watched.
+        """
+        labels, _, _ = kind
+        spool = dc.spool(self._patches(labels, count=2))
+        out = spool.select(time=(labels[3], labels[4]))
+        backend = out._catalog.backend
+        with mock.patch.object(backend, "_pivot_coords") as pivot:
+            assert len(out) == 1
+        pivot.assert_not_called()
+
+    def test_joined_patches_keep_labels(self, kind):
+        """Patches joined after a selection keep their labels."""
+        labels, _, (low, high) = kind
+        spool = dc.spool(self._patches(labels, count=2))
+        out = spool.select(time=(low, high + 10 * (labels[1] - labels[0])))
+        _assert_as_loaded(out, "chunk", {"time": None})
+
+    _start = np.datetime64("2020-01-01")
+
+    @pytest.mark.parametrize(
+        "time, chain",
+        [
+            # integers on a fractional step, which a float frame rounds
+            (dc.get_coord(start=0, step=(1000, 3), shape=(400,)), [(850, 100500)]),
+            # floats far from zero, where start + k * step rounds unlike a label
+            (
+                dc.get_coord(start=1e12, step=0.1, shape=(100,)),
+                [(1e12 + 0.25, 1e12 + 9.75)],
+            ),
+            # a rounding margin wider than the step, at both ends of the grid
+            (
+                dc.get_coord(start=1e12, step=0.001, shape=(10,)),
+                [(1e12 + 0.0001, 1e12 + 0.0089)],
+            ),
+            # a fractional time grid, sliced before the value selection
+            (
+                dc.get_coord(start=_start, step=(1, 1024), shape=(40,)),
+                [
+                    {"time": (0.0025, -0.0025), "relative": True},
+                    {"time": (2, None), "samples": True},
+                    (
+                        _start + 6500 * np.timedelta64(1, "us"),
+                        _start + 30500 * np.timedelta64(1, "us"),
+                    ),
+                ],
+            ),
+        ],
+    )
+    def test_contents_hold_what_loads(self, time, chain):
+        """No end is advertised inside what loads, and a join keeps every sample."""
+        patch = dc.Patch(
+            data=np.zeros((2, len(time))),
+            coords={"distance": [0.0, 1.0], "time": time},
+            dims=("distance", "time"),
+        )
+        out = dc.spool([patch])
+        for bounds in chain:
+            out = out.select(**bounds if isinstance(bounds, dict) else {"time": bounds})
+        (row,) = out.get_contents().itertuples()
+        coord = out[0].get_coord("time")
+        assert time.min() <= row.time_min <= coord.min()
+        assert coord.max() <= row.time_max <= time.max()
+        _assert_as_loaded(out, "chunk", {"time": None})
+
+    def test_bound_near_a_sample_through_a_plan(self):
+        """A plan's outputs over a bound just short of a sample state that sample."""
+        (patch,) = self._patches(np.arange(24.0))
+        out = dc.spool([patch]).select(time=(2.95, 10.5)).chunk(distance=None)
+        view = out.select(distance=(0, 0))
+        kwargs = {"time": 3.0, "keep_partial": True}
+        _assert_as_loaded(view, "chunk", kwargs)
+        chunked = view.chunk(**kwargs)
+        assert chunked.get_contents()["time_min"].tolist() == [3.0, 6.0, 9.0]
+
+
+class TestDurationBounds:
+    """A duration coordinate reads bounds as `Patch.select` does (#1704)."""
+
+    @pytest.fixture(scope="class")
+    def patch(self):
+        """Durations from 0 to 4 s."""
+        time = np.arange(5) * np.timedelta64(1, "s")
+        return dc.Patch(data=np.arange(5.0), coords={"time": time}, dims=("time",))
+
+    @pytest.fixture(scope="class", params=["memory", "directory"])
+    def durations(self, request, patch, tmp_path_factory):
+        """The patch in a memory spool, or a directory spool of it."""
+        if request.param == "memory":
+            return dc.spool([patch])
+        path = tmp_path_factory.mktemp("durations")
+        patch.io.write(path / "p.h5", "DASDAE")
+        return dc.spool(path).update()
+
+    @pytest.mark.parametrize(
+        "bounds",
+        [
+            (1.0, 3.0),
+            (1, None),
+            ("1 seconds", "3 seconds"),
+            (1 * s, 3 * s),
+            (get_quantity("1000 ms"), 3.0),
+            (np.timedelta64(1, "s"), 3),
+        ],
+    )
+    def test_as_patch_select(self, durations, patch, bounds):
+        """Numbers and text are seconds, and quantities convert to them."""
+        expected = patch.select(time=bounds)
+        out = durations.select(time=bounds)
+        (got,) = out
+        assert got.equals(expected)
+        (row,) = out.get_contents().itertuples()
+        assert (row.time_min, row.time_max) == (
+            expected.get_coord("time").min(),
+            expected.get_coord("time").max(),
+        )
+
+    def test_between_samples(self, durations):
+        """Seconds between two samples hold none, so leave the patch out."""
+        out = durations.select(time=(1.2, 1.4))
+        assert len(out) == len(list(out)) == 0
+
+    def test_beside_numbers(self, patch):
+        """Beside numbers, a bare number keeps meaning each patch's own units."""
+        numbers = patch.update_coords(time=np.arange(5.0))
+        out = dc.spool([patch, numbers]).select(time=(1.0, 3.0))
+        expected = [x.select(time=(1.0, 3.0)) for x in (patch, numbers)]
+        assert all(x.equals(y) for x, y in zip(out, expected, strict=True))
+
+
+class TestTwoKinds:
+    """Patches stating a coordinate in two kinds each select as alone."""
+
+    @pytest.fixture(params=("plain", "rider", "stepless"))
+    def patches(self, request):
+        """
+        Patches timed in durations, plain numbers, then durations again.
+
+        A rider rides time on each; stepless numbers have no step.
+        """
+        numbers = np.array([0, 1, 3, 4, 6.0])
+        numbers = numbers if request.param == "stepless" else np.arange(5.0)
+        durations = np.arange(5) * np.timedelta64(1, "s")
+        out = []
+        for time in (durations, numbers, durations + np.timedelta64(10, "s")):
+            coords = {"time": time}
+            if request.param == "rider":
+                coords["label"] = ("time", np.arange(5.0))
+            out.append(dc.Patch(data=np.zeros(5), coords=coords, dims=("time",)))
+        return out
+
+    @pytest.mark.wasm_skip
+    @pytest.mark.parametrize(
+        "selections",
+        [
+            [{"time": (1, None), "samples": True}],
+            [{"time": (-2, None), "samples": True}],
+            [{"time": (1, None), "relative": True}],
+            [{"time": (None, -1), "relative": True}],
+            [{"time": (np.inf, None), "relative": True}],
+            [
+                {"time": (1, None), "relative": True},
+                {"time": (1, None), "samples": True},
+            ],
+            [
+                {"time": (1, None), "samples": True},
+                {"time": (1, None), "relative": True},
+            ],
+        ],
+    )
+    def test_rows_as_alone(self, patches, selections):
+        """Contents and loaded patches match each patch's spool alone (#1632, #1633)."""
+        mixed, alone = dc.spool(patches), [dc.spool([x]) for x in patches]
+        for kwargs in selections:
+            mixed = mixed.select(**kwargs)
+            alone = [x.select(**kwargs) for x in alone]
+        got = mixed.get_contents()
+        # a kind left alone keeps its dtype, as a spool of it would
+        contents = [x.get_contents() for x in alone]
+        contents = [x for x in contents if len(x)] or contents[:1]
+        expected = pd.concat(contents, ignore_index=True)
+        columns = [x for x in expected if x.endswith(("_min", "_max", "data_size"))]
+        for column in columns:
+            assert got[column].dtype == expected[column].dtype
+            values = [
+                [None if pd.isna(y) else y for y in x[column]] for x in (got, expected)
+            ]
+            assert values[0] == values[1]
+        expected = [y for x in alone for y in x]
+        assert len(mixed) == len(expected)
+        assert all(x.equals(y) for x, y in zip(mixed, expected, strict=True))
+
+    @pytest.mark.parametrize("stepless", ["numbers", "durations"])
+    @pytest.mark.parametrize("kwargs", [{"samples": True}, {"relative": True}])
+    def test_missing_step_kept(self, stepless, kwargs):
+        """A row with no step states the missing step it did before selecting."""
+        irregular = np.array([0, 1, 3, 4, 6])
+        numbers = irregular * 1.0 if stepless == "numbers" else np.arange(5.0)
+        durations = np.arange(5) if stepless == "numbers" else irregular
+        times = (durations * np.timedelta64(1, "s"), numbers)
+        patches = [
+            dc.Patch(data=np.zeros(5), coords={"time": x}, dims=("time",))
+            for x in times
+        ]
+        spool = dc.spool(patches)
+        out = spool.select(time=(1, None), **kwargs)
+        expected = spool.get_contents()["time_step"]
+        pd.testing.assert_series_equal(out.get_contents()["time_step"], expected)
 
 
 class TestMaterializedNamespaces:
@@ -1002,7 +1450,12 @@ class TestLazyOrderAndWindow:
     """sort/slice/array selection are lazy Selection specs (D2)."""
 
     def test_sort_is_lazy_and_ordered(self, tmp_path_factory):
-        """Sorting composes a spec; realization returns ordered rows."""
+        """
+        Sorting composes a spec; realization returns ordered rows.
+
+        A performance guard (rule C): that the sort stayed lazy shows only
+        in the catalog's view state.
+        """
         patches = list(dc.get_example_spool("random_das"))
         spool = dc.spool(list(reversed(patches)))
         out = spool.sort("time")
@@ -1012,7 +1465,12 @@ class TestLazyOrderAndWindow:
         assert list(out) == patches
 
     def test_slice_is_lazy_window(self):
-        """Slicing keeps the catalog state and correct membership."""
+        """
+        Slicing keeps the catalog state and correct membership.
+
+        A performance guard (rule C): that the slice stayed a lazy window
+        shows only in the catalog's id membership.
+        """
         patches = list(dc.get_example_spool("random_das"))
         spool = dc.spool(patches)
         part = spool[1:]
@@ -1104,3 +1562,207 @@ class TestNamespaceTagForm:
         """A tagged name must belong to the claimed namespace."""
         with pytest.raises(InvalidSpoolQueryError, match="not an attribute"):
             sensor_spool.select(sensor=(1, 2), _attrs="sensor")
+
+
+# plans over a spool, each loaded to its patches
+PLANS = {
+    "concatenate": lambda x: list(x.concatenate(time=None)),
+    "chunk": lambda x: list(x.chunk(time=None)),
+    "chunk_length": lambda x: list(x.chunk(time=2)),
+    "concatenate_other": lambda x: list(x.concatenate(distance=None)),
+}
+
+
+class TestEmptiedMembers:
+    """Plans drop the members a selection left without samples (#1668)."""
+
+    @staticmethod
+    def _patch(time):
+        coords = {"distance": [0, 1], "time": time}
+        data = np.arange(2.0 * len(time)).reshape(2, -1)
+        return dc.Patch(data=data, coords=coords, dims=("distance", "time"))
+
+    @pytest.mark.parametrize("relative", [False, True])
+    @pytest.mark.parametrize("plan", list(PLANS))
+    def test_all_emptied_plan_nothing(self, plan, relative):
+        """A spool whose members a selection emptied plans to no outputs."""
+        patches = [self._patch(np.arange(5.0) + x) for x in (0.0, 5.0)]
+        spool = dc.spool(patches).select(time=(1.2, 1.4), relative=relative)
+        # the selection leaves them out already (#1703)
+        assert len(spool) == len(list(spool)) == 0
+        assert PLANS[plan](spool) == []
+
+    @pytest.mark.wasm_skip
+    @pytest.mark.parametrize(
+        "selection",
+        [dict(time=(1.2, 1.4)), dict(time=(0.2, 0.3), relative=True)],
+    )
+    @pytest.mark.parametrize("plan", ["concatenate", "chunk", "concatenate_other"])
+    def test_plan_the_rest(self, plan, selection):
+        """A plan over members some emptied is the plan over the others."""
+        # whole seconds, which the selection empties, beside tenths
+        patches = [self._patch(np.arange(5.0)), self._patch(1 + np.arange(5) / 10)]
+        got = PLANS[plan](dc.spool(patches).select(**selection))
+        expected = PLANS[plan](dc.spool(patches[1:]).select(**selection))
+        assert len(got) == len(expected) == 1
+        assert got[0].equals(expected[0])
+
+    def test_large_labels_keep_their_sample(self):
+        """A one-sample selection on labels far from zero empties nothing."""
+        patch = self._patch(1e9 + np.arange(5.0))
+        spool = dc.spool([patch]).select(time=(1e9 + 2, 1e9 + 2))
+        assert [x.shape for x in PLANS["chunk"](spool)] == [(2, 1)]
+
+    @pytest.mark.wasm_skip
+    @pytest.mark.parametrize("kind", ["memory", "directory"])
+    @pytest.mark.parametrize("case", ["text", "durations"])
+    def test_unmeasured_selection_plans(self, case, kind, tmp_path):
+        """Text, and durations with no step, plan after a selection (#1687)."""
+        second = np.timedelta64(1, "s")
+        if case == "text":  # samples on text, as ranges refuse it
+            coords = {"station": ["a", "b", "c"], "time": np.arange(4.0)}
+            selections = [dict(station=(0, 2), samples=True), dict(time=(0, 1))]
+        else:
+            coords = {"station": ["a"], "time": np.array([0, 1, 5]) * second}
+            selections = [dict(time=(0 * second, 2 * second))]
+        shape = tuple(len(x) for x in coords.values())
+        patch = dc.Patch(data=np.zeros(shape), coords=coords, dims=tuple(coords))
+        spool = dc.spool([patch])
+        if kind == "directory":
+            patch.io.write(tmp_path / "p.h5", "DASDAE")
+            spool = dc.spool(tmp_path).update()
+        for selection in selections:
+            spool = spool.select(**selection)
+        (expected,) = spool
+        for plan in ("chunk", "concatenate"):
+            (got,) = PLANS[plan](spool)
+            assert got.equals(expected)
+
+    @pytest.mark.parametrize("relative", [False, True])
+    def test_stepless_emptied_dropped(self, relative):
+        """A member with no step a selection emptied is dropped by its labels."""
+        patch = self._patch(np.array([0, 1, 3, 4, 6.0]))
+        spool = dc.spool([patch]).select(time=(1.2, 1.4), relative=relative)
+        assert PLANS["chunk"](spool) == []
+
+    @pytest.mark.wasm_skip
+    @pytest.mark.parametrize("on_disk", [False, True])
+    @pytest.mark.parametrize("stepped", [True, False])
+    @pytest.mark.parametrize("plan", list(PLANS))
+    def test_rider_emptied_dropped(self, plan, stepped, on_disk, tmp_path):
+        """A member a selection on a coordinate riding a dimension emptied (#1702)."""
+        depths = [[0, 10, 20, 30.0], [0, 15, 30, 45.0]]
+        if not stepped:
+            depths = [[0, 10, 25, 30.0], [0, 15, 25, 30.0]]
+        patches = [
+            dc.Patch(
+                data=np.zeros((4, 4)),
+                coords={"depth": ("distance", x), "time": t + np.arange(4.0)},
+                dims=("distance", "time"),
+            )
+            for x, t in zip(depths, (0.0, 10.0), strict=True)
+        ]
+        spool = dc.spool(patches)
+        if on_disk:
+            path = dc.examples.spool_to_directory(spool, path=tmp_path)
+            spool = dc.spool(path).update()
+        # only the second patch has a depth from 12 to 18
+        with suppress_warnings(DASCoreWarning):  # labels with no step are read
+            outs = PLANS[plan](spool.select(depth=(12, 18)))
+        assert outs and all(x.get_array("depth").tolist() == [15] for x in outs)
+
+
+class TestUnitAttrSelection:
+    """A unit attr's selector is read as units (#1761)."""
+
+    @pytest.fixture(scope="class", params=("memory", "directory"))
+    @classmethod
+    def unit_spool(cls, request, tmp_path_factory):
+        """Patches in strain, in m/s, and without units, tagged so."""
+        base = dc.get_example_patch()
+        patches = [
+            base.update_attrs(data_units="strain", tag="strain"),
+            base.update_attrs(data_units="m/s", tag="velocity"),
+            base.update_attrs(tag="unitless"),
+        ]
+        if request.param == "memory":
+            return dc.spool(patches)
+        path = tmp_path_factory.mktemp("unit_select")
+        for patch in patches:
+            patch.io.write(path / f"{patch.attrs.tag}.h5", "DASDAE")
+        return dc.spool(path).update(progress=None)
+
+    @staticmethod
+    def _tags(spool):
+        return sorted(x.attrs.tag for x in spool)
+
+    @pytest.mark.parametrize(
+        "value", ["strain", "ϵ", get_quantity("strain"), get_unit("strain")]
+    )
+    def test_name_symbol_quantity(self, unit_spool, value):
+        """The name, the stored symbol, a quantity and a unit select alike."""
+        assert self._tags(unit_spool.select(data_units=value)) == ["strain"]
+        assert self._tags(unit_spool.unselect(data_units=value)) == [
+            "unitless",
+            "velocity",
+        ]
+
+    @pytest.mark.parametrize(
+        "value", ["m/s", "m / s", "meter/second", get_quantity("m/s")]
+    )
+    def test_compound_unit(self, unit_spool, value):
+        """A compound unit selects in any spelling."""
+        assert self._tags(unit_spool.select(data_units=value)) == ["velocity"]
+
+    @pytest.mark.parametrize("container", [list, set, tuple, np.array])
+    def test_membership(self, unit_spool, container):
+        """Each member of a membership selector is read as units."""
+        out = unit_spool.select(data_units=container(["strain", "meter/second", "K"]))
+        assert self._tags(out) == ["strain", "velocity"]
+
+    @pytest.mark.parametrize(
+        ("value", "tags"), [("foo", []), ("", []), (1, []), ("m*", ["velocity"])]
+    )
+    def test_not_a_unit(self, unit_spool, value, tags):
+        """A value which isn't a unit compares as before, a glob as a glob."""
+        assert self._tags(unit_spool.select(data_units=value)) == tags
+
+    def test_glob_spelling_a_unit(self, unit_spool):
+        """A glob which spells a unit is read as that unit: m*s is not m / s."""
+        assert self._tags(unit_spool.select(data_units="m*s")) == []
+
+    @pytest.mark.parametrize("glob", ["m?", "m[ms]"])
+    def test_glob_only_syntax(self, glob):
+        """? and [ keep a glob a glob, though some unit parsers skip them."""
+        base = dc.get_example_patch()
+        units = ("m", "mm", "ms")
+        spool = dc.spool([base.update_attrs(data_units=x, tag=x) for x in units])
+        assert self._tags(spool.select(data_units=glob)) == ["mm", "ms"]
+
+    @pytest.mark.parametrize("value", [get_quantity("ns"), [get_quantity("ns")]])
+    def test_quantity_valued_attr(self, value):
+        """An extra attr holding a quantity is still found by that quantity."""
+        patch = dc.get_example_patch().update_attrs(
+            pulse_width_units=get_quantity("ns"), tag="quantity"
+        )
+        out = dc.spool([patch]).select(pulse_width_units=value)
+        assert self._tags(out) == ["quantity"]
+
+    def test_other_unit_attr(self):
+        """Any attr named for units is read as units, kept as given too."""
+        base = dc.get_example_patch()
+        patches = [
+            base.update_attrs(pulse_width_units="ns", tag="symbol"),
+            base.update_attrs(pulse_width_units="nanoseconds", tag="name"),
+        ]
+        spool = dc.spool(patches)
+        assert self._tags(spool.select(pulse_width_units="nanosecond")) == ["symbol"]
+        assert self._tags(spool.select(pulse_width_units="nanoseconds")) == [
+            "name",
+            "symbol",
+        ]
+
+    def test_reader_states_name(self):
+        """A reader stating its unit by name is found by that name."""
+        spool = dc.spool(fetch("febus_1.h5"))
+        assert len(spool.select(data_units="nanostrain/s")) == len(spool)

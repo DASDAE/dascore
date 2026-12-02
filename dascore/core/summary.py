@@ -18,6 +18,7 @@ from dascore.constants import path_types
 from dascore.core.attrs import PatchAttrs
 from dascore.core.coords import CoordSummary
 from dascore.models import DascoreBaseModel
+from dascore.utils.array_api import _as_numpy_dtype
 from dascore.utils.attrs import _is_missing
 from dascore.utils.misc import iterate
 from dascore.utils.paths import coerce_to_upath, is_pathlike
@@ -76,11 +77,8 @@ def _get_null_step_value(summary: CoordSummary):
     return None
 
 
-# How a coordinate sits on its step, which the flat fields leave to the
-# index: a flat step is the step of a range, as it always has been.
-_UNFLATTENED_FIELDS = frozenset(
-    {"jittered", "gapped", "offset_min", "offset_max", "run_count", "runs"}
-)
+# A coordinate's segments, which the flat fields leave to the index.
+_UNFLATTENED_FIELDS = frozenset({"run_count", "runs"})
 
 
 def _flatten_coord_summary(
@@ -295,7 +293,7 @@ class PatchSummary(DascoreBaseModel):
             coords=patch.coords.to_summary_dict(),
             dims=patch.dims,
             shape=patch.shape,
-            dtype=str(np.dtype(patch.dtype)),
+            dtype=str(_as_numpy_dtype(patch.dtype)),
             source_path=patch._source.path if patch._source else "",
             source_format=patch._source.format if patch._source else "",
             source_version=patch._source.version if patch._source else "",

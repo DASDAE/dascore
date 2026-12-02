@@ -12,6 +12,8 @@ lives in [compat](`dascore.compat`).
 from __future__ import annotations
 
 import warnings
+from contextlib import contextmanager
+from contextvars import ContextVar
 from importlib import import_module
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -22,6 +24,11 @@ from array_api_compat import array_namespace as _array_namespace
 from array_api_compat import device, is_array_api_obj, to_device
 
 from dascore.compat import is_array
+from dascore.config import get_config
+from dascore.exceptions import (
+    LazyOperationError,
+    NumpyFallbackError,
+)
 from dascore.warnings import NumpyFallbackWarning
 
 __all__ = [
@@ -39,6 +46,13 @@ __all__ = [
 
 # The name reported for numpy arrays, and for array-likes numpy handles.
 NUMPY_BACKEND = "numpy"
+# The name reported for a lazy array, whose values are read only on `load`.
+LAZY_BACKEND = "lazy"
+# The operations whose conversion through NumPy has been decided already;
+# see `fallbacks_decided`.
+_DECIDED: ContextVar[frozenset[str]] = ContextVar(
+    "dascore_fallbacks_decided", default=frozenset()
+)
 
 
 def array_namespace(*arrays: Any) -> Any:
@@ -108,6 +122,78 @@ def is_foreign(array: Any) -> bool:
     return is_array_api_obj(array)
 
 
+def decide_fallback(
+    what: str,
+    how: str,
+    *,
+    lazy: bool = True,
+    refusal: Exception | None = None,
+    stacklevel: int | None = None,
+    name: str | None = None,
+) -> None:
+    """
+    Apply the `numpy_fallback` setting: refuse, warn, or say nothing.
+
+    Every conversion through NumPy made because an operation has no
+    implementation for the data's library, and every read of lazy data
+    the caller did not ask for, is decided here.
+
+    Parameters
+    ----------
+    what
+        What cannot be done as asked, which starts either message.
+    how
+        What is done instead, which the warning adds.
+    lazy
+        Whether the data are lazy: the setting, left unset, refuses for those
+        and warns for any other.
+    refusal
+        The error to raise, in place of the one made from `what`.
+    stacklevel
+        The stack level of the caller, as `warnings.warn` understands it.
+        None points the warning at the first frame outside dascore.
+    name
+        The operation which converts, if this is a conversion: one whose
+        conversion was decided already, inside `fallbacks_decided`, is not
+        asked again.
+    """
+    if name is not None and name in _DECIDED.get():
+        return
+    policy = get_config().numpy_fallback or ("raise" if lazy else "warn")
+    if policy == "raise":
+        error = LazyOperationError if lazy else NumpyFallbackError
+        raise refusal or error(
+            f"{what}, and the numpy_fallback setting refuses to convert the "
+            "data to numpy, or to read them into memory, for it."
+        )
+    if policy == "warn":
+        msg = f"{what}; {how}. The numpy_fallback setting decides this."
+        if stacklevel is None:
+            prefix = str(Path(__file__).parent.parent)
+            warnings.warn(msg, NumpyFallbackWarning, skip_file_prefixes=(prefix,))
+        else:
+            warnings.warn(msg, NumpyFallbackWarning, stacklevel=stacklevel + 1)
+
+
+@contextmanager
+def fallbacks_decided(*names: str | None):
+    """
+    Run what is inside with the conversions of the operations named decided.
+
+    A step pending on a lazy array whose operation has no kernel for the
+    array's library was put to the `numpy_fallback` setting when it was
+    chained, or when the array was moved there. Computing it, a box at a
+    time, does not ask again for that operation; any other conversion a
+    kernel makes as it runs is asked about as usual, so none is silent.
+    """
+    decided = {x for x in names if x is not None}
+    token = _DECIDED.set(_DECIDED.get() | decided)
+    try:
+        yield
+    finally:
+        _DECIDED.reset(token)
+
+
 def warn_numpy_fallback(
     name: str, backend: str, stacklevel: int = 3, skip_dascore: bool = False
 ) -> None:
@@ -127,16 +213,13 @@ def warn_numpy_fallback(
         Point the warning at the first frame outside dascore instead, for a
         caller whose depth varies.
     """
-    msg = (
-        f"{name} has no {backend} implementation; the data were converted "
-        "to numpy and the output converted back. Silence this with "
-        "dascore.utils.misc.suppress_warnings(NumpyFallbackWarning)."
+    decide_fallback(
+        f"{name} has no {backend} implementation",
+        "the data were converted to numpy and the output converted back",
+        lazy=False,
+        stacklevel=None if skip_dascore else stacklevel + 1,
+        name=name,
     )
-    if skip_dascore:
-        prefix = str(Path(__file__).parent.parent)
-        warnings.warn(msg, NumpyFallbackWarning, skip_file_prefixes=(prefix,))
-        return
-    warnings.warn(msg, NumpyFallbackWarning, stacklevel=stacklevel + 1)
 
 
 def backend_name(array: Any) -> str:
@@ -163,6 +246,48 @@ def backend_name(array: Any) -> str:
     if is_numpy(array):
         return NUMPY_BACKEND
     return namespace_name(array_namespace(array))
+
+
+def lazy_refusal(name: str) -> LazyOperationError:
+    """
+    Return the error for an operation which would have to read lazy data.
+
+    The lazy backend's answer where another backend would fall back to
+    numpy: it never reads the data behind the caller's back.
+
+    Parameters
+    ----------
+    name
+        The name of the operation, which the message states.
+
+    Examples
+    --------
+    >>> from dascore.exceptions import LazyOperationError
+    >>> from dascore.utils.array_api import lazy_refusal
+    >>>
+    >>> assert isinstance(lazy_refusal("detrend"), LazyOperationError)
+    """
+    msg = (
+        f"{name} cannot run on a lazy patch: it would have to read the data, "
+        "which the lazy backend never does behind your back. Call "
+        "patch.load() to read them into memory first."
+    )
+    return LazyOperationError(msg)
+
+
+def refuse_lazy(name: str, arrays) -> None:
+    """
+    Raise `lazy_refusal(name)` if any of `arrays` is lazy; read none of them.
+
+    Parameters
+    ----------
+    name
+        The name of the operation, which the message states.
+    arrays
+        The arrays, and anything else, an operation would read.
+    """
+    if any(is_foreign(x) and backend_name(x) == LAZY_BACKEND for x in arrays):
+        raise lazy_refusal(name)
 
 
 def namespace_name(namespace: Any) -> str:
@@ -371,6 +496,10 @@ def nan_reduce(name: str, array: Any, axis=None, keepdims: bool = False) -> Any:
 
 def _as_numpy_dtype(dtype) -> np.dtype:
     """Return numpy's dtype of the name a dtype, numpy's or another backend's, has."""
+    # A NumPy dtype is already one, and a structured one cannot be rebuilt
+    # from its name.
+    if isinstance(dtype, np.dtype):
+        return dtype
     return np.dtype(str(dtype).rsplit(".", 1)[-1])
 
 

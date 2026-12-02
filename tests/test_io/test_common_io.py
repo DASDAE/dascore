@@ -18,7 +18,6 @@ from functools import cache
 from io import BufferedIOBase, BytesIO, UnsupportedOperation
 from operator import eq, ge, le
 from pathlib import Path
-from tempfile import mkdtemp
 
 import h5py
 import numpy as np
@@ -27,12 +26,18 @@ import pytest
 
 import dascore as dc
 import dascore.core.coords as coords_module
-from dascore.constants import INVENTORY_ATTRS, STORAGE_PROVENANCE_ATTRS
+from dascore.constants import (
+    INVENTORY_ATTRS,
+    STORAGE_PROVENANCE_ATTRS,
+    VALID_DATA_TYPES,
+)
+from dascore.core.coordmanager import BaseCoordManager
 from dascore.exceptions import CoordError, ParameterError, UnknownFiberFormatError
 from dascore.io import BinaryReader, FiberIO
 from dascore.io import utils as io_utils
 from dascore.io.ai4eps import AI4EPSV1
 from dascore.io.ap_sensing import APSensingV10
+from dascore.io.aragon import AragonNetCDFV1
 from dascore.io.arrow import ArrowV1
 from dascore.io.asdf import ASDFV1
 from dascore.io.core import _default_snap, _required_resource_type
@@ -42,15 +47,19 @@ from dascore.io.febus import Febus1, Febus2, FebusBSLH5V1, FebusMTXH5V1, FebusT1
 from dascore.io.gdr import GDR_V1
 from dascore.io.h5simple import H5Simple
 from dascore.io.mseed.core import MSeedV2
-from dascore.io.netcdf import NetCDFCFV18, NetCDFNoCF
+from dascore.io.netcdf import NetCDF3V1, NetCDFCFV18, NetCDFNoCF
 from dascore.io.neubrex import NeubrexDASV1, NeubrexRFSV1
+from dascore.io.nokia import NokiaOFDRH5V1, NokiaOFDRV1
 from dascore.io.odh4 import ODH4V1
-from dascore.io.optodas import OptoDASV8
+from dascore.io.optodas import OptoDASV7, OptoDASV8
 from dascore.io.pickle import PickleIO
-from dascore.io.prodml import ProdMLV2_0, ProdMLV2_1
+from dascore.io.prodml import ProdMLFlatV1, ProdMLV2_0, ProdMLV2_1
+from dascore.io.puniu import PuniuV1
+from dascore.io.rsf import RSFV1
+from dascore.io.sac import SacV6, SacV7
 from dascore.io.segy import SegyV1_0
 from dascore.io.sentek import SentekV5
-from dascore.io.silixah5 import SilixaH5V1, SilixaH5V2
+from dascore.io.silixah5 import SilixaH5V1, SilixaH5V2, SilixaH5V3
 from dascore.io.sintela import SintelaBinaryV3, SintelaProtobufV1
 from dascore.io.sr4731 import SR4731V200
 from dascore.io.tdms import TDMSFormatterV4713
@@ -69,77 +78,102 @@ from dascore.utils.hdf5 import H5Reader
 from dascore.utils.misc import all_close, iterate, order_range_tuple
 from dascore.warnings import SnapWarning
 from tests.test_io._common_io_test_utils import (
+    FixtureFile,
     get_flat_io_test,
+    get_matrix_path,
     skip_missing,
     skip_timeout,
 )
 from tests.test_io.test_asdf.test_asdf import write_asdf
+from tests.test_io.test_puniu.test_puniu import write_puniu
+from tests.test_io.test_sac.test_sac import write_sac
 from tests.test_io.test_witsml.test_witsml import brady_like, cranfield_like
 
 # No shipped file is DASDAE version 2 yet: the current writer makes one
-# (see `_write_dasdae_v2`) so the format sits in the same matrix as the
+# (see `written_matrix_dir`) so the format sits in the same matrix as the
 # version it succeeds.
-_DASDAE_V2_PATH = Path(mkdtemp("dasdae_v2")) / "example_dasdae_v2.h5"
+_DASDAE_V2_FILE = "example_dasdae_v2.h5"
 # Nor any Arrow patch; one is written from the same example when pyarrow
 # is installed.
 _ARROW_IOS = (ArrowV1(),) if importlib.util.find_spec("pyarrow") else ()
-_ARROW_PATH = Path(mkdtemp("arrow")) / "example.arrow"
+_ARROW_FILE = "example.arrow"
 # Nor is any zarr store; one is written for each zarr format when the
 # optional dependencies are installed.
 _HAS_ZARR = all(importlib.util.find_spec(x) for x in ("zarr", "xarray"))
 _ZARR_IOS = (ZarrV3(), ZarrV2()) if _HAS_ZARR else ()
-_ZARR_PATHS = {io: Path(mkdtemp("zarr")) / "example.zarr" for io in _ZARR_IOS}
+_ZARR_FILES = {io: f"example_v{io.version}.zarr" for io in _ZARR_IOS}
 # The shipped NetCDF file is XDAS's layout, so generic NetCDF gets its own,
 # with and without a CF version.
 _HAS_NETCDF = all(importlib.util.find_spec(x) for x in ("h5netcdf", "xarray"))
 _NETCDF_IOS = (NetCDFCFV18(), NetCDFNoCF()) if _HAS_NETCDF else ()
-_NETCDF_PATHS = {io: Path(mkdtemp("netcdf")) / "example.nc" for io in _NETCDF_IOS}
+_NETCDF_FILES = {io: f"example_v{io.version}.nc" for io in _NETCDF_IOS}
 # WITSML DTS logs are written from the synthetic examples their tests build.
-_WITSML_DIR = Path(mkdtemp("witsml"))
 _WITSML_FILES = {
-    WITSMLV1411(): (_WITSML_DIR / "brady_like.xml", brady_like),
-    WITSMLV1400(): (_WITSML_DIR / "cranfield_like.xml", cranfield_like),
+    WITSMLV1411(): ("brady_like.xml", brady_like),
+    WITSMLV1400(): ("cranfield_like.xml", cranfield_like),
 }
 # No shipped file is seismic ASDF, so the example its tests build is written.
-_ASDF_PATH = Path(mkdtemp("asdf")) / "example_asdf.h5"
+_ASDF_FILE = "example_asdf.h5"
+# Nor SAC: one file per version, the second in the other byte order, each
+# big enough for the scan to be held to reading only its header.
+_SAC_FILES = {SacV6(): "v6.sac", SacV7(): "v7.sac"}
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _write_dasdae_v2():
-    """Write the version 2 example before any fixture fetches it."""
-    dc.write(dc.get_example_patch("random_das"), _DASDAE_V2_PATH, "dasdae")
-    if _ARROW_IOS:
-        dc.write(dc.get_example_patch("random_das"), _ARROW_PATH, "arrow")
-    for io, path in (_ZARR_PATHS | _NETCDF_PATHS).items():
-        writer = NetCDFCFV18() if isinstance(io, NetCDFNoCF) else io
-        writer.write(dc.get_example_patch("random_das"), path)
-    for io, path in _NETCDF_PATHS.items():
-        # H5Simple also claims a root "data" beside "time"; not under test here.
-        with h5py.File(path, "r+") as handle:
-            handle.move("data", "strain")
-            if isinstance(io, NetCDFNoCF):
-                del handle.attrs["Conventions"]
-    for path, make_text in _WITSML_FILES.values():
-        path.write_text(make_text())
-    write_asdf(_ASDF_PATH)
+def _written(name: str) -> FixtureFile:
+    """The matrix entry for a file `written_matrix_dir` writes."""
+    return FixtureFile("written_matrix_dir", name)
 
 
 # --- Fixtures
+
+
+@pytest.fixture(scope="session")
+def written_matrix_dir(tmp_path_factory):
+    """Write the matrix files no registry entry provides, and return their folder."""
+    path = tmp_path_factory.mktemp("common_io")
+    dc.write(dc.get_example_patch("random_das"), path / _DASDAE_V2_FILE, "dasdae")
+    if _ARROW_IOS:
+        dc.write(dc.get_example_patch("random_das"), path / _ARROW_FILE, "DASARROW")
+    for io, name in (_ZARR_FILES | _NETCDF_FILES).items():
+        writer = NetCDFCFV18() if isinstance(io, NetCDFNoCF) else io
+        writer.write(dc.get_example_patch("random_das"), path / name)
+    for io, name in _NETCDF_FILES.items():
+        # H5Simple also claims a root "data" beside "time"; not under test here.
+        with h5py.File(path / name, "r+") as handle:
+            handle.move("data", "strain")
+            if isinstance(io, NetCDFNoCF):
+                del handle.attrs["Conventions"]
+    for name, make_text in _WITSML_FILES.values():
+        (path / name).write_text(make_text())
+    write_asdf(path / _ASDF_FILE)
+    for (io, name), byte_order in zip(_SAC_FILES.items(), "<>", strict=True):
+        write_sac(path / name, 300_000, byte_order=byte_order, version=int(io.version))
+    return path
+
+
+@pytest.fixture(scope="session")
+def puniu_matrix_file(tmp_path_factory):
+    """A synthetic PUNIU file; no registry file exists for the format."""
+    return write_puniu(tmp_path_factory.mktemp("puniu") / "puniu.h5")
+
 
 # These fixtures are for attaching FiberIO objects to a suite of common
 # read, scan, and get_format tests that all FiberIO instances which implement
 # more than just a write method should pass.
 # The format is {FiberIO class: [path_or_fetch_name]} where fetch_name
 # is the name passed to dascore.utils.downloader.fetch to load the file.
+# A FixtureFile entry instead names a session fixture returning the path,
+# for a format with no registry file.
 # See the docs on adding a new IO format, in the contributing section,
 # for more details.
 COMMON_IO_READ_TESTS = {
     AI4EPSV1(): ("ai4eps_1.h5",),
     APSensingV10(): ("ap_sensing_1.hdf5",),
-    **{io: (str(_ARROW_PATH),) for io in _ARROW_IOS},
-    ASDFV1(): (str(_ASDF_PATH),),
+    AragonNetCDFV1(): ("aragon_netcdf_1.h5",),
+    **{io: (_written(_ARROW_FILE),) for io in _ARROW_IOS},
+    ASDFV1(): (_written(_ASDF_FILE),),
     DASDAEV1(): ("example_dasdae_event_1.h5",),
-    DASDAEV2(): (str(_DASDAE_V2_PATH),),
+    DASDAEV2(): (_written(_DASDAE_V2_FILE),),
     DASHDF5(): ("PoroTomo_iDAS_1.h5",),
     Febus1(): ("valencia_febus_example.h5",),
     Febus2(): ("febus_1.h5", "febus_2.h5"),
@@ -150,21 +184,29 @@ COMMON_IO_READ_TESTS = {
     H5Simple(): ("h5_simple_2.h5", "h5_simple_1.h5"),
     NeubrexDASV1(): ("neubrex_das_1.h5",),
     NeubrexRFSV1(): ("neubrex_dss_forge.h5", "neubrex_dts_forge.h5"),
+    NokiaOFDRV1(): ("nokia_ofdr_1",),
+    NokiaOFDRH5V1(): ("nokia_ofdr_downsampled_1.h5",),
     ODH4V1(): ("optasense_odh4_1.h5",),
     # decimated_optodas.hdf5 is the #419 regression file; it is in the matrix
     # so every contract runs over it, not only a read.
     OptoDASV8(): ("opto_das_1.hdf5", "decimated_optodas.hdf5"),
+    OptoDASV7(): ("opto_das_v7_1.hdf5",),
     SR4731V200(): ("ofl100_1.sor", "ofl100_2.sor", "ofl100_3.sor"),
     ProdMLV2_0(): ("prodml_2.0.h5", "opta_sense_quantx_v2.h5"),
     ProdMLV2_1(): (
         "prodml_2.1.h5",
         "iDAS005_hdf5_example.626.h5",
     ),
+    ProdMLFlatV1(): ("prodml_flat_1.h5",),
+    PuniuV1(): (FixtureFile("puniu_matrix_file"),),
+    RSFV1(): ("example_dascore.rsf",),
+    **{io: (_written(name),) for io, name in _SAC_FILES.items()},
     TDMSFormatterV4713(): ("sample_tdms_file_v4713.tdms",),
     SegyV1_0(): ("conoco_segy_1.sgy",),
     SentekV5(): ("DASDMSShot00_20230328155653619.das",),
     SilixaH5V1(): ("silixa_h5_1.hdf5",),
     SilixaH5V2(): ("silixa_h5_ingv_1.h5",),
+    SilixaH5V3(): ("silixa_h5_idas2_1.h5",),
     SintelaBinaryV3(): ("sintela_binary_v3_test_1.raw",),
     SintelaProtobufV1(): ("sintela_protobuf_1.pb",),
     Terra15FormatterV4(): (
@@ -174,10 +216,11 @@ COMMON_IO_READ_TESTS = {
     Terra15FormatterV5(): ("terra15_v5_test_file.hdf5",),
     Terra15FormatterV6(): ("terra15_v6_test_file.hdf5",),
     XdasV1(): ("xdas_netcdf.nc",),
+    NetCDF3V1(): ("kolsass_dts_netcdf3.nc",),
     MSeedV2(): ("etna_9n_3chan_10s.mseed",),
     UptechH5V1(): ("uptech_as1000_1.hdf5",),
-    **{io: (str(path),) for io, path in (_ZARR_PATHS | _NETCDF_PATHS).items()},
-    **{io: (str(path),) for io, (path, _) in _WITSML_FILES.items()},
+    **{io: (_written(name),) for io, name in (_ZARR_FILES | _NETCDF_FILES).items()},
+    **{io: (_written(name),) for io, (name, _) in _WITSML_FILES.items()},
 }
 
 # This tuple is for fiber io which support a write method and can write
@@ -188,6 +231,7 @@ COMMON_IO_WRITE_TESTS = (
     PickleIO(),
     DASDAEV1(),
     DASDAEV2(),
+    RSFV1(),
     *_ZARR_IOS,
 )
 
@@ -205,9 +249,11 @@ SKIP_DATA_FILES = {
 # of the inventory's facts under a vendor spelling, in which case it belongs
 # under the canonical name, and whether it states units the reader should
 # have converted away at the parse boundary.
-# Formats which hand back the attrs stored in the file rather than building
-# them from a header, so the file, not the reader, chooses the names.
-_PASS_THROUGH_FORMATS = frozenset({"ARROW", "DASDAE", "NETCDF_CF", "ZARR"})
+# Formats which hand back the attrs stored in the file rather than mapping
+# vendor fields to attrs, so the file, not the reader, chooses the names.
+_PASS_THROUGH_FORMATS = frozenset(
+    {"DASARROW", "DASDAE", "NETCDF3", "NETCDF_CF", "ZARR", "rsf"}
+)
 
 VENDOR_ATTRS = frozenset(
     {
@@ -215,6 +261,7 @@ VENDOR_ATTRS = frozenset(
         "acqres",
         "acquisition_id",
         "acquisition_range_m",
+        "amp_scaling",
         "ampli_power",
         "amppower",
         "api",
@@ -243,7 +290,6 @@ VENDOR_ATTRS = frozenset(
         "fiberbreak",
         "fiberlength",
         "field_name",
-        "filed_name",
         "folog_a1_software_version",
         "format_version",
         "freq_fiber",
@@ -258,8 +304,8 @@ VENDOR_ATTRS = frozenset(
         "freqstep",
         "gps_status",
         "group",
-        "index_of_reflection",
         "index_of_refraction",
+        "laser_wavelength",
         "long_name",
         "metadata_recording_time",
         "magnitude",
@@ -283,6 +329,7 @@ VENDOR_ATTRS = frozenset(
         "sample_spacing_usec",
         "sampling_resolution",
         "schema_version",
+        "segy_text_header",
         "service_company_name",
         "signal_size",
         "start_channel",
@@ -434,9 +481,8 @@ def io_path_tuple(request):
     A fixture which returns io instance, path_to_file.
     This is used for common testing.
     """
-    io, fetch_name = request.param
-    with skip_timeout():
-        return io, fetch(fetch_name)
+    io, entry = request.param
+    return io, get_matrix_path(entry, request)
 
 
 @pytest.fixture(scope="session", params=get_registry_df()["name"])
@@ -485,9 +531,8 @@ def _assert_coords_attrs_match(patch):
         summary_coord = summary.get_coord_summary(dim)
         assert coord.min() == summary_coord.min
         assert coord.max() == summary_coord.max
-        # a summary states the step and how the labels sit on it
-        flags = (summary_coord.jittered, summary_coord.gapped)
-        assert flags == (coord.jittered, coord.gapped)
+        # a summary states the step of a grid and how many segments there are
+        assert summary_coord.run_count == getattr(coord, "runs_count", None)
         assert summary_coord.step is None or summary_coord.step == coord.step
 
 
@@ -558,14 +603,13 @@ class TestGetFormat:
         """Ensure a dummy h5 file the format (it isn't any fiber format)."""
         assert io_instance.get_format(generic_hdf5) is False
 
-    def test_all_other_files_arent_format(self, io_instance):
+    def test_all_other_files_arent_format(self, io_instance, request):
         """All other data files should not show up as this format."""
         for other_io, data_files in COMMON_IO_READ_TESTS.items():
             if isinstance(other_io, type(io_instance)):
                 continue
-            for key in iterate(data_files):
-                with skip_timeout():
-                    path = fetch(key)
+            for entry in iterate(data_files):
+                path = get_matrix_path(entry, request)
                 out = io_instance.get_format(path)
                 if out and isinstance(io_instance, NetCDFNoCF):
                     # It claims netCDF-written files with no CF version, such
@@ -934,7 +978,7 @@ class TestScan:
                 assert inspect.unwrap(getattr(type(reader), name)) is getattr(
                     FiberIO, name
                 )
-            if reader.name in {"WAV", "rsf"}:
+            if reader.name == "WAV":
                 continue  # Write-only formats cannot describe or load a resource.
             for name in ("get_version", "get_metadata", "read_array"):
                 assert inspect.unwrap(getattr(type(reader), name)) is not getattr(
@@ -984,7 +1028,7 @@ class TestScan:
         assert len(payloads) == len(patches)
         for payload, patch in zip(payloads, patches, strict=True):
             coords = payload.coords
-            assert isinstance(coords, dc.CoordManager)
+            assert isinstance(coords, BaseCoordManager)
             assert coords.dims == patch.dims
             assert coords.shape == patch.shape
             if not supports_exact_read:
@@ -1088,14 +1132,39 @@ class TestSnapConformance:
     """
 
     def test_default_is_in_the_signature(self, io_path_tuple):
-        """snap=None reads what the default the reader states reads."""
+        """
+        snap=None reads what the default the reader states reads; a default of
+        None (DASDAE's) decodes as True does, without the reader warning.
+        """
         io, path = io_path_tuple
         default = _default_snap(type(io))
-        assert isinstance(default, bool) or all(isinstance(x, str) for x in default)
+        names = default is None or isinstance(default, bool)
+        assert names or all(isinstance(x, str) for x in default)
         with skip_missing():
             implicit = dc.read(path)
-        explicit = dc.read(path, snap=default)
+        explicit = dc.read(path, snap=True if default is None else default)
         assert [x.coords for x in implicit] == [x.coords for x in explicit]
+
+    def test_coordinates_are_one_segment(self, io_path_tuple):
+        """Under the default snap, a reader splits no coordinate into segments."""
+        _, path = io_path_tuple
+        with skip_missing():
+            spool = dc.read(path)
+        for patch in spool:
+            for name, coord in patch.coords.coord_map.items():
+                assert getattr(coord, "runs_count", 1) == 1, name
+
+    @pytest.mark.parametrize("snap", [None, True, False, ("time",)])
+    def test_in_file_gap_is_one_segment(self, snap):
+        """Labels with a gap in one file and a stated grid stay one segment."""
+        labels = np.r_[np.arange(0.0, 10.0), np.arange(20.0, 30.0)]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the gap is reported, not hidden
+            out = io_utils.stored_coord(
+                labels, snap, name="time", where="test", start=0.0, step=1.0
+            )
+        assert out.runs_count == 1
+        np.testing.assert_array_equal(out.values, labels)
 
     def test_snap_false_moves_no_label(self, io_path_tuple, monkeypatch):
         """Nothing which puts labels on a grid runs under snap=False."""
@@ -1135,7 +1204,12 @@ class TestSnapConformance:
                     ), (snap, dim)
 
     def test_stored_labels_are_checked(self, io_path_tuple, monkeypatch):
-        """Each dimension stored unevenly is snapped by the shared, checked grid."""
+        """
+        Each dimension stored unevenly is snapped by the shared, checked grid.
+
+        Fault injection (rule B): no registered file holds labels far enough
+        off its grid to warn, so the shared check is told each one is.
+        """
         _, path = io_path_tuple
         with skip_missing():
             stored = dc.read(path, snap=False)
@@ -1205,8 +1279,10 @@ class TestWrite:
 
     def test_roundtrip(self, random_patch, written_fiber_path, fiber_io_writer):
         """If the writer can read, ensure round-tripping patch is equal."""
-        if fiber_io_writer.name in {"WAV", "rsf"}:
+        if fiber_io_writer.name == "WAV":
             pytest.skip("FiberIO doesn't implement read")
+        if fiber_io_writer.name == "rsf":
+            pytest.skip("RSF stores float32 samples; the random patch is float64")
         new = fiber_io_writer.read(written_fiber_path)[0]
         assert new == random_patch
 
@@ -1248,6 +1324,13 @@ class TestAttrVocabulary:
         for patch in _cached_read(data_file_path):
             names = set(dict(patch.attrs))
             assert not names & set(STORAGE_PROVENANCE_ATTRS)
+
+    def test_known_data_type(self, data_file_path):
+        """Readers give each registry file a data_type in VALID_DATA_TYPES."""
+        if _replays_stored_attrs(data_file_path):
+            return
+        for patch in _cached_read(data_file_path):
+            assert patch.attrs.data_type in VALID_DATA_TYPES
 
 
 class TestIntegration:

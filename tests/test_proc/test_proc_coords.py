@@ -14,13 +14,10 @@ import dascore.proc.coords as coords_module
 from dascore.compat import is_array
 from dascore.core.coords import (
     BaseCoord,
-    NumericCoord,
-    _fill_layout,
     concat_coords,
     get_coord,
 )
 from dascore.exceptions import (
-    CoordDataError,
     CoordError,
     ParameterError,
     PatchBroadcastError,
@@ -30,7 +27,9 @@ from dascore.exceptions import (
 )
 from dascore.units import get_quantity
 from dascore.utils.gaps import GapTolerance
+from dascore.utils.misc import suppress_warnings
 from dascore.warnings import DASCoreWarning
+from tests.conftest import segment_layout
 
 
 class TestSortCoords:
@@ -104,6 +103,69 @@ class TestSnapDims:
             coord = out.coords.coord_map[dim]
             assert coord.sorted
             assert coord.evenly_sampled
+
+    def test_step_places_labels_on_its_grid(self):
+        """step= moves each label to its nearest position; skips are segments."""
+        coord = get_coord(data=np.array([0.0, 1.1, 1.9, 5.05, 6.0]))
+        patch = _gapped_patch(coord, dim="x")
+        out = patch.snap_coords("x", step=1.0).get_coord("x")
+        assert [(len(x), x.step) for x in out.segments] == [(3, 1.0), (2, 1.0)]
+        assert np.allclose(out.values, [0, 1, 2, 5, 6])
+
+    def test_step_on_time_in_seconds(self, random_patch):
+        """A time step may be given in seconds."""
+        time = random_patch.get_coord("time")
+        # labels a third of a step off the grid, which the step puts back
+        jitter = np.where(np.arange(len(time)) % 2, time.step // 3, 0)
+        off = random_patch.update_coords(time=get_coord(data=time.values + jitter))
+        out = off.snap_coords("time", step=dc.to_float(time.step))
+        snapped = out.get_coord("time")
+        assert snapped == time and snapped.evenly_sampled
+        assert snapped.step == time.step
+
+    def test_step_collision_raises(self):
+        """Two labels nearest one position of the grid cannot both sit there."""
+        patch = _gapped_patch(get_coord(data=np.array([0.0, 0.9, 1.2])), dim="x")
+        with pytest.raises(CoordError, match="one position"):
+            patch.snap_coords("x", step=1.0)
+
+    @pytest.mark.parametrize(
+        "labels",
+        [
+            np.full(3, 3.0),
+            np.full(3, np.datetime64("2020-01-01", "ns")),
+            np.datetime64("2020-01-01", "ns") + np.array([0, 1, 1, 2], "m8[ns]"),
+        ],
+    )
+    def test_labels_spanning_too_little_raise(self, labels):
+        """Labels spanning no range, or under a tick a sample, cannot spread."""
+        patch = _gapped_patch(get_coord(data=labels), dim="x")
+        with pytest.raises(CoordError, match="spread"):
+            patch.snap_coords("x")
+
+    def test_tick_a_sample_spreads(self):
+        """Times spanning one nanosecond a sample spread onto a 1 ns grid."""
+        start = np.datetime64("2020-01-01", "ns")
+        patch = _gapped_patch(
+            get_coord(data=start + np.array([0, 1, 1, 3], "m8[ns]")), dim="x"
+        )
+        out = patch.snap_coords("x").get_coord("x")
+        assert np.array_equal(out.values, start + np.arange(4).astype("m8[ns]"))
+
+    def test_max_shift_raises(self):
+        """A move larger than max_shift raises; a smaller one passes."""
+        patch = _gapped_patch(get_coord(data=np.array([0.0, 1.3, 2.0])), dim="x")
+        with pytest.raises(CoordError, match="max_shift"):
+            patch.snap_coords("x", max_shift=0.2)
+        assert patch.snap_coords("x", max_shift=0.5).get_coord("x").evenly_sampled
+
+    def test_move_over_one_step_warns(self):
+        """Spreading labels across a gap moves them over a step, which warns."""
+        coord = get_coord(data=np.r_[np.arange(10.0), np.arange(20.0, 30.0)])
+        patch = _gapped_patch(coord, dim="x")
+        with pytest.warns(UserWarning, match="gap"):
+            out = patch.snap_coords("x")
+        assert out.get_coord("x").evenly_sampled
 
     @pytest.fixture(scope="class")
     def even_time_uneven_distance_patch(self):
@@ -534,6 +596,22 @@ class TestSelect:
         assert tr3.get_coord("time").max() <= t2
         assert tr3.data.shape < shape
 
+    def test_select_calendar_units(self):
+        """Coordinates in years select by a datetime in nanoseconds and by a
+        duration in months.
+        """
+        years = np.array(["2020", "2021", "2022"], dtype="M8[Y]")
+        lags = np.arange(3).astype("m8[Y]")
+        coords = {"time": years, "lag": lags}
+        patch = dc.Patch(data=np.zeros((3, 3)), coords=coords, dims=tuple(coords))
+        out = patch.select(
+            time=(np.datetime64("2020-06-01", "ns"), None),
+            lag=(np.timedelta64(12, "M"), None),
+        )
+        assert np.array_equal(out.get_array("time"), years[1:])
+        assert np.array_equal(out.get_array("lag"), lags[1:])
+        assert out.shape == (2, 2)
+
     def test_select_out_of_bounds_time(self, random_patch):
         """Selecting out of coordinate range should leave patch unchanged."""
         # this equates to a timestamp of 1 (eg 1 sec after 1970)
@@ -870,6 +948,19 @@ class TestUnselect:
         assert not set(kept) & set(dropped)
         assert sorted([*kept, *dropped]) == sorted(whole)
 
+    @pytest.mark.parametrize("every", [3, 300])  # past max_index_runs, and not
+    def test_segments_as_select_leaves_them(self, random_patch, every):
+        """Removing samples gives the coordinate a select of the rest gives."""
+        size = len(random_patch.get_coord("time"))
+        dropped = np.arange(5, size - 5, every)
+        kept = np.setdiff1d(np.arange(size), dropped)
+        with suppress_warnings(DASCoreWarning):  # one list past the limit
+            out = random_patch.unselect(time=dropped, samples=True)
+            want = random_patch.select(time=kept, samples=True)
+        coord, other = out.get_coord("time"), want.get_coord("time")
+        assert coord == other and segment_layout(coord) == segment_layout(other)
+        assert (coord.runs_count == 1) == (every == 3)
+
     def test_interior_range_leaves_a_hole(self, random_patch):
         """
         The property which makes a range complement wrong for a spool.
@@ -884,24 +975,23 @@ class TestUnselect:
 
     @pytest.mark.parametrize("step", [None, (1, 1024), (1, 3000)])
     def test_hole_keeps_step(self, random_patch, step):
-        """The removed interior samples stay visible as one missing gap."""
+        """The removed interior samples leave two segments on the step."""
         coord = random_patch.get_coord("time")
         if step is not None:
             coord = get_coord(start=coord.min(), step=step, shape=coord.shape)
         patch = random_patch.update_coords(time=coord)
         out = patch.unselect(time=(coord[10], coord[19])).get_coord("time")
-        assert out.runs_count == 2
-        assert out.step_exact == coord.step_exact
-        assert out.missing().count == 10
+        assert out.runs_count == 2 and out.step is None
+        assert [x.step_exact for x in out.segments] == [coord.step_exact] * 2
         assert len(out.get_discontinuities("gaps")) == 1
 
     def test_second_hole_keeps_step(self, random_patch):
-        """Unselecting a segmented coordinate again keeps its step."""
+        """Unselecting a segmented coordinate again keeps each segment's step."""
         once = random_patch.unselect(time=(10, 20), samples=True)
         twice = once.unselect(time=(40, 50), samples=True)
         coord = twice.get_coord("time")
-        assert coord.step == random_patch.get_coord("time").step
-        assert coord.missing().count == 20
+        step = random_patch.get_coord("time").step
+        assert coord.runs_count == 3 and {x.step for x in coord.segments} == {step}
 
     def test_no_op_keeps_metadata(self, random_patch):
         """An unselect removing nothing leaves the patch as it was."""
@@ -915,8 +1005,10 @@ class TestUnselect:
         coord = random_patch.get_coord("time")
         out = random_patch.unselect(time=(10, 20), samples=True)
         new = out.get_coord("time")
-        assert new.step == coord.step
-        assert new.missing().count == 10
+        assert [(len(x), x.step) for x in new.segments] == [
+            (10, coord.step),
+            (len(coord) - 20, coord.step),
+        ]
         assert np.array_equal(out.data, np.delete(random_patch.data, range(10, 20), 1))
 
     def test_edge_stays_one_grid(self, random_patch):
@@ -1435,7 +1527,16 @@ class TestCellBoundsOperations:
 
     @pytest.mark.parametrize(
         "operation",
-        ["resample", "decimate", "interpolate", "pad", "rolling", "rolling_stride"],
+        [
+            "resample",
+            "decimate",
+            "interpolate",
+            "pad",
+            "rolling",
+            "rolling_stride",
+            "window",
+            "window_stride",
+        ],
     )
     def test_new_grid(self, bounded_patch, operation):
         """Changing a grid drops only that dimension's pair."""
@@ -1448,6 +1549,9 @@ class TestCellBoundsOperations:
             out = patch.interpolate(distance=patch.get_array("distance") + 0.25)
         elif operation == "pad":
             out = patch.pad(distance=2, samples=True)
+        elif operation.startswith("window"):
+            step = 2 if operation.endswith("stride") else 1
+            out = patch.window(distance=4, step=step, samples=True).mean()
         else:
             step = 2 if operation.endswith("stride") else 1
             out = patch.rolling(distance=4, step=step, samples=True).mean()
@@ -1531,7 +1635,9 @@ class TestCellBoundsOperations:
 
     def test_tile_round_trip(self, bounded_patch):
         """Windowing replaces input cells and reassembly restores their bounds."""
-        out = bounded_patch.tile_apply(lambda x: x, mode="stack", time=16, samples=True)
+        out = bounded_patch.window(time=16, samples=True).apply(
+            lambda x: x, mode="stack"
+        )
         assert out.get_coord("time_start") != bounded_patch.get_coord("time_start")
         assert out.reassemble().equals(bounded_patch, close=True)
 
@@ -1773,28 +1879,28 @@ class TestDropPrivateCoords:
         assert out.shape == random_patch.shape
         assert np.array_equal(out.data, random_patch.data)
 
-    def test_private_dimension_empties_its_axis(self):
-        """A private dimension takes its axis with it, data included."""
-        patch = dc.Patch(np.arange(3), coords={"_x": np.arange(3)}, dims=("_x",))
-        out = patch.drop_private_coords()
-        assert out.dims == ()
-        assert out.data.shape == (0,)
-
-    def test_private_dimension_beside_a_public_one(self):
-        """The manager empties that axis rather than removing it, so no patch fits.
-
-        Emptying is what makes a patch of nothing but private dimensions work;
-        beside a public dimension it leaves an axis the coordinates no longer
-        describe, which no patch can hold. Pinned so the array half of this
-        operation cannot drift from what the coordinate manager does.
-        """
+    def test_private_dimension_is_kept(self):
+        """A dimension stays whatever its name; private coordinates on it go."""
         patch = dc.Patch(
             np.ones((3, 4)),
-            coords={"_x": np.arange(3), "time": dc.to_datetime64(np.arange(4))},
+            coords={
+                "_x": np.arange(3),
+                "time": dc.to_datetime64(np.arange(4)),
+                "_rider": ("_x", np.arange(3)),
+            },
             dims=("_x", "time"),
         )
-        with pytest.raises(CoordDataError, match=r"shape of \(0, 4\)"):
-            patch.drop_private_coords()
+        out = patch.drop_private_coords()
+        assert out.dims == patch.dims
+        assert set(out.coords.coord_map) == {"_x", "time"}
+        assert np.array_equal(out.data, patch.data)
+
+    def test_only_private_dimensions(self):
+        """A patch of nothing but private dimensions comes back as it was."""
+        patch = dc.Patch(np.arange(3), coords={"_x": np.arange(3)}, dims=("_x",))
+        out = patch.drop_private_coords()
+        assert out.dims == ("_x",)
+        assert out.equals(patch)
 
 
 class TestProcessorSeam:
@@ -1805,13 +1911,13 @@ class TestProcessorSeam:
         coords_module.RenameCoords,
         coords_module.UpdateCoords,
         coords_module.DropCoords,
+        coords_module.DropPrivateCoords,
         coords_module.CoordsFromDf,
     )
     # Operations which also move, drop or repeat samples.
     with_kernel = (
         coords_module.SnapCoords,
         coords_module.SortCoords,
-        coords_module.DropPrivateCoords,
         coords_module.Select,
         coords_module.Isel,
         coords_module.Sel,
@@ -1950,6 +2056,103 @@ def _gapped_patch(coord, dim="time", dtype=np.float64):
     return dc.Patch(data=data, coords=coords, dims=("distance", dim))
 
 
+class TestFillGapsSegments:
+    """Rule 10: segments join onto the earlier one's grid, moved under half a step."""
+
+    def test_move_is_reported(self):
+        """A segment moved onto the grid before it warns, saying how far."""
+        first = get_coord(start=0, step=10, shape=(5,))
+        second = get_coord(start=73, step=10, shape=(3,))
+        patch = _gapped_patch(concat_coords(first, second), dim="x")
+        with pytest.warns(UserWarning, match="0.3 of a step"):
+            out = patch.fill_gaps("x")
+        assert out.get_coord("x") == get_coord(start=0, step=10, shape=(10,))
+
+    def test_exact_seam_is_silent(self):
+        """A segment on the grid before it moves nowhere, so nothing warns."""
+        first = get_coord(start=0, step=10, shape=(5,))
+        second = get_coord(start=70, step=10, shape=(3,))
+        patch = _gapped_patch(concat_coords(first, second), dim="x")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert patch.fill_gaps("x").shape == (3, 10)
+
+    def test_labels_segment_fits_within_half_a_step(self):
+        """Labels after a grid fill onto it where each is under half a step off."""
+        first = get_coord(start=0.0, step=1.0, shape=(4,))
+        later = get_coord(data=np.array([6.1, 6.9, 8.2]))
+        patch = _gapped_patch(concat_coords(first, later), dim="x")
+        with pytest.warns(UserWarning, match="of a step"):
+            out = patch.fill_gaps("x")
+        assert out.get_coord("x") == get_coord(start=0.0, step=1.0, shape=(9,))
+        assert np.isnan(out.data[:, 4:6]).all()
+
+    def test_labels_skipping_a_position_raise(self):
+        """Labels which skip a position of the grid do not fit it."""
+        first = get_coord(start=0.0, step=1.0, shape=(4,))
+        later = get_coord(data=np.array([6.0, 7.0, 9.0]))
+        patch = _gapped_patch(concat_coords(first, later), dim="x")
+        with pytest.raises(CoordError, match="not within half a step"):
+            patch.fill_gaps("x")
+
+    @pytest.mark.parametrize(
+        ("pieces", "size", "runs"),
+        [
+            ([[0.0, 1.1, 2.5], (10.0, 3)], 100.0, None),  # labels, then a grid
+            ([[0.0, 1.1, 2.5], (10.0, 3)], 6.0, 2),  # the gap is wider
+            ([(0.0, 4), [6.0, 7.0, 9.0]], 5.0, None),  # labels skip a position
+            ([(0.0, 4), [6.0, 7.0, 9.0]], 1.0, 2),
+            ([[0.0, 1.1, 3.0], (10.0, 3), (15.0, 3)], 2.0, 2),  # grids fill
+            ([[0.0, 1.1, 3.0], (10.0, 3), (15.0, 3)], 8.0, None),
+            ([[-3.0], (0.0, 5)], None, 1),  # a lone sample takes the grid's step
+            ([[0.0, 1.1, 1.9], [4.0, 5.5, 5.7]], 2.5, None),  # no step either side
+            ([[0.0, 1.1, 1.9], [4.0, 5.5, 5.7]], 2.0, 2),
+        ],
+    )
+    def test_gaps_beside_labels(self, pieces, size, runs):
+        """A gap within the size raises where it cannot fill, a wider one stays."""
+        coords = [
+            get_coord(data=np.array(x))
+            if isinstance(x, list)
+            else get_coord(start=x[0], step=1.0, shape=(x[1],))
+            for x in pieces
+        ]
+        patch = _gapped_patch(concat_coords(*coords), dim="x")
+        if runs is None:
+            with pytest.raises(CoordError, match=r"no step|half a step"):
+                patch.fill_gaps(x=size)
+            return
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = patch.fill_gaps(x=size)
+        assert out.get_coord("x").runs_count == runs
+        assert out.get_coord("x").values[0] == coords[0].values[0]
+
+    @pytest.mark.parametrize("start", [8, 9])  # contiguous, then a gap
+    def test_steps_parts_per_million_apart_fill(self, start):
+        """Segments whose steps differ by ppm fit the earlier grid, and fill."""
+        t0, step = np.datetime64("2020-01-01", "ns"), np.timedelta64(4_000_000, "ns")
+        first = get_coord(start=t0, step=step, shape=(2000,))
+        later = t0 + (1992 + start) * step
+        second = get_coord(start=later, step=step + 10, shape=(2000,))
+        patch = _gapped_patch(concat_coords(first, second))
+        with pytest.warns(UserWarning, match="0.005 of a step"):
+            out = patch.fill_gaps("time")
+        coord = out.get_coord("time")
+        assert coord.step == step and segment_layout(coord) == [
+            ("Grid", step, 4000 + start - 8)
+        ]
+
+    def test_wider_gap_keeps_another_step(self):
+        """A gap past the limit stays a boundary, whatever the step after it."""
+        first = get_coord(start=0.0, step=1.0, shape=(4,))
+        second = get_coord(start=5.0, step=1.0, shape=(3,))
+        third = get_coord(start=100.0, step=2.0, shape=(3,))
+        coord = concat_coords(first, second, third)
+        out = _gapped_patch(coord, dim="x").fill_gaps(x=5).get_coord("x")
+        assert [(len(x), x.step) for x in out.segments] == [(8, 1.0), (3, 2.0)]
+
+
 class TestFillGapsProcessor:
     """What the FillGaps class guarantees beyond the framework."""
 
@@ -2021,7 +2224,7 @@ class TestFillGaps:
         assert np.array_equal(out.get_coord("time").values, full.values)
         assert patch.fill_gaps(time=5 * step).shape == patch.shape
         assert patch.fill_gaps(time=10 * step).shape == out.shape
-        chunked = dc.spool([patch]).chunk(time=None, tolerance=100, fill_value=np.nan)
+        chunked = dc.spool([patch]).fill_gaps("time")
         assert chunked[0].shape == out.shape
 
     def test_fills_hole(self, gapped):
@@ -2135,27 +2338,41 @@ class TestFillGaps:
         first = get_coord(start=self.t0, step=self.ms, shape=(5,))
         second = get_coord(start=self.t0 + 8 * self.ms, step=2 * self.ms, shape=(4,))
         patch = _gapped_patch(concat_coords(first, second))
-        with pytest.raises(CoordError, match="different steps"):
+        with pytest.raises(CoordError, match="not within half a step"):
             patch.fill_gaps("time")
 
     def test_no_step_raises(self):
-        """An array coordinate without a declared step has no grid to fill."""
-        patch = _gapped_patch(get_coord(data=np.array([0.0, 1.0, 5.0])), dim="x")
-        with pytest.raises(CoordError, match="declared step"):
-            patch.fill_gaps("x")
+        """A gap after labels without a step has no grid to fill onto."""
+        labels = get_coord(data=np.array([0.0, 1.0, 5.0]))
+        coord = concat_coords(labels, get_coord(start=9.0, step=1.0, shape=(3,)))
+        with pytest.raises(CoordError, match="no step"):
+            _gapped_patch(coord, dim="x").fill_gaps("x")
 
-    def test_jittered_raises(self):
-        """Labels off their step's grid are snapped, not filled."""
+    def test_labels_beside_unfilled_gaps(self):
+        """Labels are left as they are where no gap beside them fills."""
+        grids = [get_coord(start=x, step=1.0, shape=(5,)) for x in (0.0, 7.0)]
+        labels = get_coord(data=np.array([1000, 1001.3, 1005]))
+        patch = _gapped_patch(concat_coords(*grids, labels), dim="x")
+        out = patch.fill_gaps(x=5)
+        assert out.get_coord("x") == get_coord(data=np.r_[0:12, 1000, 1001.3, 1005])
+        alone = _gapped_patch(labels, dim="x")
+        assert alone.fill_gaps("x") == alone
+        jittered = get_coord(data=np.array([0.0, 1.1, 1.9, 5.05, 6.0]), step=1.0)
+        patch = _gapped_patch(jittered, dim="x")
+        assert patch.fill_gaps(x=1, samples=True) == patch
+
+    def test_jittered_is_one_list(self):
+        """Labels off their step's grid are one list, with no gap to fill."""
         coord = get_coord(data=np.array([0.0, 1.1, 1.9, 5.05, 6.0]), step=1.0)
         patch = _gapped_patch(coord, dim="x")
-        with pytest.raises(CoordError, match="snap_coords"):
-            patch.fill_gaps("x")
+        assert coord.runs_count == 1 and patch.fill_gaps("x") is patch
 
     def test_dense_array_with_step(self):
-        """A dense array kept whole with its declared step fills too."""
+        """A dense array placed by its declared step is segments, which fill."""
         values = np.delete(np.arange(3000), np.arange(5, 3000, 7))
-        coord = get_coord(data=values, step=1)
-        assert coord.sorted and not coord.evenly_sampled and coord.runs_count == 1
+        with dc.config_context(max_index_runs=1_000):
+            coord = get_coord(data=values, step=1)
+        assert coord.sorted and not coord.evenly_sampled and coord.runs_count > 1
         out = _gapped_patch(coord, dim="channel").fill_gaps("channel")
         assert out.get_coord("channel") == get_coord(start=0, stop=3000, step=1)
         assert np.isnan(out.data[0]).sum() == 3000 - len(values)
@@ -2171,8 +2388,62 @@ class TestFillGaps:
         out = patch.fill_gaps("time", fill_value=0)
         assert out.data.dtype == np.int32 and (out.data[:, 5:8] == 0).all()
 
+    @pytest.mark.parametrize("offset", [0.5, -0.5])
+    def test_half_a_step_off_raises(self, offset):
+        """A later segment exactly half a step off a position is refused."""
+        first = get_coord(start=0.0, step=1.0, shape=(4,))
+        second = get_coord(start=6.0 + offset, step=1.0, shape=(3,))
+        patch = _gapped_patch(concat_coords(first, second), dim="x")
+        with pytest.raises(CoordError, match="half a step"):
+            patch.fill_gaps("x")
+
+    def test_flip_keeps_segments(self):
+        """A flipped coordinate keeps its segments, so a gap is still refused."""
+        full = get_coord(start=0.0, step=0.1, shape=(30,))
+        patch = _gapped_patch(concat_coords(full[:10], full[16:]), dim="time")
+        flipped = patch.flip("time").get_coord("time")
+        assert [len(x) for x in flipped.segments] == [14, 10]
+        with pytest.raises(CoordError, match="segments"):
+            patch.flip("time").differentiate("time")
+
+    def test_far_float_grid_fills_without_warning(self):
+        """Segments cut from one far float grid move by no more than rounding."""
+        full = get_coord(start=1e9, step=0.001, shape=(30,))
+        patch = _gapped_patch(concat_coords(full[:10], full[20:]), dim="x")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = patch.fill_gaps("x")
+        assert out.get_coord("x") == full
+
+    def test_new_step_does_not_warn_of_a_snap(self):
+        """Asking for a new step is not a snap, so it says nothing of one."""
+        labels = np.array([0.0, 1, 2, 3, 10, 11, 12, 13])
+        patch = _gapped_patch(get_coord(data=labels), dim="x")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = patch.update_coords(x_step=2.0)
+        assert out.get_coord("x").step == 2.0
+
+    def test_associated_coords_take_nan_or_nat(self, gapped):
+        """Float and time coordinates along the dimension fill as the data does."""
+        size = gapped.shape[1]
+        stamps = np.datetime64("2020-01-01") + np.arange(size).astype("m8[s]")
+        patch = gapped.update_coords(
+            gain=("time", np.arange(size) * 1.0), stamp=("time", stamps)
+        )
+        out = patch.fill_gaps("time")
+        gain, stamp = out.get_array("gain"), out.get_array("stamp")
+        np.testing.assert_array_equal(gain, np.r_[0:5, [np.nan] * 3, 5:9])
+        assert np.isnat(stamp[5:8]).all() and np.array_equal(stamp[8:], stamps[5:])
+
+    def test_associated_coords_keep_units(self, gapped):
+        """A filled coordinate along the dimension keeps its units."""
+        gain = get_coord(data=np.arange(gapped.shape[1]) * 1.0, units="m")
+        out = gapped.update_coords(gain=("time", gain)).fill_gaps("time")
+        assert out.get_coord("gain").units == gain.units
+
     def test_drops_associated_coords(self, gapped):
-        """A coordinate along the dimension is dropped, with a warning."""
+        """A coordinate along the dimension no NaN fits is dropped, with a warning."""
         size = gapped.shape[1]
         patch = gapped.update_coords(quality=("time", np.arange(size)))
         with pytest.warns(DASCoreWarning, match="Filling gaps.*quality"):
@@ -2238,8 +2509,8 @@ class TestFillGaps:
         assert np.array_equal(out.data[:, 9:], patch.data[:, 5:])
 
     def test_array_segment_offset(self):
-        """An array segment inside a segmented coordinate keeps its data."""
-        array = NumericCoord.from_labels(np.array([10, 11, 13]), step=1)
+        """Labels placed on a stated step fill beside a grid, keeping their data."""
+        array = get_coord(data=np.array([10, 11, 13]), step=1)
         coord = concat_coords(get_coord(start=0, step=1, shape=(4,)), array)
         patch = _gapped_patch(coord, dim="x")
         out = patch.fill_gaps("x")
@@ -2276,15 +2547,15 @@ class TestFillGaps:
         first = get_coord(start=0.0, step=0.1, shape=(5,))
         second = get_coord(start=1.0, step=0.2, shape=(3,))
         patch = _gapped_patch(concat_coords(first, second), dim="x")
-        with pytest.raises(CoordError, match="different steps"):
+        with pytest.raises(CoordError, match="not within half a step"):
             patch.fill_gaps("x")
 
     def test_float_step_drift_raises(self):
         """Steps close in ratio but drifting over a long run do not share a grid."""
         first = get_coord(start=0.0, step=1.0, shape=(5,))
-        second = get_coord(start=10.0, step=1.0000009, shape=(1000,))
+        second = get_coord(start=10.0, step=1.001, shape=(1000,))
         patch = _gapped_patch(concat_coords(first, second), dim="x")
-        with pytest.raises(CoordError, match="different steps"):
+        with pytest.raises(CoordError, match="not within half a step"):
             patch.fill_gaps("x")
 
     @pytest.mark.parametrize(
@@ -2364,14 +2635,57 @@ class TestFillGaps:
         patch = random_patch.new(data=random_patch.data.astype(np.int32))
         assert patch.fill_gaps("time") is patch
 
-    def test_float_array_drift_raises(self):
-        """A float array whose spacings drift off its declared step raises."""
-        values = np.arange(2_000_010) * (1 + 4e-7)
-        values = np.delete(values, [5])
-        coord = NumericCoord.from_labels(values, step=1.0)
-        assert coord.jittered  # 0.8 steps of drift: offsets of 0.4 at most
-        with pytest.raises(CoordError, match="snap_coords"):
-            _fill_layout(coord)
+
+@pytest.mark.wasm_skip
+class TestFilledSpoolWindowRiders:
+    """A window of a spool's fill cuts its riders, as a select of the fill does."""
+
+    @staticmethod
+    def _part(start: int, count: int = 100) -> dc.Patch:
+        """A patch starting ``start`` seconds in, with float and integer riders."""
+        patch = dc.get_example_patch().select(time=(0, count), samples=True)
+        time = patch.get_coord("time")
+        labels = time.values - time.min() + np.datetime64("2020-01-01")
+        patch = patch.update_coords(time=labels + np.timedelta64(start, "s"))
+        steps = np.arange(count) + start * count
+        depth = get_coord(data=steps + 0.25, units="m")
+        return patch.update_coords(depth=("time", depth), gain=("time", steps))
+
+    @staticmethod
+    def _assert_windows_of(spool, whole):
+        """Each output holds the fill's riders within its time range."""
+        for patch in spool:
+            time = patch.get_coord("time")
+            expected = whole.select(time=(time.min(), time.max()))
+            for name in ("depth", "gain"):
+                if name in expected.coords.coord_map:
+                    got, want = (x.get_coord(name) for x in (patch, expected))
+                    np.testing.assert_array_equal(got.values, want.values)
+                    stated = get_quantity("m") if name == "depth" else None
+                    assert got.units == want.units == stated
+
+    @pytest.mark.parametrize("conflict", ["raise", "drop", "keep_first"])
+    def test_window_of_a_gap_fill(self, conflict):
+        """A window keeps the float rider the fill carries across its gap."""
+        filled = dc.spool([self._part(0), self._part(1)]).fill_gaps(
+            time=1, conflict=conflict
+        )
+        with pytest.warns(DASCoreWarning, match="dropped associated"):
+            whole = filled[0]  # the gap leaves no value for the integer rider
+        start = whole.get_coord("time").min()
+        window = (start, start + np.timedelta64(200, "ms"))
+        self._assert_windows_of(filled.select(time=window), whole)
+        self._assert_windows_of(filled.chunk(time=0.25, conflict=conflict), whole)
+
+    @pytest.mark.parametrize("conflict", ["drop", "keep_first"])
+    def test_window_of_a_join_with_nothing_to_fill(self, conflict):
+        """With no gap, windows cut riders of every kind and warn of none."""
+        parts = [self._part(0, 250), self._part(1, 250)]  # the second continues
+        filled = dc.spool(parts).fill_gaps(time=1, conflict=conflict)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DASCoreWarning)
+            (whole,) = filled
+            self._assert_windows_of(filled.chunk(time=0.3, conflict=conflict), whole)
 
 
 class TestAddDistanceToMetadata:

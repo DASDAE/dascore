@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import warnings
+import weakref
 from collections.abc import Sequence, Sized
 from itertools import pairwise
 from numbers import Real
@@ -29,6 +30,7 @@ from dascore.constants import (
 from dascore.core.coords import BaseCoord, get_coord
 from dascore.core.inventory import (
     DISTANCE_MAP_AXES,
+    TRACK_FIELD_SHORT_NAMES,
     TRACK_IDENTITY_FIELDS,
     VALID_COORDINATE_LABELS,
     Inventory,
@@ -299,6 +301,14 @@ def enriched_attr_names(attrs) -> frozenset[str]:
 # --- planning-frame helpers -------------------------------------------
 
 
+def _instants(column):
+    """A time column's instants, NaT where a row states time in another kind."""
+    if column is None or column.dtype != object:
+        return column
+    dated = column.map(lambda x: isinstance(x, pd.Timestamp | np.datetime64))
+    return pd.to_datetime(column.where(dated)) if dated.any() else column
+
+
 def resolution_columns(frame: pd.DataFrame, enrich_kwargs=None) -> list | None:
     """
     Return the columns a relation resolves against an inventory with.
@@ -319,6 +329,7 @@ def resolution_columns(frame: pd.DataFrame, enrich_kwargs=None) -> list | None:
     key, start, end = (
         frame.get(x) for x in ("acquisition_key", "time_min", "time_max")
     )
+    start, end = _instants(start), _instants(end)
     enrich_kwargs = enrich_kwargs or {}
     if override := enrich_kwargs.get("acquisition_key"):
         # A relation no row states the key in has no column for it.
@@ -689,7 +700,7 @@ def _as_patch_value(value):
 # under the explicit name, which is why it wins over plain distance.
 AXIS_COORDS = {
     "channel": ("channel",),
-    "instrument_distance": ("instrument_distance", "distance"),
+    "acquisition_distance": ("acquisition_distance", "distance"),
 }
 # A map axis with no patch coordinate could never be read.
 assert set(AXIS_COORDS) == set(DISTANCE_MAP_AXES)
@@ -716,17 +727,35 @@ def map_axis_coords(dist_map, names) -> list[tuple[str, str]]:
     return out
 
 
+def former_axis_coord(dist_map, names) -> str | None:
+    """
+    Return why carrying `instrument_distance`, the map's former axis, is refused.
+
+    Only refused, never read: a patch which still carries it would otherwise
+    be read on plain `distance`, which on an enriched patch is the optical
+    distance, and every channel would move by the map's offset, silently.
+    """
+    if "instrument_distance" in names and "acquisition_distance" in dist_map.axes:
+        return (
+            "carries 'instrument_distance', the former name of "
+            "'acquisition_distance'; rename it (patch.rename_coords("
+            "instrument_distance='acquisition_distance')) so the distance_map "
+            "can read it"
+        )
+    return None
+
+
 def readable_on(dist_map) -> list[str]:
     """The names a map could be read on, whichever axis answers."""
     return sorted({x for axis in dist_map.axes for x in AXIS_COORDS[axis]})
 
 
 # The units each map axis states its control points in. A channel number
-# counts channels and states no unit, while an instrument distance is the
+# counts channels and states no unit, while an acquisition distance is the
 # interrogator's own meters, so a patch which carries feet must be
 # converted before the map can read it. Reading raw magnitudes instead
 # would place the channels somewhere else on the fiber, silently.
-AXIS_UNITS = {"channel": None, "instrument_distance": "m"}
+AXIS_UNITS = {"channel": None, "acquisition_distance": "m"}
 assert set(AXIS_UNITS) == set(DISTANCE_MAP_AXES)
 
 
@@ -868,12 +897,58 @@ def _get_geometry_column_coord(path, name, distances):
     return get_coord(data=values, units=units, snap=False)
 
 
+class _Projections(dict):
+    """One inventory's projections, and roughly how many bytes they hold."""
+
+    nbytes = 0
+
+
+# Projections made so far, one table per inventory: a spool's patches mostly
+# share a path and a channel layout, so each name is projected once. The
+# inventory is frozen and fixes the CRS, so a key of the path, the name and
+# the optical distances can't go stale; an entry holds its path, so no other
+# path can reuse that path's id. A table is dropped when its inventory is
+# collected, and is emptied when it would pass this many bytes.
+_PROJECTIONS: dict[int, _Projections] = {}
+_PROJECTION_BYTES = 64 * 1024**2
+
+
 def get_coord_values(inventory, path, name, distances):
+    """
+    Return one coordinate's values on these channels, or None if undefined.
+
+    Every patch asking shares them, so an array comes back read-only.
+    """
+    if (table := _PROJECTIONS.get(id(inventory))) is None:
+        table = _PROJECTIONS.setdefault(id(inventory), _Projections())
+        weakref.finalize(inventory, _PROJECTIONS.pop, id(inventory), None)
+    key = (id(path), name, distances.dtype.str, distances.tobytes())
+    if (entry := table.get(key)) is None:
+        values = _project_coord_values(inventory, path, name, distances)
+        if isinstance(values, np.ndarray):
+            values.flags.writeable = False
+            # A view of a read-only array can't be made writable again.
+            values = values.view()
+        width = 0 if values is None else np.dtype(values.dtype).itemsize
+        size = len(distances) * (distances.itemsize + width)
+        if size > _PROJECTION_BYTES:
+            # More than the table may hold: hand it out without keeping it.
+            return values
+        if table.nbytes + size > _PROJECTION_BYTES:
+            table.clear()
+            table.nbytes = 0
+        table.nbytes += size
+        entry = table[key] = (path, values)
+    return entry[1]
+
+
+def _project_coord_values(inventory, path, name, distances):
     """Return the values of one requested coordinate, or None if undefined."""
     if name == "distance":
         # The distances are already the optical path's, in meters.
         return get_coord(data=distances, units="m", snap=False)
-    track, _, field = name.partition(".")
+    qualified = TRACK_FIELD_SHORT_NAMES.get(name, name)
+    track, _, field = qualified.partition(".")
     if track in _TRACK_NAMES:
         # A bare track name means the track's identity: which coupling
         # condition, which geometry segment, which component a channel
@@ -1195,6 +1270,8 @@ def _channel_placement(dims: set[str], context) -> tuple:
             f"{key!r} defines no distance_map, so its channels "
             "cannot be placed on the optical path"
         )
+    if (reason := former_axis_coord(dist_map, dims)) is not None:
+        return None, reason
     found = map_axis_coords(dist_map, dims)
     if not found:
         return None, (
@@ -1266,7 +1343,7 @@ def resolve_channel_pieces(
         # has a fiber at all -- so there are no pieces to report; the
         # caller reads which of the two off `reasons` and `name`.
         return name, None, reasons
-    out, unusable = [], []
+    out, unusable, judged = [], [], {}
     for row in _placed_rows(contexts, placements, frame, name):
         unusable.append(row.reason)
         if row.grid is None:
@@ -1275,12 +1352,16 @@ def resolve_channel_pieces(
             # above rather than answered for.
             out.append([(row.low, row.high)] if complement and not row.reason else [])
             continue
-        mask = np.ones(len(row.grid), dtype=bool)
-        for wanted, selector in query.items():
-            mask &= _channel_matches(
-                inventory, row.context.optical_path, wanted, selector, row.distances
-            )
-        out.append(_mask_pieces(~mask if complement else mask, *row.grid_bounds))
+        # Rows placed alike match alike, so each placement is judged once.
+        if (pieces := judged.get(row.key)) is None:
+            mask = np.ones(len(row.grid), dtype=bool)
+            for wanted, selector in query.items():
+                mask &= _channel_matches(
+                    inventory, row.context.optical_path, wanted, selector, row.distances
+                )
+            pieces = _mask_pieces(~mask if complement else mask, *row.grid_bounds)
+            judged[row.key] = pieces
+        out.append(list(pieces))
     return name, out, [x or y for x, y in zip(reasons, unusable, strict=True)]
 
 
@@ -1320,6 +1401,8 @@ class PlacedRow(NamedTuple):
     grid: np.ndarray | None
     distances: np.ndarray | None
     reason: str | None
+    # The placement's key, shared by every row placed alike.
+    key: tuple | None = None
 
     @property
     def grid_bounds(self) -> tuple:
@@ -1384,7 +1467,7 @@ def _placed_rows(contexts, placements, frame, name: str):
             placed = (grid, context.acquisition.channel_to_distance(on_axis, axis=axis))
             cache[key] = placed
         grid, distances = placed
-        yield PlacedRow(context, low, high, grid, distances, None)
+        yield PlacedRow(context, low, high, grid, distances, None, key)
 
 
 def resolve_split_pieces(inventory, contexts, frame, name, keep) -> tuple:

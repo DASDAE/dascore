@@ -33,7 +33,26 @@ from typing import NamedTuple, get_args, get_type_hints
 # Version of the index schema, independent of dascore's version. Bump it
 # when an index written by an older dascore would be read wrongly rather
 # than merely incompletely -- including when what a *stored value* means
-# changes, not only when a column does. Version 34 keeps a vendor attrs
+# changes, not only when a column does.
+# Version 43 reads Aragon HDAS netCDF-4 exports as ARAGON_NETCDF, not
+# NETCDF_CF.
+# Version 42 keeps a float grid's own terms, so a patch cut from a longer
+# grid rebuilds the labels it holds, and DASDAE data offsets.
+# Version 41 indexes patches by start time and keeps the longest time span
+# a patch covers (`max_time_span`), so a time selection seeks, not scans.
+# Version 40 reads the data type of Febus A1 files as strain_rate, not
+# strainrate.
+# Version 39 shrinks the index: a coordinate's data_id is read from its
+# def_key, a source of one patch is stored without a key unless the key
+# is an HDF5 dataset path, and patch_coords is clustered on its key.
+# Version 38 drops the jittered and gapped flags, offset bounds and run
+# positions, as segments share no grid. Version 37 identifies a coordinate
+# of several segments without a step, as segments state none. Version 36
+# leaves the SEG-Y text
+# header out of the index, so consecutive files merge. Version 35 reads a
+# root `units`
+# as the data units of H5Simple files and non-CF NetCDF payloads which
+# state none. Version 34 keeps a vendor attrs
 # model's declared defaults (`attr_defaults`), so its rows are complete.
 # Version 33 states a coordinate's step beside its jittered and gapped
 # flags and offset bounds, its runs in coord_runs, and the snap and
@@ -66,7 +85,7 @@ from typing import NamedTuple, get_args, get_type_hints
 # version 15 stored source coordinate and numeric attribute dtypes.
 # Earlier indexes lack the metadata required for reconstruction and are
 # rebuilt when opened.
-INDEX_VERSION = 34
+INDEX_VERSION = 43
 # Identity string so any tool can sanity-check what it opened.
 WHAT_IS_THIS = "dascore_spool_index"
 
@@ -104,6 +123,9 @@ class MetaDataRow(NamedTuple):
     # another is rescanned.
     snap: str
     max_shift: float
+    # The most nanoseconds any patch's absolute times span, kept as
+    # patch_count is; removing patches leaves it (see _WIDEN_SPAN).
+    max_time_span: int
 
 
 class SourceRow(NamedTuple):
@@ -208,8 +230,9 @@ class CoordDefRow(NamedTuple):
     """
 
     coord_row: int
+    # "fp:{data_id}" for value identity, "sum:{hash}" for a summary; the
+    # coordinate's data_id is never stored apart (see def_key_data_id).
     def_key: str
-    data_id: str | None  # value identity from CoordSummary
     value_kind: str  # num | time | str
     dtype: str
     length: int | None
@@ -236,16 +259,15 @@ class CoordDefRow(NamedTuple):
     step_numerator: int | None
     step_denominator: int | None
     origin_offset: int | None
-    # How the labels sit on the step (the coordinate's own, stated in the
-    # step columns whether or not the row is exact): off it by under half
-    # a step, and missing positions of it.
-    jittered: bool
-    gapped: bool
-    # The furthest the labels sit below and above the grid through the
-    # first one, in steps; NULL without a step.
-    offset_min: float | None
-    offset_max: float | None
-    # Runs the coordinate is, cut at its holes; the coord_runs table holds
+    # A float grid's own terms (see _FLOAT_GRID_FIELDS in dascore.core.coords),
+    # which rebuild labels a patch cut from a longer grid takes from that
+    # grid; NULL for other rows.
+    grid_origin: float | None
+    grid_step: float | None
+    grid_count: int | None
+    grid_first: int | None
+    grid_stride: int | None
+    # Segments the coordinate is; the coord_runs table holds
     # them when there are several and no more than max_index_runs. NULL
     # where the summary said nothing of them.
     run_count: int | None
@@ -253,19 +275,16 @@ class CoordDefRow(NamedTuple):
 
 class CoordRunRow(NamedTuple):
     """
-    A row of the coord_runs table: one run of a coordinate, holding no hole.
+    A row of the coord_runs table: one segment of a coordinate.
 
-    The runs of a definition of several, in order, as
+    The segments of a definition of several, in order, as
     `dascore.utils.gaps.RunRecord` states them: the envelope columns are
-    named by storage type as the definition's are, and `position` is the
-    run's first sample's place on the coordinate's grid (NULL without one),
-    so the positions between two runs are holes.
+    named by storage type as the definition's are.
     """
 
     coord_row: int
     run: int
     count: int
-    position: int | None
     min_float: float | None
     max_float: float | None
     step_float: float | None
@@ -379,8 +398,6 @@ TABLE_CONSTRAINTS = MappingProxyType(
             "CHECK (value_kind IN ('num', 'time', 'str'))",
             "CHECK (is_exact IN (0, 1))",
             "CHECK (is_relative IS NULL OR is_relative IN (0, 1))",
-            "CHECK (jittered IN (0, 1))",
-            "CHECK (gapped IN (0, 1))",
         ),
         "coord_runs": (
             "PRIMARY KEY (coord_row, run)",
@@ -395,6 +412,10 @@ TABLE_CONSTRAINTS = MappingProxyType(
         "coord_variants": ("PRIMARY KEY (variant_key)",),
     }
 )
+
+# Tables stored clustered on their primary key: a rowid table would hold
+# the key twice, once in the table and once in its autoindex.
+WITHOUT_ROWID = frozenset({"patch_coords"})
 
 # Attr names which would collide with structural storage or flat-relation
 # columns. Attrs with these (sanitized) names stay on the patch but are
@@ -497,10 +518,14 @@ SPOOL_LATE_RENAMES = MappingProxyType(
 # coord_defs(def_key), coord_runs(coord_row, run)
 # — and duplicating them measured ~25% extra file size and slower writes
 # for no query gain. `idx_cdefs_grid` lists the definitions whose grid
-# the envelope cannot restate -- a fractional step or offset, or a
-# descending run, whose start the envelope does not name -- so a query
-# need not scan them all.
-GRID_NEEDED = "step_denominator != 1 OR origin_offset != 0 OR step_numerator < 0"
+# the envelope cannot restate -- a fractional step or offset, a
+# descending run, whose start the envelope does not name, or float
+# labels, which it restates only to rounding -- so a query need not scan
+# them all.
+GRID_NEEDED = (
+    "step_denominator != 1 OR origin_offset != 0 OR step_numerator < 0 "
+    "OR grid_count IS NOT NULL"
+)
 
 # A patch_coords row's coord_variants identity, given its alias; the row's
 # definition is always joined as `cd`.
@@ -509,9 +534,22 @@ _NEW, _OLD = VARIANT_COLUMNS.format("NEW"), VARIANT_COLUMNS.format("OLD")
 _OLD_KEY = (
     f"(SELECT json_array({_OLD}) FROM coord_defs cd WHERE cd.coord_row = OLD.coord_row)"
 )
-# Triggers keeping the patch and coordinate variant counts. Living in the
-# database, they count every write however it arrives, including cascaded
-# deletes and rows written straight through SQL.
+# Widens meta_data.max_time_span to a span, given as SQL. A missing start
+# beside an end reads as the earliest time, so its span, like any past
+# int64, overflows to REAL, which the CAST saturates: queries read
+# INT64_MAX as no bound. A patch with no end spans nothing.
+_SPAN = "{0}time_max - coalesce({0}time_min, -9223372036854775808)"
+_WIDEN_SPAN = (
+    "UPDATE meta_data SET max_time_span = "
+    "CAST(max(max_time_span, coalesce({}, 0)) AS INTEGER)"
+)
+_WIDEN_NEW = f"{_WIDEN_SPAN.format(_SPAN.format('NEW.'))}; END"
+# Triggers keeping the patch and coordinate variant counts and the time
+# span. Living in the database, they count writes however they arrive,
+# including cascaded deletes and rows written straight through SQL;
+# write_sources alone mutes them and counts its inserts itself
+# (COUNT_VARIANTS_ADDED, WIDEN_TIME_SPAN).
+# Changing a trigger needs an INDEX_VERSION bump; files keep their stored ones.
 TRIGGERS = MappingProxyType(
     {
         "count_patch_added": (
@@ -521,6 +559,11 @@ TRIGGERS = MappingProxyType(
         "count_patch_removed": (
             "AFTER DELETE ON patches BEGIN "
             "UPDATE meta_data SET patch_count = patch_count - 1; END"
+        ),
+        # deletes and narrowing updates leave the span: too wide is still exact
+        "widen_time_span": f"AFTER INSERT ON patches BEGIN {_WIDEN_NEW}",
+        "widen_time_span_updated": (
+            f"AFTER UPDATE OF time_min, time_max ON patches BEGIN {_WIDEN_NEW}"
         ),
         "count_variant_added": (
             "AFTER INSERT ON patch_coords BEGIN "
@@ -538,8 +581,28 @@ TRIGGERS = MappingProxyType(
         ),
     }
 )
+# What count_variant_added does for the patch rows ? to ? (end excluded),
+# in one statement, for a writer which inserted them with triggers off.
+# Copies count_variant_added's key; changing either needs an INDEX_VERSION bump.
+_PC = VARIANT_COLUMNS.format("pc")
+COUNT_VARIANTS_ADDED = (
+    f"INSERT INTO coord_variants SELECT json_array({_PC}), {_PC}, count(*) "
+    "FROM patch_coords pc JOIN coord_defs cd ON cd.coord_row = pc.coord_row "
+    "WHERE pc.patch_row >= ? AND pc.patch_row < ? GROUP BY 1 "
+    "ON CONFLICT (variant_key) "
+    "DO UPDATE SET patch_count = patch_count + excluded.patch_count"
+)
+# What widen_time_span does for the patch rows ? to ? (end excluded).
+WIDEN_TIME_SPAN = _WIDEN_SPAN.format(
+    f"(SELECT max({_SPAN.format('')}) FROM patches "
+    "WHERE patch_row >= ? AND patch_row < ?)"
+)
 INDEXES = (
     ("idx_pcoords_name", "patch_coords", "coord_name", None),
+    # time selections seek it, bounded by max_time_span, and time order
+    # reads it; source_row lets an ordered window join sources from the
+    # index alone, which is what gets SQLite to choose it
+    ("idx_patches_time", "patches", "time_min, source_row", None),
     ("idx_cdefs_grid", "coord_defs", "def_key", GRID_NEEDED),
     # the few definitions of several runs, so an archive of contiguous
     # patches says it has none without scanning every definition
@@ -582,7 +645,9 @@ def create_table_sql(
     """Return DDL for one table from logical column types."""
     definitions = [f"{quote(col)} {TYPE_MAP[typ]}" for col, typ in columns.items()]
     definitions.extend(constraints)
-    return f"CREATE TABLE IF NOT EXISTS {quote(name)} ({', '.join(definitions)}) STRICT"
+    options = "WITHOUT ROWID, STRICT" if name in WITHOUT_ROWID else "STRICT"
+    body = ", ".join(definitions)
+    return f"CREATE TABLE IF NOT EXISTS {quote(name)} ({body}) {options}"
 
 
 def add_column_sql(table: str, column: str, logical_type: str) -> str:

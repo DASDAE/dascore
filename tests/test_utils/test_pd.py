@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import pydantic
 import pytest
 
 import dascore as dc
-from dascore.exceptions import ParameterError
+from dascore.exceptions import ParameterError, TimeOverflowError
 from dascore.utils.pd import (
     adjust_segments,
     dataframe_to_patch,
-    fill_defaults_from_pydantic,
     filter_df,
+    get_dim_names_from_columns,
     get_interval_columns,
-    list_ser_to_str,
     patch_to_dataframe,
 )
 from dascore.utils.time import to_datetime64, to_timedelta64
@@ -174,45 +172,18 @@ class TestFilterDfBasic:
         assert all(con == out)
 
 
-class TestListSerToStr:
-    """Tests for converting list-like series to strings."""
-
-    def test_mixed_values(self):
-        """Ensure scalars, sequences, and nulls are handled correctly."""
-        ser = pd.Series(
-            [
-                [1, 2],
-                ("a", "b"),
-                np.array([3, 4]),
-                "hi",
-                7,
-                None,
-                np.nan,
-                pd.NA,
-                [None, 1],
-                pd.Index([1, 2]),
-                pd.Index([np.nan]),
-            ]
-        )
-        out = list_ser_to_str(ser)
-        expected = [
-            "1,2",
-            "a,b",
-            "3,4",
-            "hi",
-            "7",
-            "",
-            "",
-            "",
-            "",
-            "Index([1, 2], dtype='int64')",
-            "",
-        ]
-        assert out.tolist() == expected
-
-
 class TestFilterDfAdvanced:
     """Tests for advanced filtering of dataframes."""
+
+    def test_lone_datetime_min_column(self):
+        """A datetime column ending in _min, with no _max beside it, leaves a
+        number column it shares a stem with numeric.
+        """
+        df = pd.DataFrame(
+            {"time_minute": [1, 2], "time_minute_min": pd.to_datetime(["2020", "2021"])}
+        )
+        out = filter_df(df, time_minute_max=1)
+        assert list(out) == [True, False]
 
     def test_col(self, example_df_2):
         """Test column names that end with max."""
@@ -466,52 +437,39 @@ class TestAdjustSegments:
         assert row["frequency_max"] == 125.0
         assert not row["_modified"]
 
+    @pytest.mark.parametrize("name", ["time", "time_minute"])
+    def test_converts_datetime_bounds(self, name):
+        """Number bounds on datetime columns are seconds since 1970, also for a
+        dimension whose name holds "_min".
+        """
+        ends = {f"{name}_min": [to_datetime64(0)], f"{name}_max": [to_datetime64(10)]}
+        df = pd.DataFrame(ends).assign(**{f"{name}_step": to_timedelta64(1)})
+        out = adjust_segments(df, **{name: (2, 5)})
+        assert out[f"{name}_min"].iloc[0] == to_datetime64(2)
+        assert out[f"{name}_max"].iloc[0] == to_datetime64(5)
+
+    @pytest.mark.parametrize("big", [1e12, 1e308, 10**20])
+    def test_numbers_past_nanoseconds(self, example_df_2, example_df_timedeltas, big):
+        """A number no nanosecond time holds opens its side or keeps no row,
+        by its sign, as the index query reads it.
+        """
+        for df in (example_df_2, example_df_timedeltas):
+            for bounds in [(-big, None), (None, big), (-big, big)]:
+                out = adjust_segments(df, time=bounds)
+                assert out.drop(columns="_modified").equals(df)
+            assert adjust_segments(df, time=(big, None)).empty
+            assert adjust_segments(df, time=(None, -big)).empty
+
+    def test_date_past_nanoseconds_raises(self, example_df_2):
+        """A date no nanosecond time holds still raises."""
+        with pytest.raises(TimeOverflowError):
+            filter_df(example_df_2, time=(None, "3000-01-01"))
+
     def test_missing_interval_col_raises_parameter_error(self, adjacent_df):
         """Ensure a missing interval column raises ParameterError."""
         df = adjacent_df.drop(columns=["distance_min"])
         with pytest.raises(ParameterError):
             _ = adjust_segments(df, distance=(100, 200))
-
-
-class TestFillDefaultsFromPydantic:
-    """Tests for initializing empty columns from pydantic models."""
-
-    class Model(pydantic.BaseModel):
-        """Example basemodel."""
-
-        int_with_default: int = 10
-        str_with_default: str = "bob"
-        float_with_default: float = 10.0
-        float_no_default: float
-
-    @pytest.fixture(scope="class")
-    def simple_df(self):
-        """Create a simple df for testing."""
-        df = pd.DataFrame(index=range(10)).assign(
-            int_with_default=20,
-            str_with_default="bill",
-            float_with_default=22.2,
-            float_no_default=42.0,
-        )
-        return df
-
-    def test_no_missing_does_nothing(self, simple_df):
-        """Ensure the default gets filled."""
-        out = fill_defaults_from_pydantic(simple_df, self.Model)
-        assert out.equals(simple_df)
-
-    def test_missing_with_default_fills_default(self, simple_df):
-        """Ensure the default values are filled in when missing."""
-        df = simple_df.drop(columns="int_with_default")
-        out = fill_defaults_from_pydantic(df, self.Model)
-        assert "int_with_default" in out.columns
-        assert (out["int_with_default"] == 10).all()
-
-    def test_missing_with_no_default_raises(self, simple_df):
-        """Ensure Value error is raised if no default is there."""
-        df = simple_df.drop(columns="float_no_default")
-        with pytest.raises(ValueError, match="required value"):
-            fill_defaults_from_pydantic(df, self.Model)
 
 
 class TestPatchToDF:
@@ -576,6 +534,19 @@ class TestDFtoPatch:
         attrs = {"dims": ("time", "distance")}
         patch = dataframe_to_patch(random_df_no_dims, attrs=attrs)
         assert patch.dims == ("time", "distance")
+
+
+class TestGetDimNamesFromColumns:
+    """Tests for finding the names a dataframe holds ranges of."""
+
+    @pytest.mark.parametrize(
+        "names", [["travel_step"], ["lag_max", "lag"], ["time", "time_min"]]
+    )
+    def test_names_holding_suffixes(self, names):
+        """Only a trailing _min, _max or _step ends a name."""
+        columns = [f"{x}_{y}" for x in names for y in ("min", "max", "step")]
+        df = pd.DataFrame(columns=columns)
+        assert get_dim_names_from_columns(df) == sorted(names)
 
 
 class TestGetIntervalColumns:

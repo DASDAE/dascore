@@ -26,7 +26,6 @@ from dascore.units import furlongs, m, s
 from dascore.utils.array import (
     UFUNC_NAMES,
     PatchUFunc,
-    _BoundPatchUFunc,
     _is_offset_unit,
     _needs_equal_units,
     apply_array_func,
@@ -410,6 +409,64 @@ class TestApplyUfunc:
         with pytest.raises(UnitError, match="logarithmic"):
             level + 1
 
+    @pytest.mark.parametrize("unit", ("dB", "dBm"))
+    def test_logarithmic_units_have_no_power(self, random_patch, unit):
+        """A power, root, or reciprocal of a level is refused."""
+        level = random_patch.set_units(unit)
+        cases = (lambda: level**2, lambda: np.sqrt(level), lambda: 3 / level)
+        for case in cases:
+            with pytest.raises(UnitError, match="logarithmic"):
+                case()
+        for out in (level**1, level * 3, level // 3, level % 3):
+            assert get_quantity(out.attrs.data_units) == get_quantity(unit)
+
+    @pytest.mark.parametrize(
+        "func, unit, expected",
+        (
+            (np.sqrt, "mm", "mm**0.5"),
+            (np.sqrt, "0.25", "0.5"),
+            (np.square, "0.25", "0.0625"),
+            (np.reciprocal, "0.25", "4"),
+            (np.reciprocal, "100 cm", "0.01 / cm"),
+            (np.cbrt, "µϵ", "µϵ**(1/3)"),
+        ),
+    )
+    def test_unary_power_units(self, random_patch, func, unit, expected):
+        """A unary ufunc which is a power gives the power's units."""
+        out = func(random_patch.set_units(unit))
+        assert np.allclose(out.data, func(random_patch.data))
+        assert get_quantity(out.attrs.data_units) == get_quantity(expected)
+
+    @pytest.mark.parametrize(
+        "root, power",
+        ((np.cbrt, 3), (lambda x: x ** (1 / 3), 3), (lambda x: x ** (1 / 7), 7)),
+    )
+    def test_fractional_power_round_trips(self, random_patch, root, power):
+        """The stored exponent of a root is exact, so undoing it gives metres."""
+        rooted = root(random_patch.set_units("m"))
+        out = (rooted**power).convert_units("m")
+        assert get_quantity(out.attrs.data_units) == get_quantity("m")
+
+    @pytest.mark.parametrize("func", (np.abs, np.arcsin, np.arctan))
+    def test_other_unary_ufuncs_keep_units(self, random_patch, func):
+        """A unary ufunc which is not a power leaves the units alone."""
+        out = func(random_patch.set_units("0.25"))
+        assert get_quantity(out.attrs.data_units) == get_quantity("0.25")
+
+    @pytest.mark.parametrize("unit", ("µϵ", "0.25"))
+    def test_scaled_dimensionless_floor_and_mod(self, random_patch, unit):
+        """A bare number is not coerced into a scaled unit by // or %."""
+        patch = random_patch.set_units(unit)
+        units = get_quantity(unit)
+        for out in (patch // 3, patch % 3, np.fmod(patch, 3)):
+            assert get_quantity(out.attrs.data_units) == units
+        out = 3 // (patch + 1)
+        assert get_quantity(out.attrs.data_units) == 1 / units
+        out = random_patch // (3 * get_quantity("µϵ"))
+        assert get_quantity(out.attrs.data_units) == get_quantity("1/µϵ")
+        for out in (1.5 % patch, np.fmod(1.5, patch)):
+            assert get_quantity(out.attrs.data_units) == get_quantity("1")
+
     def test_generalized_ufunc_with_units(self):
         """A gufunc such as matmul cannot be probed on scalars; numpy runs it."""
         square = dc.get_example_patch(shape=(10, 10)).set_units("m")
@@ -592,6 +649,79 @@ class TestDimensionlessUnits:
         out = np.arctan2(patch, 1.5)
         assert get_quantity(out.attrs.data_units) == get_quantity("rad")
         assert np.allclose(out.data, np.arctan2(random_patch.data, 1.5))
+
+    @pytest.mark.parametrize("unit", ("µϵ", "mrad", "percent", "0.25", "dB"))
+    def test_scaled_dimensionless_operand_raises(self, random_patch, unit):
+        """
+        An exponent or logaddexp operand in a scaled unit is refused.
+
+        The data are bare, so the operator would drop the scale (1 µϵ is
+        1e-6) and return a bare number as the units.
+        """
+        patch = random_patch.set_units(unit)
+        quantity = 3 * get_quantity("µϵ")  # units on the bare patch's side
+        cases = (
+            lambda: 2**patch,
+            lambda: np.power(3, patch),
+            lambda: random_patch**quantity,
+            lambda: np.logaddexp(patch, 1.5),
+            lambda: np.logaddexp(1.5, patch),
+            lambda: np.logaddexp2(patch, 1.5),
+            lambda: np.logaddexp(random_patch, quantity),
+        )
+        for case in cases:
+            with pytest.raises(UnitError, match="convert_units"):
+                case()
+
+    @pytest.mark.parametrize("unit", ("dimensionless", "1", "rad", "ϵ"))
+    def test_unscaled_dimensionless_operand_works(self, random_patch, unit):
+        """An exponent or logaddexp operand without a scale is as it was."""
+        patch = random_patch.set_units(unit)
+        data = random_patch.data
+        dimensionless = get_quantity("dimensionless")
+        out = 2**patch
+        assert np.allclose(out.data, 2**data)
+        assert get_quantity(out.attrs.data_units) == dimensionless
+        out = np.logaddexp(patch, 1.5)
+        assert np.allclose(out.data, np.logaddexp(data, 1.5))
+        assert get_quantity(out.attrs.data_units) == dimensionless
+
+    def test_dimensioned_operand_still_raises(self, random_patch):
+        """An exponent or logaddexp operand in mm fails as before."""
+        patch = random_patch.set_units("mm")
+        for case in (lambda: 2**patch, lambda: np.logaddexp(patch, 1.5)):
+            with pytest.raises(UnitError, match="failed with units"):
+                case()
+
+    @pytest.mark.parametrize("exponent", (np.nan, np.inf, -np.inf))
+    def test_non_finite_exponent(self, random_patch, exponent):
+        """
+        A non-finite exponent gives NaN or inf data.
+
+        Without units or in dimensionless the result is the same; a base with
+        units has no defined units for it.
+        """
+        expected = random_patch.data**exponent
+        for unit in (None, "dimensionless"):
+            out = random_patch.set_units(unit) ** exponent
+            assert np.allclose(out.data, expected, equal_nan=True)
+            assert get_quantity(out.attrs.data_units) == get_quantity(unit)
+        for unit in ("mm", "µϵ", "rad", "0.25", "percent"):
+            with pytest.raises(UnitError, match="no defined units"):
+                random_patch.set_units(unit) ** exponent
+
+    def test_float_power_units(self, random_patch):
+        """float_power settles its units as power does."""
+        out = np.float_power(random_patch.set_units("mm"), 2)
+        assert get_quantity(out.attrs.data_units) == get_quantity("mm**2")
+        with pytest.raises(UnitError, match="failed with units"):
+            np.float_power(1.5, random_patch.set_units("m/s"))
+
+    def test_zero_base_with_dimensionless_exponent(self, random_patch):
+        """A zero base with a dimensionless exponent stays dimensionless."""
+        out = 0 ** random_patch.set_units("dimensionless")
+        assert np.allclose(out.data, 0**random_patch.data)
+        assert get_quantity(out.attrs.data_units) == get_quantity("dimensionless")
 
     def test_scaled_dimensionless_units_keep_their_scale(self, random_patch):
         """A magnitude in the units rides along, as it does for "100 cm"."""
@@ -927,10 +1057,6 @@ class TestStringArrayHelpers:
         # Bind once
         bound_once = ufunc.__get__(random_patch, type(random_patch))
 
-        # Verify the bound instance is a _BoundPatchUFunc
-
-        assert isinstance(bound_once, _BoundPatchUFunc)
-
         # Test that the bound instance works correctly
         result1 = bound_once(random_patch)
         unbound_result = ufunc(random_patch, random_patch)
@@ -943,17 +1069,9 @@ class TestStringArrayHelpers:
         assert result is ufunc
 
     def test_patch_ufunc_class_properties(self, random_patch):
-        """Test _BoundPatchUFunc class has proper attributes."""
-        ufunc = PatchUFunc(np.multiply)
-        bound_ufunc = ufunc.__get__(random_patch, type(random_patch))
-
-        # Should be instance of _BoundPatchUFunc
-        assert isinstance(bound_ufunc, _BoundPatchUFunc)
-
-        # Should have proper attributes
-        assert bound_ufunc.__name__ == "multiply"
-        assert bound_ufunc.np_ufunc is np.multiply
-        assert bound_ufunc.patch is random_patch
+        """A ufunc bound to a patch keeps its name and acts on that patch."""
+        assert random_patch.multiply.__name__ == "multiply"
+        assert random_patch.multiply(2) == random_patch * 2
 
     def test_out_parameter_raises(self, random_patch):
         """Since patches are immutable, we cant support out. Raise if provided."""

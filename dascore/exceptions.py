@@ -27,8 +27,16 @@ class UnknownFiberFormatError(IOError, DASCoreError):
     """Raised when the format of an alleged fiber file is not recognized."""
 
 
+class UnknownFiberVersionError(UnknownFiberFormatError):
+    """Raised when a known format has no reader for the requested version."""
+
+
 class PickleFormatDisabledError(UnknownFiberFormatError):
     """Raised when reading a pickle needs the ``allow_pickle_format`` opt-in."""
+
+
+class ScanError(DASCoreError):
+    """Raised when a scan with ``on_error="raise"`` cannot read a source."""
 
 
 class UnknownExampleError(DASCoreError):
@@ -49,6 +57,31 @@ class PatchError(DASCoreError):
 
 class IncompatiblePatchError(PatchError):
     """Raised when an operator cannot be performed on a patch."""
+
+
+class NumpyFallbackError(IncompatiblePatchError):
+    """
+    Raised when an operation would convert its data through NumPy.
+
+    Only when the `numpy_fallback` setting is ``"raise"``: an operation
+    with no implementation for the patch's array backend is then refused,
+    where it would otherwise convert the data to NumPy and back.
+    """
+
+
+class LazyOperationError(IncompatiblePatchError):
+    """
+    Raised when something cannot be done while data stay lazy.
+
+    The lazy backend never reads the data behind the caller's back, so an
+    operation with no chunk contract is refused rather than loaded for,
+    and so are a read, a fill and a merge which cannot be lazy. Calling
+    `Patch.load` first reads a patch's data into memory, and the
+    `numpy_fallback` setting can allow any of these: ``"warn"`` reads with
+    a warning, ``"ignore"`` without one. Arithmetic on a lazy patch, NumPy
+    functions of one, `rolling`, the figures and stacking a spool of them
+    are refused whatever the setting.
+    """
 
 
 class UnresolvedPatchError(PatchError):

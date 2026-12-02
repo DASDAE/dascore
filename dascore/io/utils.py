@@ -6,17 +6,19 @@ import math
 import re
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import pandas as pd
+from h5py import Dataset as H5pyDataset
 
 import dascore as dc
-from dascore.constants import INVENTORY_ATTRS, snap_type
+from dascore.constants import _DASCORE_DIR, INVENTORY_ATTRS, snap_type
 from dascore.core.coordmanager import CoordManager
-from dascore.core.coords import BaseCoord, _stored_float_dtype, get_coord
+from dascore.core.coords import BaseCoord, _on_grid, _stored_float_dtype, get_coord
 from dascore.core.summary import normalize_source_patch_key
 from dascore.exceptions import (
     CoordError,
@@ -28,14 +30,13 @@ from dascore.exceptions import (
 )
 from dascore.models import ArrayLike
 from dascore.units import convert_units, get_quantity, get_quantity_str
+from dascore.utils.hdf5 import _load_missing_filters
 from dascore.utils.misc import _maybe_unpack, _to_slice, iterate, unbyte
 from dascore.utils.patch import _uneven_message
 from dascore.utils.time import to_exact_fraction
 from dascore.warnings import SnapWarning
 
 _CF_CALENDARS = frozenset(("standard", "gregorian", "proleptic_gregorian"))
-# Warnings point past DASCore to the caller which read the file.
-_DASCORE_DIR = str(Path(dc.__file__).parent)
 
 
 def cf_time_values(node, index=slice(None)):
@@ -63,8 +64,7 @@ def decode_cf_time(attrs, raw) -> np.ndarray:
     except (ValueError, OverflowError) as exc:
         msg = f"Cannot decode the time units {units!r}."
         raise InvalidFiberFileError(msg) from exc
-    out = out.tz_convert(None) if out.tz is not None else out
-    return out.to_numpy()
+    return dc.to_datetime64(out)
 
 
 def should_snap(snap: snap_type, name: str) -> bool:
@@ -76,14 +76,40 @@ def require_grid(patch, dims: str | Iterable[str], writer: str) -> None:
     """
     Refuse dimensions a format stores only as a grid, saying how to make one.
 
-    Writers keep a coordinate's step and holes, or refuse (rule 13 of the
+    Writers keep a coordinate's step and segments, or refuse (rule 13 of the
     coordinate guidelines, `notes/coordinates.qmd`); a format which stores
-    a start and a step cannot hold holes, jitter or labels with no step.
+    a start and a step cannot hold segments or labels with no step.
     """
     for dim in iterate(dims):
         coord = patch.get_coord(dim)
         if not coord.evenly_sampled:
             raise CoordError(_uneven_message(dim, coord, f"the {writer} writer"))
+
+
+def _layout(coord) -> tuple:
+    """What a written coordinate must read back as: its steps and segments."""
+    segments = tuple((len(x), x.step) for x in coord.segments)
+    return coord.step, segments
+
+
+def written_step(name: str, coord, why: str):
+    """The step the labels read back with: none, their segments' one, or refused."""
+    if coord.ndim != 1 or coord._partial or not hasattr(coord, "segments"):
+        return None
+    layout = _layout(coord)
+    if _layout(get_coord(data=coord.values, units=coord.units, snap=False)) == layout:
+        return None
+    # judged from the segments, which a read past max_index_runs leaves one list
+    segments = coord.segments
+    step, *others = {x.step for x in segments}
+    ends, values = coord._run_offsets()[1:], coord.values
+    seams = _on_grid(values[ends] - values[ends - 1], step) if step else None
+    with suppress(CoordError):  # a long fractional grid drifts off its step
+        if not others and seams is not None and np.all(seams > 1):
+            back = (get_coord(data=x.values, step=step) for x in segments)
+            if all(_layout(x) == _layout(y) for x, y in zip(back, segments)):
+                return step
+    raise CoordError(_uneven_message(name, coord, why))
 
 
 def get_attr_names(attr_cls) -> set[str]:
@@ -335,7 +361,13 @@ def slice_dataset(
     Terra15 file whose trailing rows were never written.
     """
     shape = dataset.shape if shape is None else shape
-    return dataset[windows_to_slices(windows, shape)]
+    slices = windows_to_slices(windows, shape)
+    try:
+        return dataset[slices]
+    except OSError:
+        if not (isinstance(dataset, H5pyDataset) and _load_missing_filters(dataset)):
+            raise
+        return dataset[slices]
 
 
 def stored_coord(
@@ -436,15 +468,21 @@ def stored_coord(
         max_shift = dc.get_config().max_shift
         if not shift <= max_shift + resolution / abs(float(ticks)):  # NaN fails
             how = "stated start and step" if stated else "first and last labels"
-            reason = (
-                f"sit up to {shift:.2g} steps off the grid built from its {how}, "
-                f"more than dascore.config.max_shift ({max_shift}); the file may "
-                "hold a gap, or its clock may run apart from its sampling"
-            )
+            reason = _off_grid_reason(shift, how)
     if reason is None:
         return get_coord(start=start, step=step, shape=(count,), units=units)
     _warn_snap(f"the stored {name} labels {reason}", where)
     return get_coord(data=decode(labels[:count]), units=units, snap=False)
+
+
+def _off_grid_reason(shift: float, how: str) -> str:
+    """Why labels `shift` steps off the grid built from `how` stay as stored."""
+    max_shift = dc.get_config().max_shift
+    return (
+        f"sit up to {shift:.2g} steps off the grid built from its {how}, "
+        f"more than dascore.config.max_shift ({max_shift}); the file may "
+        "hold a gap, or its clock may run apart from its sampling"
+    )
 
 
 def _checked_positions(count: int, quartiles: bool) -> np.ndarray:

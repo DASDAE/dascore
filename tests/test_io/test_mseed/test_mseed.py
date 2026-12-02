@@ -170,7 +170,13 @@ class TestReadWork:
     """Read planning reuses headers and skips samples outside the request."""
 
     def test_two_passes_for_multiple_groups(self, monkeypatch):
-        """One header pass and one sample pass suffice for multiple patches."""
+        """
+        One header pass and one sample pass suffice for multiple patches.
+
+        A performance guard that keeps its count: a pass per patch gives the
+        same patches, only slowly, so the passes over the stand-in reader
+        are its only witness.
+        """
         records = [
             _MiniSeedRecord("FDSN:XX_00000__H_S_F", samprate=10),
             _MiniSeedRecord("FDSN:XX_00001__H_S_F", samprate=20),
@@ -339,6 +345,19 @@ class TestMiniSeedGetFormat:
         v3_path.write_bytes(b"MS\x03" + bytes(45))
         assert MSeedV2().get_format(v2_path) == ("MSEED", "2")
         assert MSeedV2().get_format(v3_path) == ("MSEED", "3")
+
+    def test_little_endian_v2(self, tmp_path):
+        """A MiniSEED 2 file with little-endian headers is detected and read."""
+        obspy = pytest.importorskip("obspy")
+        pytest.importorskip("pymseed")
+        data = np.arange(100, dtype=np.int32)
+        start = obspy.UTCDateTime(2024, 1, 1)
+        header = dict(network="XX", station="STA", channel="HSF", starttime=start)
+        trace = obspy.Trace(data, header=header | {"sampling_rate": 10.0})
+        path = tmp_path / "little.mseed"
+        obspy.Stream([trace]).write(str(path), format="MSEED", byteorder="<")
+        assert dc.get_format(path) == ("MSEED", "2")
+        np.testing.assert_array_equal(dc.read(path)[0].data.ravel(), data)
 
     def test_get_format_too_small(self, tmp_path):
         """Small invalid files return False."""
@@ -931,6 +950,21 @@ class TestMiniSeedUtils:
         patch = dc.read(path)[0]
         assert np.array_equal(patch.data, np.arange(10)[None, :])
 
+    def test_blank_channel(self, tmp_path):
+        """A blank channel code detects, scans and reads."""
+        path = _write_mseed(
+            tmp_path / "blank.mseed",
+            format_version=2,
+            source_ids=["FDSN:BP_D0000__H_S_F"],
+        )
+        with path.open("r+b") as stream:
+            stream.seek(15)
+            stream.write(b"   ")
+        assert dc.get_format(path) == ("MSEED", "2")
+        assert len(dc.scan(path)) == 1
+        patch = dc.read(path)[0]
+        assert np.array_equal(patch.data, np.arange(10)[None, :])
+
     @pytest.mark.parametrize(
         "field,value",
         (
@@ -939,7 +973,6 @@ class TestMiniSeedUtils:
             ("reserved", b"X"),
             ("station", b"     "),
             ("channel", b"H F"),
-            ("channel", b"   "),
             ("channel", b" Z "),
             ("network", b"  "),
             ("year", bytes.fromhex("0700")),

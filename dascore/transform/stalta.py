@@ -11,7 +11,7 @@ from pydantic import ConfigDict
 
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError, UnitError
-from dascore.proc.rolling import _PandasPatchRoller, _rolling_mean, rolling
+from dascore.proc.rolling import _PandasPatchRoller, _roller, _rolling_mean
 from dascore.units import get_quantity, get_quantity_str
 from dascore.utils.array import _is_offset_unit, _quantity
 from dascore.utils.misc import check_filter_kwargs
@@ -57,6 +57,8 @@ class Stalta(PatchProcessor):
     model_config = ConfigDict(extra="allow")
     _positional_fields = ()
     data_type = "stalta"
+    # The rolling windows are sized by the sampling alone.
+    position_free = True
 
     def get_metadata(self, meta):
         """Return the ratio's metadata, and each window and how it is rolled."""
@@ -67,7 +69,7 @@ class Stalta(PatchProcessor):
         # Let `rolling` (metadata only) pick the window sizes and engine, so the
         # result matches `patch.rolling(...).mean()`.
         sta_roll, lta_roll = (
-            rolling(meta, samples=self.samples, **{dim: x}) for x in (sta, lta)
+            _roller(meta, samples=self.samples, **{dim: x}) for x in (sta, lta)
         )
         coords = sta_roll.get_coords()
         attrs, scale = meta.attrs, None
@@ -87,6 +89,10 @@ class Stalta(PatchProcessor):
             "scale": scale,
         }
         return meta.new(coords=coords, attrs=attrs, dtype=np.float64), plan
+
+    def halo(self, plan):
+        """Return the samples the long window reads before the one it fills."""
+        return {plan["axis"]: (plan["sizes"][1] - 1, 0)}
 
     def numpy_kernel(self, data, *, axis, sizes, pandas, scale):
         """Return the short-term rolling mean over the long-term one."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pickle
 import shutil
 from typing import ClassVar
@@ -14,7 +15,7 @@ import pytest
 import dascore as dc
 from dascore.compat import random_state
 from dascore.config import config_context
-from dascore.core.coords import CoordString, Labels, NumericCoord
+from dascore.core.coords import NumericCoord
 from dascore.exceptions import (
     InvalidFiberFileError,
     MissingPatchError,
@@ -304,19 +305,6 @@ def keyed_path(tmp_path_factory, request):
 class TestKeyedRead:
     """A keyed read decodes only the groups it names."""
 
-    @pytest.fixture
-    def decoded(self, monkeypatch):
-        """Record the name of each group whose metadata is decoded."""
-        names = []
-        original = dasdae_utils._get_metadata_from_group
-
-        def counted(group, *args, **kwargs):
-            names.append(group.name.rsplit("/", 1)[-1])
-            return original(group, *args, **kwargs)
-
-        monkeypatch.setattr(dasdae_utils, "_get_metadata_from_group", counted)
-        return names
-
     @pytest.mark.parametrize("index", [0, 1, 2])
     def test_matches_whole_read(self, keyed_path, index):
         """The keyed patch equals its counterpart in a whole-file read."""
@@ -326,13 +314,19 @@ class TestKeyedRead:
         assert out[0] == expected
         assert out[0]._source == expected._source
 
-    def test_spool_decodes_one_group(self, keyed_path, decoded):
-        """Loading one patch from an indexed spool decodes only its group."""
-        spool = dc.spool(keyed_path).update()
+    def test_spool_decodes_one_group(self, keyed_path, tmp_path):
+        """
+        Loading one patch from an indexed spool decodes only its group, so
+        groups whose dims no longer fit their data do not stop it.
+        """
+        path = shutil.copy(keyed_path, tmp_path / "multi.h5")
+        spool = dc.spool(path).update()
         key = spool.get_contents()["source_patch_key"].iloc[1]
-        decoded.clear()
+        with h5py.File(path, "r+") as h5:
+            for name, group in h5["waveforms"].items():
+                if name != key:
+                    group.attrs["_dims"] = "nonsense"
         assert spool[1]._source.key == key
-        assert decoded == [key]
 
 
 @pytest.fixture(scope="class")
@@ -343,6 +337,29 @@ def multi_patch_path(tmp_path_factory):
     patches = [p.update(data=p.data + i * 100) for i, p in enumerate(spool)]
     dc.write(dc.spool(patches), path, "DASDAE", file_version="1")
     return path
+
+
+def _only_decodable(path, axis, keep):
+    """
+    Store a one-patch DASDAE file's data as gzip chunks one index thick along
+    `axis`, where only the chunks at `keep` decode.
+    """
+    with h5py.File(path, "r+") as h5:
+        (group,) = h5["waveforms"].values()
+        data, attrs = group["data"][()], dict(group["data"].attrs)
+        del group["data"]
+        chunks = tuple(1 if x == axis else n for x, n in enumerate(data.shape))
+        node = group.create_dataset(
+            "data", data.shape, data.dtype, chunks=chunks, compression="gzip"
+        )
+        node.attrs.update(attrs)
+        for index in range(data.shape[axis]):
+            offset = tuple(index if x == axis else 0 for x in range(data.ndim))
+            if index in keep:  # stored as if the gzip filter were skipped
+                block = np.take(data, [index], axis=axis).tobytes()
+                node.id.write_direct_chunk(offset, block, 1)
+            else:
+                node.id.write_direct_chunk(offset, b"not gzip")
 
 
 class TestReadArray:
@@ -416,19 +433,16 @@ class TestReadArray:
             DASDAEV1().read_array(written_dascore_v1_random, (), time_min=1)
 
     def test_reads_only_the_window(
-        self, written_dascore_v1_random, random_patch, monkeypatch
+        self, written_dascore_v1_random, random_patch, tmp_path
     ):
-        """The dataset is sliced in the file, not read whole then trimmed."""
-        seen = []
-        original = h5py.Dataset.__getitem__
-
-        def spy(self, index):
-            seen.append(index)
-            return original(self, index)
-
-        monkeypatch.setattr(h5py.Dataset, "__getitem__", spy)
-        DASDAEV1().read_array(written_dascore_v1_random, (None, (2, 6)))
-        assert seen == [(slice(0, random_patch.shape[0]), slice(2, 6))]
+        """
+        The dataset is sliced in the file, not read whole then trimmed, so
+        columns outside the window need not decode.
+        """
+        path = shutil.copy(written_dascore_v1_random, tmp_path / "window.h5")
+        _only_decodable(path, 1, range(2, 6))
+        out = DASDAEV1().read_array(path, (None, (2, 6)))
+        np.testing.assert_array_equal(out, random_patch.data[:, 2:6])
 
 
 class TestSpoolReadHints:
@@ -436,10 +450,11 @@ class TestSpoolReadHints:
 
     @pytest.mark.parametrize("dim", ["distance", "time"])
     @pytest.mark.parametrize("uneven", [False, True])
-    def test_single_range_reads_only_selected_data(
-        self, tmp_path, monkeypatch, dim, uneven
-    ):
-        """A single range needs no regular step to read only its selected samples."""
+    def test_single_range_reads_only_selected_data(self, tmp_path, dim, uneven):
+        """
+        A single range needs no regular step to read only its selected
+        samples, so samples outside it need not decode.
+        """
         increments = [1, 2] if uneven else [1, 1]
         distance = np.cumsum(np.resize(increments, 150)).astype(float)
         time = np.datetime64("2020-01-01", "ns") + np.cumsum(
@@ -456,22 +471,66 @@ class TestSpoolReadHints:
         values = source.get_array(dim)
         selection = {dim: (values[5], values[20])}
         expected = source.select(**selection)
-        read_shapes = []
-        original = h5py.Dataset.__getitem__
-
-        def spy(dataset, index):
-            out = original(dataset, index)
-            if dataset.name.endswith("/data"):
-                read_shapes.append(out.shape)
-            return out
-
-        monkeypatch.setattr(h5py.Dataset, "__getitem__", spy)
+        assert expected.data.size < source.data.size / 8
+        keep = np.flatnonzero(np.isin(values, expected.get_array(dim)))
+        _only_decodable(tmp_path / "source.h5", patch.dims.index(dim), keep)
         selected = spool.select(**selection)[0]
-        assert read_shapes == [expected.shape]
-        assert selected.data.size < source.data.size / 8
+        assert selected.shape == expected.shape
         assert np.array_equal(selected.data, expected.data)
         assert selected.attrs.data_id == expected.attrs.data_id
         assert selected.attrs.history == expected.attrs.history
+
+
+def _unopenable(path):
+    """
+    Overwrite a file's HDF5 signature, keeping its size and mtime, so h5py
+    cannot open it while its data is still where its offsets say.
+    """
+    stat = os.stat(path)
+    with open(path, "r+b") as handle:
+        handle.write(bytes(8))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+class TestDataOffsets:
+    """A scan records where a patch's data bytes are, as plain HDF5 formats do."""
+
+    @pytest.fixture(params=["1", "2"])
+    def path(self, request, random_patch, tmp_path):
+        """A DASDAE file of the random patch, in each version."""
+        path = tmp_path / "patch.h5"
+        random_patch.io.write(path, "DASDAE", file_version=request.param)
+        return path
+
+    def test_scan_records_offsets(self, path):
+        """A contiguous data array's offset is in the scan."""
+        (summary,) = dc.scan(path)
+        assert len(summary.data_offsets) == 1 and summary.data_chunk_rows
+
+    def test_spool_reads_by_offset(self, path, random_patch):
+        """
+        A merge of files loads their data with plain reads, not through h5py,
+        so files h5py can no longer open still merge.
+        """
+        time = random_patch.get_coord("time")
+        later = random_patch.update_coords(time_min=time.max() + time.step)
+        later.io.write(path.with_name("later.h5"), "DASDAE")
+        spool = dc.spool(path.parent).update(progress=None)
+        for file in (path, path.with_name("later.h5")):
+            _unopenable(file)
+        merged = spool.chunk(time=None)[0]
+        expected = np.concatenate([random_patch.data, later.data], axis=1)
+        np.testing.assert_array_equal(merged.data, expected)
+
+    def test_rewritten_file_uses_reader(self, path, random_patch):
+        """A file changed since its offsets were taken is read by its reader."""
+        source = dc.read(path)[0]._source
+        spool = dc.spool(path.parent).update(progress=None)
+        version = dc.get_format(path)[1]
+        (random_patch * 2).io.write(path, "DASDAE", file_version=version)
+        np.testing.assert_array_equal(source[2:20].load(), random_patch.data[2:20] * 2)
+        merged = spool.chunk(time=None)[0]
+        np.testing.assert_array_equal(merged.data, random_patch.data * 2)
 
 
 class TestScanDASDAE:
@@ -535,13 +594,21 @@ class TestAttrsClassRoundTrip:
         assert restored.attrs.gauge_length == 10.0
 
     def test_read_keeps_the_class(self, odh4_path):
-        """Reading rebuilds the class which was written."""
+        """
+        Reading rebuilds the class which was written.
+
+        The class is the promise here, and no attribute states it.
+        """
         attrs = dc.read(odh4_path)[0].attrs
         assert isinstance(attrs, ODH4PatchAttrs)
         assert attrs.gauge_length == 10.0
 
     def test_scan_keeps_the_class(self, odh4_path):
-        """Scanning takes the same path, so it says the same thing."""
+        """
+        Scanning takes the same path, so it says the same thing.
+
+        The class is the promise here, and no attribute states it.
+        """
         assert isinstance(dc.scan(odh4_path)[0].attrs, ODH4PatchAttrs)
 
     def test_a_file_naming_no_class_reads_as_patch_attrs(self, odh4_path, tmp_path):
@@ -702,7 +769,7 @@ class TestLegacyFixtureCompatibility:
             group.create_dataset("_coord_distance", data=np.array([0.0, 1.0, 3.0]))
             group.create_dataset("data", data=np.zeros(3))
             summary = _get_metadata_from_group(group)
-        # the labels are jittered on their own fitted step, not the legacy one
+        # the labels state no step, not the legacy one
         distance = summary.coords["distance"]
         assert not distance.evenly_sampled and distance.step != 1.0
 
@@ -747,6 +814,11 @@ class TestPyTablesAttrPayloads:
         """A pickled history tuple should read back as a tuple."""
         attrs = pytables_attrs(history=("first", "second"))
         assert attrs["history"] == ("first", "second")
+
+    @pytest.mark.parametrize("value", [{"a": 1}, [{"a": 1}]])
+    def test_payload_no_attr_holds_stays_text(self, pytables_attrs, value):
+        """A pickled dict, alone or in a one-item list, keeps its text."""
+        assert isinstance(pytables_attrs(extra=value)["extra"], str)
 
     def test_payload_needs_the_opt_in(self, pytables_attrs):
         """Without the opt-in an attr payload stays the text it was."""
@@ -1010,7 +1082,7 @@ class TestDASDAEInternalHelpers:
                 raise AssertionError("full coord reads should be skipped")
 
             monkeypatch.setattr(dasdae_utils, "_read_array", _forbid_full_read)
-            coords = _get_coords(group, ("time",), {})
+            coords, _ = _get_coords(group, ("time",), {})
 
         coord = coords.get_coord("time")
         assert coord.evenly_sampled
@@ -1038,7 +1110,7 @@ class TestDASDAEInternalHelpers:
                 raise AssertionError("full coord reads should be skipped")
 
             monkeypatch.setattr(dasdae_utils, "_read_array", _forbid_full_read)
-            coords = _get_coords(group, ("time",), {})
+            coords, _ = _get_coords(group, ("time",), {})
 
         coord = coords.get_coord("time")
         assert coord.values[0] == np.timedelta64(1, "ns")
@@ -1240,7 +1312,8 @@ class TestRoundTrips:
         patch.io.write(path, "dasdae")
         out = dc.read(path, file_format="DASDAE")[0]
         coord = out.get_coord("sensor")
-        assert isinstance(coord, CoordString)
+        assert coord.dtype.kind == "U"
+        assert len(coord.select("sensor_00*")[0]) == 10
         assert np.array_equal(coord.values, labels)
 
     def test_roundtrip_string_dim_coord(self, random_patch, tmp_path_factory):
@@ -1252,7 +1325,8 @@ class TestRoundTrips:
         patch.io.write(path, "dasdae")
         out = dc.read(path, file_format="DASDAE")[0]
         coord = out.get_coord("distance")
-        assert isinstance(coord, CoordString)
+        assert coord.dtype.kind == "U"
+        assert len(coord.select("ch_00*")[0]) == 10
         assert np.array_equal(coord.values, labels)
 
     def test_scan_includes_string_coords(self, random_patch, tmp_path_factory):
@@ -1332,15 +1406,16 @@ class TestExactLabels:
         dc.write(patch, path, "DASDAE", file_version=version)
         coord = dc.read(path, snap=False)[0].get_coord("time")
         assert coord.runs_count == 1
-        assert isinstance(coord.runs[0], Labels)
+        assert not coord.evenly_sampled
         np.testing.assert_array_equal(coord.values, values)
 
     @pytest.mark.parametrize("snap", [True, False])
     def test_declared_step_labels_roundtrip(self, tmp_path, snap):
-        """Labels stored with a declared step read back exactly in both modes."""
+        """Labels within float exactness of a declared step are its grid."""
         values = np.arange(300) * 0.1
         values[1::2] += 0.1 * 5e-7
         coord = dc.get_coord(data=values, step=0.1, snap=False)
+        assert coord.evenly_sampled and coord.step == 0.1
         patch = dc.Patch(
             data=np.zeros((300, 2)),
             dims=("time", "distance"),
@@ -1349,4 +1424,6 @@ class TestExactLabels:
         path = tmp_path / "declared.h5"
         dc.write(patch, path, "DASDAE")
         out = dc.read(path, snap=snap)[0].get_coord("time")
-        np.testing.assert_array_equal(out.values, values)
+        assert out == coord and out.step == 0.1
+        ulps = 8 * np.spacing(values.max())
+        np.testing.assert_allclose(out.values, np.arange(300) * 0.1, atol=ulps, rtol=0)

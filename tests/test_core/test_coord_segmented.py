@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+import tracemalloc
 import warnings
 from fractions import Fraction
 
@@ -14,13 +15,17 @@ from pydantic import ValidationError
 import dascore as dc
 from dascore.core.coords import (
     Grid,
-    Labels,
     NumericCoord,
     concat_coords,
     get_coord,
 )
 from dascore.exceptions import CoordError, ParameterError
 from dascore.units import get_quantity
+from dascore.warnings import DASCoreWarning
+
+# More samples than the address space can hold as labels: expanding such a
+# grid fails at once, as 7 PiB on 64-bit or 8 GiB on 32-bit WebAssembly.
+HUGE = 10**15 if np.intp(0).itemsize == 8 else 1_000_000_007
 
 
 @pytest.fixture(scope="session")
@@ -81,6 +86,20 @@ class TestConstruction:
         out = concat_coords(c1, c2)
         assert out.evenly_sampled
         assert out == get_coord(start=0.0, stop=20.0, step=1.0)
+
+    def test_float_fuse_matches_labels(self):
+        """Fused float grids restate their labels within float rounding."""
+        pieces, start = [], -10.0
+        for length in (2, 3, 4):
+            pieces.append(get_coord(start=start, step=0.1, stop=start + 0.1 * length))
+            start = start + 0.1 * length
+        out = concat_coords(*pieces)
+        labels = np.concatenate([x.values for x in pieces])
+        assert out.evenly_sampled
+        assert out == get_coord(start=-10.0, step=0.1, shape=len(labels))
+        assert np.allclose(out.values, labels, rtol=0, atol=2e-6 * 0.1)
+        index = [out.get_next_index(x) for x in labels]
+        assert index == list(range(len(labels)))
 
     def test_uniform_array_segments_promoted(self):
         """Exactly evenly sampled array segments become ranges."""
@@ -210,7 +229,8 @@ class TestProperties:
 
     def test_step_is_the_common_step(self, float_gap_coord):
         """Runs of one step report it; runs of different steps report none."""
-        assert float_gap_coord.step == 1.0
+        assert float_gap_coord.step is None
+        assert [x.step for x in float_gap_coord.segments] == [1.0, 1.0]
         mixed = concat_coords(
             get_coord(start=0.0, stop=5.0, step=1.0),
             get_coord(start=8.0, stop=13.0, step=0.5),
@@ -404,6 +424,77 @@ class TestSelect:
         assert out == float_gap_coord
 
 
+def _pairs_patch(stretches, timed=False):
+    """A patch whose mask keeps `stretches` stretches of two samples."""
+    size = 4 * stretches
+    t0 = np.datetime64("2020-01-01", "ns")
+    start, step = (t0, np.timedelta64(1, "ms")) if timed else (0.0, 0.25)
+    time = get_coord(start=start, step=step, shape=(size,))
+    patch = dc.Patch(data=np.arange(float(size)), coords={"time": time}, dims=("time",))
+    return patch, np.arange(size) % 4 < 2
+
+
+class TestSegmentLimit:
+    """Past `max_index_runs` segments, removing samples leaves one list."""
+
+    @pytest.mark.parametrize("timed", [False, True])
+    @pytest.mark.parametrize("stretches", [256, 257])
+    def test_limit(self, stretches, timed):
+        """256 stretches stay segments; 257 are one list with no step, warned."""
+        patch, mask = _pairs_patch(stretches, timed)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = patch.select(time=mask)
+        coord = out.get_coord("time")
+        said = [x for x in caught if issubclass(x.category, DASCoreWarning)]
+        assert len(said) == (stretches > 256)
+        if said:  # it says what is lost and how to keep it, at the caller's line
+            assert said[0].filename == __file__
+            assert "fill_gaps, split_gaps" in str(said[0].message)
+            assert "max_index_runs" in str(said[0].message)
+        assert coord.runs_count == (256 if stretches == 256 else 1)
+        if stretches > 256:
+            assert not coord.evenly_sampled and coord.step is None
+        np.testing.assert_array_equal(coord.values, patch.get_coord("time")[mask])
+        np.testing.assert_array_equal(out.data, patch.data[mask])
+
+    def test_list_equals_segments(self):
+        """The list and the same labels as segments compare equal."""
+        patch, mask = _pairs_patch(300)
+        listed = patch.get_coord("time")[mask]
+        with dc.config_context(max_index_runs=1_000):
+            segmented = patch.get_coord("time")[mask]
+        assert (listed.runs_count, segmented.runs_count) == (1, 300)
+        assert listed == segmented and segmented == listed
+
+    def test_index_array_and_dropna(self):
+        """Positions and dropna remove samples through the same limit."""
+        patch, mask = _pairs_patch(300)
+        taken = patch.get_coord("time")[np.flatnonzero(mask)]
+        dropped = patch.update(data=np.where(mask, patch.data, np.nan)).dropna("time")
+        for coord in (taken, dropped.get_coord("time")):
+            assert coord.runs_count == 1 and coord.step is None
+            np.testing.assert_array_equal(coord.values, patch.get_coord("time")[mask])
+        np.testing.assert_array_equal(dropped.data, patch.data[mask])
+
+    def test_no_object_per_stretch(self, monkeypatch):
+        """
+        A heavy mask builds no grid per stretch it leaves.
+
+        A performance guard that keeps its spy: a grid per stretch gives the
+        same coordinate, only slowly, so the count of grids is its only
+        witness.
+        """
+        patch, mask = _pairs_patch(10_000)
+        made = []
+        original = Grid.__post_init__
+        monkeypatch.setattr(
+            Grid, "__post_init__", lambda self: made.append(1) or original(self)
+        )
+        patch.select(time=mask)
+        assert len(made) < 10
+
+
 class TestGetItem:
     """Tests for indexing behavior."""
 
@@ -512,147 +603,8 @@ class TestSortAndShift:
         assert coord.set_units("100 cm") is not coord
 
 
-class TestSimplifyAndSnap:
-    """Tests for tolerance-bounded simplification and snapping."""
-
-    def test_simplify_absorbs_gap_within_tolerance(self, float_gap_coord):
-        """A large enough tolerance collapses to a single range."""
-        out = float_gap_coord.fuse(3.0)
-        assert out.evenly_sampled
-        assert len(out) == len(float_gap_coord)
-        assert out.min() == float_gap_coord.min()
-        assert out.max() == float_gap_coord.max()
-
-    def test_simplify_error_bounded(self, float_gap_coord):
-        """No value moves by more than the tolerance."""
-        tol = 3.0
-        out = float_gap_coord.fuse(tol)
-        deviation = np.max(np.abs(out.values - float_gap_coord.values))
-        assert deviation <= tol
-
-    def test_simplify_insufficient_tolerance_noop(self, float_gap_coord):
-        """A too-small tolerance leaves the coord unchanged."""
-        out = float_gap_coord.fuse(0.5)
-        assert out == float_gap_coord
-
-    def test_simplify_idempotent(self, float_gap_coord):
-        """Simplifying twice equals simplifying once."""
-        once = float_gap_coord.fuse(3.0)
-        assert once.fuse(3.0) == once
-
-    def test_simplify_time_tolerance_seconds(self, time_gap_coord):
-        """Numeric tolerances on time coords mean seconds."""
-        out = time_gap_coord.fuse(2)
-        assert out.evenly_sampled
-        deviation = np.max(np.abs(out.values - time_gap_coord.values))
-        assert deviation <= np.timedelta64(2, "s")
-
-    def test_simplify_promotes_close_array_segment(self):
-        """Nearly uniform array segments become ranges within tolerance."""
-        values = np.array([0.0, 1.05, 2.0, 2.95, 4.0])
-        coord = concat_coords(
-            get_coord(data=values), get_coord(start=10.0, stop=14.0, step=1.0)
-        )
-        out = coord.fuse(0.1)
-        assert out.runs_count == 2
-        assert all(x.evenly_sampled for x in out.segments)
-
-    def test_negative_tolerance_raises(self, float_gap_coord):
-        """Negative tolerances make no sense."""
-        with pytest.raises(ParameterError):
-            float_gap_coord.fuse(-1.0)
-
-    def test_keep_step_refuses_to_absorb_a_hole(self, float_gap_coord):
-        """With keep_step the missing samples stay missing, tolerance or not."""
-        out = float_gap_coord.fuse(1e6, keep_step=True)
-        assert out.runs_count == 2
-        assert np.array_equal(out.values, float_gap_coord.values)
-
-    def test_keep_step_still_absorbs_jitter(self):
-        """A seam a fraction of a step off the grid collapses even so."""
-        coord = concat_coords(
-            get_coord(start=0.0, stop=10.0, step=1.0),
-            get_coord(start=10.3, stop=20.3, step=1.0),
-        )
-        out = coord.fuse(0.5, keep_step=True)
-        assert out.evenly_sampled
-        assert np.max(np.abs(out.values - coord.values)) <= 0.5
-
-    def test_keep_step_refuses_to_crowd_a_grid(self):
-        """Samples within half a step of their neighbors keep their labels."""
-        coord = concat_coords(
-            get_coord(start=0.0, stop=100.0, step=10.0),
-            *(get_coord(start=x, stop=x + 10.0, step=10.0) for x in (94.0, 96.0)),
-            get_coord(start=100.0, stop=200.0, step=10.0),
-        )
-        out = coord.fuse(15.0, keep_step=True)
-        assert np.array_equal(out.values, coord.values)
-
-    def test_keep_step_refit_stops_short_of_the_next_run(self):
-        """A refit drifting past where the next run starts is not taken."""
-        coord = concat_coords(
-            *(get_coord(start=x, stop=x + 10.0, step=10.0) for x in (0.0, 6.0, 12.0)),
-            get_coord(start=18.0, stop=28.0, step=10.0),
-            get_coord(start=24.0, stop=124.0, step=10.0),
-        )
-        out = coord.fuse(15.0, keep_step=True)
-        assert out.sorted
-        assert np.array_equal(out.values, coord.values)
-
-    def test_keep_step_refuses_to_crowd_inside_a_stored_run(self):
-        """Stored labels closer than half a step are not spread onto a grid."""
-        coord = concat_coords(
-            get_coord(start=0.0, stop=100.0, step=10.0),
-            get_coord(data=np.array([96.0, 97.0, 98.2])),
-            get_coord(start=107.2, stop=207.2, step=10.0),
-        )
-        out = coord.fuse(20.0, keep_step=True)
-        assert out.runs_count == 3
-        stream = (coord.values < 96) | (coord.values > 98.2)
-        assert np.array_equal(out.values[stream], coord.values[stream])
-
-    def test_keep_step_refit_does_not_crowd_the_next_run(self):
-        """A refit ending within half a step of the next label is not taken."""
-        coord = concat_coords(
-            *(get_coord(start=x, stop=x + 10.0, step=10.0) for x in (0, 6, 12, 21))
-        )
-        out = coord.fuse(8.0, keep_step=True)
-        assert np.array_equal(out.values, coord.values)
-
-    def test_keep_step_measures_crowding_by_the_fit(self):
-        """A lone sample stating a coarser step joins an exact finer grid."""
-        coord = concat_coords(
-            get_coord(start=0.0, stop=10.0, step=10.0),
-            get_coord(start=1.0, stop=4.0, step=1.0),
-        )
-        out = coord.fuse(0.5, keep_step=True)
-        assert out.evenly_sampled
-        assert np.array_equal(out.values, coord.values)
-
-    def test_keep_step_allows_a_refit_of_disagreeing_steps(self):
-        """Segments stating different steps have no one step to keep."""
-        coord = concat_coords(
-            get_coord(start=0.0, stop=10.0, step=1.0),
-            get_coord(start=10.0, stop=20.2, step=1.02),
-        )
-        assert coord.fuse(0.5, keep_step=True).evenly_sampled
-
-    @pytest.mark.parametrize(
-        ("rate", "seam_ns"), [(3000, 666_666), (1024, 1_953_124), (6000, 333_334)]
-    )
-    def test_keep_step_leaves_offlattice_fractional_hole(self, rate, seam_ns):
-        """A fractional grid resuming a ns off its lattice past a hole stays as is."""
-        step = Fraction(1, rate)
-        t0 = np.datetime64("2020-01-01T00:00:00")
-        first = get_coord(start=t0, step=step, shape=(4,))
-        # about two steps on from the (floored) last label, off the lattice
-        seam = np.timedelta64(seam_ns, "ns")
-        coord = concat_coords(
-            first, get_coord(start=first.values[-1] + seam, step=step, shape=(4,))
-        )
-        out = coord.fuse(None, keep_step=True)
-        assert out.runs_count == 2
-        assert np.array_equal(out.values, coord.values)
+class TestSnap:
+    """Tests for snapping and rebuilding segmented coordinates."""
 
     def test_contiguous_offlattice_fractional_runs_rebuild(self):
         """Adjacent 3 kHz members off one lattice share no step but rebuild."""
@@ -665,11 +617,6 @@ class TestSimplifyAndSnap:
         assert coord.step is None
         assert NumericCoord(**coord.model_dump()) == coord
 
-    def test_simplify_base_coord_noop(self):
-        """Other coords return themselves from fuse."""
-        coord = get_coord(start=0.0, stop=10.0, step=1.0)
-        assert coord.fuse(10) is coord
-
     def test_snap_forces_range(self, float_gap_coord):
         """Snap always produces a range preserving min/max and length."""
         out = float_gap_coord.snap()
@@ -677,12 +624,6 @@ class TestSimplifyAndSnap:
         assert len(out) == len(float_gap_coord)
         assert out.min() == float_gap_coord.min()
         assert out.max() == float_gap_coord.max()
-
-    def test_reverse_simplify(self, reverse_gap_coord):
-        """Simplify works on reverse-sorted coords."""
-        out = reverse_gap_coord.fuse(3.0)
-        assert out.evenly_sampled
-        assert out.reverse_sorted
 
 
 class TestDiscontinuities:
@@ -721,6 +662,17 @@ class TestDiscontinuities:
         df = reverse_gap_coord.get_discontinuities("gaps")
         assert len(df) == 1
 
+    @pytest.mark.parametrize("kind", ["all", "gaps"])
+    @pytest.mark.parametrize(
+        ("order", "dtype", "index"),
+        [(1, np.float64, 8), (-1, np.float64, 2), (1, np.float32, 8)],
+    )
+    def test_float_rounding_is_no_discontinuity(self, kind, order, dtype, index):
+        """Spacings off the median only by float rounding are not reported."""
+        labels = np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.9, 1.0])
+        coord = get_coord(data=labels[::order].astype(dtype))
+        assert coord.get_discontinuities(kind)["index"].tolist() == [index]
+
 
 class TestRoundTrips:
     """Serialization and summary round trips."""
@@ -736,13 +688,13 @@ class TestRoundTrips:
         assert out == time_gap_coord
 
     def test_to_summary(self, float_gap_coord):
-        """Summaries carry exact min/max, the step, its hole and its runs."""
+        """Summaries carry exact min/max, no step, and the segments as runs."""
         summary = float_gap_coord.to_summary()
         assert summary.min == 0.0
         assert summary.max == 24.0
-        assert summary.step == 1.0 and summary.gapped
-        assert not summary.is_range_like
-        assert [(x.count, x.position) for x in summary.runs] == [(10, 0), (10, 15)]
+        assert summary.step is None and not summary.is_range_like
+        # segments share no grid, so each states its own step
+        assert [(x.count, x.step) for x in summary.runs] == [(10, 1.0), (10, 1.0)]
         assert summary.len == 20
         assert summary.data_id == float_gap_coord.data_id
 
@@ -827,13 +779,76 @@ class TestEdgeCases:
         assert out is float_gap_coord
 
     def test_eq_other_types(self, float_gap_coord):
-        """Equality is False for other run layouts and run counts."""
+        """Equal labels are equal whatever the runs; other labels or units not."""
         mono = get_coord(data=float_gap_coord.values)
-        assert float_gap_coord != mono
+        assert float_gap_coord == mono and mono == float_gap_coord
         three = concat_coords(
             float_gap_coord, get_coord(start=30.0, stop=40.0, step=1.0)
         )
         assert float_gap_coord != three
+        assert mono.set_units("m") != float_gap_coord
+        assert get_coord(data=float_gap_coord.values + 1) != float_gap_coord
+        partial = get_coord(shape=float_gap_coord.shape, dtype="float64")
+        assert partial != float_gap_coord
+
+    @pytest.mark.parametrize("piece", [slice(0, 2), slice(3, 12), slice(1, 40, 3)])
+    def test_eq_grids_of_equal_labels(self, piece):
+        """A sliced grid equals one rebuilt from its labels, whatever its parent."""
+        sliced = get_coord(start=0.0, stop=5.0, step=0.1)[piece]
+        rebuilt = get_coord(data=sliced.values.copy(), step=sliced.step)
+        assert sliced.runs != rebuilt.runs and sliced == rebuilt
+        assert sliced != get_coord(data=sliced.values + 1e-6, step=sliced.step)
+
+    def test_eq_scalars(self):
+        """Scalar coordinates compare by their one label."""
+        one = get_coord(data=np.array(1.0))
+        assert one == get_coord(data=np.array(1.0))
+        assert one != get_coord(data=np.array(2.0))
+
+    def test_mask_keeps_a_stepless_list(self):
+        """Dropping a sample from labels with no step leaves one list, as on dev."""
+        labels = get_coord(data=np.array([0.0, 1.0, 5.0, 6.0, 20.0, 21.5]))
+        keep = np.ones(6, dtype=bool)
+        keep[3] = False
+        out = labels[keep]
+        assert out.runs_count == 1 and out.step is None
+        np.testing.assert_array_equal(out.values, labels.values[keep])
+
+    def test_eq_split_differently(self):
+        """Segments split at other places, or stated otherwise, are equal by labels."""
+        grid = lambda start, size: get_coord(start=start, step=1.0, shape=(size,))  # noqa
+        labels = NumericCoord.from_labels
+        first = concat_coords(grid(0.0, 5), labels(np.array([7.0, 8, 9, 10])))
+        second = concat_coords(labels(np.arange(5.0)), grid(7.0, 4))
+        assert first == second and first.runs != second.runs
+        assert first != concat_coords(grid(0.0, 5), grid(7.0, 5))
+        # a dtype says something the labels do not
+        values = np.array([0.0, 1.0, 3.0])
+        assert labels(values) != labels(values.astype(np.int64))
+
+    @pytest.mark.wasm_skip
+    def test_eq_spells_out_no_grid(self):
+        """Comparing long grids and their segments holds no labels in memory."""
+        size = 50_000_000
+        grid = get_coord(start=0.0, step=1.0, shape=(size,))
+        keep = np.ones(size, dtype=bool)
+        keep[size // 2] = False
+        pairs = [
+            (grid, get_coord(start=0.0, step=1.0, shape=(size,))),
+            (grid, get_coord(start=0.5, step=1.0, shape=(size,))),
+            (grid, get_coord(start=0.0, step=1.0, shape=(size - 1,))),
+            (grid[keep], concat_coords(grid[: size // 2], grid[size // 2 + 1 :])),
+            (grid[keep], grid[keep].update_limits(min=1.0)),
+        ]
+        del keep
+        tracemalloc.start()
+        try:
+            found = [x == y for x, y in pairs]
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert found == [True, False, False, True, False]
+        assert peak < 50_000_000
 
     def test_zero_dim_index_returns_scalar(self, float_gap_coord):
         """A 0-d array index returns a scalar value."""
@@ -844,15 +859,6 @@ class TestEdgeCases:
         """Shifting moves array segments as well as ranges."""
         out = mixed_segment_coord.update_limits(min=100.0)
         assert np.allclose(out.values, mixed_segment_coord.values + 100.0)
-
-    def test_simplify_single_sample_segment(self):
-        """Length-one segments cannot be fit and pass through fuse."""
-        coord = concat_coords(
-            get_coord(start=0.0, stop=10.0, step=1.0),
-            NumericCoord.from_labels(np.array([99.0])),
-        )
-        out = coord.fuse(0.5)
-        assert out == coord
 
     def test_discontinuities_after_array_segment(self):
         """The expected step after an array segment comes from its diffs."""
@@ -945,44 +951,38 @@ class TestReviewFindings:
     def test_quantity_tolerance_numeric(self, float_gap_coord):
         """Unit-bearing tolerances convert to coordinate units."""
         coord = float_gap_coord.set_units("m")
-        out = coord.fuse(get_quantity("3 m"))
-        assert out.evenly_sampled
+        out = coord.get_discontinuities("gaps", get_quantity("3 m"))
+        assert len(out) == 1
         # 300 cm is the same tolerance in other units.
-        out2 = coord.fuse(get_quantity("300 cm"))
-        assert out2 == out
+        out2 = coord.get_discontinuities("gaps", get_quantity("300 cm"))
+        assert out2.equals(out)
+        assert coord.get_discontinuities("gaps", get_quantity("600 cm")).empty
 
     def test_quantity_tolerance_time(self, time_gap_coord):
         """Time coords accept time-dimensional quantity tolerances."""
-        out = time_gap_coord.fuse(get_quantity("2000 ms"))
-        assert out.evenly_sampled
         df = time_gap_coord.get_discontinuities("gaps", tolerance=get_quantity("10 s"))
         assert df.empty
 
     def test_quantity_tolerance_bad_dimensionality(self, time_gap_coord):
         """Dimensionality mismatches raise."""
         with pytest.raises(Exception, match=r"(?i)cannot convert|units of time"):
-            time_gap_coord.fuse(get_quantity("1 m"))
+            time_gap_coord.get_discontinuities("gaps", get_quantity("1 m"))
 
-    def test_select_never_materializes(self, monkeypatch):
+    def test_select_never_materializes(self):
         """Value selection must stay O(segments): no full-array pass.
 
         Locks in the second-review performance finding: range selects on a
-        20M-sample segmented coord must not touch the concatenated values.
+        segmented coord must not touch the concatenated values, here more
+        than the address space can hold.
         """
-        c1 = get_coord(start=0.0, stop=1e7, step=1.0)
-        c2 = get_coord(start=2e7, stop=3e7, step=1.0)
+        c1 = get_coord(start=0.0, stop=float(HUGE), step=1.0)
+        c2 = get_coord(start=2.0 * HUGE, stop=2.0 * HUGE + 1e6, step=1.0)
         coord = concat_coords(c1, c2)
-
-        def _boom(self):
-            msg = "select must not materialize concatenated values"
-            raise AssertionError(msg)
-
-        monkeypatch.setattr(NumericCoord, "values", property(_boom))
-        out, indexer = coord.select((5.0, 2.5e7))
+        out, indexer = coord.select((5.0, 2.0 * HUGE + 1e3))
         assert isinstance(indexer, slice)
-        assert out.min() == 5.0 and out.max() == 2.5e7
+        assert out.min() == 5.0 and out.max() == 2.0 * HUGE + 1e3
         # empty, full, and relative selects also stay off the values path.
-        empty, _ = coord.select((1.2e7, 1.8e7))
+        empty, _ = coord.select((HUGE + 10.0, 2.0 * HUGE - 10.0))
         assert len(empty) == 0
         full, _ = coord.select(None)
         assert len(full) == len(coord)
@@ -1045,19 +1045,20 @@ class TestSplitGapsAndWrite:
         assert np.array_equal(combined, gapped_patch.get_coord("distance").values)
 
     def test_split_gaps_dense_holes(self):
-        """Holes inside one dense stored run still split, sharing the data."""
+        """Dense holes are many segments, each split off sharing the data."""
         values = np.arange(1500)
-        coord = get_coord(data=values[values % 3 != 2], step=1)
-        assert coord.runs_count == 1
+        with dc.config_context(max_index_runs=1_000):
+            coord = get_coord(data=values[values % 3 != 2], step=1)
+            backwards = get_coord(data=coord.values[::-1], step=-1)
+        assert coord.runs_count == 500
         coords = {"distance": [0, 1], "time": coord}
         data = np.zeros((2, len(coord)))
         patch = dc.Patch(data=data, coords=coords, dims=("distance", "time"))
         spool = patch.split_gaps()
-        assert len(spool) == coord.missing().count + 1 == 500
+        assert len(spool) == 500
         assert all(x.get_coord("time").evenly_sampled for x in spool)
         assert np.shares_memory(spool[1].data, patch.data)
-        backwards = get_coord(data=coord.values[::-1], step=-1)
-        assert backwards.runs_count == 1
+        assert backwards.runs_count == 500
         data = np.zeros(len(backwards))
         patch = dc.Patch(data=data, coords={"time": backwards}, dims=("time",))
         assert len(patch.split_gaps()) == 500
@@ -1065,7 +1066,7 @@ class TestSplitGapsAndWrite:
     @pytest.mark.parametrize(
         ("coord", "count"),
         [
-            # a dense stored run with holes beside another run
+            # a stated step's segments beside another run
             (
                 concat_coords(
                     get_coord(data=np.delete(np.arange(9), [2, 5]), step=1),
@@ -1084,24 +1085,24 @@ class TestSplitGapsAndWrite:
                 ),
                 2,
             ),
-            # irregular runs sharing no step are not gapped
+            # segments split whatever their steps, labels included
             (
                 concat_coords(
                     get_coord(start=0.0, step=1.0, shape=(3,)),
                     get_coord(data=np.array([3.0, 4.5, 7.0])),
                 ),
-                1,
+                2,
             ),
         ],
     )
-    def test_split_gaps_agrees_with_missing(self, coord, count):
-        """The pieces are the runs between holes and none holds a hole."""
+    def test_split_gaps_gives_each_segment(self, coord, count):
+        """The pieces are the segments, each one segment."""
         patch = dc.Patch(
             data=np.zeros(len(coord)), coords={"time": coord}, dims=("time",)
         )
         spool = patch.split_gaps()
         assert len(spool) == count
-        assert not any(x.get_coord("time").missing().count for x in spool)
+        assert all(x.get_coord("time").runs_count == 1 for x in spool)
         values = np.concatenate([x.get_coord("time").values for x in spool])
         assert np.array_equal(values, coord.values)
 
@@ -1170,7 +1171,7 @@ class TestFromArray:
             values[-1] += 0.004 * direction
         coord = get_coord(data=values, snap=False)
         assert coord.runs_count == 1
-        assert isinstance(coord.runs[0], Labels if late else Grid)
+        assert coord.evenly_sampled is not late
         np.testing.assert_array_equal(coord.values, values)
 
     @pytest.mark.parametrize("dtype", ["uint8", "int32", "float32"])
@@ -1180,14 +1181,14 @@ class TestFromArray:
         coord = get_coord(data=values, snap=False)
         assert coord.dtype == values.dtype
         assert coord.runs_count == 1
-        assert isinstance(coord.runs[0], Grid)
+        assert coord.evenly_sampled
         np.testing.assert_array_equal(coord.values, values)
 
     @pytest.mark.parametrize("values", [[0.0, 1e308, 1.7e308], [1.0, 2.0, np.inf]])
     def test_unrepresentable_spacing_stays_stored(self, values):
         """Labels whose spacing overflows a grid stay stored labels."""
         coord = get_coord(data=np.array(values), snap=False)
-        assert isinstance(coord.runs[0], Labels)
+        assert coord.runs_count == 1 and not coord.evenly_sampled
         np.testing.assert_array_equal(coord.values, values)
 
     def test_large_unsigned_fractional_labels(self):
@@ -1195,7 +1196,7 @@ class TestFromArray:
         values = np.uint64(2**64 - 100) + (np.arange(10) * 1.5).astype("uint64")
         coord = get_coord(data=values, snap=False)
         assert coord.runs_count == 1
-        assert isinstance(coord.runs[0], Labels)
+        assert not coord.evenly_sampled
         assert coord.dtype == values.dtype
         np.testing.assert_array_equal(coord.values, values)
 
@@ -1206,16 +1207,16 @@ class TestFromArray:
         )
         coord = get_coord(data=grid.values, snap=False)
         assert coord.runs_count == 1
-        assert isinstance(coord.runs[0], Grid)
+        assert coord.evenly_sampled
         np.testing.assert_array_equal(coord.values, grid.values)
 
     @pytest.mark.parametrize("dtype", ["int64", "float64", "timedelta64[ns]"])
     @pytest.mark.parametrize("direction", [1, -1])
     def test_single_label_keeps_declared_step(self, dtype, direction):
-        """A singleton slice keeps the parent's declared direction."""
+        """A singleton slice keeps its segment's declared step and direction."""
         values = np.array([0, 1, 3, 4], dtype=dtype)[::direction]
         step = np.array(direction, dtype=dtype)[()]
-        coord = NumericCoord.from_labels(values, step=step)
+        coord = get_coord(data=values, step=step)
         for index in range(len(coord)):
             out = coord[index : index + 1]
             assert out.step == step
@@ -1226,7 +1227,7 @@ class TestFromArray:
         values = np.array([0.0, 1, 2, 3, 10, 11, 12, 13])
         coord = get_coord(data=values, snap=False)
         assert coord.runs_count == 1
-        assert isinstance(coord.runs[0], Labels)
+        assert not coord.evenly_sampled
         assert np.array_equal(coord.values, values)
         gaps = coord.get_discontinuities("gaps")
         assert len(gaps) == 1
@@ -1267,13 +1268,6 @@ class TestFromArray:
         assert np.array_equal(coord.values, values)
         assert len(coord.get_discontinuities("gaps")) == 1
 
-    def test_tolerance_absorbs_gap(self):
-        """A tolerance re-fits the result with bounded error."""
-        values = np.array([0.0, 1, 2, 3, 6, 7, 8, 9])
-        coord = get_coord(data=values, snap=False).fuse(2.0)
-        assert coord.evenly_sampled
-        assert np.max(np.abs(coord.values - values)) <= 2.0
-
     def test_reverse_array(self):
         """Reverse-sorted arrays stay in one exact stored run."""
         values = np.array([13.0, 12, 11, 10, 3, 2, 1, 0])
@@ -1310,9 +1304,7 @@ class TestPlannedSpoolWrite:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             planned = (
-                dc.spool(src)
-                .update(progress=None)
-                .chunk(time=None, tolerance=5, snap_coords=False, conflict="drop")
+                dc.spool(src).update(progress=None).chunk(time=None, conflict="drop")
             )
         # without fill_value the hole ends an output
         assert len(planned) == 2

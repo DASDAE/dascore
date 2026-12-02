@@ -11,6 +11,7 @@ import warnings
 from enum import Enum
 from functools import partial
 from pathlib import PureWindowsPath
+from types import ModuleType
 
 import numpy as np
 import pandas as pd
@@ -24,6 +25,7 @@ from dascore.utils.array import hash_array
 from dascore.utils.identity import (
     H,
     PatchMarker,
+    callable_name,
     derive,
     encode,
     extract_patches,
@@ -423,6 +425,29 @@ class TestCallables:
 
         assert digest(make(1)) == digest(make(1))
         assert digest(make(1)) != digest(make(2))
+
+    @pytest.mark.parametrize("module", ["__main__", "__mp_main__"])
+    def test_a_script_function_by_source(self, monkeypatch, module):
+        """A path into a script finds it, but two scripts share that path."""
+        script = ModuleType(module)
+        monkeypatch.setitem(sys.modules, module, script)
+
+        def first(x):
+            return x * 2
+
+        def second(x):
+            return x * 3
+
+        names = []
+        for func in (first, second):
+            # Renamed to share one name and one signature.
+            func.__module__ = module
+            func.__qualname__ = "clean"
+            script.clean = func
+            names.append(callable_name(func))
+        # A spawned worker's `__mp_main__` names it as its parent does.
+        assert names[0].startswith("__main__:clean@")
+        assert names[0] != names[1]
 
     def test_partial(self):
         """A partial is what it wraps and what it wraps it with."""
@@ -1029,22 +1054,22 @@ class TestMutationBoundary:
     def test_a_refused_parameter_warns_and_randomizes(self, patch):
         """The call still works; its result is simply not named."""
         with pytest.warns(DASCoreWarning, match="No id could be derived"):
-            out = patch.update_attrs(odd=object())
+            out = patch.update_attrs(odd=np.datetime64("3000-01-02"))
         assert out.attrs.data_id not in ("", patch.attrs.data_id)
 
     def test_a_repeated_refusal_warns_once(self, patch):
         """The same refusal warns on its first call, not on every call."""
         with pytest.warns(DASCoreWarning, match="No id could be derived"):
-            patch.tile_apply(lambda x: x, time=0.5, distance=50)
+            patch.window(time=0.5, distance=50).apply(lambda x: x)
         with suppress_warnings(DASCoreWarning, message="No id could", action="error"):
-            patch.tile_apply(lambda x: x, time=0.5, distance=50)
+            patch.window(time=0.5, distance=50).apply(lambda x: x)
 
     def test_a_raised_refusal_raises_again(self, patch):
         """A filter turning the warning into an error holds on every call."""
         for _ in range(2):
             with suppress_warnings(DASCoreWarning, action="error"):
                 with pytest.raises(DASCoreWarning, match="No id could be"):
-                    patch.tile_apply(lambda x: x, time=0.5, distance=50)
+                    patch.window(time=0.5, distance=50).apply(lambda x: x)
 
     def test_an_operation_stamps_its_own_result(self, patch):
         """The replacements a patch function makes do not name themselves."""
@@ -1063,7 +1088,7 @@ class TestMutationBoundary:
         @dc.patch_function()
         def odd(patch):
             """Set an attr no id can be derived for."""
-            return patch.update_attrs(odd=object())
+            return patch.update_attrs(odd=np.datetime64("3000-01-02"))
 
         with warnings.catch_warnings():
             warnings.simplefilter("error", DASCoreWarning)
@@ -1163,9 +1188,7 @@ class TestInternalRoutes:
             patch.select(time=(0, 2), relative=True),
             patch.select(time=(6, None), relative=True),
         ]
-        chunked = dc.spool(members).chunk(
-            time=1, tolerance=dc.to_timedelta64(5), fill_value=np.nan
-        )
+        chunked = dc.spool(members).fill_gaps(time=5).chunk(time=1)
         nans = [np.isnan(x.data) for x in chunked]
         padded = [i for i, x in enumerate(nans) if x.any() and not x.all()]
         assert padded, "no partially filled chunk to check"
@@ -1173,6 +1196,7 @@ class TestInternalRoutes:
             assert chunked[index].attrs.data_id == chunked[index].attrs.data_id
 
 
+@pytest.mark.wasm_skip
 class TestCombinations:
     """Concatenate, stack and merge."""
 
@@ -1202,11 +1226,46 @@ class TestCombinations:
         backwards = derive([x.attrs.data_id for x in members[::-1]], merge_operation())
         assert merged.attrs.data_id != backwards
 
-    def test_merge_options_are_part_of_it(self, members):
-        """`snap_coords` changes the merged coordinate, so it changes the id."""
+    def test_ignored_merge_options_are_not_part_of_it(self, members):
+        """`snap_coords` no longer changes the merge, so it keeps the id."""
         snapped = dc.spool(members).chunk(time=None)[0]
-        exact = dc.spool(members).chunk(time=None, snap_coords=False)[0]
-        assert snapped.attrs.data_id != exact.attrs.data_id
+        with pytest.warns(DeprecationWarning, match="snap_coords"):
+            exact = dc.spool(members).chunk(time=None, snap_coords=False)[0]
+        assert snapped.attrs.data_id == exact.attrs.data_id
+
+    @pytest.fixture()
+    def late(self, members):
+        """Members whose seams are 1.15 steps: no stated step fits under 0.2."""
+        step = members[0].get_coord("time").step
+        return [
+            x.update_coords(time_min=x.coords.min("time") + num * (step * 15) // 100)
+            for num, x in enumerate(members)
+        ]
+
+    def test_options_which_change_the_labels(self, late):
+        """A wider `max_shift` keeps the stated step, so the id changes."""
+        default = dc.spool(late).chunk(time=None)[0]
+        other = dc.spool(late).chunk(time=None, max_shift=0.4)[0]
+        assert other.get_coord("time").step == late[0].get_coord("time").step
+        assert default.get_coord("time") != other.get_coord("time")
+        assert default.attrs.data_id != other.attrs.data_id
+
+    def test_options_which_change_nothing(self, late):
+        """A `tolerance` which merges the same way names the same array."""
+        default = dc.spool(late).chunk(time=None)[0]
+        other = dc.spool(late).chunk(time=None, tolerance=1.5)[0]
+        assert default == other
+        assert default.attrs.data_id == other.attrs.data_id
+
+    def test_a_conflict_policy_is_part_of_it(self, members):
+        """It can decide what conflicting members keep."""
+        noted = [x.update_attrs(note=str(num)) for num, x in enumerate(members)]
+        dropped, kept = (
+            dc.spool(noted).chunk(time=None, conflict=x)[0]
+            for x in ("drop", "keep_first")
+        )
+        assert (dropped.attrs.get("note"), kept.attrs.get("note")) == (None, "0")
+        assert dropped.attrs.data_id != kept.attrs.data_id
 
     def test_unencodable_merge_options(self, members):
         """The merge still happens; its id is nobody else's."""
@@ -1247,13 +1306,12 @@ class TestCombinations:
         """Which arrays these were does not turn on some other attr."""
         first = patch.update_attrs(origin_id="a" * 32, data_id="b" * 32)
         second = patch.update_attrs(origin_id="c" * 32, data_id="d" * 32)
-        _, attrs = dc.utils.patch.merge_compatible_coords_attrs(first, second)
+        attrs = (first + second).attrs
         assert attrs.origin_id == fold_origin_ids(["a" * 32, "c" * 32])
-        assert attrs.data_id == derive(["b" * 32, "d" * 32], merge_operation())
         # An unrelated difference is the same merge, so it is the same ids.
         note = patch.update_attrs(some_note="odd")
         other = note.update_attrs(origin_id="c" * 32, data_id="d" * 32)
-        _, folded = dc.utils.patch.merge_compatible_coords_attrs(first, other)
+        folded = (first + other).attrs
         assert (folded.origin_id, folded.data_id) == (attrs.origin_id, attrs.data_id)
 
 
@@ -1602,19 +1660,6 @@ class TestPinId:
         assert pinned.attrs.origin_id == done.attrs.origin_id
         assert pinned.attrs.history == done.attrs.history
         assert pinned.equals(done)
-
-    def test_an_attr_holding_a_model(self, patch):
-        """The id describes the attrs as they are, so they are not rewritten."""
-        summary = patch.coords.coord_map["time"].to_summary()
-        with_model = dc.Patch(
-            data=patch.data,
-            coords=patch.coords,
-            dims=patch.dims,
-            attrs={"probe": summary},
-        )
-        pinned = with_model.pin_id()
-        assert isinstance(pinned.attrs.probe, type(summary))
-        assert pinned.attrs.data_id == strong_data_id(pinned)
 
     def test_metadata_has_no_pin(self, patch):
         """Metadata holds no data, so there is nothing to pin."""

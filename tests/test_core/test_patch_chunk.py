@@ -7,13 +7,15 @@ extensive.
 
 from __future__ import annotations
 
+import gc
 import os
 import pickle
 import random
+import sqlite3
 import threading
 import warnings
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import timedelta
 from fractions import Fraction
 from itertools import accumulate, pairwise
@@ -28,12 +30,13 @@ import dascore.examples as ex
 import dascore.utils.patch_assembly as assembly_module
 from dascore._lazy.recipe import Recipe
 from dascore.config import config_context
-from dascore.core.coords import Grid, NumericCoord, get_coord
+from dascore.core.coords import concat_coords, get_coord
 from dascore.core.source import ArraySource
 from dascore.exceptions import (
     ChunkError,
     CoordMergeError,
     InvalidFiberIOError,
+    LazyOperationError,
     ParameterError,
     UnitError,
 )
@@ -42,25 +45,18 @@ from dascore.io._index.schema import SOURCE_STAT_COLUMNS
 from dascore.io.febus.core import FebusPatchAttrs
 from dascore.io.neubrex.core import NeubrexDASPatchAttrs
 from dascore.units import get_quantity
-from dascore.utils._chunk_plan import (
-    _adopt_lone_steps,
-    patch_local_adjusted_envelopes,
-)
+from dascore.utils._chunk_plan import _adopt_lone_steps
 from dascore.utils.gaps import GapTolerance
-from dascore.utils.misc import get_middle_value, suppress_warnings
-from dascore.utils.patch import _get_merged_coord
+from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch_assembly import (
     PatchAssembler,
     _cast_via,
     _match_merge_units,
 )
 from dascore.utils.time import to_int, to_timedelta64
+from dascore.warnings import DASCoreWarning
+from dascore.xarray.spool import _misstated_merge
 from tests.conftest import join_patches
-
-
-def _is_segmented(coord) -> bool:
-    """True when the coordinate holds more than one run, as a gap makes it."""
-    return isinstance(coord, NumericCoord) and coord.runs_count > 1
 
 
 @pytest.fixture(scope="class")
@@ -174,10 +170,8 @@ class TestChunk:
         duration = contents["time_max"] - contents["time_min"]
         dt = contents["time_step"]
         full = ((duration + dt) / dc.to_timedelta64(1)) >= 10
-        # only the window drawing on overlapping sources off each other's
-        # grid is a sample short of its length
-        assert (~full).sum() == 1
-        assert (((duration + 2 * dt)[~full] / dc.to_timedelta64(1)) >= 10).all()
+        # windows are cut from each stretch's one grid, so every one is full
+        assert full.all()
 
     def test_small_segments_with_partial(self, diverse_spool):
         """Test issue #262 with partials."""
@@ -198,19 +192,16 @@ class TestChunk:
         with pytest.raises(ChunkError, match=msg):
             diverse_spool.chunk(time=10000)
 
-    @pytest.mark.parametrize("fill_value", (None, np.nan))
     @pytest.mark.parametrize("keep_partial", (False, True))
     @pytest.mark.parametrize(
         "kwargs",
         ({"time": 0.0012}, {"distance": 0.3}, {"distance": 0.3 * get_quantity("mm")}),
     )
-    def test_chunk_shorter_than_sample(self, kwargs, fill_value, keep_partial):
+    def test_chunk_shorter_than_sample(self, kwargs, keep_partial):
         """Sub-sample chunks name the request as too short (#1251)."""
         patch = dc.get_example_patch().set_units(distance="mm")
         with pytest.raises(ChunkError, match="shorter than the sample step") as exc:
-            dc.spool([patch]).chunk(
-                **kwargs, fill_value=fill_value, keep_partial=keep_partial
-            )
+            dc.spool([patch]).chunk(**kwargs, keep_partial=keep_partial)
         assert repr(next(iter(kwargs))) in str(exc.value)
         assert "smaller chunk" not in str(exc.value)
 
@@ -273,6 +264,7 @@ class TestChunk:
         assert len(merged_spool)
 
 
+@pytest.mark.wasm_skip
 class TestChunkMerge:
     """Tests for merging patches together using chunk method."""
 
@@ -442,8 +434,9 @@ class TestChunkMerge:
         assert pa1 == pa2
 
     def test_merge_monotonic_no_overlap(self, adjacent_spool_monotonic):
-        """Ensure monotonic coords can merge."""
-        sp = adjacent_spool_monotonic.chunk(time=...)
+        """Monotonic coords with no step merge across a seam only by distance."""
+        assert len(adjacent_spool_monotonic.chunk(time=...)) == 2
+        sp = adjacent_spool_monotonic.chunk(time=..., tolerance=dc.to_timedelta64(0.3))
         assert len(sp) == 1
         pa = sp[0]
         assert isinstance(pa, dc.Patch)
@@ -487,32 +480,6 @@ class TestChunkMerge:
         assert old_df["distance_min"].min() == new_df["distance_min"].min()
         assert old_df["distance_max"].max() == new_df["distance_max"].max()
 
-    def test_non_si_merge_tolerance_uses_coord_units(self, random_patch):
-        """Canonical index steps are not interpreted in native coord units."""
-        size = len(random_patch.get_coord("distance"))
-        first = dc.get_coord(data=np.arange(size, dtype=float), units="km")
-        second = dc.get_coord(
-            data=np.arange(size, dtype=float) + size + 8,
-            units="km",
-        )
-        patches = [
-            random_patch.update_coords(distance=first),
-            random_patch.update_coords(distance=second),
-        ]
-        # Index summaries store numeric dimension steps in canonical SI.
-        summaries = pd.DataFrame({"distance_step": [1000.0, 1000.0]})
-        manager = _get_merged_coord(
-            summaries,
-            "distance",
-            [patch.coords for patch in patches],
-            tolerance=1.5,
-        )
-        merged = manager.coord_map["distance"]
-        assert not merged.evenly_sampled
-        assert np.array_equal(
-            merged.values, np.concatenate([first.values, second.values])
-        )
-
     def test_merge_distance_no_order(self, distance_adjacent_no_order):
         """Ensure distance can be merged with unsorted coords."""
         sp = distance_adjacent_no_order.chunk(distance=...)
@@ -522,11 +489,11 @@ class TestChunkMerge:
         assert not np.any(pd.isnull(pa.coords.get_array("distance")))
 
     def test_merge_patches_close_dt(self, memory_spool_small_dt_differences):
-        """Slightly different dt values should still merge."""
+        """Slightly different dt values merge onto the roundest which fits."""
         old_spool = memory_spool_small_dt_differences
         new_spool = old_spool.chunk(time=None)
         old_contents = old_spool.get_contents()
-        time_step_expected = get_middle_value(old_contents["time_step"])
+        time_step_expected = old_contents["time_step"].min()  # exactly 4 ms
         assert len(new_spool) == 1
         # need to iterate to make sure patch can be loaded.
         for patch in new_spool:
@@ -546,8 +513,11 @@ class TestChunkMerge:
         patches = patches_2 + patches_1
         random.shuffle(patches)  # mix the patches, ensure order isnt required.
         new_spool = dc.spool(patches).chunk(time=None)
-        assert len(new_spool) == 2
+        # the coarse patches overlap off one another's grid, so each one's
+        # samples past the one before start a stretch of their own
         time_steps = new_spool.get_contents()["time_step"]
+        assert len(new_spool) == 1 + len(patches_2)
+        assert (time_steps == time_steps.min()).sum() == 1
         for patch, time_step in zip(new_spool, time_steps):
             diff = np.abs(patch.coords["time"].step - time_step)
             assert diff / time_step < 0.01
@@ -566,11 +536,16 @@ class TestChunkMerge:
         )
 
     def test_perturbed_dt(self, spool_dt_perturbed):
-        """Ensure patches still merge if dt is slightly off."""
+        """Patches starting together with slightly different dts keep each sample once.
+
+        The first holds its samples; each later one's samples past the
+        furthest so far are too soon to join it, so they start stretches.
+        """
         out = spool_dt_perturbed.chunk(time=...)
-        assert len(out) == 1
-        for patch in out:
-            assert isinstance(patch, dc.Patch)
+        first = min(spool_dt_perturbed, key=lambda x: x.get_coord("time").step)
+        assert out[0].get_coord("time") == first.get_coord("time")
+        labels = np.concatenate([x.get_array("time") for x in out])
+        assert np.all(np.diff(labels) > np.timedelta64(0))
 
     def test_merge_select(self, adjacent_spool_no_overlap):
         """Ensure spools can be merged *then* selected."""
@@ -603,6 +578,62 @@ class TestChunkMerge:
         out = dc.spool([p1, p2]).chunk(time=None, conflict="drop")
         assert len(out) == 1
         assert out[0].attrs.data_type == ""
+
+    def test_segy_text_header_not_compared(self):
+        """Differing SEG-Y text headers merge; the first is kept."""
+        p1 = dc.get_example_patch().update_attrs(segy_text_header="a", my_attr=1)
+        time = p1.get_coord("time")
+        p2 = dc.get_example_patch(time_min=time.max() + time.step)
+        p2 = p2.update_attrs(segy_text_header="b", my_attr=1)
+        out = dc.spool([p1, p2]).chunk(time=None)
+        assert len(out) == 1
+        assert out[0].attrs.segy_text_header == "a"
+        with pytest.raises(CoordMergeError, match="my_attr"):
+            dc.spool([p1, p2.update_attrs(my_attr=2)]).chunk(time=None)
+
+    def test_conflicting_coordinate_follows_conflict(self, channel_conflict_pair):
+        """
+        A non-dimensional coordinate on another dimension which differs
+        between members follows `conflict`: raise, keep the first patch's,
+        or drop it, the loosened policies warning by name at the caller.
+        """
+        first, _ = channel_conflict_pair
+        spool = dc.spool(list(channel_conflict_pair))
+        with pytest.raises(CoordMergeError, match="channel"):
+            spool.chunk(time=None)
+        with pytest.warns(DASCoreWarning, match=r"\['channel'\] kept") as record:
+            kept = spool.chunk(time=None, conflict="keep_first")[0]
+        assert record[0].filename == __file__
+        assert np.array_equal(kept.get_array("channel"), first.get_array("channel"))
+        assert kept.shape[1] == 2 * first.shape[1]
+        with pytest.warns(DASCoreWarning, match=r"\['channel'\] dropped"):
+            dropped = spool.chunk(time=None, conflict="drop")[0]
+        assert "channel" not in dropped.coords.coord_map
+
+    def test_drop_required_subclass_attr(self):
+        """
+        Dropping a conflicting attr a PatchAttrs subclass requires returns a
+        merged patch rather than a validation error.
+        """
+
+        class _Attrs(dc.PatchAttrs):
+            start_channel: int
+
+        patch = dc.get_example_patch()
+        time = patch.get_coord("time")
+        first = patch.update(attrs=_Attrs(**dict(patch.attrs), start_channel=0))
+        second = first.update_coords(time_min=time.max() + time.step)
+        second = second.update(
+            attrs=_Attrs(**{**dict(second.attrs), "start_channel": 1000})
+        )
+        spool = dc.spool([first, second])
+        kept = spool.chunk(time=None, conflict="keep_first")[0]
+        assert kept.attrs.start_channel == 0
+        out = spool.chunk(time=None, conflict="drop")
+        assert len(out) == 1
+        merged = out[0]
+        assert merged.shape[1] == 2 * patch.shape[1]
+        assert "start_channel" not in dict(merged.attrs)
 
     def test_surviving_member_takes_the_rows_attrs(self):
         """Whichever duplicate survives overlap removal, patch and row agree."""
@@ -809,10 +840,14 @@ class TestChunkMerge:
             out = dc.spool((base, patch_w_gap)).chunk(time=None)
         assert len(out) == 2
 
-        # Case 3: A tolerance alone keeps the hole; with a fill value they merge.
+        # Case 3: a tolerance spans the hole, refitting it (which warns) or
+        # filling it (which spreads no labels, so does not).
         spool = dc.spool((base, patch_w_gap))
-        assert len(spool.chunk(time=None, tolerance=10)) == 2
-        assert len(spool.chunk(time=None, tolerance=10, fill_value=np.nan)) == 1
+        with pytest.warns(UserWarning, match="gap"):
+            assert len(spool.chunk(time=None, tolerance=10)) == 1
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error")
+            assert len(spool.fill_gaps(time=9, samples=True, fill_value=np.nan)) == 1
 
 
 def _bare_assembler():
@@ -827,7 +862,12 @@ class TestStreamingMerge:
     """
 
     def test_streaming_path_used(self, adjacent_spool_no_overlap, monkeypatch):
-        """Ensure simple merges take the streaming path."""
+        """
+        Ensure simple merges take the streaming path.
+
+        A performance guard (rule C) that keeps its spy: measuring the memory
+        instead needs files and runs five times as long.
+        """
         called = []
         original = PatchAssembler._merge_patches_streaming
 
@@ -841,7 +881,13 @@ class TestStreamingMerge:
         assert called
 
     def test_matches_materialized_merge(self, adjacent_spool_no_overlap, monkeypatch):
-        """Streaming and concatenating merges must produce identical patches."""
+        """
+        Streaming and concatenating merges must produce identical patches.
+
+        An engine test (rule E): a merge streams whenever the rows count its
+        samples, so only one route is open to any one spool and the estimate
+        is withheld to take the other.
+        """
         streamed = adjacent_spool_no_overlap.chunk(time=None)[0]
         # Disabling the sample estimate forces the materialized path.
         monkeypatch.setattr(
@@ -865,7 +911,13 @@ class TestStreamingMerge:
         assert merged.data.dtype == np.float64
 
     def test_transposes_patch_to_first_patch_dims(self, random_patch, monkeypatch):
-        """Streaming merge should tolerate patches with the same dims reordered."""
+        """
+        Streaming merge should tolerate patches with the same dims reordered.
+
+        An engine test (rule E): chunk never merges members which differ in
+        dims, shape off the merged axis, or the dimension they vary along, so
+        only the assembler is handed them.
+        """
         assembler = _bare_assembler()
         p1 = random_patch.update_attrs(history=[])
         time = p1.get_coord("time")
@@ -884,7 +936,13 @@ class TestStreamingMerge:
         assert out.data.shape[time_axis] == samples
 
     def test_incompatible_shapes_raise_merge_error(self, random_patch, monkeypatch):
-        """Streaming merge should wrap non-merge-dimension shape mismatches."""
+        """
+        Streaming merge should wrap non-merge-dimension shape mismatches.
+
+        An engine test (rule E): chunk never merges members which differ in
+        dims, shape off the merged axis, or the dimension they vary along, so
+        only the assembler is handed them.
+        """
         assembler = _bare_assembler()
         p1 = random_patch.update_attrs(history=[])
         time = p1.get_coord("time")
@@ -902,8 +960,76 @@ class TestStreamingMerge:
             samples = p1.data.shape[p1.get_axis("time")] * 2
             assembler._merge_patches_streaming(None, [{}, {}], "time", samples)
 
+    @staticmethod
+    def _lazy_pair(random_patch, tmp_path, second):
+        """Two lazy patches abutting in time, the second changed by `second`."""
+        p1 = random_patch.update_attrs(history=[])
+        time = p1.get_coord("time")
+        p2 = p1.update_coords(time_min=time.max() + time.step).update_attrs(history=[])
+        paths = (tmp_path / "first.h5", tmp_path / "second.h5")
+        for patch, path in zip((p1, second(p2)), paths, strict=True):
+            dc.write(patch, path, "dasdae")
+        return [dc.spool(x).set_backend("lazy")[0] for x in paths]
+
+    def test_lazy_members_with_axes_reordered(
+        self, random_patch, tmp_path, monkeypatch
+    ):
+        """
+        A lazy member is not put in the merge's axis order unasked.
+
+        An engine test (rule E): chunk never merges members which differ in
+        dims, shape off the merged axis, or the dimension they vary along, so
+        only the assembler is handed them.
+        """
+        assembler = _bare_assembler()
+        flipped = self._lazy_pair(
+            random_patch, tmp_path, lambda x: x.transpose(*reversed(x.dims))
+        )
+        patches = iter(flipped)
+        monkeypatch.setattr(
+            assembler,
+            "_load_trimmed_patch",
+            lambda patch_kwargs, joined, units=None: next(patches),
+        )
+        samples = random_patch.data.shape[random_patch.get_axis("time")] * 2
+        # Transposing lazy data is refused by default, as anywhere else.
+        with pytest.raises(LazyOperationError, match="transpose cannot run"):
+            assembler._merge_patches_streaming(None, [{}, {}], "time", samples)
+
+    def test_lazy_members_of_incompatible_shapes(
+        self, random_patch, tmp_path, monkeypatch
+    ):
+        """
+        Lazy members which do not line up raise the merge's own error.
+
+        An engine test (rule E): chunk never merges members which differ in
+        dims, shape off the merged axis, or the dimension they vary along, so
+        only the assembler is handed them.
+        """
+        assembler = _bare_assembler()
+
+        def shorter(patch):
+            distance = patch.get_coord("distance")
+            return patch.select(distance=(None, distance.max() - distance.step))
+
+        patches = iter(self._lazy_pair(random_patch, tmp_path, shorter))
+        monkeypatch.setattr(
+            assembler,
+            "_load_trimmed_patch",
+            lambda patch_kwargs, joined, units=None: next(patches),
+        )
+        samples = random_patch.data.shape[random_patch.get_axis("time")] * 2
+        with pytest.raises(CoordMergeError, match="their shapes are incompatible"):
+            assembler._merge_patches_streaming(None, [{}, {}], "time", samples)
+
     def test_unexpected_merge_dimension_raises(self, random_patch, monkeypatch):
-        """Streaming merge should validate the actual varying dimension."""
+        """
+        Streaming merge should validate the actual varying dimension.
+
+        An engine test (rule E): chunk never merges members which differ in
+        dims, shape off the merged axis, or the dimension they vary along, so
+        only the assembler is handed them.
+        """
         assembler = _bare_assembler()
         p1 = random_patch.update_attrs(history=[])
         dist = p1.get_coord("distance")
@@ -922,6 +1048,7 @@ class TestStreamingMerge:
             assembler._merge_patches_streaming(None, [{}, {}], "time", samples)
 
 
+@pytest.mark.wasm_skip
 class TestDescendingChunk:
     """Public chunk behavior for descending coordinates (2026-07-18 F5)."""
 
@@ -967,17 +1094,24 @@ class TestDescendingChunk:
         np.testing.assert_allclose(patch.data[0], labels + tags)
 
     def test_length_windows_hold_each_sample_once(self, overlapping):
-        """A length window over the overlaps holds each of its samples once."""
-        patch = overlapping.chunk(time=5)[0]
+        """A length window over the overlaps holds each of its samples once.
+
+        Windows start at the stretch's first label, its top.
+        """
+        (patch,) = overlapping.chunk(time=5)
         labels = patch.get_coord("time").values
-        np.testing.assert_array_equal(labels, np.arange(4.0, -1, -1))
-        np.testing.assert_allclose(patch.data[0], labels + ([0.2] * 3 + [0.3] * 2))
+        np.testing.assert_array_equal(labels, np.arange(8.0, 3, -1))
+        np.testing.assert_allclose(patch.data[0], labels + ([0.1] * 4 + [0.2]))
+        last = overlapping.chunk(time=5, keep_partial=True)[1]
+        labels = last.get_coord("time").values
+        np.testing.assert_array_equal(labels, np.arange(3.0, -1, -1))
+        np.testing.assert_allclose(last.data[0], labels + ([0.2] * 2 + [0.3] * 2))
 
     def test_overlaps_and_holes_fill(self):
         """A fill value bridges a hole beside trimmed descending overlaps."""
         spans = [([8, 7, 6, 5], 0.1), ([5, 4, 3], 0.2), ([1, 0], 0.3)]
         spool = dc.spool([self._member(v, t, -1.0) for v, t in spans])
-        patch = spool.chunk(time=None, tolerance=10, fill_value=-9.0)[0]
+        patch = spool.fill_gaps(time=9, samples=True, fill_value=-9.0)[0]
         labels = patch.get_coord("time").values
         np.testing.assert_array_equal(labels, np.arange(8.0, -1, -1))
         expected = [8.1, 7.1, 6.1, 5.1, 4.2, 3.2, -9.0, 1.3, 0.3]
@@ -988,7 +1122,7 @@ class TestDescendingChunk:
         short = self._member([8, 7, 6], 0.1, -1.0)
         long = self._member([8, 7, 6, 5, 4], 0.2, -1.0)
         spool = dc.spool([short, long])
-        for patch in (spool.chunk(time=None)[0], spool.chunk(time=[[4, 8]])[0]):
+        for patch in (spool.chunk(time=None)[0], spool.cut(time=[[4, 8]])[0]):
             labels = patch.get_coord("time").values
             np.testing.assert_array_equal(labels, np.arange(8.0, 3, -1))
             np.testing.assert_allclose(patch.data[0], labels + ([0.1] * 3 + [0.2] * 2))
@@ -997,16 +1131,21 @@ class TestDescendingChunk:
         """A window inside an overlap takes it from the higher source."""
         high = self._member([8, 7, 6, 5, 4], 0.1, -1.0)
         low = self._member([7, 6, 5, 4, 3], 0.2, -1.0)
-        patch = dc.spool([low, high]).chunk(time=[[4, 6]])[0]
+        patch = dc.spool([low, high]).cut(time=[[4, 6]])[0]
         labels = patch.get_coord("time").values
         np.testing.assert_array_equal(labels, [6.0, 5.0, 4.0])
         np.testing.assert_allclose(patch.data[0], labels + 0.1)
 
     def test_stepless_members_keep_data_with_labels(self):
-        """Descending members with no step merge with data following labels."""
-        first = self._member([6.0, 5.5, 4.0, 3.0], 0.1)
-        second = self._member([2.5, 1.0, 0.0], 0.2)
-        patch = dc.spool([second, first]).chunk(time=None)[0]
+        """Descending members with no step merge with data following labels.
+
+        Pieces with no step join only under a distance tolerance.
+        """
+        first = self._member([6.0, 5.5, 4.0, 3.0], 0.1).set_units(time="s")
+        second = self._member([2.5, 1.0, 0.0], 0.2).set_units(time="s")
+        spool = dc.spool([second, first])
+        assert len(spool.chunk(time=None)) == 2
+        patch = spool.chunk(time=None, tolerance=get_quantity("1 s"))[0]
         labels = patch.get_coord("time").values
         np.testing.assert_array_equal(labels, [6.0, 5.5, 4.0, 3.0, 2.5, 1.0, 0.0])
         np.testing.assert_allclose(patch.data[0], labels + ([0.1] * 4 + [0.2] * 3))
@@ -1014,11 +1153,14 @@ class TestDescendingChunk:
     def test_stepless_single_sample_member_follows_labels(self):
         """A one-sample member states no direction; the others' order holds."""
         members = [
-            self._member(v, t) for v, t in (([6.0, 5.5, 4.0, 3.0], 0.1), ([2.5], 0.2))
+            self._member(v, t).set_units(time="s")
+            for v, t in (([6.0, 5.5, 4.0, 3.0], 0.1), ([2.5], 0.2))
         ]
         # an associated coordinate must follow the labels too
         members = [x.update_coords(aux=("time", x.data[0])) for x in members]
-        patch = dc.spool(members).chunk(time=None, conflict="drop")[0]
+        tolerance = get_quantity("1 s")  # pieces with no step join by distance
+        spool = dc.spool(members)
+        patch = spool.chunk(time=None, conflict="drop", tolerance=tolerance)[0]
         labels = patch.get_coord("time").values
         np.testing.assert_array_equal(labels, [6.0, 5.5, 4.0, 3.0, 2.5])
         expected = labels + ([0.1] * 4 + [0.2])
@@ -1035,6 +1177,7 @@ class TestDescendingChunk:
         assert patch.attrs.description == plan.outputs["description"].iloc[0]
 
 
+@pytest.mark.wasm_skip
 class TestMixedUnitChunk:
     """Chunk partitioning and merging across unit differences."""
 
@@ -1141,12 +1284,16 @@ class TestMixedUnitChunk:
             values = np.arange(size, dtype=float)
             new = patch.update_coords(distance_source=("distance", values))
             patches.append(new.set_units(distance_source="s"))
-        chunked = dc.spool(patches).chunk(
-            distance=200, keep_partial=True, conflict="keep_first"
-        )
-        rows = chunked._catalog.resolver.member_rows
-        assert set(rows["_distance_units_source"]) == {"m", "ft"}
-        assert set(rows["_distance_units"]) == {"m"}
+        kwargs = {"distance": 200, "keep_partial": True, "conflict": "keep_first"}
+        chunked = dc.spool(patches).chunk(**kwargs)
+        assert set(chunked.get_contents()["distance_units"]) == {"m"}
+        # the feet member is trimmed in feet, as it is without the coordinate
+        expected = spool.chunk(**kwargs)
+        assert len(chunked) == len(expected)
+        for patch, other in zip(chunked, expected, strict=True):
+            assert np.array_equal(patch.data, other.data)
+            assert patch.get_coord("distance") == other.get_coord("distance")
+            assert patch.get_coord("distance_source").units == get_quantity("s")
         n = sum(p.shape[p.get_axis("distance")] for p in chunked)
         assert n == 600
 
@@ -1154,6 +1301,10 @@ class TestMixedUnitChunk:
         """
         Re-chunking preserves one source-units column so load kwargs trim in the correct
         units.
+
+        The column is read off the plan as well (rule E): this merge loads
+        the same data without it, and only a later trim back into the
+        source's units would use it.
         """
         pm = dc.get_example_patch().set_units(distance="m")
         d = pm.get_coord("distance")
@@ -1162,10 +1313,97 @@ class TestMixedUnitChunk:
         pf = pf.set_units(distance="ft")
         first = dc.spool([pm, pf]).chunk(distance=200, keep_partial=True)
         second = first.chunk(distance=None, conflict="keep_first")
+        # the feet member is trimmed in feet, as one chunk trims it
+        expected = dc.spool([pm, pf]).chunk(distance=None, conflict="keep_first")
+        assert len(second) == len(expected) == 1
+        assert np.array_equal(second[0].data, expected[0].data)
+        assert second[0].get_coord("distance") == expected[0].get_coord("distance")
         rows = second._catalog.resolver.member_rows
         assert not rows.columns.duplicated().any()
         # the file's own spelling survives, not the plan's normalized unit
         assert set(rows["_distance_units_source"]) == {"m", "ft"}
+
+    @pytest.mark.parametrize("select", [{}, {"time": (1.0, 1.0)}])
+    def test_third_rechunk_keeps_every_sample(self, select):
+        """A foot member's source counts its samples in metres (#1657)."""
+        metres = dc.Patch(
+            data=np.arange(12.0).reshape(6, 2),
+            coords={"distance": np.arange(6.0), "time": np.arange(2.0)},
+            dims=("distance", "time"),
+        ).set_units(distance="m")
+        feet = metres.update_coords(distance_min=6.0).convert_units(distance="ft")
+        spool = dc.spool([metres, feet]).select(**select)
+        spool = spool.chunk(distance=3, keep_partial=True)
+        (out,) = spool.chunk(distance=4, keep_partial=True).chunk(distance=None)
+        assert np.allclose(out.get_array("distance"), np.arange(12.0))
+        expected = metres.select(**select).data
+        assert np.allclose(out.data, np.concatenate([expected, expected]))
+
+    def test_rechunks_beside_runs_load_their_own_samples(self):
+        """Members keep their source's start where another patch's runs
+        made the frame state one, so each output loads its own samples (#1739).
+        """
+
+        def patch(distance, time):
+            coords = {"distance": distance, "time": time}
+            data = np.arange(len(distance) * 3.0).reshape(-1, 3)
+            return dc.Patch(data=data, coords=coords, dims=("distance", "time"))
+
+        plain = patch(np.arange(3.0), np.arange(3.0))
+        halves = (np.arange(2.0) * 0.5, np.arange(2.0) * 0.5 + 2.0)
+        runs = concat_coords(*(get_coord(data=x) for x in halves))
+        spool = dc.spool([plain, patch(runs, np.arange(3.0) + 100)])
+        spool = spool.chunk(distance=1.5, keep_partial=True).select(time=(None, 50))
+        for length in (2.0, 1.0):
+            spool = spool.chunk(distance=length, keep_partial=True)
+        distances = [x.get_array("distance").tolist() for x in spool]
+        assert distances == [[0.0], [1.0], [2.0]]
+        assert np.array_equal(np.concatenate([x.data for x in spool]), plain.data)
+
+    @pytest.mark.parametrize("length", [5, None])
+    def test_rechunk_after_a_rider_selection(self, length):
+        """A re-chunk after a selection on a riding coordinate plans from
+        the samples it kept, as over the patch itself (#1741).
+        """
+        time = np.arange(8)
+        coords = {"time": time, "label": ("time", time * 2.0)}
+        patch = dc.Patch(data=np.arange(8.0), coords=coords, dims=("time",))
+        kept = {"label": (2.0, 12.0)}
+        chunked = dc.spool([patch]).chunk(time=3, keep_partial=True).select(**kept)
+        plain = dc.spool([patch]).select(**kept)
+        got, expected = (
+            x.chunk(time=length, keep_partial=length is not None)
+            for x in (chunked, plain)
+        )
+        assert [x.get_array("time").tolist() for x in got] == [
+            x.get_array("time").tolist() for x in expected
+        ]
+        assert got.get_contents()["time_min"].tolist() == [
+            x.get_coord("time").min() for x in got
+        ]
+
+    def test_rider_selection_riding_two_ways(self):
+        """A selected coordinate riding distance in one patch and time in
+        another still re-chunks time from the samples kept (#1741).
+        """
+
+        def patch(time, rides):
+            distance = np.arange(3.0)
+            label = (distance if rides == "distance" else time - time[0]) * 2.0
+            coords = {"distance": distance, "time": time, "label": (rides, label)}
+            data = np.zeros((3, len(time)))
+            return dc.Patch(data=data, coords=coords, dims=("distance", "time"))
+
+        patches = [patch(np.arange(8), "distance"), patch(np.arange(8) + 100, "time")]
+        kept = {"label": (2.0, 12.0)}
+        chunked = dc.spool(patches).chunk(time=3, keep_partial=True).select(**kept)
+        got, expected = (
+            x.chunk(time=5, keep_partial=True)
+            for x in (chunked, dc.spool(patches).select(**kept))
+        )
+        assert [x.get_array("time").tolist() for x in got] == [
+            x.get_array("time").tolist() for x in expected
+        ]
 
     def test_affine_quantity_length_is_a_delta(self):
         """20 degC of extent is 36 degF, never 68 (adversarial round, D2)."""
@@ -1222,7 +1460,7 @@ class TestMixedUnitSpellings:
         for num, patch in enumerate(mixed_patches):
             dc.write(patch, path / f"{num}.h5", "dasdae")
         spool = dc.spool(path).update()
-        assert spool._catalog.to_df()["_distance_def_key"].nunique() == 2
+        assert spool.get_contents()["distance_units"].nunique() == 2
         assert len(spool.chunk(time=None)) == 2
 
 
@@ -1291,6 +1529,7 @@ class TestNonSIUnitTrim:
         assert sum(x.shape[x.get_axis("distance")] for x in out) == patch.shape[axis]
 
 
+@pytest.mark.wasm_skip
 class TestChainedChunk:
     """Chunking a derived spool along another dimension (round-4 F1)."""
 
@@ -1335,6 +1574,37 @@ class TestChainedChunk:
         assert len(rechunk) == 8
         assert {x.shape for x in rechunk} == {(300, 500)}
 
+    @pytest.mark.parametrize("on_disk", [False, True])
+    def test_same_dim_rechunk_cuts_a_rider(self, tmp_path, on_disk):
+        """
+        A re-chunk states a rider its windows cut as one chunk does (#1679).
+
+        The rider's identity key is read off the plan (rule B): a re-chunk
+        which kept the uncut rider's key loads the same coordinates, so no
+        public result shows that it claimed the rider was whole.
+        """
+        time = np.arange(8.0)
+        # the windows trim an evenly sampled rider; one with no step stays whole
+        riders = {"label": 2 * time, "irregular": np.array([0, 1, 3, 4, 6, 7, 9.0, 10])}
+        coords = {"time": time} | {x: ("time", y) for x, y in riders.items()}
+        spool = dc.spool([dc.Patch(data=time, coords=coords, dims=("time",))])
+        if on_disk:
+            spool = dc.spool(ex.spool_to_directory(spool, path=tmp_path)).update()
+        once, twice = spool.chunk(time=2), spool.chunk(time=4).chunk(time=2)
+        columns = [f"{x}_{y}" for x in riders for y in ("min", "max", "step")]
+        assert twice.get_contents()[columns].equals(once.get_contents()[columns])
+        keys = [f"_{x}_def_key" for x in riders]  # neither claims to be uncut
+        assert twice._df[keys].equals(once._df[keys])
+        # and each output loads the riders one chunk cuts
+        assert len(twice) == len(once)
+        for one, other in zip(twice, once, strict=True):
+            for name in riders:
+                assert one.get_coord(name) == other.get_coord(name)
+        # each output's first sample, then those past label 3
+        later = twice.select(label=(0, 1), samples=True).select(label=(3, None))
+        assert [x.get_array("label").tolist() for x in later] == [[4], [8], [12]]
+        assert len(later) == 3
+
     def test_size_after_merge(self, random_spool):
         """A merged spool still knows its dtype."""
         target = dc.get_quantity("1 MB")
@@ -1371,7 +1641,7 @@ class TestMatchMergeUnits:
 
     Plan-driven assembly re-expresses each member in the plan's unit
     before this runs, so these branches are exercised directly rather
-    than through a chunk.
+    than through a chunk (rule A).
     """
 
     def test_incompatible_units_pass_through(self):
@@ -1437,10 +1707,10 @@ class TestQuantityTolerance:
         step = dc.to_float(random_patch.get_coord("time").step)
         spool = self._gapped(random_patch, 5)
         wide = get_quantity(f"{5 * step} s")
-        merged = spool.chunk(time=None, tolerance=wide, fill_value=np.nan)
-        assert len(merged) == 1
+        with pytest.warns(UserWarning, match="gap"):
+            assert len(spool.chunk(time=None, tolerance=wide)) == 1
         narrow = get_quantity(f"{step} s")
-        assert len(spool.chunk(time=None, tolerance=narrow, fill_value=np.nan)) == 2
+        assert len(spool.chunk(time=None, tolerance=narrow)) == 2
 
     def test_merged_coord_keeps_its_step(self, random_patch):
         """A merge under an absolute tolerance keeps the patches' own step."""
@@ -1448,7 +1718,7 @@ class TestQuantityTolerance:
         step = dc.to_float(coord.step)
         spool = self._gapped(random_patch, 3)
         tolerance = get_quantity(f"{4 * step} s")
-        merged = spool.chunk(time=None, tolerance=tolerance, fill_value=np.nan)
+        merged = spool.fill_gaps(time=tolerance)
         assert merged[0].get_coord("time").step == coord.step
 
     def test_distance_unit_converts(self, random_spool):
@@ -1461,15 +1731,16 @@ class TestQuantityTolerance:
         # Read as metres instead, both would clear it and both legs would
         # merge, so the pair pins the conversion in both directions.
         assert step == 1.0 and hole == 9.0
-        kwargs = {"distance": None, "fill_value": np.nan}
-        assert len(spool.chunk(tolerance=40 * dc.units.ft, **kwargs)) == 1
+        kwargs = {"distance": None}
+        with pytest.warns(UserWarning, match="gap"):
+            assert len(spool.chunk(tolerance=40 * dc.units.ft, **kwargs)) == 1
         assert len(spool.chunk(tolerance=20 * dc.units.ft, **kwargs)) == 2
 
     def test_non_time_merge_assembles(self, random_spool):
         """A distance merge under a converted tolerance assembles whole."""
         spool = self._shifted(random_spool[0], "distance", 3)
         tolerance = 4 / 0.3048 * dc.units.ft
-        merged = spool.chunk(distance=None, tolerance=tolerance, fill_value=np.nan)[0]
+        merged = spool.fill_gaps(distance=tolerance)[0]
         coord = merged.get_coord("distance")
         assert coord.step is not None
         assert len(coord) == sum(len(x.get_coord("distance")) for x in spool) + 2
@@ -1483,7 +1754,7 @@ class TestQuantityTolerance:
         spool = self._gapped(random_patch, 3)
         seconds_would_merge = 3 * step < 6
         assert seconds_would_merge
-        kwargs = {"time": None, "fill_value": np.nan}
+        kwargs = {"time": None}
         assert (
             len(spool.chunk(tolerance=get_quantity("2 dimensionless"), **kwargs)) == 2
         )
@@ -1495,7 +1766,7 @@ class TestQuantityTolerance:
         """A timedelta says the same thing as a time quantity."""
         step = random_patch.get_coord("time").step
         spool = self._gapped(random_patch, 5)
-        kwargs = {"time": None, "fill_value": 0.0}
+        kwargs = {"time": None}
         delta = spool.chunk(tolerance=6 * step, **kwargs)
         seconds = get_quantity(f"{6 * dc.to_float(step)} s")
         quantity = spool.chunk(tolerance=seconds, **kwargs)
@@ -1506,7 +1777,7 @@ class TestQuantityTolerance:
     def test_datetime_timedelta_accepted(self, random_patch):
         """The stdlib timedelta is a timedelta too."""
         spool = self._gapped(random_patch, 5)
-        out = spool.chunk(time=None, tolerance=timedelta(seconds=1), fill_value=0)
+        out = spool.chunk(time=None, tolerance=timedelta(seconds=1))
         assert len(out) == 1
 
     def test_timedelta_reads_a_numeric_time_coord(self, random_patch):
@@ -1517,7 +1788,7 @@ class TestQuantityTolerance:
         )
         base = random_patch.rename_coords(time="shot").update_coords(shot=numeric)
         spool = self._shifted(base, "shot", 3)
-        kwargs = {"shot": None, "fill_value": np.nan}
+        kwargs = {"shot": None}
         delta = spool.chunk(tolerance=to_timedelta64(4), **kwargs)
         quantity = spool.chunk(tolerance=get_quantity("4 s"), **kwargs)
         assert len(delta) == len(quantity) == 1
@@ -1552,8 +1823,9 @@ class TestQuantityTolerance:
             ]
         )
         assert pd.isnull(spool.get_contents()["time_step"]).all()
-        # the sample count has no step to scale, so it merges blindly
-        assert len(spool.chunk(time=None)) == 1
+        # pieces with no step join only under a distance, so they split
+        assert len(spool.chunk(time=None)) == 2
+        assert len(spool.chunk(time=None, tolerance=100)) == 2
         assert len(spool.chunk(time=None, tolerance=get_quantity("0.5 s"))) == 2
         # and the merging side of the same branch, which needs no step
         with suppress_warnings(UserWarning):
@@ -1632,14 +1904,14 @@ class TestQuantityTolerance:
     def test_infinite_sample_count_merges_everything(self, random_patch):
         """An infinite count is a coherent request: no boundary is a gap."""
         spool = self._gapped(random_patch, 500)
-        merged = spool.chunk(time=None, tolerance=np.inf, fill_value=np.nan)
+        merged = spool.fill_gaps("time", fill_value=np.nan)
         assert len(merged) == 1
         # and the patch it advertises actually loads: an infinite
         # count is no bound on the snap, not a bound of NaT
         assert merged[0].get_coord("time").evenly_sampled
 
-    def test_looser_tolerance_keeps_default_breaks(self):
-        """Without fill_value a looser tolerance never closes a default break."""
+    def test_tolerance_widens_the_seam_test(self):
+        """A tolerance joins seams up to its width, beside those max_shift joins."""
         t0 = np.datetime64("2020-01-01T00:00:00", "ns")
         rng = np.random.default_rng(42)
 
@@ -1653,17 +1925,19 @@ class TestQuantityTolerance:
             return dc.Patch(data=data, coords=coords, dims=("distance", "time"))
 
         # Steps within the sampling group tolerance, so all three patches
-        # share a cell; the holes are chosen so the default (1.5 steps) and
-        # an excess of 0.51 s over the step split at *different* boundaries.
+        # share a cell; both seams are wider than max_shift allows.
         first = _patch(t0, 1.0)
         second = _patch(first.get_coord("time").max() + to_timedelta64(1.505), 1.0)
         third = _patch(second.get_coord("time").max() + to_timedelta64(1.555), 1.04)
         spool = dc.spool([first, second, third])
-        default = spool.chunk(time=None)
-        absolute = spool.chunk(time=None, tolerance=get_quantity("0.51 s"))
-        assert len(default) == 2
-        # each tolerance breaks at its own boundary, and both breaks stand
-        assert len(absolute) == 3
+        assert len(spool.chunk(time=None)) == 3
+        # a width under one step joins nothing max_shift does not
+        assert len(spool.chunk(time=None, tolerance=get_quantity("0.51 s"))) == 3
+        # each width joins the seams up to it
+        assert len(spool.chunk(time=None, tolerance=get_quantity("1.53 s"))) == 2
+        with pytest.warns(UserWarning, match="gap"):
+            joined = spool.chunk(time=None, tolerance=get_quantity("1.6 s"))
+        assert len(joined) == 1
 
     def test_merge_uses_the_normalized_tolerance(self, random_spool):
         """The merge gets the tolerance the plan resolved, not the raw one.
@@ -1672,23 +1946,27 @@ class TestQuantityTolerance:
         coordinate: a dimensionless quantity reaching `simplify` is read
         as *seconds*, which only shows up in a merged coordinate for
         gap geometries where the snap bound is the binding constraint.
+
+        An engine test (rule E): nothing public shows what the merge is handed,
+        so it is read from the plan's resolver.
         """
         out = random_spool.chunk(time=None, tolerance=get_quantity("2"))
         handed = out._catalog.resolver.merge_kwargs["tolerance"]
         # a dimensionless quantity is the sample count it spells out
         assert handed == GapTolerance.samples(2.0)
 
-    def test_snapping_never_relabels_across_a_hole(self, random_patch):
-        """However wide the tolerance, a hole is missing data, not a slower rate."""
+    def test_tolerance_refits_across_a_hole(self, random_patch):
+        """A tolerance spanning a hole spreads the labels evenly across it."""
         step = random_patch.get_coord("time").step
         spool = self._gapped(random_patch, 40)
-        snapped = spool.chunk(time=None, tolerance=41 * step)
-        exact = spool.chunk(time=None, tolerance=41 * step, snap_coords=False)
-        # the hole stays a boundary, and every label keeps its source's value
-        assert len(snapped) == len(exact) == 2
-        for patches in zip(snapped, exact, spool, strict=True):
-            one, two, source = (x.get_coord("time") for x in patches)
-            assert one == two == source
+        assert len(spool.chunk(time=None)) == 2
+        with pytest.warns(UserWarning, match="gap"):
+            (joined,) = spool.chunk(time=None, tolerance=41 * step)
+        coord = joined.get_coord("time")
+        assert coord.evenly_sampled
+        assert len(coord) == sum(len(x.get_coord("time")) for x in spool)
+        assert coord.min() == min(x.get_coord("time").min() for x in spool)
+        assert coord.max() == max(x.get_coord("time").max() for x in spool)
 
     def test_snapping_still_absorbs_sub_sample_jitter(self, random_patch):
         """Labels a fraction of a step off the grid do collapse to a range."""
@@ -1699,22 +1977,21 @@ class TestQuantityTolerance:
             time_min=coord.max() + coord.step + offset
         ).update_attrs(history="")
         spool = dc.spool((base, after))
-        snapped = spool.chunk(time=None)[0].get_coord("time")
-        # without snapping the exact labels are kept, jitter and all
-        (exact,) = spool.chunk(time=None, snap_coords=False)
+        # a third of a step is over the default max_shift
+        assert len(spool.chunk(time=None)) == 2
+        snapped = spool.chunk(time=None, max_shift=0.4)[0].get_coord("time")
         assert snapped.evenly_sampled
-        assert exact.get_coord("time").runs_count == 2
-        values = exact.get_coord("time").values
-        # no sample moved far enough to land on another grid position,
-        # and none moved past the tolerance the merge was given either
+        assert snapped.step == coord.step
+        values = np.concatenate([x.get_array("time") for x in spool])
+        # no sample moved far enough to land on another grid position
         deviation = abs(snapped.values - values).max()
         assert deviation < coord.step
-        assert deviation <= 1.5 * coord.step
 
     def test_plan_records_normalized_tolerance(self, random_spool):
         """The plan records the tolerance it actually used."""
         plan = random_spool.chunk_plan(time=None, tolerance=get_quantity("2 s"))
-        assert plan.params["tolerance"] == GapTolerance.absolute(get_quantity("2 s"))
+        width = GapTolerance(excess=get_quantity("2 s"), seam=True)
+        assert plan.params["tolerance"] == width
         plan = random_spool.chunk_plan(time=None, tolerance=get_quantity("2"))
         assert plan.params["tolerance"] == GapTolerance.samples(2.0)
 
@@ -1955,7 +2232,7 @@ class TestSizeChunk:
             [make("float32", t0), make("float64", t0 + np.timedelta64(1600, "ms"))]
         ).sort("time")
         out = spool.chunk(time=1.0)
-        claimed = out._df["_dtype"].tolist()
+        claimed = out.get_contents()["dtype"].tolist()
         assert claimed == [str(x.data.dtype) for x in out]
         assert out == dc.spool(list(out))
 
@@ -1984,6 +2261,7 @@ class TestSizeChunk:
             random_spool.chunk(time=np.array([1.0, 2.0]) * dc.units.MB)
 
 
+@pytest.mark.wasm_skip
 class TestChunkEdgeBetweenPatches:
     """
     Chunk lengths that are not a whole number of samples (#1008, #893).
@@ -2052,7 +2330,9 @@ class TestChunkEdgeBetweenPatches:
         p2 = dc.get_example_patch(time_min=time.max() + 1.4 * time.step)
         span = (time.max() - time.min()) + 0.7 * time.step
         length = span / np.timedelta64(1, "s") / 2
-        out = dc.spool([p1, p2]).chunk(time=length)
+        # a seam of 1.4 steps joins only under a tolerance, which refits it
+        assert len(dc.spool([p1, p2]).chunk(time=None)) == 2
+        out = dc.spool([p1, p2]).chunk(time=length, tolerance=1.5)
         assert len(out) == 4
         coords = [patch.get_coord("time") for patch in out]
         # windows of a fractional number of samples hold whole ones
@@ -2120,11 +2400,21 @@ def _half_open_windows(whole, length, overlap):
     """
     The labels and data of ``whole`` inside each window [ref, ref + length).
 
-    After the first, a window is kept only when it holds a sample past the
-    end of the one before. A float label a rounding error short of an edge
-    is on it.
+    Windows run from the first label in the coordinate's order, its top
+    when descending. After the first, a window is kept only when it holds
+    a sample past the end of the one before. A float label a rounding
+    error short of an edge is on it.
     """
     x = whole.get_coord("x").values
+    if len(x) > 1 and x[0] > x[-1]:  # measured downward from the top
+        if x.dtype.kind != "M":
+            flipped = whole.update_coords(x=-x)
+            return [(-a, b) for a, b in _half_open_windows(flipped, length, overlap)]
+        ticks = x.astype("datetime64[ns]").view(np.int64)
+        flipped = whole.update_coords(x=-ticks)
+        length, overlap = (to_int(to_timedelta64(v or 0)) for v in (length, overlap))
+        windows = _half_open_windows(flipped, length, overlap or None)
+        return [((-a).view("datetime64[ns]"), b) for a, b in windows]
     as_time = x.dtype.kind == "M"
     length = to_timedelta64(length) if as_time else length
     stride = length - (to_timedelta64(overlap or 0) if as_time else overlap or 0)
@@ -2180,6 +2470,7 @@ class TestRegularChunkPartition:
         """Which spool of a case to chunk."""
         return request.param
 
+    @pytest.mark.wasm_skip
     @pytest.mark.parametrize(
         "case, route",
         [(x, "disk" if x in _DISK_CASES else "memory") for x in _PARTITION_CASES],
@@ -2207,6 +2498,7 @@ class TestRegularChunkPartition:
             gaps = np.abs(to_int(bounds)[:, None] - to_int(x)[None, :])
             _assert_labels(bounds, x[gaps.argmin(axis=1)])
 
+    @pytest.mark.wasm_skip
     @pytest.mark.parametrize(
         "values, length, count",
         [
@@ -2247,6 +2539,7 @@ class TestRegularChunkPartition:
         expected = _half_open_windows(whole, 0.75, None)
         assert [x.data.tolist() for x in out] == [x[1].tolist() for x in expected]
 
+    @pytest.mark.wasm_skip
     @pytest.mark.parametrize(
         "values, sizes, bounds, kind, length, route",
         [
@@ -2293,58 +2586,96 @@ class TestRegularChunkPartition:
         out = first.chunk(distance=25.0, keep_partial=True)
         assert sum(x.shape[0] for x in out) == 600
 
-    def test_fill_value_windows(self, tmp_path, route):
+
+@pytest.mark.wasm_skip
+class TestFilledWindows:
+    """Windows of a fill, planned straight onto the files."""
+
+    @pytest.mark.parametrize("route", ["memory", "disk"])
+    def test_fill_windows(self, tmp_path, route):
         """Filled windows hold the same samples, ending at the last one."""
         whole, *spools = _cut_spools(tmp_path, _exact_values(), [300, 300])
-        out = spools[route == "disk"].chunk(x=0.1, keep_partial=True, fill_value=0)
+        filled = spools[route == "disk"].fill_gaps("x", fill_value=0)
+        out = filled.chunk(x=0.1, keep_partial=True)
         expected = _half_open_windows(whole, 0.1, None)
         assert _labels(out) == [(y.tolist(), x.tolist()) for x, y in expected]
 
-    def test_fill_value_off_grid_selection(self):
+    def test_fill_off_grid_selection(self):
         """A filled window of a view starting between samples starts on one."""
         whole, mem, _ = _cut_spools(None, np.arange(100.0), [50, 50])
         view = mem.select(x=(10.5, 90.2))
-        out = view.chunk(x=10, keep_partial=True, fill_value=0)
+        out = view.fill_gaps("x", fill_value=0).chunk(x=10, keep_partial=True)
         bounds = out.get_contents()[["x_min", "x_max"]].to_numpy().tolist()
         assert bounds == [[x, x + 9.0] for x in range(11, 90, 10)]
         joined = np.concatenate([x.data for x in out], axis=1)
         assert np.array_equal(joined, whole.select(x=(11, 90)).data)
 
+    @pytest.mark.parametrize("route", ["memory", "disk"])
+    def test_cut_of_off_grid_selection(self, tmp_path, route):
+        """A cut of a fill of a view between samples keeps the samples' labels."""
+        full = np.datetime64("2020-01-01", "ns") + np.arange(105) * 2_000_000
+        values = np.delete(full.astype("datetime64[ns]"), np.s_[40:45])
+        _, *spools = _cut_spools(tmp_path, values, [40, 60])
+        spool = spools[route == "disk"]
+        ms = np.timedelta64(1, "ms")
+        view = spool.select(x=(values[5] + ms, values[90] + ms))
+        window = np.array([[full[20], full[60]]])
+        (got,) = view.fill_gaps("x").cut(x=window)
+        (want,) = spool.fill_gaps("x").cut(x=window)
+        assert got.get_coord("x") == want.get_coord("x")
+        assert np.array_equal(got.get_coord("x").values, full[20:61])
+        assert np.array_equal(got.data, want.data, equal_nan=True)
+
+    @pytest.mark.parametrize(
+        "select", [dict(time=(2.2, 2.9)), dict(time=(0.8, -0.1), relative=True)]
+    )
+    def test_window_holding_no_position_is_skipped(self, select):
+        """A selection between two samples leaves nothing to fill (#1668)."""
+        time = dc.get_coord(start=2.0, step=1.0, shape=(2,))
+        coords = {"distance": [0], "time": time}
+        patch = dc.Patch(data=np.ones((1, 2)), coords=coords, dims=tuple(coords))
+        view = dc.spool([patch]).select(**select)
+        assert not len(view.fill_gaps("time").chunk(time=2.0, keep_partial=True))
+
+    def test_pickles_unbuilt(self, random_spool):
+        """A fill pickles before anything built its catalog, and loads after."""
+        filled = random_spool.fill_gaps("time")
+        back = pickle.loads(pickle.dumps(filled))
+        assert [x.shape for x in back] == [x.shape for x in filled]
+
 
 class TestLongFractionalGrid:
     """An exact 3000 Hz grid long enough that whole-ns steps miscount it."""
 
-    @pytest.fixture(scope="class")
-    def row(self):
-        """The one-row frame an index states for the long grid."""
-        coord = _LONG_GRID
-        grid = (*coord.runs[0].canonical()[1:], len(coord))
-        step = pd.Timedelta(coord.step)
-        return pd.DataFrame(
-            {"x_min": [coord.min()], "x_max": [coord.max()], "x_step": [step]}
-        ).assign(_x_grid=[grid])
+    @staticmethod
+    def _line(coord):
+        """A one-row patch along ``coord``."""
+        data = np.zeros((1, len(coord)), dtype=np.int8)
+        return dc.Patch(data=data, coords={"y": [0], "x": coord}, dims=("y", "x"))
 
-    def test_sample_selection_uses_the_grid(self, row):
+    def test_sample_selection_uses_the_grid(self):
         """A whole row's sample selection lands on the grid's own labels."""
-        residuals = (({"x": (500_000, None)}, True, False),)
-        out = patch_local_adjusted_envelopes(row, residuals)
+        spool = dc.spool([self._line(_LONG_GRID)])
+        view = spool.select(x=(500_000, None), samples=True)
         picked = _LONG_GRID[500_000:]
-        assert out["x_min"].iloc[0] == picked.min()
-        assert out["_x_grid"].iloc[0][-1] == len(picked)
+        assert view.get_contents()["x_min"].iloc[0] == picked.min()
+        # windows planned on the selected row's grid hold its samples
+        chunked = view.chunk(x=10.0)
+        assert len(chunked) == 3
+        rows = chunked.get_contents().itertuples()
+        for num, (row, patch) in enumerate(zip(rows, chunked, strict=True)):
+            coord = patch.get_coord("x")
+            assert coord == picked[num * 30_000 : (num + 1) * 30_000]
+            assert (row.x_min, row.x_max) == (coord.min(), coord.max())
 
-    def test_emptied_row_is_passed_over(self, row):
+    def test_emptied_row_is_passed_over(self):
         """A row an earlier sample selection emptied stays empty."""
         longer = get_coord(start=_T0, step=(1, 3000), shape=(800_000,))
-        grid = (*longer.runs[0].canonical()[1:], len(longer))
-        other = row.assign(x_max=longer.max(), _x_grid=[grid])
-        df = pd.concat([row, other], ignore_index=True)
-        residuals = (
-            ({"x": (700_000, None)}, True, False),
-            ({"x": (1, None)}, True, False),
-        )
-        out = patch_local_adjusted_envelopes(df, residuals, drop_empty=False)
-        assert out.loc[0, ["x_min", "x_max"]].isna().all()
-        assert out.loc[1, "x_min"] == longer[700_001:].min()
+        spool = dc.spool([self._line(_LONG_GRID), self._line(longer)])
+        view = spool.select(x=(700_000, None), samples=True)
+        contents = view.select(x=(1, None), samples=True).get_contents()
+        assert contents.loc[0, ["x_min", "x_max"]].isna().all()
+        assert contents.loc[1, "x_min"] == longer[700_001:].min()
 
     def test_one_sample_windows(self):
         """Windows one fractional step long hold one sample each."""
@@ -2353,7 +2684,20 @@ class TestLongFractionalGrid:
         assert [x.shape[1] for x in out] == [1] * 30
         assert np.array_equal(np.hstack([x.data for x in out]), whole.data)
 
+    @pytest.mark.parametrize("on_disk", [False, True])
+    def test_durations(self, tmp_path, on_disk):
+        """Durations on an exact fractional grid chunk whole (#1700)."""
+        time = get_coord(start=np.timedelta64(5003, "ms"), step=(11, 3000), shape=(4,))
+        patch = dc.Patch(data=np.arange(4.0), coords={"time": time}, dims=("time",))
+        spool = dc.spool([patch])
+        if on_disk:
+            spool = dc.spool(ex.spool_to_directory(spool, path=tmp_path)).update()
+        (out,) = spool.chunk(time=None)
+        assert out.get_coord("time") == time
+        assert np.array_equal(out.data, patch.data)
 
+
+@pytest.mark.wasm_skip
 class TestChunkWithAssociatedCoords:
     """Chunking must not trim on coordinates riding another dimension."""
 
@@ -2438,6 +2782,67 @@ class TestChunkWithAssociatedCoords:
                 assert set(np.unique(other.get_array("label"))) == labels
 
 
+@pytest.mark.wasm_skip
+class TestWindowedRiderStep:
+    """A window keeps its rider's grid, so its row states the step (#1698)."""
+
+    @pytest.fixture(params=["memory", "directory"])
+    def spool_of(self, request, tmp_path):
+        """Make a memory or a directory spool of the patches given."""
+
+        def _make(*patches):
+            if request.param == "memory":
+                return dc.spool(list(patches))
+            for num, patch in enumerate(patches):
+                dc.write(patch, tmp_path / f"p{num}.h5", "DASDAE")
+            return dc.spool(tmp_path).update()
+
+        return _make
+
+    @staticmethod
+    def _patch(lat, start=0.0):
+        """A patch with lat riding distance, which starts at ``start``."""
+        distance = start + np.arange(len(lat), dtype=np.float64)
+        coords = {"distance": distance, "lat": ("distance", np.asarray(lat, float))}
+        return dc.Patch(data=np.ones(len(lat)), coords=coords, dims=("distance",))
+
+    def test_windows_state_the_step(self, spool_of):
+        """Each window states its rider's step, and equals what it loads."""
+        spool = spool_of(self._patch(40 + 10 * np.arange(5)))
+        chunked = spool.chunk(distance=2, keep_partial=True)
+        assert chunked.get_contents()["lat_step"].tolist() == [10, 10, 10]
+        assert chunked == dc.spool(list(chunked))
+
+    def test_stepless_rider(self, spool_of):
+        """A rider with no step states none in a window either."""
+        spool = spool_of(self._patch([0, 1, 3, 4, 6]))
+        chunked = spool.chunk(distance=2, keep_partial=True)
+        assert chunked.get_contents()["lat_step"].isna().all()
+
+    def test_fractional_rider(self, spool_of):
+        """A whole-tick step cannot restate a 1024 Hz rider, so none is stated."""
+        start = np.datetime64("2020-01-01", "ns")
+        time = get_coord(start=start, step=(1, 1024), shape=(10,))
+        coords = {"distance": np.arange(10.0), "time": ("distance", time)}
+        patch = dc.Patch(data=np.ones(10), coords=coords, dims=("distance",))
+        chunked = spool_of(patch).chunk(distance=5)
+        assert chunked.get_contents()["time_step"].isna().all()
+        # so a selection through a sample finds it again
+        end = time.values[2]
+        kept = chunked.select(time=(None, end)).select(time=(end, None))
+        assert [x.get_array("distance").tolist() for x in kept] == [[2.0]]
+
+    def test_filled_window(self, spool_of):
+        """A window a fill pads holds no grid of its rider, so states no step."""
+        patches = [self._patch(40 + 10 * np.arange(5), start=x) for x in (0, 8)]
+        filled = spool_of(*patches).fill_gaps(distance=4.0)
+        chunked = filled.chunk(distance=3, keep_partial=True)
+        steps = chunked.get_contents()["lat_step"]
+        assert steps.isna().tolist() == [False, True, True, False, False]
+        assert steps.equals(dc.spool(list(chunked)).get_contents()["lat_step"])
+
+
+@pytest.mark.wasm_skip
 class TestMergeDimCoords:
     """Coordinates riding the merge dimension are concatenated, not policed."""
 
@@ -2489,7 +2894,7 @@ class TestMergeDimCoords:
         """An explicit window spanning both members concatenates the rider."""
         time = [x.get_coord("time") for x in power_halves]
         window = [(time[0].min(), time[1].max())]
-        out = make_spool(power_halves).chunk(time=window)
+        out = make_spool(power_halves).cut(time=window)
         assert len(out) == 1
         assert set(np.unique(out[0].get_array("power"))) == {1.0, 2.0}
 
@@ -2544,52 +2949,82 @@ class TestMergeDimCoords:
             list(make_spool([first, second]).chunk(time=None))
 
 
-class _Route:
-    """Which route a merge took: its loads, its outcomes, and a forced fallback."""
+@contextmanager
+def unopenable(*paths):
+    """
+    The files with their HDF5 signature overwritten, size and mtime kept.
 
-    def __init__(self, patcher):
-        self._patcher = patcher
-        self.counts = {"patch": 0, "array": 0}
-        load_patch = planned.PlanResolver._load_member
-        array_source = planned.PlanResolver._member_array_source
-
-        def count_patch(resolver, kwargs):
-            self.counts["patch"] += 1
-            return load_patch(resolver, kwargs)
-
-        def count_array(resolver, row, shape):
-            self.counts["array"] += 1
-            return array_source(resolver, row, shape)
-
-        patcher.setattr(planned.PlanResolver, "_load_member", count_patch)
-        patcher.setattr(planned.PlanResolver, "_member_array_source", count_array)
-
-    def merges(self) -> list[bool]:
-        """Record, from here on, whether each merge came from the index."""
-        merged = []
-        merge_from_index = PatchAssembler._merge_from_index
-
-        def counted(assembler, *args, **kwargs):
-            out = merge_from_index(assembler, *args, **kwargs)
-            merged.append(out is not None)
-            return out
-
-        self._patcher.setattr(PatchAssembler, "_merge_from_index", counted)
-        return merged
-
-    def force_patches(self, patcher=None):
-        """Make every member load as a patch, as a format without read_array would."""
-        (patcher or self._patcher).setattr(
-            planned.PlanResolver,
-            "_member_array_source",
-            lambda resolver, row, shape: None,
-        )
+    h5py cannot open them, yet the index still trusts them and their arrays
+    are still where it recorded them: a merge built from the index reads
+    them, and a member loaded as a patch fails. The signatures come back on
+    exit.
+    """
+    saved = []
+    try:
+        for path in paths:
+            stat = os.stat(path)
+            with open(path, "r+b") as handle:
+                saved.append((path, handle.read(8), stat))
+                handle.seek(0)
+                handle.write(bytes(8))
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        yield
+    finally:
+        for path, head, stat in saved:
+            with open(path, "r+b") as handle:
+                handle.write(head)
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
 
-@pytest.fixture
-def route(monkeypatch):
-    """The merge route one test watches: counts, outcomes, forced fallback."""
-    return _Route(monkeypatch)
+def h5_files(directory):
+    """The HDF5 files in a directory, by name."""
+    return sorted(directory.glob("*.h5"))
+
+
+def from_index(spool, directory, **kwargs):
+    """The loaded outputs of a chunk with no file openable, so read from the index."""
+    with unopenable(*h5_files(directory)):
+        return list(spool.chunk(**kwargs))
+
+
+def assert_loads_patches(spool, paths, **kwargs):
+    """Each of the files is loaded as a patch: alone unopenable, it stops the chunk."""
+    assert paths
+    for path in paths:
+        with unopenable(path), pytest.raises(OSError, match="signature"):
+            list(spool.chunk(**kwargs))
+
+
+def in_memory(directory):
+    """Every patch of a directory's files, held in memory: no index to merge from."""
+    return dc.spool([x for path in h5_files(directory) for x in dc.read(path)])
+
+
+def merges_from_index(spool, directory, **kwargs):
+    """
+    A chunk's outputs, and how many join several members: those load with
+    no file of directory openable, so are read from the index.
+    """
+    members = spool.chunk_plan(**kwargs).members["output_id"].value_counts()
+    chunked = spool.chunk(**kwargs)
+    outputs, merged = list(chunked), sorted(members[members > 1].index)
+    with unopenable(*h5_files(directory)):
+        for index in merged:
+            chunked[int(index)]
+    return outputs, len(merged)
+
+
+def _read_from_index(chunked, directory):
+    """How many of a chunk's outputs load with no file of directory openable."""
+    count = 0
+    with unopenable(*h5_files(directory)):
+        for index in range(len(chunked)):
+            try:
+                chunked[index]
+            except OSError:
+                continue
+            count += 1
+    return count
 
 
 def assert_same_patch(one, other, note=None, *, per_coord=False):
@@ -2731,7 +3166,7 @@ class TestChunkFromIndex:
     """
 
     @pytest.fixture(scope="class")
-    def dasdae_directory_spool(self, tmp_path_factory):
+    def dasdae_directory(self, tmp_path_factory):
         """Adjacent DASDAE files sharing their attrs, so they merge."""
         path = tmp_path_factory.mktemp("chunk_from_index")
         spool = ex.get_example_spool(
@@ -2740,14 +3175,17 @@ class TestChunkFromIndex:
         for num, patch in enumerate(spool):
             patch = patch.update_attrs(tag="x", vendor_thing=5, data_type="strain")
             patch.io.write(path / f"p{num}.h5", "dasdae")
-        return dc.spool(path).update()
+        return path
 
-    def test_matches_patch_path(self, dasdae_directory_spool, route, monkeypatch):
+    @pytest.fixture(scope="class")
+    def dasdae_directory_spool(self, dasdae_directory):
+        """The spool indexing the adjacent DASDAE files."""
+        return dc.spool(dasdae_directory).update()
+
+    def test_matches_patch_path(self, dasdae_directory_spool, dasdae_directory):
         """The index-built merge equals the patch-built one in every part."""
-        fast = dasdae_directory_spool.chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": len(dasdae_directory_spool)}
-        route.force_patches()
-        slow = dasdae_directory_spool.chunk(time=None)[0]
+        (fast,) = from_index(dasdae_directory_spool, dasdae_directory, time=None)
+        slow = in_memory(dasdae_directory).chunk(time=None)[0]
         assert fast.dims == slow.dims
         assert np.array_equal(fast.data, slow.data)
         assert fast.coords == slow.coords
@@ -2766,7 +3204,7 @@ class TestChunkFromIndex:
     @pytest.mark.parametrize(
         "value", [np.datetime64("2021-01-01"), np.timedelta64(5, "s")]
     )
-    def test_temporal_attrs_remain_writable(self, tmp_path, route, monkeypatch, value):
+    def test_temporal_attrs_remain_writable(self, tmp_path, value):
         """Index reconstruction keeps temporal and integer attrs usable by IO."""
         directory = tmp_path / "sources"
         patches = ex.get_example_spool("random_das", length=2, time_gap=0)
@@ -2777,10 +3215,8 @@ class TestChunkFromIndex:
         spool = dc.spool(directory).update()
         # Export/import the catalog too: dtype metadata must survive unions.
         spool = spool + dc.spool([])
-        fast = spool.chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": 2}
-        route.force_patches()
-        slow = spool.chunk(time=None)[0]
+        (fast,) = from_index(spool, directory, time=None)
+        slow = in_memory(directory).chunk(time=None)[0]
         for name in ("event_value", "n_ch"):
             assert type(fast.attrs[name]) is type(slow.attrs[name])
             assert fast.attrs[name] == slow.attrs[name]
@@ -2790,27 +3226,43 @@ class TestChunkFromIndex:
         assert restored.attrs.event_value == fast.attrs.event_value
         assert restored.attrs.n_ch == fast.attrs.n_ch
 
-    def test_large_integer_attr_loads_patch(self, tmp_path, route):
+    def test_large_integer_attr_loads_patch(self, tmp_path):
         """An integer SQL cannot store exactly must never be rebuilt from it."""
         value = 2**53 + 1
         for index, patch in enumerate(ex.get_example_spool("random_das", length=2)):
             patch.update_attrs(counter=value).io.write(
                 tmp_path / f"{index}.h5", "dasdae"
             )
-        out = dc.spool(tmp_path).update().chunk(time=None)[0]
+        spool = dc.spool(tmp_path).update()
+        out = spool.chunk(time=None)[0]
         assert out.attrs.counter == value
-        assert route.counts == {"patch": 2, "array": 0}
+        assert_loads_patches(spool, h5_files(tmp_path), time=None)
 
-    def test_trailing_trim_reads_no_arrays(self, dasdae_directory_spool, route):
-        """A trim on the last member prevents speculative reads of earlier ones."""
+    def test_trailing_trim_reads_no_arrays(self, dasdae_directory_spool, monkeypatch):
+        """
+        A trim on the last member sends every member down the patch path,
+        without reading any array first.
+
+        A performance guard (rule C): a discarded read changes no output, so
+        the array readers opened are counted.
+        """
+        from dascore.io import core as io_core  # noqa: PLC0415
+
         stop = dasdae_directory_spool.get_contents()["time_max"].max()
         stop -= np.timedelta64(1, "s")
         view = dasdae_directory_spool.select(time=(None, stop))
+        opened, original = [], io_core._open_array_reader
+
+        def counted(*args, **kwargs):
+            opened.append(args[0].path)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(io_core, "_open_array_reader", counted)
         out = view.chunk(time=None)[0]
         assert out.get_coord("time").max() <= stop
-        assert route.counts == {"patch": len(dasdae_directory_spool), "array": 0}
+        assert not opened
 
-    def test_history_is_not_rebuilt(self, tmp_path_factory, route, monkeypatch):
+    def test_history_is_not_rebuilt(self, tmp_path_factory):
         """A member built from the index states no history, by design.
 
         The index holds none, being a list rather than a column, so a
@@ -2825,11 +3277,9 @@ class TestChunkFromIndex:
             patch.pass_filter(time=(None, 100)).io.write(path / f"p{num}.h5", "dasdae")
         file_spool = dc.spool(path).update()
         assert file_spool[0].attrs.history  # the file kept it
-        fast = file_spool.chunk(time=None)[0]
-        assert route.counts["array"] == 3
+        (fast,) = from_index(file_spool, path, time=None)
         assert fast.attrs.history == ()
-        route.force_patches()
-        slow = file_spool.chunk(time=None)[0]
+        slow = in_memory(path).chunk(time=None)[0]
         assert slow.attrs.history
         # and history is the only thing the two paths disagree on
         differs = {
@@ -2843,7 +3293,7 @@ class TestChunkFromIndex:
         assert fast.attrs.data_id == slow.attrs.data_id
         assert fast.attrs.data_id
 
-    def test_unstateable_coord_loads_patch(self, tmp_path_factory, route):
+    def test_unstateable_coord_loads_patch(self, tmp_path_factory):
         """A coordinate the index cannot describe is still known to exist.
 
         Its values cannot be stated, so the member must be loaded; the
@@ -2859,14 +3309,11 @@ class TestChunkFromIndex:
                 path / f"p{num}.h5", "dasdae"
             )
         file_spool = dc.spool(path).update()
-        assert "quality" in file_spool._catalog.backend.coord_dims_map()
         out = file_spool.chunk(time=None)[0]
         assert "quality" in out.coords.coord_map
-        assert route.counts["array"] == 0
+        assert_loads_patches(file_spool, h5_files(path), time=None)
 
-    def test_trimmed_member_loads_patch(
-        self, dasdae_directory_spool, route, monkeypatch
-    ):
+    def test_trimmed_member_loads_patch(self, dasdae_directory_spool, dasdae_directory):
         """A select which cuts a source leaves no range to window it with.
 
         The trimmed row no longer states what the file holds, so the
@@ -2879,13 +3326,12 @@ class TestChunkFromIndex:
         narrowed = dasdae_directory_spool.select(time=(start, None))
         out = narrowed.chunk(time=None)[0]
         assert out.get_coord("time").min() >= start
-        assert route.counts["array"] == 0
-        assert route.counts["patch"] == len(dasdae_directory_spool) - 1
-        # and the mix of paths assembles what the patch path alone would
-        route.force_patches()
-        assert_same_patch(out, narrowed.chunk(time=None)[0])
+        assert_loads_patches(narrowed, h5_files(dasdae_directory)[1:], time=None)
+        # and it assembles what the same patches in memory do
+        memory = in_memory(dasdae_directory).select(time=(start, None))
+        assert_same_patch(out, memory.chunk(time=None)[0])
 
-    def test_associated_coords_load_patch(self, tmp_path_factory, route):
+    def test_associated_coords_load_patch(self, tmp_path_factory):
         """A catalog holding an associated coordinate never takes the array path."""
         path = tmp_path_factory.mktemp("chunk_assoc_coords")
         spool = ex.get_example_spool(
@@ -2896,12 +3342,12 @@ class TestChunkFromIndex:
             lat = np.linspace(40, 41, len(dist))
             patch = patch.update_coords(latitude=("distance", lat))
             patch.io.write(path / f"p{num}.h5", "dasdae")
-        out = dc.spool(path).update().chunk(time=None)[0]
+        indexed = dc.spool(path).update()
+        out = indexed.chunk(time=None)[0]
         assert "latitude" in out.coords.coord_map
-        assert route.counts["array"] == 0
-        assert route.counts["patch"] == 3
+        assert_loads_patches(indexed, h5_files(path), time=None)
 
-    def test_a_coord_associated_anywhere_loads_patch(self, tmp_path_factory, route):
+    def test_a_coord_associated_anywhere_loads_patch(self, tmp_path_factory):
         """
         A name which is a dimension on one patch may ride another on the next.
 
@@ -2922,13 +3368,13 @@ class TestChunkFromIndex:
             values = patch.get_coord("sensor").values * 2.0
             patch = patch.update_coords(distance=("sensor", values))
             patch.io.write(path / f"b{num}.h5", "dasdae")
-        merged = dc.spool(path).update().chunk(time=None)
-        riding = [p for p in merged if "sensor" in p.dims]
+        indexed = dc.spool(path).update()
+        riding = [p for p in indexed.chunk(time=None) if "sensor" in p.dims]
         assert len(riding) == 1
         assert "distance" in riding[0].coords.coord_map
-        assert route.counts["array"] == 0
+        assert_loads_patches(indexed, h5_files(path), time=None)
 
-    def test_a_moved_source_loads_patch(self, tmp_path_factory, route):
+    def test_a_moved_source_loads_patch(self, tmp_path_factory):
         """
         A renamed file's row states no id until the file is read again.
 
@@ -2947,12 +3393,18 @@ class TestChunkFromIndex:
         moved = dc.spool(path).update()
         assert (moved.get_contents()["origin_id"] == "").any()
         fast = moved.chunk(time=None)[0]
-        assert route.counts == {"patch": 2, "array": 0}
-        read = dc.spool([dc.read(p)[0] for p in sorted(path.glob("*.h5"))])
+        assert_loads_patches(moved, h5_files(path), time=None)
+        read = in_memory(path)
         assert fast.attrs.origin_id == read.chunk(time=None)[0].attrs.origin_id
 
     def test_extended_float_coordinate_survives_merge(self, tmp_path, permanent_config):
-        """File coordinate precision survives merging, including extended floats."""
+        """
+        File coordinate precision survives merging, including extended floats.
+
+        An engine test (rule E): the assembler is handed both rows directly,
+        since coordinate-id grouping may plan these files as two outputs, and
+        `PatchAssembler` is what must keep the precision once they are joined.
+        """
         with permanent_config(allow_dasdae_format_unpickle=False):
             start = np.nextafter(np.longdouble(1), np.longdouble(2))
             coord = dc.get_coord(
@@ -3000,7 +3452,7 @@ class TestChunkFromIndex:
             assert np.asarray(out.attrs["calibration"]).dtype == np.asarray(value).dtype
 
     @pytest.mark.parametrize("value", ["unknown", "10"])
-    def test_directory_override_keeps_its_string_type(self, tmp_path, route, value):
+    def test_directory_override_keeps_its_string_type(self, tmp_path, value):
         """A path override replaces a source number before reconstruction."""
         directory = tmp_path / f"channel_count={value}"
         directory.mkdir()
@@ -3011,17 +3463,14 @@ class TestChunkFromIndex:
             )
         with pytest.warns(UserWarning, match="override attrs"):
             indexed = dc.spool(tmp_path).update()
-        out = indexed.chunk(time=None)[0]
+        (out,) = from_index(indexed, directory, time=None)
         assert out.attrs["channel_count"] == value
-        assert route.counts == {"patch": 0, "array": 2}
         directory.rename(tmp_path / "channel_count=renamed")
         moved = dc.spool(tmp_path).update().chunk(time=None)[0]
         assert moved.attrs["channel_count"] == "renamed"
 
     @pytest.mark.parametrize("case", ["empty", "envelope", "skipped"])
-    def test_unreconstructable_attributes_keep_the_patch_path(
-        self, tmp_path, route, monkeypatch, case
-    ):
+    def test_unreconstructable_attributes_keep_the_patch_path(self, tmp_path, case):
         """Missing custom attrs and flat collisions survive merging."""
         spool = ex.get_example_spool("random_das", length=2, time_gap=0)
         for num, patch in enumerate(spool):
@@ -3035,17 +3484,15 @@ class TestChunkFromIndex:
         with suppress_warnings(UserWarning):
             indexed = dc.spool(tmp_path).update()
             out = indexed.chunk(time=None)[0]
-        assert route.counts == {"patch": 2, "array": 0}
-        route.force_patches()
-        with suppress_warnings(UserWarning):
-            expected = indexed.chunk(time=None)[0]
+            assert_loads_patches(indexed, h5_files(tmp_path), time=None)
+            expected = in_memory(tmp_path).chunk(time=None)[0]
         assert type(out.attrs) is type(expected.attrs)
         assert dict(out.attrs) == dict(expected.attrs)
         assert np.array_equal(out.data, expected.data)
         assert out.coords == expected.coords
 
     @pytest.mark.parametrize("gauges", [(None, None), (10.0, 20.0)])
-    def test_vendor_model_merges_from_the_index(self, tmp_path, route, gauges):
+    def test_vendor_model_merges_from_the_index(self, tmp_path, gauges):
         """A vendor model's defaults ride in the row, so no patch is read."""
         spool = ex.get_example_spool("random_das", length=2, time_gap=0)
         for num, (patch, gauge) in enumerate(zip(spool, gauges)):
@@ -3053,16 +3500,14 @@ class TestChunkFromIndex:
             patch = patch.update(attrs=FebusPatchAttrs(**attrs))
             patch.io.write(tmp_path / f"p{num}.h5", "dasdae")
         indexed = dc.spool(tmp_path).update()
-        out = indexed.chunk(time=None, conflict="drop")[0]
-        assert route.counts == {"patch": 0, "array": 2}
-        route.force_patches()
-        expected = indexed.chunk(time=None, conflict="drop")[0]
+        (out,) = from_index(indexed, tmp_path, time=None, conflict="drop")
+        expected = in_memory(tmp_path).chunk(time=None, conflict="drop")[0]
         assert out.attrs.gauge_length is expected.attrs.gauge_length is None
         assert dict(out.attrs) == dict(expected.attrs)
         assert out.attrs.zone == expected.attrs.zone == ""
         assert np.array_equal(out.data, expected.data)
 
-    def test_mixed_models_merge_as_loaded(self, tmp_path, route):
+    def test_mixed_models_merge_as_loaded(self, tmp_path):
         """Vendor defaults are not compared as values against a plain model."""
         spool = ex.get_example_spool("random_das", length=2, time_gap=0)
         models = (NeubrexDASPatchAttrs, dc.PatchAttrs)
@@ -3070,13 +3515,11 @@ class TestChunkFromIndex:
             patch = patch.update(attrs=model(**patch.attrs.model_dump()))
             patch.io.write(tmp_path / f"p{num}.h5", "dasdae")
         indexed = dc.spool(tmp_path).update()
-        out = indexed.chunk(time=None, conflict="drop")[0]
-        assert route.counts == {"patch": 0, "array": 2}
-        route.force_patches()
-        expected = indexed.chunk(time=None, conflict="drop")[0]
+        (out,) = from_index(indexed, tmp_path, time=None, conflict="drop")
+        expected = in_memory(tmp_path).chunk(time=None, conflict="drop")[0]
         assert dict(out.attrs) == dict(expected.attrs)
 
-    def test_an_attr_the_index_cannot_hold_loads_patch(self, tmp_path_factory, route):
+    def test_an_attr_the_index_cannot_hold_loads_patch(self, tmp_path_factory):
         """An attr no column holds is on the patch, so no row stands in."""
         path = tmp_path_factory.mktemp("chunk_wide_attr")
         spool = ex.get_example_spool(
@@ -3088,16 +3531,23 @@ class TestChunkFromIndex:
         for num, patch in enumerate(spool):
             patch = patch.update_attrs(counter=wide)
             patch.io.write(path / f"p{num}.h5", "dasdae")
-        merged = dc.spool(path).update().chunk(time=None)
+        indexed = dc.spool(path).update()
+        merged = indexed.chunk(time=None)
         out = merged[0]
         assert out.attrs["counter"] == wide
-        assert route.counts == {"patch": 3, "array": 0}
+        assert_loads_patches(indexed, h5_files(path), time=None)
         # A plan on another dimension consumes the derived rows.
         nested = merged.chunk(distance=100)
         assert all(p.attrs["counter"] == wide for p in nested)
 
     def test_row_the_index_could_not_fully_describe_loads_patch(self):
-        """A cleared id or an attr the index could not hold means the patch path."""
+        """
+        A cleared id or an attr the index could not hold means the patch path.
+
+        An engine test (rule E): rows changed in ways no index writes are put to
+        the assembler directly; through a spool only the route counts show its
+        choice.
+        """
         assembler = PatchAssembler(
             load_patch=lambda kwargs: None,
             merge_kwargs={},
@@ -3126,7 +3576,13 @@ class TestChunkFromIndex:
         assert assembler._meta_from_index(row | {"_attrs_complete": 0}) is None
 
     def test_row_without_range_loads_patch(self):
-        """A dimension the row cannot state as a range means the patch path."""
+        """
+        A dimension the row cannot state as a range means the patch path.
+
+        An engine test (rule E): rows changed in ways no index writes are put to
+        the assembler directly; through a spool only the route counts show its
+        choice.
+        """
         assembler = PatchAssembler(
             load_patch=lambda kwargs: None,
             merge_kwargs={},
@@ -3142,7 +3598,12 @@ class TestChunkFromIndex:
         assert assembler._meta_from_index(row) is None
 
     def test_unnameable_member_loads_patch(self):
-        """A member no source can name sends the whole merge to the patches."""
+        """
+        A member no source can name sends the whole merge to the patches.
+
+        An engine test (rule E): what the assembler does when its array source
+        names nothing for a row, as a format without read_array does.
+        """
         row = {
             "dims": "distance,time",
             "distance_min": 0,
@@ -3177,9 +3638,14 @@ class TestChunkFromIndex:
         assert silent._recipe([row], [meta], meta.dims, 1) is None
 
     def test_file_which_changed_shape_loads_patch(
-        self, dasdae_directory_spool, route, monkeypatch
+        self, dasdae_directory_spool, monkeypatch
     ):
-        """A file which no longer holds the array its row states is not trusted."""
+        """
+        A file which no longer holds the array its row states is not trusted.
+
+        Fault injection (rule B): the stat check stops any file the index
+        would not still describe, so the reader's refusal is injected.
+        """
         from dascore.io import core as io_core  # noqa: PLC0415
 
         expected = dasdae_directory_spool.chunk(time=None)[0]
@@ -3193,13 +3659,12 @@ class TestChunkFromIndex:
             yield refuse
 
         monkeypatch.setattr(io_core, "_open_array_reader", changed)
-        route.counts.update(patch=0, array=0)
+        # a refusal not answered by loading the patches would raise here
         out = dasdae_directory_spool.chunk(time=None)[0]
-        assert route.counts["patch"] == len(dasdae_directory_spool)
         assert out.equals(expected)
 
     def test_whole_member_skips_a_residual_it_lies_inside(
-        self, dasdae_directory_spool, route, monkeypatch
+        self, dasdae_directory_spool, dasdae_directory
     ):
         """A value selection which cuts no member is a no-op on every one.
 
@@ -3210,10 +3675,8 @@ class TestChunkFromIndex:
         contents = dasdae_directory_spool.get_contents()
         span = (contents["time_min"].min(), contents["time_max"].max())
         selected = dasdae_directory_spool.select(time=span)
-        fast = selected.chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": len(dasdae_directory_spool)}
-        route.force_patches()
-        slow = selected.chunk(time=None)[0]
+        (fast,) = from_index(selected, dasdae_directory, time=None)
+        slow = in_memory(dasdae_directory).select(time=span).chunk(time=None)[0]
         assert fast == slow
 
     def test_unitless_dim_stays_unitless(self, tmp_path):
@@ -3243,6 +3706,9 @@ class TestChunkFromIndex:
 
         The rows say whether the index can stand in for every member, so
         a merge which must load patches pays for no discarded reads.
+
+        A performance guard (rule C): a discarded array read changes no output,
+        so the assembler's reads are counted.
         """
         reads = []
         assembler = PatchAssembler(
@@ -3254,6 +3720,7 @@ class TestChunkFromIndex:
             ),
         )
         stateable = {
+            "origin_id": "abc",
             "dims": "distance,time",
             "distance_min": 0,
             "distance_max": 2,
@@ -3269,7 +3736,12 @@ class TestChunkFromIndex:
         assert not reads
 
     def test_row_bounds_states_what_the_plan_drew(self):
-        """The window is taken as stated, whatever the coordinate holds."""
+        """
+        The window is taken as stated, whatever the coordinate holds.
+
+        A pure helper's edge cases (rule A): bounds rounded onto the grid
+        fail no chunk test, so the bounds themselves are checked.
+        """
         bounds = assembly_module._row_bounds
         row = {"x_min": 7.8, "x_max": 9.0, "_x_coord_dtype": "int64"}
         assert bounds(row, "x") == (7.8, 9.0), "never rounded onto the grid"
@@ -3279,7 +3751,12 @@ class TestChunkFromIndex:
         assert bounds({"x_min": 1.0, "x_max": None}, "x") is None
 
     def test_row_values_refuses_what_it_cannot_state(self):
-        """An envelope the row states differently than the file had is refused."""
+        """
+        An envelope the row states differently than the file had is refused.
+
+        A pure helper's edge cases (rule A): through a chunk, each refusal
+        needs files of its own.
+        """
         row_values = assembly_module._row_values
         base = {"x_min": 0.0, "x_max": 4.0, "x_step": 1.0}
         # no stored dtype: the envelope is taken as it stands
@@ -3295,7 +3772,13 @@ class TestChunkFromIndex:
         assert row_values(big, "x") is None
 
     def test_attrs_from_row(self):
-        """The row's attrs are the file's; bookkeeping and envelopes are not."""
+        """
+        The row's attrs are the file's; bookkeeping and envelopes are not.
+
+        A pure helper's edge cases (rule A): test_matches_patch_path shows
+        the kept and dropped fields through a merge, but a null attr needs
+        an archive of its own, whose files differ in which attrs they hold.
+        """
         row = {
             "dims": "distance,time",
             "output_id": 3,
@@ -3326,6 +3809,7 @@ class TestChunkFromIndex:
             assert name not in dict(attrs)
 
 
+@pytest.mark.wasm_skip
 class TestRecipeMerge:
     """A merge the rows describe is read as one recipe over its members."""
 
@@ -3337,15 +3821,14 @@ class TestRecipeMerge:
         origin = np.datetime64("2020-01-01")
         return [origin + STEP * samples * num for num in range(count)]
 
-    def test_even_files_match_numpy(self, tmp_path, route):
+    def test_even_files_match_numpy(self, tmp_path):
         """Files of different lengths merge into the array numpy makes."""
         starts, patches, lengths = [np.datetime64("2020-01-01")], [], (5, 9, 4)
         for num, samples in enumerate(lengths):
             patches.append(self._patch(starts[-1], samples, seed=num))
             starts.append(starts[-1] + STEP * samples)
         spool = self._write(tmp_path, patches)
-        out = spool.chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": len(lengths)}
+        (out,) = from_index(spool, tmp_path, time=None)
         expected = np.concatenate([x.data for x in patches], axis=0)
         assert np.array_equal(out.data, expected)
         assert out.data.dtype == expected.dtype
@@ -3354,7 +3837,7 @@ class TestRecipeMerge:
         assert out.get_coord("time").step == STEP
         assert len(out.get_coord("time")) == sum(lengths)
 
-    def test_mixed_dtypes_promote(self, tmp_path, route):
+    def test_mixed_dtypes_promote(self, tmp_path):
         """Members stored at different dtypes promote as numpy does."""
         starts = self._grid(3, 6)
         dtypes = ("float32", "int16", "float64")
@@ -3363,8 +3846,7 @@ class TestRecipeMerge:
             for num, (start, dtype) in enumerate(zip(starts, dtypes))
         ]
         spool = self._write(tmp_path, patches)
-        out = spool.chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": 3}
+        (out,) = from_index(spool, tmp_path, time=None)
         expected = np.concatenate([x.data for x in patches], axis=0)
         assert out.data.dtype == np.result_type(*[np.dtype(x) for x in dtypes])
         assert out.data.dtype == expected.dtype
@@ -3378,7 +3860,7 @@ class TestRecipeMerge:
             ("uint8", "int8", "float16"),
         ],
     )
-    def test_promotion_follows_placement_order(self, tmp_path, route, dtypes):
+    def test_promotion_follows_placement_order(self, tmp_path, dtypes):
         """Promotion is not associative, so the order the members are in wins."""
         starts = self._grid(len(dtypes), 6)
         patches = [
@@ -3388,12 +3870,11 @@ class TestRecipeMerge:
         expected = np.result_type(np.dtype(dtypes[0]), np.dtype(dtypes[1]))
         for dtype in dtypes[2:]:
             expected = np.result_type(expected, np.dtype(dtype))
-        out = self._write(tmp_path, patches).chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": len(dtypes)}
+        (out,) = from_index(self._write(tmp_path, patches), tmp_path, time=None)
         assert out.data.dtype == expected
         assert dc.spool(patches).chunk(time=None)[0].data.dtype == expected
 
-    def test_members_stored_the_other_way_round(self, tmp_path, route):
+    def test_members_stored_the_other_way_round(self, tmp_path):
         """Dimension order partitions the plan, so each order merges alone."""
         starts = self._grid(4, 7)
         orders = (None, None, ("distance", "time"), ("distance", "time"))
@@ -3402,17 +3883,22 @@ class TestRecipeMerge:
             for num, (start, dims) in enumerate(zip(starts, orders))
         ]
         spool = self._write(tmp_path, patches)
-        merged = spool.chunk(time=None)
+        merged = from_index(spool, tmp_path, time=None)
         assert len(merged) == 2
         for out, pair in zip(merged, (patches[:2], patches[2:])):
             axis = out.dims.index("time")
             assert out.dims == pair[0].dims
             expected = np.concatenate([x.data for x in pair], axis=axis)
             assert np.array_equal(out.data, expected)
-        assert route.counts == {"patch": 0, "array": 4}
 
     def test_a_member_in_another_order_takes_the_patch_path(self):
-        """A recipe lays members out without reordering axes."""
+        """
+        A recipe lays members out without reordering axes.
+
+        An engine test (rule E): dimension order and shape partition the plan
+        (see test_members_stored_the_other_way_round), so only the assembler
+        meets such members.
+        """
         rows = [{"dims": "time,distance"}, {"dims": "distance,time"}]
         metas = [
             _stub_meta(("time", "distance"), (3, 2)),
@@ -3423,13 +3909,24 @@ class TestRecipeMerge:
         assert assembler._recipe(rows, metas, metas[0].dims, 0) is None
 
     def test_incompatible_shapes_refuse_the_merge(self):
-        """Members which disagree off the merged axis cannot be laid together."""
+        """
+        Members which disagree off the merged axis cannot be laid together.
+
+        An engine test (rule E): dimension order and shape partition the plan
+        (see test_members_stored_the_other_way_round), so only the assembler
+        meets such members.
+        """
         metas = [_stub_meta(("time", "distance"), (3, x)) for x in (2, 3)]
         rows = [{"dims": "time,distance"}] * 2
         assert _stub_assembler()._recipe(rows, metas, metas[0].dims, 0) is None
 
     def test_a_whole_member_states_no_id_of_its_own(self):
-        """A member which names no array does not take one from its location."""
+        """
+        A member which names no array does not take one from its location.
+
+        An engine test (rule E): the id a recipe member states before the merge
+        folds it, which no output shows on its own.
+        """
         source = ArraySource(path="/a/b.h5", format="DASDAE", version="1", key="p")
         assembler = _stub_assembler(lambda row, shape: source.describe(shape, "f4"))
         whole = _stub_meta(("time", "distance"), (3, 2))
@@ -3445,7 +3942,7 @@ class TestRecipeMerge:
         assert assembler._recipe([{"dims": "time,distance"}], [part], part.dims, 0)
         assert dict(part.attrs).get("data_id")
 
-    def test_three_dimensional_members(self, tmp_path, route):
+    def test_three_dimensional_members(self, tmp_path):
         """A cube merges along its planned dimension and no other."""
         rng = np.random.default_rng(3)
         patches, starts = [], self._grid(3, 5)
@@ -3460,36 +3957,33 @@ class TestRecipeMerge:
                 dc.Patch(data=data, coords=coords, dims=("time", "distance", "depth"))
             )
         spool = self._write(tmp_path, patches)
-        out = spool.chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": 3}
+        (out,) = from_index(spool, tmp_path, time=None)
         assert out.shape == (15, 4, 2)
         assert np.array_equal(out.data, np.concatenate([x.data for x in patches], 0))
 
-    def test_multi_patch_file(self, tmp_path, route):
+    def test_multi_patch_file(self, tmp_path):
         """Several members of one file each read their own array."""
         starts = self._grid(6, 5)
         patches = [self._patch(x, 5, seed=n) for n, x in enumerate(starts)]
         dc.write(dc.spool(patches[:3]), tmp_path / "a.h5", "dasdae")
         dc.write(dc.spool(patches[3:]), tmp_path / "b.h5", "dasdae")
         spool = dc.spool(tmp_path).update()
-        out = spool.chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": 6}
+        (out,) = from_index(spool, tmp_path, time=None)
         assert np.array_equal(out.data, np.concatenate([x.data for x in patches], 0))
 
-    def test_trimmed_overlap_takes_the_recipe_path(self, tmp_path, route):
+    def test_trimmed_overlap_takes_the_recipe_path(self, tmp_path):
         """An overlap trims the second member to a window of its source."""
         first = self._patch(np.datetime64("2020-01-01"), 10, seed=1)
         second = self._patch(np.datetime64("2020-01-01") + STEP * 6, 10, seed=2)
         spool = self._write(tmp_path, [first, second])
-        out = spool.chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": 2}
+        (out,) = from_index(spool, tmp_path, time=None)
         # the second patch starts 6 samples in, so its first 4 are the overlap
         kept = second.data[4:]
         assert out.shape[0] == 16
         assert np.array_equal(out.data, np.concatenate([first.data, kept], axis=0))
 
     @pytest.mark.parametrize("conflict", ["drop", "keep_first"])
-    def test_conflicting_attrs(self, tmp_path, route, conflict):
+    def test_conflicting_attrs(self, tmp_path, conflict):
         """Every conflict policy reaches the same patch either way."""
         starts = self._grid(3, 6)
         patches = [
@@ -3497,8 +3991,7 @@ class TestRecipeMerge:
             for num, start in enumerate(starts)
         ]
         spool = self._write(tmp_path, patches)
-        out = spool.chunk(time=None, conflict=conflict)[0]
-        assert route.counts == {"patch": 0, "array": 3}
+        (out,) = from_index(spool, tmp_path, time=None, conflict=conflict)
         expected = np.concatenate([x.data for x in patches], axis=0)
         assert np.array_equal(out.data, expected)
         if conflict == "keep_first":
@@ -3507,28 +4000,23 @@ class TestRecipeMerge:
             assert "instrument_id" not in dict(out.attrs)
 
     @pytest.mark.parametrize("fill", [0.0])
-    def test_gap_between_members(self, tmp_path, route, fill):
+    def test_gap_between_members(self, tmp_path, fill):
         """A bridged hole holds the fill value and nothing else moves."""
         gap = 3
         first = self._patch(np.datetime64("2020-01-01"), 8, seed=1)
         start = np.datetime64("2020-01-01") + STEP * (8 + gap)
         second = self._patch(start, 8, seed=2)
         spool = self._write(tmp_path, [first, second])
-        assert len(spool.chunk(time=None, tolerance=10)) == 2
-        merged = spool.chunk(time=None, tolerance=10, fill_value=fill)
+        assert len(spool.chunk(time=None)) == 2
+        merged = spool.fill_gaps(time=9, samples=True, fill_value=fill)
         assert len(merged) == 1
-        out = merged[0]
-        assert route.counts == {"patch": 0, "array": 2}
+        with unopenable(*h5_files(tmp_path)):
+            out = merged[0]
         hole = np.full((gap, first.shape[1]), fill, dtype=first.data.dtype)
         joined = np.concatenate([first.data, hole, second.data], axis=0)
         assert np.array_equal(out.data, joined)
 
-    def test_every_case_matches_the_patch_path(
-        self,
-        tmp_path_factory,
-        monkeypatch,
-        route,
-    ):
+    def test_every_case_matches_the_patch_path(self, tmp_path_factory):
         """The recipe merge and the patch merge agree in every part."""
         cases = {
             "even": [(0, 5, 4, "float32", None), (5, 9, 4, "float32", None)],
@@ -3549,9 +4037,7 @@ class TestRecipeMerge:
             ]
             spool = self._write(path, patches)
             fast = spool.chunk(time=None)[0]
-            with monkeypatch.context() as patcher:
-                route.force_patches(patcher)
-                slow = spool.chunk(time=None)[0]
+            slow = in_memory(path).chunk(time=None)[0]
             assert_same_patch(fast, slow, name)
 
 
@@ -3578,7 +4064,7 @@ class TestChunkFillValue:
         """A merge over the hole comes back evenly sampled at the true step."""
         first, second = gapped_spool
         step = first.get_coord("time").step
-        merged = gapped_spool.chunk(time=None, tolerance=10, fill_value=np.nan)[0]
+        merged = gapped_spool.fill_gaps(time=9, samples=True, fill_value=np.nan)[0]
         coord = merged.get_coord("time")
         assert coord.evenly_sampled
         assert coord.step == step
@@ -3591,26 +4077,32 @@ class TestChunkFillValue:
         source = np.concatenate([first.data, second.data], axis=1)
         assert np.array_equal(merged.data[:, kept], source)
 
-    def test_merge_without_fill_value_keeps_the_hole(self, gapped_spool):
-        """Without one the hole stays a boundary, however wide the tolerance."""
-        assert len(gapped_spool.chunk(time=None, tolerance=10)) == 2
+    def test_merge_without_fill_value_refits_the_hole(self, gapped_spool):
+        """Without one the tolerance closes the hole by spreading the labels."""
+        assert len(gapped_spool.chunk(time=None)) == 2
+        with pytest.warns(UserWarning, match="gap"):
+            (merged,) = gapped_spool.chunk(time=None, tolerance=10)
+        coord = merged.get_coord("time")
+        assert coord.evenly_sampled
+        assert len(coord) == sum(len(x.get_coord("time")) for x in gapped_spool)
+        assert not np.isnan(merged.data).any()
 
     def test_fill_value_does_not_widen_the_tolerance(self, gapped_spool):
         """A hole the tolerance does not span is still a boundary."""
-        assert len(gapped_spool.chunk(time=None, fill_value=np.nan)) == 2
+        assert len(gapped_spool.fill_gaps(time=0, samples=True)) == 2
 
     def test_nothing_to_fill_is_untouched(self, random_spool):
         """A contiguous spool merges as it would without a fill value."""
-        merged = random_spool.chunk(time=None, fill_value=np.nan)[0]
+        merged = random_spool.fill_gaps("time")[0]
         assert merged.get_coord("time").evenly_sampled
         assert not np.isnan(merged.data).any()
 
     def test_single_member_hole_fills_in_place(self, gapped_spool):
         """A lone member carrying its own hole is filled at the hole, not the end."""
         gapped = join_patches(list(gapped_spool))
-        assert _is_segmented(gapped.get_coord("time"))
+        assert gapped.get_coord("time").runs_count > 1
         # one source patch, so nothing is merged and only the fill reshapes it
-        filled = dc.spool([gapped]).chunk(time=None, tolerance=20, fill_value=np.nan)[0]
+        filled = dc.spool([gapped]).fill_gaps(time=19, samples=True)[0]
         where = np.flatnonzero(np.isnan(filled.data).all(axis=0))
         first = len(gapped_spool[0].get_coord("time"))
         assert np.array_equal(where, np.arange(first, first + self.hole))
@@ -3620,15 +4112,15 @@ class TestChunkFillValue:
 
     def test_filled_spool_rechunks_without_losing_fill(self, gapped_spool):
         """Re-planning a filled spool must not collapse back to its sources."""
-        filled = gapped_spool.chunk(time=None, tolerance=10, fill_value=np.nan)
+        filled = gapped_spool.fill_gaps(time=9, samples=True, fill_value=np.nan)
         again = filled.chunk(time=None)
         assert len(again) == 1
         before, after = filled[0], again[0]
         assert after.shape == before.shape
         assert np.array_equal(after.data, before.data, equal_nan=True)
 
-    def test_hole_is_kept_when_steps_differ_slightly(self, random_patch):
-        """Steps too close to tell apart are still not licence to close a hole."""
+    def test_hole_is_spread_when_steps_differ_slightly(self, random_patch):
+        """Steps too close to tell apart join; a tolerance spreads over the hole."""
         coord = random_patch.get_coord("time")
         first = random_patch.select(time=(0, 100), samples=True)
         second = random_patch.select(time=(110, ...), samples=True)
@@ -3637,11 +4129,16 @@ class TestChunkFillValue:
             coords=second.coords.update(time_step=coord.step + to_timedelta64(1e-9))
         )
         spool = dc.spool([first, nudged])
-        pieces = spool.chunk(time=None, tolerance=20)
-        # the pathology was one range whose step was stretched over the hole
+        pieces = spool.chunk(time=None)
         assert [x.get_coord("time").step for x in pieces] == [
             x.get_coord("time").step for x in spool
         ]
+        # as released, a tolerance spanning the hole stretches the step over it
+        with pytest.warns(UserWarning, match="gap"):
+            (joined,) = spool.chunk(time=None, tolerance=20)
+        time = joined.get_coord("time")
+        assert time.evenly_sampled and time.step > coord.step
+        assert len(time) == sum(len(x.get_coord("time")) for x in spool)
 
     @staticmethod
     def _two_members(step, second_offset_ns, count=3):
@@ -3660,7 +4157,7 @@ class TestChunkFillValue:
             for x in starts
         ]
         spool = dc.spool(patches)
-        return spool.chunk(time=None, tolerance=10, fill_value=np.nan)[0], t0
+        return spool.fill_gaps(time=9, samples=True, fill_value=np.nan)[0], t0
 
     def test_hole_between_offset_lattices_keeps_the_step(self):
         """Members sharing a step on offset lattices fill at that step."""
@@ -3696,39 +4193,39 @@ class TestChunkFillValue:
 
     def test_infinite_tolerance_fills_every_hole(self, gapped_spool):
         """No boundary is a gap, so no hole is too wide to fill."""
-        merged = gapped_spool.chunk(time=None, tolerance=np.inf, fill_value=np.nan)[0]
+        merged = gapped_spool.fill_gaps("time", fill_value=np.nan)[0]
         assert merged.get_coord("time").evenly_sampled
         assert len(self._fill_positions(merged)) == self.hole
 
     def test_absolute_tolerance_fills(self, gapped_spool, random_patch):
         """A tolerance stated in the coordinate's own units bounds the fill."""
         step = random_patch.get_coord("time").step
-        wide = gapped_spool.chunk(
-            time=None, tolerance=self.hole * step, fill_value=np.nan
-        )[0]
+        # the tolerance is the seam's width: the hole and the step after it
+        wide = gapped_spool.fill_gaps(time=self.hole * step)[0]
         assert len(self._fill_positions(wide)) == self.hole
         # a hole wider than the tolerance is left as a boundary
-        narrow = gapped_spool.chunk(time=None, tolerance=2 * step, fill_value=np.nan)
+        narrow = gapped_spool.fill_gaps(time=step)
         assert len(narrow) == 2
 
     def test_integer_data_raises(self, gapped_spool):
         """Integers have no null, so NaN cannot be what a hole holds."""
         spool = dc.spool([x.new(data=x.data.astype(np.int32)) for x in gapped_spool])
         with pytest.raises(ParameterError, match="Cannot fill data of dtype"):
-            spool.chunk(time=None, tolerance=10, fill_value=np.nan)[0]
+            spool.fill_gaps(time=9, samples=True, fill_value=np.nan)[0]
 
     def test_integer_fill_value(self, gapped_spool):
         """A value of the data's own dtype fills it."""
         spool = dc.spool(
             [x.new(data=x.data.astype(np.int32) + 1) for x in gapped_spool]
         )
-        merged = spool.chunk(time=None, tolerance=10, fill_value=0)[0]
+        merged = spool.fill_gaps(time=9, samples=True, fill_value=0)[0]
         assert merged.data.dtype == np.int32
         axis = merged.get_axis("time")
         other = tuple(x for x in range(merged.ndim) if x != axis)
         assert int((merged.data == 0).all(axis=other).sum()) == self.hole
 
 
+@pytest.mark.wasm_skip
 class TestChunkFillWindows:
     """Windows laid over a bridged hole, which no source patch feeds."""
 
@@ -3743,7 +4240,7 @@ class TestChunkFillWindows:
     def test_windows_cover_the_hole(self, spool_and_tolerance):
         """Every second of the bridged span comes back, filled where it must be."""
         spool, tolerance = spool_and_tolerance
-        chunked = spool.chunk(time=1, tolerance=tolerance, fill_value=np.nan)
+        chunked = spool.fill_gaps(time=tolerance).chunk(time=1)
         patches = list(chunked)
         assert len(patches) == 8
         # one window per second, none of them short
@@ -3756,7 +4253,7 @@ class TestChunkFillWindows:
     def test_partial_window_is_padded(self, spool_and_tolerance):
         """A window the sources only partly feed is filled out, not left short."""
         spool, tolerance = spool_and_tolerance
-        chunked = spool.chunk(time=1, tolerance=tolerance, fill_value=np.nan)
+        chunked = spool.fill_gaps(time=tolerance).chunk(time=1)
         patch = chunked[2]
         assert len(patch.get_coord("time")) == 250
         assert int(np.isnan(patch.data).all(axis=0).sum()) == 249
@@ -3764,19 +4261,30 @@ class TestChunkFillWindows:
     def test_patches_match_the_rows(self, spool_and_tolerance):
         """Every assembled patch spans the window its contents row advertises."""
         spool, tolerance = spool_and_tolerance
-        chunked = spool.chunk(time=1, tolerance=tolerance, fill_value=np.nan)
+        chunked = spool.fill_gaps(time=tolerance).chunk(time=1)
         contents = chunked.get_contents()
         for num, row in enumerate(contents.itertuples()):
             coord = chunked[num].get_coord("time")
             assert coord.min() == row.time_min
             assert coord.max() == row.time_max
 
-    def test_windows_are_dropped_without_a_fill_value(self, spool_and_tolerance):
-        """The plan only publishes an output no source feeds when it can fill it."""
+    def test_every_window_has_a_source_without_a_fill_value(self, spool_and_tolerance):
+        """
+        Without a fill value no window is published that no source feeds:
+        the hole splits the stretch, or tolerance spreads labels over it.
+        """
         spool, tolerance = spool_and_tolerance
-        with suppress_warnings(UserWarning):
+        plan = spool.chunk_plan(time=1)
+        assert len(plan.outputs) == 4
+        assert set(plan.members["output_id"]) == set(plan.outputs["output_id"])
+        # a tolerance alone spreads the two over the hole, 1001 samples over
+        # 7.996 s, so every window has a source to draw from
+        with pytest.warns(UserWarning, match="was used to force merging"):
+            plan = spool.chunk_plan(time=1, tolerance=tolerance)
             plain = spool.chunk(time=1, tolerance=tolerance)
-        assert len(plain) == 4
+        assert len(plan.outputs) == len(plain) == 8
+        assert set(plan.members["output_id"]) == set(plan.outputs["output_id"])
+        assert {x.get_coord("time").step for x in plain} == {np.timedelta64(7996, "us")}
 
     def test_streaming_merge_fills(self, random_patch, tmp_path_factory):
         """The index-backed merge streams into a buffer; it fills too."""
@@ -3786,7 +4294,7 @@ class TestChunkFillWindows:
         for name, patch in (("a.h5", first), ("b.h5", second)):
             dc.write(patch, path / name, "dasdae")
         spool = dc.spool(path).update()
-        merged = spool.chunk(time=None, tolerance=10, fill_value=np.nan)[0]
+        merged = spool.fill_gaps(time=9, samples=True, fill_value=np.nan)[0]
         coord = merged.get_coord("time")
         assert coord.evenly_sampled
         assert coord.step == random_patch.get_coord("time").step
@@ -3806,7 +4314,7 @@ class TestChunkFillWindows:
         spool = dc.spool([patch])
         # 2.5 samples per window, so no window edge lands on a position
         plain = list(spool.chunk(time=2.5))
-        filled = list(spool.chunk(time=2.5, fill_value=np.nan))
+        filled = list(spool.fill_gaps("time").chunk(time=2.5))
         assert len(filled) == len(plain)
         for fill, expected in zip(filled, plain):
             # nothing was missing, so filling changes neither labels nor data
@@ -3827,7 +4335,7 @@ class TestChunkFillWindows:
                 second.new(data=second.data.astype(np.float32)),
             ]
         )
-        chunked = mixed.chunk(time=1, tolerance=tolerance, fill_value=np.nan)
+        chunked = mixed.fill_gaps(time=tolerance).chunk(time=1)
         # a fed window keeps its own member's dtype; the all-fill one cannot
         assert chunked[0].data.dtype == np.float16
         assert chunked[4].data.dtype == np.float32
@@ -3841,9 +4349,7 @@ class TestChunkFillWindows:
         second = patch.select(time=(start + to_timedelta64(6), ...))
         spool = dc.spool([first, second])
         with suppress_warnings(UserWarning):
-            chunked = spool.chunk(
-                time=1, tolerance=to_timedelta64(5), fill_value=np.nan
-            )
+            chunked = spool.fill_gaps(time=to_timedelta64(5)).chunk(time=1)
         filled = chunked[4]
         assert np.isnan(filled.data).all()
         assert np.array_equal(filled.get_coord("distance").values, values)
@@ -3856,74 +4362,57 @@ class TestChunkFillWindows:
             [patch.select(distance=(200, 299)), patch.select(distance=(0, 100))]
         )
         with suppress_warnings(UserWarning):
-            chunked = spool.chunk(distance=20, tolerance=200, fill_value=np.nan)
+            chunked = spool.fill_gaps(distance=200).chunk(distance=20)
         assert {len(x.get_coord("distance")) for x in chunked} == {20}
         # every window runs high to low, as its sources do
         for windowed in chunked:
             coord = windowed.get_coord("distance")
             assert coord.values[0] > coord.values[-1]
-        # the hole spans 101 to 199, so those windows hold nothing else
+        # windows count from the top, as a chunk of the filled patch does,
+        # and the hole spans 199 down to 101
         all_fill = [bool(np.isnan(x.data).all()) for x in chunked]
-        assert all_fill == [False] * 6 + [True] * 4 + [False] * 5
+        assert all_fill == [False] * 5 + [True] * 4 + [False] * 6
+        filled = dc.spool([spool.fill_gaps(distance=200)[0]]).chunk(distance=20)
+        assert [x.get_coord("distance") for x in chunked] == [
+            x.get_coord("distance") for x in filled
+        ]
 
     def test_window_shorter_than_a_step_is_refused(self, random_patch):
         """A window holding no sample position is no output at all."""
         with pytest.raises(ChunkError, match="chunk"):
-            dc.spool([random_patch]).chunk(time=0.001, fill_value=np.nan)
-
-    def test_window_holding_no_position_is_skipped(self):
-        """A selection between two samples leaves no position to fill."""
-        time = dc.get_coord(start=2.0, step=1.0, shape=(2,))
-        coords = {"distance": [0], "time": time}
-        patch = dc.Patch(data=np.ones((1, 2)), coords=coords, dims=tuple(coords))
-        view = dc.spool([patch]).select(time=(0.8, -0.1), relative=True)
-        with pytest.raises(ChunkError, match="chunk"):
-            view.chunk(time=2.0, keep_partial=True, fill_value=np.nan)
+            dc.spool([random_patch]).fill_gaps("time").chunk(time=0.001)
 
     def test_one_sample_output_is_not_padded(self):
         """An output of one sample states no step to pad by."""
         coords = {"distance": np.arange(2.0), "time": np.array([5.0])}
         patch = dc.Patch(data=np.ones((2, 1)), coords=coords, dims=tuple(coords))
-        out = dc.spool([patch]).chunk(time=None, tolerance=20, fill_value=np.nan)
+        out = dc.spool([patch]).fill_gaps(time=19, samples=True, fill_value=np.nan)
         assert len(out) == 1
         assert out[0].shape == (2, 1)
         assert not np.isnan(out[0].data).any()
 
-    def test_fill_window_needs_a_span_and_a_step(self, random_patch):
-        """Neither the row's span nor the sibling's step can be missing."""
-        coords = random_patch.coords
-        row = {
-            "dims": "distance,time",
-            "time_min": random_patch.get_coord("time").min(),
-            "time_max": random_patch.get_coord("time").max(),
-            "time_step": random_patch.get_coord("time").step,
-        }
-        # the span the window covers is what says how many samples it holds
-        assembly_module.patch_from_fill(coords, row, "time", np.nan)
-        with pytest.raises(ChunkError, match="Cannot fill a hole along 'time'"):
-            assembly_module.patch_from_fill(
-                coords, {**row, "time_step": None}, "time", np.nan
-            )
+    def test_all_fill_windows_read_one_sample(self, spool_and_tolerance, monkeypatch):
+        """
+        A window inside a filled gap reads one sample, for its other dims.
 
-    def test_all_fill_windows_share_one_read(self, spool_and_tolerance):
-        """The sibling a fill window copies its structure from is read once."""
+        A performance guard (rule C): reading more of a source and filling it
+        over gives the same window, so the samples assembled are its witness.
+        """
         spool, tolerance = spool_and_tolerance
-        chunked = spool.chunk(time=1, tolerance=tolerance, fill_value=np.nan)
-        resolver = chunked._catalog.resolver
-        reads = []
-        original = resolver._load_member
-        resolver._load_member = lambda *a, **kw: (
-            reads.append(1),
-            original(*a, **kw),
-        )[1]
+        chunked = spool.fill_gaps(time=tolerance).chunk(time=1)
+        sizes = []
+        original = PatchAssembler._patch_from_instruction_df
+
+        def assembled(self, *args, **kwargs):
+            out = original(self, *args, **kwargs)
+            sizes.extend(x.shape[x.get_axis("time")] for x in out)
+            return out
+
+        monkeypatch.setattr(PatchAssembler, "_patch_from_instruction_df", assembled)
         # three windows lie wholly inside the hole, between two fed ones
         for index in (3, 4, 5):
             assert np.isnan(chunked[index].data).all()
-        first_pass = len(reads)
-        assert 0 < first_pass <= 2  # one sibling on each side of the hole
-        for index in (3, 4, 5):
-            assert np.isnan(chunked[index].data).all()
-        assert len(reads) == first_pass  # the coordinates are kept
+        assert sizes == [1, 1, 1]  # one output each, of one sample
 
     def test_fill_window_keeps_associated_coords(self, random_patch_with_lat_lon):
         """A window with no data still carries what its siblings carry."""
@@ -3933,9 +4422,7 @@ class TestChunkFillWindows:
         second = patch.select(time=(start + to_timedelta64(6), ...))
         spool = dc.spool([first, second])
         with suppress_warnings(UserWarning):
-            chunked = spool.chunk(
-                time=1, tolerance=to_timedelta64(5), fill_value=np.nan
-            )
+            chunked = spool.fill_gaps(time=to_timedelta64(5)).chunk(time=1)
         fed, filled = chunked[0], chunked[4]
         assert set(fed.coords.coord_map) == set(filled.coords.coord_map)
         # riding distance, which the chunk did not touch, so the values
@@ -3964,17 +4451,36 @@ def _stat_recorder(monkeypatch) -> list[str]:
     return seen
 
 
-def _index_reads(monkeypatch, backend) -> list[str]:
-    """Record every statement one index is asked to run, from here on."""
-    asked = []
-    original = backend._fetch_df
+def _frozen_stats(monkeypatch, paths, mtime=0, size=0):
+    """
+    Have the stale check see each of ``paths`` as it stands now.
 
-    def counted(sql, params=()):
-        asked.append(sql)
-        return original(sql, params)
+    The stat is moved by ``mtime`` nanoseconds and ``size`` bytes; any other
+    source answers as it is. A file then rewritten is one its stat cannot
+    see, as a rewrite to the same size inside one mtime tick is: a check
+    trusting the index reads the window it promised, where the patch path
+    reads the file as it now is.
+    """
 
-    monkeypatch.setattr(backend, "_fetch_df", counted)
-    return asked
+    def _key(path):
+        # rows may spell a path another way (separators, Windows short names)
+        return os.path.normcase(os.path.realpath(path))
+
+    frozen = {_key(x): (x.stat().st_mtime_ns, x.stat().st_size) for x in paths}
+    original = planned.scan_unit_stats
+
+    def scanned(path):
+        if (stat := frozen.get(_key(path))) is None:
+            return original(path)
+        return stat[0] + mtime, stat[1] + size
+
+    monkeypatch.setattr(planned, "scan_unit_stats", scanned)
+
+
+def _no_stat(path):
+    """A stat which must not be taken."""
+    msg = f"{path} was measured"
+    raise AssertionError(msg)
 
 
 def _patch_shape(patch):
@@ -4003,24 +4509,30 @@ class TestSingleFileStats:
         """Two adjacent single-patch files, unindexed."""
         return _archive(tmp_path, indexed=False)[1]
 
-    def test_a_union_of_two_files_merges_from_the_index(self, paths, route):
+    def test_a_union_of_two_files_merges_from_the_index(self, paths):
         """Both members state stats, so the recipe stands."""
-        out = (dc.spool(paths[0]) + dc.spool(paths[1])).chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": 2}
+        chunked = (dc.spool(paths[0]) + dc.spool(paths[1])).chunk(time=None)
+        with unopenable(*paths):
+            out = chunked[0]
         assert out.shape[0] == 16
 
-    def test_a_grown_file_leaves_the_recipe(self, paths, route):
+    def test_a_grown_file_leaves_the_recipe(self, paths):
         """A file grown under its key must not give back its old window."""
         chunked = (dc.spool(paths[0]) + dc.spool(paths[1])).chunk(time=None)
         grown = _grid_patch(ORIGIN, 12, seed=7)
         _rewrite_dasdae(paths[0], grown)
         out = chunked[0]
-        assert route.counts["patch"] == 2, "the changed file abandons the recipe"
+        # the recipe would read the eight samples the index promised
         assert out.shape[0] == 20
         assert np.array_equal(out.data[:12], grown.data)
 
-    def test_a_file_rewritten_mid_scan_leaves_the_recipe(self, paths, route):
-        """Rows and stats taken either side of a rewrite promise nothing."""
+    def test_a_file_rewritten_mid_scan_leaves_the_recipe(self, paths):
+        """
+        Rows and stats taken either side of a rewrite promise nothing.
+
+        Fault injection (rule B): the rewrite must land between the scan and
+        the stat after it, so the scan is wrapped to make it.
+        """
         first = dc.spool(paths[0])
         grown = _grid_patch(ORIGIN + STEP * 8, 12, seed=1)
         original = dc.scan
@@ -4033,12 +4545,20 @@ class TestSingleFileStats:
         with mock.patch.object(dc, "scan", scan_then_rewrite):
             second = dc.spool(paths[1])
         out = (first + second).chunk(time=None)[0]
-        assert route.counts["patch"] == 2, "the moved file abandons the recipe"
+        # the recipe would read the eight samples the scan saw
         assert out.shape[0] == 20
         assert np.array_equal(out.data[8:], grown.data)
 
     def test_the_scan_is_bracketed_by_two_measurements(self, paths):
-        """One before and one after; a single reading certifies nothing."""
+        """
+        One before and one after; a single reading certifies nothing.
+
+        What is recorded is the file's own stat: a check which sees that stat
+        reads the recipe, from the index, with the file unopenable. The two
+        readings are counted (rule B): a rewrite between them is a race no call
+        makes on demand, and test_a_file_rewritten_mid_scan_leaves_the_recipe
+        injects one.
+        """
         seen = []
         original = catalog.scan_unit_stats
 
@@ -4049,12 +4569,9 @@ class TestSingleFileStats:
         with mock.patch.object(catalog, "scan_unit_stats", recorded):
             spool = dc.spool(paths[0])
             assert len(seen) == 2
-        row = spool._df.iloc[0]
-        status = paths[0].stat()
-        assert tuple(int(row[x]) for x in SOURCE_STAT_COLUMNS) == (
-            status.st_mtime_ns,
-            status.st_size,
-        )
+        chunked = (spool + dc.spool(paths[1])).chunk(time=None)
+        with unopenable(*paths):
+            assert chunked[0].shape[0] == 16
 
 
 class TestUnionRevision:
@@ -4062,7 +4579,10 @@ class TestUnionRevision:
 
     @pytest.fixture(scope="class")
     def two_indexes(self, tmp_path_factory):
-        """Two indexes of one two-patch file, taken either side of a rewrite."""
+        """
+        Two indexes of one two-patch file, taken either side of a rewrite, the
+        patch it was grown to, and the file.
+        """
         tmp_path = tmp_path_factory.mktemp("union_revision")
         data = tmp_path / "data"
         data.mkdir()
@@ -4072,39 +4592,41 @@ class TestUnionRevision:
         ]
         dc.write(dc.spool(patches), path, "dasdae")
         old = dc.spool(data, index=tmp_path / "old.sqlite").update()
-        key = str(old._df.iloc[0]["source_patch_key"]).split("/")[-1]
+        key = str(old.get_contents()["source_patch_key"].iloc[0]).split("/")[-1]
         # the grown patch runs into the one beside it, which the planner
         # windows away once the rows say so
         grown = _grid_patch(ORIGIN, 12, seed=7)
         _rewrite_dasdae(path, grown, group=key)
         new = dc.spool(data, index=tmp_path / "new.sqlite").update()
-        return old, new, grown
+        return old, new, grown, path
 
     def test_a_stale_row_never_meets_the_new_stats(self, two_indexes):
         """The old revision's row does not survive beside the new file."""
-        old, new, _ = two_indexes
+        old, new, *_ = two_indexes
         combined = old[:1] + new[1:]
         assert len(combined) == 1, "the later revision is the whole answer"
         out = combined.chunk(time=None)[0]
         assert out.shape[0] == 8
         assert np.array_equal(out.data, new[1].data)
 
-    def test_the_union_describes_the_file_on_disk(self, two_indexes, route):
+    def test_the_union_describes_the_file_on_disk(self, two_indexes):
         """Both revisions of the whole file union to the later one's rows."""
-        old, new, grown = two_indexes
+        old, new, grown, path = two_indexes
         combined = old + new
         assert len(combined) == 2
-        out = combined.chunk(time=None)[0]
-        assert route.counts["patch"] == 0
+        chunked = combined.chunk(time=None)
+        with unopenable(path):
+            out = chunked[0]
         assert np.array_equal(out.data[:12], grown.data)
 
-    def test_two_views_of_one_revision_still_union(self, two_indexes, route):
+    def test_two_views_of_one_revision_still_union(self, two_indexes):
         """Equal stats mean one revision, whose rows union as before."""
-        _, new, _ = two_indexes
+        _, new, _, path = two_indexes
         combined = new[:1] + new[1:]
         assert len(combined) == 2
-        assert combined.chunk(time=None)[0].shape[0] == 16
-        assert route.counts["patch"] == 0
+        chunked = combined.chunk(time=None)
+        with unopenable(path):
+            assert chunked[0].shape[0] == 16
 
     def test_a_patch_the_later_revision_dropped_is_gone(self, tmp_path):
         """The later record replaces the earlier whole, rows and stats."""
@@ -4123,6 +4645,7 @@ class TestUnionRevision:
         assert len(old + new) == 1
 
 
+@pytest.mark.wasm_skip
 class TestStaleSourceCheck:
     """A recipe reads a promised window, so a changed file leaves the route."""
 
@@ -4133,24 +4656,25 @@ class TestStaleSourceCheck:
         """Two adjacent single-patch files and the spool indexing them."""
         return _archive(tmp_path)
 
-    def test_unchanged_sources_stay_on_the_recipe(self, spool_and_paths, route):
+    def test_unchanged_sources_stay_on_the_recipe(self, spool_and_paths):
         """Nothing changed, so nothing is loaded as a patch."""
-        spool, _ = spool_and_paths
-        out = spool.chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": 2}
-        assert out.shape[0] == 16
+        spool, paths = spool_and_paths
+        chunked = spool.chunk(time=None)
+        with unopenable(*paths):
+            assert chunked[0].shape[0] == 16
 
-    def test_longer_rewrite_takes_the_patch_path(self, spool_and_paths, route):
+    def test_longer_rewrite_takes_the_patch_path(self, spool_and_paths):
         """A file grown under the same key must not give its first n samples."""
         spool, paths = spool_and_paths
         start = np.datetime64("2020-01-01")
         grown = self._patch(start, 12, seed=7)
         _rewrite_dasdae(paths[0], grown)
         out = spool.chunk(time=None)[0]
-        assert route.counts["patch"] == 2, "the changed file abandons the recipe"
+        # the recipe would read the eight samples the index promised
+        assert out.shape[0] == 20
         assert np.array_equal(out.data[:12], grown.data)
 
-    def test_same_shape_rewrite_takes_the_patch_path(self, spool_and_paths, route):
+    def test_same_shape_rewrite_takes_the_patch_path(self, spool_and_paths, tmp_path):
         """Identical shape, different values: the shape check cannot see it."""
         spool, paths = spool_and_paths
         start = np.datetime64("2020-01-01")
@@ -4161,21 +4685,31 @@ class TestStaleSourceCheck:
         moved = paths[0].stat().st_mtime_ns + 10**9
         os.utime(paths[0], ns=(moved, moved))
         out = spool.chunk(time=None)[0]
-        assert route.counts["patch"] == 2
         assert np.array_equal(out.data[:8], replaced.data)
+        # the ids too are the rewritten file's, not the ones the index holds
+        assert_same_patch(out, in_memory(tmp_path).chunk(time=None)[0])
+        assert_loads_patches(spool, paths[:1], time=None)
 
-    def test_a_stat_which_will_not_answer_refuses(
-        self, spool_and_paths, route, monkeypatch
-    ):
-        """A source which will not say what it is cannot be read blind."""
-        spool, _ = spool_and_paths
+    def test_a_stat_which_will_not_answer_refuses(self, spool_and_paths, monkeypatch):
+        """
+        A source which will not say what it is cannot be read blind.
+
+        Fault injection (rule B): a local file always answers its stat, so the
+        stat which will not is injected.
+        """
+        spool, paths = spool_and_paths
         monkeypatch.setattr(planned, "scan_unit_stats", lambda path: (None, None))
         out = spool.chunk(time=None)[0]
-        assert route.counts["patch"] == 2
         assert out.shape[0] == 16
+        assert_loads_patches(spool, paths, time=None)
 
-    def test_an_index_which_recorded_no_stats_refuses(self, tmp_path, route):
-        """A row with nothing measured beside it is no promise."""
+    def test_an_index_which_recorded_no_stats_refuses(self, tmp_path):
+        """
+        A row with nothing measured beside it is no promise.
+
+        Fault injection (rule B): a local file always answers its stat, so the
+        index is made to record none.
+        """
         patches = [_grid_patch(ORIGIN + STEP * 8 * n, 8, seed=n) for n in range(2)]
         paths = []
         for num, patch in enumerate(patches):
@@ -4185,8 +4719,8 @@ class TestStaleSourceCheck:
         with mock.patch.object(catalog, "scan_unit_stats", lambda path: (None, None)):
             spool = dc.spool(paths[0]) + dc.spool(paths[1])
         out = spool.chunk(time=None)[0]
-        assert route.counts["patch"] == 2
         assert np.array_equal(out.data, np.concatenate([x.data for x in patches]))
+        assert_loads_patches(spool, paths, time=None)
 
     def test_an_in_memory_patch_mixed_in_still_merges(self, spool_and_paths):
         """A live member has no file to measure, and merges all the same."""
@@ -4197,7 +4731,12 @@ class TestStaleSourceCheck:
         assert np.array_equal(out.data[16:], extra.data)
 
     def test_one_stat_per_file(self, tmp_path, monkeypatch):
-        """A multi-patch file is measured once, not once per member."""
+        """
+        A multi-patch file is measured once, not once per member.
+
+        A performance guard (rule C): measuring again gives the same verdict,
+        only with another call on the filesystem, so the stats are counted.
+        """
         start = np.datetime64("2020-01-01")
         patches = [self._patch(start + STEP * 8 * n, 8, seed=n) for n in range(3)]
         dc.write(dc.spool(patches[:2]), tmp_path / "a.h5", "dasdae")
@@ -4208,17 +4747,111 @@ class TestStaleSourceCheck:
         assert len(stats) == len(set(stats)) == 2, "three members, two files"
 
     def test_a_remote_source_is_never_stat_ed(self, spool_and_paths, monkeypatch):
-        """A store which charges for metadata is left alone, and read as patches."""
-        spool, _ = spool_and_paths
-        stats = _stat_recorder(monkeypatch)
+        """
+        A store which charges for metadata is left alone, and read as patches.
+
+        An engine test (rule E): the files stand for a remote store, so the
+        resolver is told they are not local, and must not measure them.
+        """
+        spool, paths = spool_and_paths
+        monkeypatch.setattr(planned, "scan_unit_stats", _no_stat)
         monkeypatch.setattr(planned, "is_local_path", lambda path: False)
         chunked = spool.chunk(time=None)
-        resolver = chunked._catalog.resolver
-        assert not resolver._sources_unchanged(resolver.member_rows)
-        assert not stats
+        grown = self._patch(ORIGIN, 12, seed=7)
+        _rewrite_dasdae(paths[0], grown)
+        out = chunked[0]
+        # the patches read the file as it is, not the window the index promised
+        assert out.shape[0] == 20
+        assert np.array_equal(out.data[:12], grown.data)
+
+    def test_a_route_which_is_not_a_plan_is_left_out(
+        self, spool_and_paths, monkeypatch
+    ):
+        """
+        Rows another library's loader routes, which can't list members, are
+        unmeasured: the lenient check leaves them out rather than failing.
+
+        An engine test (rule E): a route another library's loader adds is the
+        resolver's own interface, and no dascore spool routes rows to one.
+        """
+
+        class Route:  # e.g. a client routing reads of a server's rows
+            @property
+            def member_rows(self):
+                raise NotImplementedError("this route lists no members")
+
+        spool, _ = spool_and_paths
+        resolver = spool.chunk(time=None)._catalog.resolver
+        routes = {"remote://server/": Route()}
+        monkeypatch.setattr(
+            resolver.loader, "plan_entries", lambda: routes, raising=False
+        )
+        rows = resolver.member_rows.assign(source_path="remote://server/7")
+        assert resolver.changed_sources(rows, skip_unmeasured=True) == []
+        assert resolver._sources_unchanged(rows, strict=False)
+
+    def test_xarray_passes_over_a_route_which_is_not_a_plan(
+        self, spool_and_paths, monkeypatch
+    ):
+        """
+        A route with no merge of its own is not asked what its merge snapped.
+
+        An engine test (rule E): a route another library's loader adds is the
+        resolver's own interface, and no dascore spool routes rows to one.
+        """
+
+        class Route:  # loads its own rows as they are; no plan attributes
+            pass
+
+        spool, _ = spool_and_paths
+        resolver = spool.chunk(time=None)._catalog.resolver
+        routes = {"remote://server/": Route()}
+        monkeypatch.setattr(
+            resolver.loader, "plan_entries", lambda: routes, raising=False
+        )
+        assert not _misstated_merge(
+            resolver, {"source_path": "remote://server/1"}, "time"
+        )
+
+    def test_a_route_which_lists_members_is_measured(
+        self, spool_and_paths, monkeypatch
+    ):
+        """
+        A route which can list its members, a wrapped plan say, is checked.
+
+        An engine test (rule E): a route another library's loader adds is the
+        resolver's own interface, and no dascore spool routes rows to one.
+        """
+
+        class Wrapped:  # forwards to a plan, as a wrapper might
+            def __init__(self, plan):
+                self.plan = plan
+
+            @property
+            def member_rows(self):
+                return self.plan.member_rows
+
+            def changed_sources(self, rows, skip_unmeasured=False):
+                return ["/changed/file.h5"]
+
+        spool, _ = spool_and_paths
+        resolver = spool.chunk(time=None)._catalog.resolver
+        routes = {"remote://server/": Wrapped(resolver)}
+        monkeypatch.setattr(
+            resolver.loader, "plan_entries", lambda: routes, raising=False
+        )
+        rows = resolver.member_rows.assign(source_path="remote://server/0")
+        assert resolver.changed_sources(rows, skip_unmeasured=True) == [
+            "/changed/file.h5"
+        ]
 
     def test_an_unknown_scheme_is_not_local(self, spool_and_paths, monkeypatch):
-        """A scheme no filesystem here claims is not a local file."""
+        """
+        A scheme no filesystem here claims is not a local file.
+
+        An engine test (rule E): no spool holds a source under a scheme no
+        filesystem claims, so the rows are relabelled and the resolver asked.
+        """
         spool, _ = spool_and_paths
         resolver = spool.chunk(time=None)._catalog.resolver
         rows = resolver.member_rows.assign(source_path="nosuchthing://a/b")
@@ -4233,21 +4866,31 @@ class TestStaleSourceCheck:
     def test_both_size_and_mtime_decide(
         self, spool_and_paths, monkeypatch, size_delta, mtime_delta, unchanged
     ):
-        """Either field moving on its own says the file is not what it was."""
-        spool, _ = spool_and_paths
-        resolver = spool.chunk(time=None)._catalog.resolver
-        stats = resolver._source_stats
-        mtime, size = (stats[name][0] for name in SOURCE_STAT_COLUMNS)
-        monkeypatch.setattr(
-            planned,
-            "scan_unit_stats",
-            lambda path: (int(mtime) + mtime_delta, int(size) + size_delta),
-        )
-        rows = resolver.member_rows
-        assert resolver._sources_unchanged(rows.iloc[:1]) is unchanged
+        """
+        Either field moving on its own says the file is not what it was.
+
+        The file grows under a stat which moves only as asked, so the
+        recipe's eight samples of it show the check trusted the index, and
+        the patch path's twelve that it did not. The stat is faked (rule B):
+        a real rewrite which grows a file moves its size and mtime together.
+        """
+        spool, paths = spool_and_paths
+        chunked = spool.chunk(time=None)
+        _frozen_stats(monkeypatch, paths[:1], mtime_delta, size_delta)
+        grown = self._patch(ORIGIN, 12, seed=7)
+        _rewrite_dasdae(paths[0], grown)
+        out = chunked[0]
+        assert out.shape[0] == (16 if unchanged else 20)
+        assert np.array_equal(out.data[:8], grown.data[:8])
 
     def test_a_source_the_index_never_stat_ed_refuses(self, spool_and_paths):
-        """An index which recorded neither size nor mtime promises nothing."""
+        """
+        An index which recorded neither size nor mtime promises nothing.
+
+        An engine test (rule E): through a spool, a source the index never
+        measured is refused just as one found changed is; only the resolver's
+        stats tell the two apart.
+        """
         spool, _ = spool_and_paths
         resolver = spool.chunk(time=None)._catalog.resolver
         stats = resolver._source_stats
@@ -4257,37 +4900,47 @@ class TestStaleSourceCheck:
         assert not resolver._sources_unchanged(resolver.member_rows)
 
     def test_rows_with_no_stats_refuse_everything(self, spool_and_paths):
-        """A relation which never carried the stats cannot vouch for a row."""
+        """
+        A relation which never carried the stats cannot vouch for a row.
+
+        An engine test (rule E): no spool built now lacks the stat columns, so
+        the resolver's stats are cleared to stand for an index which never had
+        them.
+        """
         spool, _ = spool_and_paths
         resolver = spool.chunk(time=None)._catalog.resolver
         resolver._source_stats = {}
         assert not resolver._sources_unchanged(resolver.member_rows)
 
-    def test_a_rechunk_keeps_what_the_index_recorded(self, spool_and_paths, route):
+    def test_a_rechunk_keeps_what_the_index_recorded(self, spool_and_paths):
         """The stats ride the members, which a derived catalog re-plans."""
         spool, paths = spool_and_paths
-        chunked = spool.chunk(time=None)
-        stats = chunked.chunk(time=None)._catalog.resolver._source_stats
-        assert set(stats) == set(SOURCE_STAT_COLUMNS)
-        assert all(pd.notna(stats[name]).all() for name in SOURCE_STAT_COLUMNS)
-        grown = self._patch(np.datetime64("2020-01-01"), 12, seed=7)
+        rechunked = spool.chunk(time=None).chunk(time=None)
+        # a stat as recorded keeps the recipe, so the re-plan still has it
+        with unopenable(*paths):
+            assert rechunked[0].shape[0] == 16
+        grown = self._patch(ORIGIN, 12, seed=7)
         _rewrite_dasdae(paths[0], grown)
-        assert list(chunked.chunk(time=None))
-        assert route.counts["patch"] > 0
+        out = rechunked[0]
+        assert out.shape[0] == 20, "the changed file abandons the recipe"
+        assert np.array_equal(out.data[:12], grown.data)
 
     def test_a_pickled_plan_carries_what_it_needs(self, spool_and_paths):
         """The stats travel with the resolver, so no index is reopened."""
         spool, paths = spool_and_paths
         chunked = pickle.loads(pickle.dumps(spool.chunk(time=None)))
-        resolver = chunked._catalog.resolver
-        assert resolver._sources_unchanged(resolver.member_rows)
-        grown = self._patch(np.datetime64("2020-01-01"), 12, seed=7)
+        # a stat as recorded keeps the recipe, so the plan still has it
+        with unopenable(*paths):
+            assert chunked[0].shape[0] == 16
+        grown = self._patch(ORIGIN, 12, seed=7)
         _rewrite_dasdae(paths[0], grown)
-        assert not resolver._sources_unchanged(resolver.member_rows)
+        out = chunked[0]
+        assert out.shape[0] == 20, "the changed file abandons the recipe"
+        assert np.array_equal(out.data[:12], grown.data)
 
     @pytest.mark.parametrize("read_first", [False, True])
     def test_a_plan_across_an_update_describes_what_it_planned(
-        self, spool_and_paths, route, read_first
+        self, spool_and_paths, read_first
     ):
         """A plan checks against its own rows, read before the update or not."""
         spool, paths = spool_and_paths
@@ -4298,13 +4951,18 @@ class TestStaleSourceCheck:
         _rewrite_dasdae(paths[0], grown)
         spool.update()
         out = chunked[0]
-        assert route.counts["patch"] == 2, "the plan's rows describe the old file"
+        # the plan's rows describe the old file, whose window holds eight
         assert out.shape[0] == 20, "twelve grown samples and the eight beside them"
         assert np.array_equal(out.data[:12], grown.data)
 
     @pytest.mark.concurrency
     def test_a_paused_check_leaks_nothing_to_another_thread(self, spool_and_paths):
-        """Two threads merging at once each measure the files themselves."""
+        """
+        Two threads merging at once each measure the files themselves.
+
+        Fault injection (rule B): the first stat is held until the second
+        thread has merged, an order no call makes on demand.
+        """
         spool, paths = spool_and_paths
         chunked = spool.chunk(time=None)
         _rewrite_dasdae(paths[0], self._patch(np.datetime64("2020-01-01"), 12, seed=7))
@@ -4331,13 +4989,15 @@ class TestStaleSourceCheck:
             worker.join(30)
         assert shapes == {"first": (20, 4), "second": (20, 4)}
 
-    def test_a_merge_asks_the_index_nothing(self, spool_and_paths, monkeypatch):
+    def test_a_merge_asks_the_index_nothing(self, spool_and_paths):
         """The rows already say what was recorded, so nothing is looked up."""
         spool, _ = spool_and_paths
         chunked = spool.chunk(time=None)
-        statements = _index_reads(monkeypatch, spool._catalog.backend)
+        # a closed index answers nothing, so a merge which asked it would fail
+        spool.indexer.close()
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            spool.select(time=(ORIGIN, None)).get_contents()
         assert chunked[0].shape[0] == 16
-        assert not statements, statements
 
     @pytest.fixture
     def plan_and_index(self, tmp_path):
@@ -4350,15 +5010,63 @@ class TestStaleSourceCheck:
         spool = dc.spool(data, index=index).update()
         return spool.chunk(time=None), paths, index
 
-    def test_a_plan_outlives_the_index_it_was_made_from(self, plan_and_index, route):
+    def test_a_plan_outlives_the_index_it_was_made_from(self, plan_and_index):
         """The rows carry the check, so a deleted index takes nothing away."""
         chunked, paths, index = plan_and_index
         blob = pickle.dumps(chunked)
         index.unlink()
         _rewrite_dasdae(paths[0], self._patch(ORIGIN, 12, seed=7))
         out = pickle.loads(blob)[0]
-        assert route.counts["patch"] == 2, "the changed file abandons the recipe"
-        assert out.shape[0] == 20
+        assert out.shape[0] == 20, "the changed file abandons the recipe"
+
+    @pytest.fixture
+    def selected_plan(self, tmp_path):
+        """A plan of a selection, whose members only its index names."""
+        data, index = tmp_path / "data", tmp_path / "index.sqlite"
+        data.mkdir()
+        _archive(data, indexed=False)
+        spool = dc.spool(data, index=index).update()
+        # a member a selection trims states no id; its index row names it
+        window = (ORIGIN + STEP, ORIGIN + STEP * 12)
+        planned = spool.select(time=window).chunk(time=None)
+        del spool
+        gc.collect()
+        return planned, index
+
+    def test_a_plan_holds_no_handle_on_its_index(self, selected_plan):
+        """Equality opens the index a plan was made from only to look it up."""
+        psutil = pytest.importorskip("psutil")
+        planned, index = selected_plan
+
+        def held():
+            return {os.path.realpath(x.path) for x in psutil.Process().open_files()}
+
+        assert os.path.realpath(index) not in held()
+        # the index was read again: other data with its metadata differs
+        assert planned == dc.spool(list(planned))
+        assert planned != dc.spool([x * 2 for x in planned])
+        assert os.path.realpath(index) not in held()
+        index.unlink()
+
+    @pytest.mark.parametrize("change", ["removed", "garbled", "damaged"])
+    def test_a_plan_whose_index_is_gone(self, selected_plan, change):
+        """Without the index to name its members by, a plan compares as before."""
+        planned, index = selected_plan
+        if change == "removed":
+            index.unlink()
+        elif change == "garbled":
+            index.write_bytes(b"not an index")
+        else:  # it opens, but its patch rows cannot be read
+            with closing(sqlite3.connect(index)) as con:
+                size = con.execute("PRAGMA page_size").fetchone()[0]
+                (root,) = con.execute(
+                    "SELECT rootpage FROM sqlite_master WHERE name = 'patches'"
+                ).fetchone()
+            raw = bytearray(index.read_bytes())
+            raw[(root - 1) * size : root * size] = b"\xff" * size
+            index.write_bytes(bytes(raw))
+        assert planned == dc.spool(list(planned))
+        index.unlink(missing_ok=True)  # nothing was left holding it
 
     def test_a_plan_unpickles_with_the_index_directory_gone(self, plan_and_index):
         """Nothing reopens the index, so its parent need not exist."""
@@ -4379,7 +5087,12 @@ class TestStaleSourceCheck:
         assert list(shapes) == [(20, 4)]
 
     def test_planning_stats_nothing(self, spool_and_paths, monkeypatch):
-        """A plan which is never read touches no file."""
+        """
+        A plan which is never read touches no file.
+
+        A performance guard (rule C): a stat taken while planning changes no
+        plan, so the stats are counted.
+        """
         spool, _ = spool_and_paths
         stats = _stat_recorder(monkeypatch)
         for length in (to_timedelta64(0.05), None):
@@ -4390,7 +5103,12 @@ class TestStaleSourceCheck:
         assert len(stats) == 2
 
     def test_a_merge_stats_only_its_own_files(self, tmp_path, monkeypatch):
-        """Each output measures the files it reads, and no others."""
+        """
+        Each output measures the files it reads, and no others.
+
+        A performance guard (rule C): measuring the other outputs' files too
+        changes no verdict, so the stats are counted.
+        """
         patches = [_grid_patch(ORIGIN + STEP * 8 * n, 8, seed=n) for n in range(4)]
         spool = _write_spool(tmp_path, patches)
         chunked = spool.chunk(time=to_timedelta64(0.16))
@@ -4431,12 +5149,11 @@ class TestPromotionChain:
             (("float32", 1.5), ("float64", 2.5), ("longdouble", 3.5)),
         ],
     )
-    def test_both_routes_give_one_array(self, tmp_path, specs, route):
+    def test_both_routes_give_one_array(self, tmp_path, specs):
         """Promotion a member at a time is what the recipe must reproduce."""
         spool = self._write(tmp_path, specs)
-        fast = spool.chunk(time=None)[0]
-        route.force_patches()
-        slow = spool.chunk(time=None)[0]
+        (fast,) = from_index(spool, tmp_path, time=None)
+        slow = in_memory(tmp_path).chunk(time=None)[0]
         assert_same_patch(fast, slow, specs)
 
     @pytest.mark.parametrize(
@@ -4450,7 +5167,12 @@ class TestPromotionChain:
         ],
     )
     def test_one_intermediate_states_the_whole_chain(self, dtypes):
-        """Casting through what `_cast_via` names is casting along the chain."""
+        """
+        Casting through what `_cast_via` names is casting along the chain.
+
+        A pure helper's edge cases (rule A): each chain through files would
+        take an archive of its own, as test_both_routes_give_one_array does.
+        """
         chain = list(accumulate([np.dtype(x) for x in dtypes], np.result_type))
         for num, name in enumerate(dtypes):
             dtype = np.dtype(name)
@@ -4462,11 +5184,10 @@ class TestPromotionChain:
             recipe = data if via is None else data.astype(via)
             assert np.array_equal(buffered, recipe.astype(chain[-1]), equal_nan=True)
 
-    def test_a_member_rounds_where_the_buffer_rounded_it(self, tmp_path, route):
+    def test_a_member_rounds_where_the_buffer_rounded_it(self, tmp_path):
         """An integer the buffer put through float64 cannot come back whole."""
         specs = (("int64", 2**53 + 1), ("float64", 1), ("longdouble", 2))
-        out = self._write(tmp_path, specs).chunk(time=None)[0]
-        assert route.counts == {"patch": 0, "array": 3}
+        (out,) = from_index(self._write(tmp_path, specs), tmp_path, time=None)
         assert out.data.dtype == np.dtype(np.longdouble)
         assert out.data[0, 0] == np.longdouble(2**53)
 
@@ -4495,32 +5216,30 @@ class TestStatPrecision:
         return spool + dc.spool([live]), paths
 
     def test_the_recorded_stats_are_integers(self, mixed):
-        """A column with a NULL in it still states what it measured."""
-        spool, _ = mixed
-        resolver = spool.chunk(time=None)._catalog.resolver
-        mtimes = resolver._source_stats[SOURCE_STAT_COLUMNS[0]]
-        assert mtimes.dtype == np.int64
-        assert sorted(set(mtimes.tolist()))[-1] == self._mtime
+        """
+        A column with a NULL in it still states what it measured.
 
-    def test_unchanged_files_keep_the_recipe(self, mixed, route):
-        """The file-backed outputs of a mixed spool are read as recipes."""
-        spool, _ = mixed
-        out = spool.chunk(time=to_timedelta64(0.16))[0]
-        assert route.counts == {"patch": 0, "array": 2}
-        assert out.shape[0] == 16
+        The first file's exact mtime must match the one recorded, so its merge
+        is read from the index with the files unopenable.
+        """
+        spool, paths = mixed
+        chunked = spool.chunk(time=to_timedelta64(0.16))
+        with unopenable(*paths):
+            assert chunked[0].shape[0] == 16
 
-    def test_a_nanosecond_of_change_is_noticed(self, mixed, route):
+    def test_a_nanosecond_of_change_is_noticed(self, mixed):
         """A file whose mtime moved by one nanosecond is not the file indexed."""
         spool, paths = mixed
         chunked = spool.chunk(time=to_timedelta64(0.16))
         moved = self._mtime - 1
         os.utime(paths[0], ns=(paths[0].stat().st_atime_ns, moved))
         assert paths[0].stat().st_mtime_ns == moved
-        out = chunked[0]
-        assert route.counts["patch"] == 2, "the moved file abandons the recipe"
-        assert out.shape[0] == 16
+        assert chunked[0].shape[0] == 16
+        with unopenable(paths[0]), pytest.raises(OSError, match="signature"):
+            chunked[0]
 
 
+@pytest.mark.wasm_skip
 class TestStoredDatetimeUnit:
     """A rebuilt coordinate is counted as the file counts it."""
 
@@ -4545,50 +5264,51 @@ class TestStoredDatetimeUnit:
         return _write_spool(directory, patches)
 
     @pytest.mark.parametrize("unit", ["s", "ms"])
-    def test_a_whole_merge_keeps_the_stored_unit(self, tmp_path, unit, route):
+    def test_a_whole_merge_keeps_the_stored_unit(self, tmp_path, unit):
         """Every member is whole, so every coordinate comes from a row."""
         spool = self._spool(tmp_path, unit)
-        fast = spool.chunk(time=None)[0]
+        (fast,) = from_index(spool, tmp_path, time=None)
         assert fast.get_coord("time").dtype == np.dtype(f"datetime64[{unit}]")
-        route.force_patches()
-        assert_same_patch(fast, spool.chunk(time=None)[0], per_coord=True)
+        slow = in_memory(tmp_path).chunk(time=None)[0]
+        assert_same_patch(fast, slow, per_coord=True)
 
     @pytest.mark.parametrize("unit", ["s", "ms"])
-    def test_a_trimmed_merge_keeps_the_stored_unit(self, tmp_path, unit, route):
+    def test_a_trimmed_merge_keeps_the_stored_unit(self, tmp_path, unit):
         """A window of a source is counted as its source is."""
         spool = self._spool(tmp_path, unit)
         length = to_timedelta64(8) if unit == "s" else to_timedelta64(0.008)
-        fast = list(spool.chunk(time=length))
+        fast = from_index(spool, tmp_path, time=length)
         assert len(fast) > 1
         for patch in fast:
             assert patch.get_coord("time").dtype == np.dtype(f"datetime64[{unit}]")
-        route.force_patches()
-        slow = list(spool.chunk(time=length))
+        slow = list(in_memory(tmp_path).chunk(time=length))
         for one, other in zip(fast, slow, strict=True):
             assert_same_patch(one, other, per_coord=True)
 
-    def test_a_coordinate_beside_the_chunked_one_keeps_its_unit(self, tmp_path, route):
+    def test_a_coordinate_beside_the_chunked_one_keeps_its_unit(self, tmp_path):
         """The dimension a merge does not touch is rebuilt from a row too."""
         spool = self._spool(tmp_path, "ms", dim="distance")
         fast = list(spool.chunk(distance=2.5))
         assert len(fast) > 1
-        route.force_patches()
-        slow = list(spool.chunk(distance=2.5))
+        slow = list(in_memory(tmp_path).chunk(distance=2.5))
         for one, other in zip(fast, slow, strict=True):
             assert one.get_coord("time").dtype == np.dtype("datetime64[ms]")
             assert_same_patch(one, other, per_coord=True)
 
-    def test_a_changed_source_does_not_change_the_dtype(self, tmp_path, monkeypatch):
+    def test_a_changed_source_does_not_change_the_dtype(self, tmp_path):
         """The fallback the stale check forces reads the same coordinates."""
         spool = self._spool(tmp_path, "s")
         length = to_timedelta64(8)
         fast = list(spool.chunk(time=length))
-        monkeypatch.setattr(
-            planned.PlanResolver, "_sources_unchanged", lambda self, rows: False
-        )
+        # a moved mtime is a changed file, which the patches are loaded from
+        for path in h5_files(tmp_path):
+            stat = path.stat()
+            later = stat.st_mtime_ns + 10**9
+            os.utime(path, ns=(stat.st_atime_ns, later))
         stale = list(spool.chunk(time=length))
         for one, other in zip(fast, stale, strict=True):
             assert_same_patch(one, other, per_coord=True)
+        assert_loads_patches(spool, h5_files(tmp_path)[:1], time=length)
 
     def test_a_unit_the_step_cannot_count_is_passed_over(self):
         """A step no coarser unit can hold leaves nothing to rebuild."""
@@ -4616,23 +5336,36 @@ class TestStoredDatetimeUnit:
         coord = dc.core.get_coord(start=0.0, step=1.0, shape=(5,))
         assert assembly_module.coord_at_stored_unit(coord, {}, "distance") is coord
 
-    def test_a_row_which_names_no_dtype_falls_back(self, tmp_path, route):
-        """Without a dtype nothing says what the file counts in."""
+    def test_a_row_which_names_no_dtype_falls_back(self, tmp_path):
+        """
+        Without a dtype nothing says what the file counts in.
+
+        An engine test (rule E): every index built now records the dtype, so the
+        plan's rows are stripped to stand for one which did not.
+        """
         spool = self._spool(tmp_path, "ms")
         chunked = spool.chunk(time=None)
         resolver = chunked._catalog.resolver
         rows = resolver.member_rows
         resolver.member_rows = rows.drop(columns=["_time_coord_dtype"])
         assert list(chunked)
-        assert route.counts["patch"] > 0
+        with unopenable(*h5_files(tmp_path)), pytest.raises(OSError, match="signature"):
+            list(chunked)
 
     def test_the_index_records_the_unit(self, tmp_path):
-        """The stored dtype names the unit, so no rebuild is searched for."""
+        """
+        The stored dtype names the unit, so no rebuild is searched for.
+
+        A performance guard (rule C): the coordinates come out the same either
+        way (test_a_whole_merge_keeps_the_stored_unit); only the plan's rows
+        show that nothing has to be searched for.
+        """
         spool = self._spool(tmp_path, "ms")
         rows = spool.chunk(time=None)._catalog.resolver.member_rows
         assert set(rows["_time_coord_dtype"]) == {"datetime64[ms]"}
 
 
+@pytest.mark.wasm_skip
 class TestTrimmedRecipeMerge:
     """A member the plan trims is a window of its source in the recipe."""
 
@@ -4640,25 +5373,21 @@ class TestTrimmedRecipeMerge:
         """`count` adjacent single-patch files and their indexed spool."""
         return _adjacent_spool(directory, count, samples, channels)
 
-    def test_a_trim_off_the_first_axis_reads_only_its_window(
-        self, tmp_path, route, monkeypatch
-    ):
+    def test_a_trim_off_the_first_axis_reads_only_its_window(self, tmp_path):
         """The window goes on the planned dimension, wherever it is stored."""
         patches = [
             _grid_patch(ORIGIN + STEP * 8 * num, 8, seed=num, dims=("distance", "time"))
             for num in range(4)
         ]
         spool = _write_spool(tmp_path, patches)
-        fast = list(spool.chunk(time=to_timedelta64(0.12)))
-        assert route.counts["patch"] == 0
+        fast = from_index(spool, tmp_path, time=to_timedelta64(0.12))
         assert [x.dims for x in fast] == [("distance", "time")] * len(fast)
-        route.force_patches()
-        slow = list(spool.chunk(time=to_timedelta64(0.12)))
+        slow = list(in_memory(tmp_path).chunk(time=to_timedelta64(0.12)))
         assert len(fast) == len(slow) > 1
         for one, other in zip(fast, slow, strict=True):
             assert_same_patch(one, other)
 
-    def test_an_archive_with_no_origins_takes_the_patch_path(self, tmp_path, route):
+    def test_an_archive_with_no_origins_takes_the_patch_path(self, tmp_path):
         """A column no row carries is a missing id, not an absent check."""
         with config_context(patch_provenance="disabled"):
             for num in range(3):
@@ -4666,12 +5395,11 @@ class TestTrimmedRecipeMerge:
                 patch = patch.update_attrs(origin_id="", data_id=f"array{num}")
                 patch.io.write(tmp_path / f"m{num}.h5", "dasdae")
             spool = dc.spool(tmp_path).update()
-        chunked = spool.chunk(time=to_timedelta64(0.12), keep_partial=True)
-        assert "origin_id" not in chunked._catalog.resolver.member_rows
-        fast = list(chunked)
-        with pytest.MonkeyPatch.context() as context:
-            route.force_patches(context)
-            slow = list(spool.chunk(time=to_timedelta64(0.12), keep_partial=True))
+        assert "origin_id" not in spool.get_contents()
+        kwargs = {"time": to_timedelta64(0.12), "keep_partial": True}
+        fast = list(spool.chunk(**kwargs))
+        assert_loads_patches(spool, h5_files(tmp_path), **kwargs)
+        slow = list(in_memory(tmp_path).chunk(**kwargs))
         assert len(fast) == len(slow) > 1
         for one, other in zip(fast, slow, strict=True):
             assert_same_patch(one, other)
@@ -4700,12 +5428,11 @@ class TestTrimmedRecipeMerge:
         memory = list(dc.spool(patches).chunk(**kwargs))[1]
         assert np.array_equal(out.data, memory.data)
         assert out.coords == memory.coords
-        # the second window is [1.1, 2.2); on their sources' float32 grids the
-        # samples labelled 1.1 and 2.2 sit just below each edge, so 11 falls
-        # to the first window and 22 stays
-        assert out.data.tolist() == list(range(12, 23))
+        # the second window is [1.1, 2.2): eleven steps of the stretch's
+        # grid from its first label, so it holds positions 11 through 21
+        assert out.data.tolist() == list(range(11, 22))
 
-    def test_an_integer_coordinate_trims_on_its_own_grid(self, tmp_path, route):
+    def test_an_integer_coordinate_trims_on_its_own_grid(self, tmp_path):
         """A chunk edge between integer samples keeps only what it names."""
         patches = []
         for num in range(2):
@@ -4720,36 +5447,37 @@ class TestTrimmedRecipeMerge:
                 dc.Patch(data=data, coords=coords, dims=("distance", "time"))
             )
         spool = _write_spool(tmp_path, patches)
-        merged = route.merges()
-        fast = list(spool.chunk(distance=7.8))
-        assert merged and all(merged)
+        fast, merged = merges_from_index(spool, tmp_path, distance=7.8)
+        assert merged
         # the second window is [7.8, 15.6), channels 8 through 15
         second = fast[1].get_coord("distance")
         assert np.array_equal(second.values, np.arange(8, 16))
-        route.force_patches()
-        slow = list(spool.chunk(distance=7.8))
+        slow = list(in_memory(tmp_path).chunk(distance=7.8))
         for one, other in zip(fast, slow, strict=True):
             assert_same_patch(one, other, per_coord=True)
 
-    def test_a_derived_patch_keeps_its_own_base_id(self, tmp_path, route, monkeypatch):
+    def test_a_derived_patch_keeps_its_own_base_id(self, tmp_path):
         """A window's id builds on the array's id, not on its lineage."""
         patches = [
             _grid_patch(ORIGIN + STEP * 8 * num, 8, seed=num) for num in range(4)
         ]
         patches = [x.new(data=x.data * 2) for x in patches]
         spool = _write_spool(tmp_path, patches)
-        rows = spool.chunk(time=None)._catalog.resolver.member_rows
-        assert (rows["origin_id"] != rows["data_id"]).all(), "a derived patch"
-        fast = list(spool.chunk(time=to_timedelta64(0.12)))
-        assert route.counts["patch"] == 0
-        route.force_patches()
-        slow = list(spool.chunk(time=to_timedelta64(0.12)))
+        contents = spool.get_contents()
+        assert (contents["origin_id"] != contents["data_id"]).all(), "a derived patch"
+        fast = from_index(spool, tmp_path, time=to_timedelta64(0.12))
+        slow = list(in_memory(tmp_path).chunk(time=to_timedelta64(0.12)))
         assert len(fast) == len(slow) > 1
         for one, other in zip(fast, slow, strict=True):
             assert_same_patch(one, other)
 
     def test_an_unexpected_error_propagates(self, tmp_path, monkeypatch):
-        """Only a resource which cannot hold the array sends the merge back."""
+        """
+        Only a resource which cannot hold the array sends the merge back.
+
+        Fault injection (rule B): no file fails a read with some other error on
+        demand, so the read is made to.
+        """
         spool = self._spool(tmp_path)
 
         def boom(self):
@@ -4760,7 +5488,7 @@ class TestTrimmedRecipeMerge:
         with pytest.raises(RuntimeError, match="on fire"):
             spool.chunk(time=None)[0]
 
-    def test_a_member_in_another_unit_keeps_the_patch_path(self, tmp_path, route):
+    def test_a_member_in_another_unit_keeps_the_patch_path(self, tmp_path):
         """A trim in the plan's unit is not a window on the file's grid."""
         first = dc.get_example_patch().set_units(distance="m")
         coord = first.get_coord("distance")
@@ -4772,10 +5500,12 @@ class TestTrimmedRecipeMerge:
         spool = dc.spool(tmp_path).update()
         kwargs = {"distance": 200, "keep_partial": True, "conflict": "keep_first"}
         out = list(spool.chunk(**kwargs))
-        assert route.counts["patch"] > 0, "a feet member is not windowed in metres"
         assert sum(x.shape[x.get_axis("distance")] for x in out) == 2 * len(coord)
+        # a feet member is not windowed in metres
+        with unopenable(tmp_path / "u1.h5"), pytest.raises(OSError, match="signature"):
+            list(spool.chunk(**kwargs))
 
-    def test_an_uneven_source_keeps_the_patch_path(self, tmp_path, route):
+    def test_an_uneven_source_keeps_the_patch_path(self, tmp_path):
         """A source the index states no step for has no grid to window."""
         start = np.datetime64("2020-01-01")
         values = np.concatenate(
@@ -4796,9 +5526,10 @@ class TestTrimmedRecipeMerge:
         ).io.write(tmp_path / "e.h5", "dasdae")
         spool = dc.spool(tmp_path).update()
         with suppress_warnings(UserWarning):
-            out = spool.chunk(time=None, tolerance=np.inf)
-        assert list(out)
-        assert route.counts["patch"] > 0
+            assert list(spool.chunk(time=None, tolerance=np.inf))
+            assert_loads_patches(
+                spool, [tmp_path / "g.h5"], time=None, tolerance=np.inf
+            )
 
     def test_a_trimmed_member_states_its_window_id(self, tmp_path):
         """A trim carries the id of the window, not of the whole array."""
@@ -4808,7 +5539,12 @@ class TestTrimmedRecipeMerge:
         assert len(set(ids)) == len(ids)
 
     def test_a_trim_is_placed_on_its_source_not_its_envelope(self, trimmed_row):
-        """A trimmed row's grid counts the source's samples, not its own."""
+        """
+        A trimmed row's grid counts the source's samples, not its own.
+
+        An engine test (rule E): how the assembler places a trimmed row, on rows
+        changed in ways no index writes.
+        """
         assembler, row = trimmed_row
         source = assembly_module.source_coord_from_row(row, "time")
         coord, window, length = assembler._trim_window(row, "time", None)
@@ -4826,18 +5562,11 @@ class TestTrimmedRecipeMerge:
         for kind in ("datetime", "float", "int64", "int32"):
             name = "time" if kind == "datetime" else "distance"
             directory = tmp_path_factory.mktemp(f"trim_{kind}")
-            out[kind] = (_dim_spool(directory, name, kind), name)
+            out[kind] = (_dim_spool(directory, name, kind), name, directory)
         return out
 
-    @pytest.mark.wasm_skip
     @pytest.mark.parametrize("kind", ["datetime", "float", "int64", "int32"])
-    def test_every_chunking_matches_the_patch_path(
-        self,
-        grids,
-        kind,
-        monkeypatch,
-        route,
-    ):
+    def test_every_chunking_matches_the_patch_path(self, grids, kind):
         """Random chunk lengths, overlaps and edges read the same samples.
 
         The recipe places a window of each source; the patch path loads
@@ -4846,7 +5575,8 @@ class TestTrimmedRecipeMerge:
         spool -- the two must agree in every part of the patch. An
         integer coordinate is cut between its samples like any other.
         """
-        spool, dim = grids[kind]
+        spool, dim, directory = grids[kind]
+        memory = in_memory(directory)
         step = {"datetime": float(to_int(STEP)), "float": 2.0, "int64": 1.0}.get(
             kind, 3.0
         )
@@ -4859,7 +5589,6 @@ class TestTrimmedRecipeMerge:
             span - step / 2,
             *[rng.uniform(step * 2, span * 3) for _ in range(4)],
         ]
-        merged = route.merges()
         recipes = 0
         for index, length in enumerate(lengths):
             for keep_partial in (True, False):
@@ -4871,15 +5600,10 @@ class TestTrimmedRecipeMerge:
                         kwargs[dim] = to_timedelta64(length / 1e9)
                         if overlap:
                             kwargs["overlap"] = to_timedelta64(overlap / 1e9)
-                    del merged[:]
-                    fast = list(spool.chunk(**kwargs))
-                    # only the fast leg's merges: the forced one below
-                    # abandons the recipe on purpose
-                    assert all(merged), kwargs
-                    recipes += sum(merged)
-                    with monkeypatch.context() as context:
-                        route.force_patches(context)
-                        slow = list(spool.chunk(**kwargs))
+                    # every merge of several members is read from the index
+                    fast, merged = merges_from_index(spool, directory, **kwargs)
+                    recipes += merged
+                    slow = list(memory.chunk(**kwargs))
                     assert len(fast) == len(slow), kwargs
                     if length < span:  # a chunk inside one file cuts it up
                         assert len(fast) > 1, kwargs
@@ -4898,7 +5622,12 @@ class TestTrimmedRecipeMerge:
         return resolver._assembler(), trimmed
 
     def test_a_row_missing_one_source_bound_is_refused(self, trimmed_row):
-        """All three of the source's low, high and step, or none of them."""
+        """
+        All three of the source's low, high and step, or none of them.
+
+        An engine test (rule E): how the assembler places a trimmed row, on rows
+        changed in ways no index writes.
+        """
         assembler, row = trimmed_row
         assert assembler._trim_window(row, "time", None) is not None
         for end in assembly_module.SOURCE_RANGE_ENDS:
@@ -4906,20 +5635,35 @@ class TestTrimmedRecipeMerge:
             assert assembler._trim_window({**row, column: None}, "time", None) is None
 
     def test_a_converted_envelope_is_refused(self, trimmed_row):
-        """A trim in the plan's unit is not a window on the file's grid."""
+        """
+        A trim in the plan's unit is not a window on the file's grid.
+
+        An engine test (rule E): how the assembler places a trimmed row, on rows
+        changed in ways no index writes.
+        """
         assembler, row = trimmed_row
         other = {**row, "_time_units_source": "ms"}
         assert assembler._trim_window(other, "time", None) is None
 
     def test_a_window_naming_no_sample_is_refused(self, trimmed_row):
-        """A trim outside its source names nothing to read."""
+        """
+        A trim outside its source names nothing to read.
+
+        An engine test (rule E): how the assembler places a trimmed row, on rows
+        changed in ways no index writes.
+        """
         assembler, row = trimmed_row
         past = row["_time_src_high"] + row["_time_src_step"] * 100
         row = {**row, "time_min": past, "time_max": past + row["_time_src_step"]}
         assert assembler._trim_window(row, "time", None) is None
 
     def test_a_trim_which_does_not_name_its_array_is_refused(self, trimmed_row):
-        """A window's id builds on the whole array's, which the row states."""
+        """
+        A window's id builds on the whole array's, which the row states.
+
+        An engine test (rule E): how the assembler places a trimmed row, on rows
+        changed in ways no index writes.
+        """
         assembler, row = trimmed_row
         assert assembler._meta_from_index(row) is not None
         # a column no row carries states no id either
@@ -4932,8 +5676,13 @@ class TestTrimmedRecipeMerge:
         )
         assert assembler._meta_from_index({**row, "data_id": None}) is None
 
-    def test_a_row_without_its_source_range_falls_back(self, tmp_path, route):
-        """Without the source's own range a trim cannot be placed."""
+    def test_a_row_without_its_source_range_falls_back(self, tmp_path):
+        """
+        Without the source's own range a trim cannot be placed.
+
+        An engine test (rule E): every plan made now keeps the source's range,
+        so the plan's rows are stripped to stand for one which did not.
+        """
         spool = self._spool(tmp_path)
         chunked = spool.chunk(time=to_timedelta64(0.12))
         resolver = chunked._catalog.resolver
@@ -4943,12 +5692,18 @@ class TestTrimmedRecipeMerge:
         ]
         resolver.member_rows = resolver.member_rows.drop(columns=columns)
         assert list(chunked)
-        assert route.counts["patch"] > 0
+        with unopenable(*h5_files(tmp_path)), pytest.raises(OSError, match="signature"):
+            list(chunked)
 
     def test_a_resource_of_another_rank_abandons_the_recipe(
         self, tmp_path, monkeypatch
     ):
-        """Windows name one range per axis, so fewer axes leave the route."""
+        """
+        Windows name one range per axis, so fewer axes leave the route.
+
+        Fault injection (rule B): the stat check would catch this first, so it is
+        made to pass, and the fallback is what is tested.
+        """
         spool = self._spool(tmp_path, count=2)
         path = tmp_path / "m0.h5"
         time = dc.core.get_coord(
@@ -4958,14 +5713,14 @@ class TestTrimmedRecipeMerge:
             data=np.arange(8, dtype="float32"), coords={"time": time}, dims=("time",)
         )
         _rewrite_dasdae(path, flat)
-        # the stat check would catch this first; the fallback is what is tested
         monkeypatch.setattr(
-            planned.PlanResolver, "_sources_unchanged", lambda self, rows: True
+            planned.PlanResolver, "_sources_unchanged", lambda self, rows, **_: True
         )
         with pytest.raises(ValueError, match="axes"):
             spool.chunk(time=None)[0]
 
 
+@pytest.mark.wasm_skip
 class TestSelectedRecipeMerge:
     """A value selection on the planned dimension still windows its members."""
 
@@ -4974,13 +5729,13 @@ class TestSelectedRecipeMerge:
 
     @pytest.fixture(scope="class")
     def spools(self, tmp_path_factory):
-        """One spool per kind of chunked coordinate and data dtype."""
+        """One spool, and its directory, per kind of chunked coordinate and dtype."""
         out = {}
         for kind in ("datetime", "float", "int64", "int32"):
             dim = "time" if kind == "datetime" else "distance"
             for dtype in ("float32", "int16"):
                 path = tmp_path_factory.mktemp(f"selected_{kind}_{dtype}")
-                out[kind, dtype] = (_dim_spool(path, dim, kind, dtype), dim)
+                out[kind, dtype] = (_dim_spool(path, dim, kind, dtype), dim, path)
         return out
 
     def _spool(self, spools, kind, dtype="float32"):
@@ -5005,6 +5760,10 @@ class TestSelectedRecipeMerge:
         What the outputs should be is worked out from the same patches
         held in memory, where there is no index to describe a member
         with and so no window to take.
+
+        An engine test (rule E): in these geometries a member wrongly windowed
+        still loads the same samples, so which members the plan would window is
+        asked of its resolver.
         """
         with suppress_warnings(UserWarning):
             chunked = select(spool).chunk(**kwargs)
@@ -5023,22 +5782,24 @@ class TestSelectedRecipeMerge:
             assert np.array_equal(one.data, other.data)
             assert one.coords == other.coords
 
-    def test_the_interior_of_a_selection_is_windowed(self, spools, route):
+    def test_the_interior_of_a_selection_is_windowed(self, spools):
         """A member the selection leaves whole is still a window of its file."""
-        spool = self._spool(spools, "datetime")
+        spool, _, directory = spools["datetime", "float32"]
         labels = self._labels(spool, "time")
-        # only what the selected chunking does is counted; reading the
-        # labels merged the whole spool, from the index, already
-        merged = route.merges()
         selected = spool.select(time=(labels[3], labels[-4]))
         chunked = selected.chunk(time=STEP * 10)
         assert list(chunked)
-        assert any(merged), "the selected merge was assembled from the index"
-        resolver, trimmed, _ = self._members(chunked)
-        assert any(resolver._can_load_member_from_index(x) for x in trimmed)
+        # every output holds a member the selection or the chunk cut, and a
+        # merge from the index windows all its members or none
+        assert _read_from_index(chunked, directory), "no output merged from the index"
 
     def test_a_row_the_selection_cut_falls_back(self, spools):
-        """A row a selection narrowed no longer states its source's range."""
+        """
+        A row a selection narrowed no longer states its source's range.
+
+        An engine test (rule E): which rows keep their source's range is what
+        the plan tells the assembler; the outputs are the same either way.
+        """
         spool = self._spool(spools, "datetime")
         labels = self._labels(spool, "time")
         selected = spool.select(time=(labels[3], labels[-4]))
@@ -5120,7 +5881,12 @@ class TestSelectedRecipeMerge:
         )
 
     def test_which_selections_a_window_can_stand_for(self):
-        """The rule a windowed trim rests on, kind by kind."""
+        """
+        The rule a windowed trim rests on, kind by kind.
+
+        A pure helper's edge cases (rule A): through a chunk, each kind needs
+        the resolver read, as _assert_the_patch_path_is_kept does.
+        """
         plain = ({"time": (1, 2)}, False, False)
         assert planned._value_residuals_on((plain,), "time")
         assert planned._value_residuals_on((plain, plain), "time")
@@ -5139,8 +5905,7 @@ class TestSelectedRecipeMerge:
             assert not planned._value_residuals_on((plain, residual), "time")
             assert not planned._value_residuals_on((residual, plain), "time")
 
-    @pytest.mark.wasm_skip
-    def test_every_selection_matches_the_patch_path(self, spools, monkeypatch, route):
+    def test_every_selection_matches_the_patch_path(self, spools):
         """Random selections and chunkings read the same samples either way.
 
         The recipe places a window of each source; the patch path loads
@@ -5151,14 +5916,11 @@ class TestSelectedRecipeMerge:
         part of the patch.
         """
         rng = random.Random(20260921)
-        # every label first: reading them merges each spool unselected,
-        # which the count below must not mistake for a selected merge
-        labels_by_key = {key: self._labels(*pair) for key, pair in spools.items()}
-        merged = route.merges()
         compared = 0
         recipes = 0
-        for key, (spool, dim) in spools.items():
-            labels = labels_by_key[key]
+        for spool, dim, directory in spools.values():
+            memory = in_memory(directory)
+            labels = self._labels(spool, dim)
             step = labels[1] - labels[0]
             span = step * self.samples
             half = step // 2 if dim == "time" else step / 2
@@ -5173,21 +5935,23 @@ class TestSelectedRecipeMerge:
             ]
             lengths = (span * 2 + half, span - half)
             for index, (low, high) in enumerate(bounds):
-                selected = spool.select(**{dim: (low, high)})
-                if rng.random() < 0.5 and len(selected):
-                    selected = selected.select(**{dim: (labels[5], labels[-6])})
+                selections = [{dim: (low, high)}]
+                if rng.random() < 0.5 and len(spool.select(**selections[0])):
+                    selections.append({dim: (labels[5], labels[-6])})
+                selected, expected = spool, memory
+                for selection in selections:
+                    selected = selected.select(**selection)
+                    expected = expected.select(**selection)
                 kwargs = {dim: lengths[index % 2], "keep_partial": rng.random() < 0.5}
                 if rng.random() < 0.5:
                     kwargs["overlap"] = step * 2
-                del merged[:]
                 try:
-                    fast = list(selected.chunk(**kwargs))
+                    chunked = selected.chunk(**kwargs)
+                    fast = list(chunked)
                 except ChunkError:
                     continue
-                recipes += sum(merged)
-                with monkeypatch.context() as context:
-                    route.force_patches(context)
-                    slow = list(selected.chunk(**kwargs))
+                recipes += _read_from_index(chunked, directory)
+                slow = list(expected.chunk(**kwargs))
                 assert len(fast) == len(slow), kwargs
                 for one, other in zip(fast, slow, strict=True):
                     compared += 1
@@ -5196,12 +5960,19 @@ class TestSelectedRecipeMerge:
         assert recipes, "no selected spool merged from the index"
 
 
+@pytest.mark.wasm_skip
 class TestChunkMergeRegressions:
     """Chunk assembly preserves sample order, scale, and declared sampling."""
 
     @pytest.fixture(params=["memory", "index", "stream", "materialized"])
     def merge_spool(self, request, tmp_path, monkeypatch):
-        """Build a spool through each assembly route."""
+        """
+        Build a spool through each assembly route.
+
+        An engine test (rule E): the rows pick one route for these patches,
+        so the stream and materialized routes are forced by withholding the
+        index metadata and the sample estimate.
+        """
         if request.param == "stream":
             monkeypatch.setattr(
                 PatchAssembler, "_member_meta_from_index", lambda *a: None
@@ -5271,14 +6042,6 @@ class TestChunkMergeRegressions:
         stated = chunked.get_contents()["data_units"].iloc[0]
         assert chunked[0].attrs.data_units == get_quantity(stated)
 
-    def test_zero_shared_step_is_not_kept(self):
-        """One-sample grids declaring no spacing fuse on their span."""
-        runs = (Grid(0.0, 0.0, 0, 1), Grid(1.0, 0.0, 0, 1))
-        coord = NumericCoord(runs=runs, dtype="float64")
-        with np.errstate(all="ignore"):
-            out = coord.fuse(1.0, keep_step=True)
-        np.testing.assert_array_equal(out.values, [0.0, 1.0])
-
     def test_ulp_different_float_steps(self):
         """Float steps one ulp apart still merge on the shared step."""
         steps = (0.004, np.nextafter(0.004, 1))
@@ -5322,27 +6085,34 @@ class TestChunkMergeRegressions:
         return dc.Patch(data=seconds, coords={"time": coord}, dims=("time",))
 
     @staticmethod
-    def _merged_seconds(patches, spool):
-        """The merged labels in seconds, and every member's own, sorted."""
-        (merged,) = spool.chunk(time=None)
-        seconds = (merged.get_array("time") - ORIGIN) / np.timedelta64(1, "s")
+    def _chunked_seconds(patches, spool):
+        """Each output's labels in seconds, and every member's own, sorted."""
+        chunked = list(spool.chunk(time=None))
+        seconds = [
+            (x.get_array("time") - ORIGIN) / np.timedelta64(1, "s") for x in chunked
+        ]
         expected = np.sort(np.concatenate([x.data for x in patches]))
-        return merged, seconds, expected
+        return chunked, seconds, expected
 
     @pytest.mark.parametrize("shot_step", [321, None])
     def test_crowded_samples_keep_their_labels(self, merge_spool, shot_step):
-        """Test shots inside one step of a stream join it at their own times."""
-        # A DTS stream sampled every 321 s, three one-shot test files, then
-        # the stream again; no seam is a whole step, so none can be snapped.
-        # A shot may state the stream's step, or none at all.
+        """Test shots inside one step of a stream keep their own times.
+
+        No seam is within max_shift of a step, so each shot, and the stream
+        after them, starts a stretch of its own, and no label moves. A shot
+        may state the stream's step, or none at all.
+        """
         patches = [
             self._seconds_patch(-9 * 321, 10, 321),
             *(self._seconds_patch(x, 1, shot_step) for x in (197, 225, 260)),
             self._seconds_patch(348, 10, 321),
         ]
-        merged, seconds, expected = self._merged_seconds(patches, merge_spool(patches))
-        np.testing.assert_array_equal(seconds, expected)
-        np.testing.assert_array_equal(merged.data, expected)
+        spool = merge_spool(patches)
+        chunked, seconds, expected = self._chunked_seconds(patches, spool)
+        assert len(chunked) == 5
+        np.testing.assert_array_equal(np.concatenate(seconds), expected)
+        data = np.concatenate([x.data for x in chunked])
+        np.testing.assert_array_equal(data, expected)
 
     def test_lone_sample_does_not_bridge_a_gap(self, merge_spool):
         """A step-less sample far from a stream is measured by its step."""
@@ -5395,14 +6165,20 @@ class TestChunkMergeRegressions:
             self._seconds_patch(30, 3),
         ]
         window = ORIGIN + np.array([[24, 26]]).astype("timedelta64[s]")
-        chunked = merge_spool(patches).chunk(time=window)
+        chunked = merge_spool(patches).cut(time=window)
         (patch,) = chunked
         np.testing.assert_array_equal(patch.data, [25])
         assert pd.isnull(chunked.get_contents()["time_step"].iloc[0])
         assert patch.get_coord("time").step is None
 
     def test_adopted_step_ignores_row_order(self):
-        """A lone sample adopts its cell's median step, whatever the order."""
+        """
+        A lone sample adopts its cell's median step, whatever the order.
+
+        A pure helper's edge case (rule A): the published step of a lone
+        sample stays unknown, so a spool shows the adopted one only in
+        which seams the sample joins.
+        """
         steps = pd.to_timedelta([1.0, 1.04, 1.02, None], unit="s")
         frame = pd.DataFrame({"time_step": steps})
         cells = pd.Series(0, index=frame.index)
@@ -5413,13 +6189,15 @@ class TestChunkMergeRegressions:
         assert adopted == {pd.Timedelta(1.02, unit="s")}
 
     def test_off_grid_samples_stay_in_order(self, merge_spool):
-        """Snapping lone samples moves no label past its tolerance or order."""
+        """Lone samples off a stream's grid start stretches; no label moves."""
         patches = [
             self._seconds_patch(0, 10),
             *(self._seconds_patch(x, 1) for x in (93, 95)),
             self._seconds_patch(100, 10),
         ]
-        merged, seconds, expected = self._merged_seconds(patches, merge_spool(patches))
-        assert np.all(np.diff(seconds) > 0)
-        assert np.max(np.abs(seconds - expected)) <= 15
-        np.testing.assert_array_equal(merged.data, expected)
+        spool = merge_spool(patches)
+        chunked, seconds, expected = self._chunked_seconds(patches, spool)
+        assert len(chunked) == 4
+        np.testing.assert_array_equal(np.concatenate(seconds), expected)
+        data = np.concatenate([x.data for x in chunked])
+        np.testing.assert_array_equal(data, expected)

@@ -29,7 +29,7 @@ dascore.Patch.convert_units	(self, data_units=None, **kwargs)
 dascore.Patch.coord_shapes	attribute
 dascore.Patch.coords	attribute
 dascore.Patch.coords_from_df	(self, dataframe, units=None, extrapolate=False, max_gap=None)
-dascore.Patch.correlate	(self, samples=False, **kwargs)
+dascore.Patch.correlate	(self, samples=False, *, lag_dim=None, normalize=False, other=None, **kwargs)
 dascore.Patch.correlate_shift	(self, dim, undo_weighting=True)
 dascore.Patch.data	attribute
 dascore.Patch.decimate	(self, filter_type='iir', copy=True, **kwargs)
@@ -39,7 +39,7 @@ dascore.Patch.detrend	(self, dim, type='linear')
 dascore.Patch.dft	(self, dim, *, real=None, pad=True, output='FFT', db=False)
 dascore.Patch.differentiate	(self, dim, order=2, step=1)
 dascore.Patch.dims	attribute
-dascore.Patch.dispersion_phase_shift	(self, phase_velocities, approx_resolution=None, approx_freq=None)
+dascore.Patch.dispersion_phase_shift	(self, phase_velocities, approx_resolution=None, approx_freq=None, time_dim=None, distance_dim='distance', source_distance=None, normalize='phase')
 dascore.Patch.divide	<PatchUFunc>
 dascore.Patch.drop_coords	(self, *coords, to_attrs=False)
 dascore.Patch.drop_data	(self)
@@ -70,6 +70,7 @@ dascore.Patch.idft	(self, dim=None)
 dascore.Patch.idxmax	(self, dim, dim_reduce='empty')
 dascore.Patch.idxmin	(self, dim, dim_reduce='empty')
 dascore.Patch.imag	(self)
+dascore.Patch.impulse_window	(self, /, *, on_unsettled='raise', **kwargs)
 dascore.Patch.integrate	(self, dim, definite=False)
 dascore.Patch.interpolate	(self, kind='linear', **kwargs)
 dascore.Patch.io	namespace
@@ -87,6 +88,7 @@ dascore.Patch.istft	(self)
 dascore.Patch.kurtosis	(self, samples=False, recursive=True, **kwargs)
 dascore.Patch.last	(self, dim=None, dim_reduce='empty')
 dascore.Patch.line_mute	(self, *, smooth=None, invert=False, relative=True, **kwargs)
+dascore.Patch.load	(self)
 dascore.Patch.log	<PatchUFunc>
 dascore.Patch.log10	<PatchUFunc>
 dascore.Patch.log2	<PatchUFunc>
@@ -111,7 +113,7 @@ dascore.Patch.phase_weighted_stack	(self, stack_dim, transform_dim=None, power=2
 dascore.Patch.pin_id	(self)
 dascore.Patch.pipe	(self, func, *args, **kwargs)
 dascore.Patch.pow_coord	(self, relative=True, **kwargs)
-dascore.Patch.radians_to_strain	(self, gauge_length=None, wave_length=1.5500000000000002e-06, stress_constant=0.79, refractive_index=1.445)
+dascore.Patch.radians_to_strain	(self, gauge_length=None, wave_length=None, stress_constant=0.79, refractive_index=None)
 dascore.Patch.real	(self)
 dascore.Patch.reassemble	(self, *, taper=None)
 dascore.Patch.rename_coords	(self, /, **kwargs)
@@ -123,14 +125,15 @@ dascore.Patch.savgol_filter	(self, polyorder, samples=False, mode='interp', cval
 dascore.Patch.seconds	attribute
 dascore.Patch.sel	(self, /, indexers=None, method=None, tolerance=None, drop=False, **indexers_kwargs)
 dascore.Patch.select	(self, /, *, copy=False, relative=False, samples=False, **kwargs)
+dascore.Patch.set_backend	(self, backend)
 dascore.Patch.set_dims	(self, **kwargs)
-dascore.Patch.set_units	(self, data_units=None, **kwargs)
+dascore.Patch.set_units	(self, data_units=_Unset.UNSET, **kwargs)
 dascore.Patch.shape	attribute
 dascore.Patch.simplify_units	(self)
 dascore.Patch.size	attribute
 dascore.Patch.slope_filter	(self, filt, dims=('distance', 'time'), directional=False, invert=False)
 dascore.Patch.slope_mute	(self, slopes, *, dims=('distance', 'time'), smooth=None, invert=False)
-dascore.Patch.snap_coords	(self, *coords, reverse=False)
+dascore.Patch.snap_coords	(self, *coords, reverse=False, step=None, max_shift=None)
 dascore.Patch.sobel_filter	(self, dim, mode='reflect', cval=0.0)
 dascore.Patch.sort_coords	(self, *coords, reverse=False)
 dascore.Patch.spectral_centroid	(self, dim=None, fmin=None, fmax=None, spectral_format='auto', negative_frequencies='auto')
@@ -151,7 +154,6 @@ dascore.Patch.summary	attribute
 dascore.Patch.taper	(self, window_type='hann', **kwargs)
 dascore.Patch.taper_range	(self, window_type='hann', invert=False, relative=False, samples=False, **kwargs)
 dascore.Patch.tau_p	(self, velocities)
-dascore.Patch.tile_apply	(self, /, function, *, mode='overlap_add', overlap=None, taper=None, analysis=None, samples=False, engine='auto', **kwargs)
 dascore.Patch.to_patch	(self, data)
 dascore.Patch.transpose	(self, *dims)
 dascore.Patch.unselect	(self, /, *, copy=False, relative=False, samples=False, **kwargs)
@@ -171,43 +173,51 @@ dascore.Patch.viz.wiggle	(patch, dim='time', scale=1, alpha=None, color='black',
 dascore.Patch.where	(self, cond, other=nan)
 dascore.Patch.whiten	(self, smooth_size=None, water_level=None, **kwargs)
 dascore.Patch.wiener_filter	(self, *, noise=None, samples=False, **kwargs)
+dascore.Patch.window	(self, /, *, overlap=None, step=None, samples=False, taper=None, analysis=None, ends='pad', align='center', fill=None, **kwargs)
 dascore.PatchAttrs	class
 dascore.PatchMeta	class
 dascore.PatchProcessor	class
 dascore.PatchSummary	class
 dascore.Spool	class
 dascore.Spool.attach_inventory	(self, inventory=None)
-dascore.Spool.chunk	(self, overlap=None, keep_partial=False, snap_coords=True, tolerance=1.5, conflict='raise', group=None, on_missing_dim='raise', fill_value=None, on_incomplete='raise', **kwargs)
-dascore.Spool.chunk_plan	(self, overlap=None, keep_partial=False, snap_coords=True, tolerance=1.5, conflict='raise', group=None, on_missing_dim='raise', fill_value=None, on_incomplete='raise', **kwargs)
+dascore.Spool.backend	attribute
+dascore.Spool.chunk	(self, overlap=None, keep_partial=False, snap_coords=<object>, tolerance=None, conflict='raise', group=None, on_missing_dim='raise', max_shift=None, **kwargs)
+dascore.Spool.chunk_plan	(self, overlap=None, keep_partial=False, snap_coords=<object>, tolerance=None, conflict='raise', group=None, on_missing_dim='raise', max_shift=None, **kwargs)
 dascore.Spool.concatenate	(self, check_behavior=None, *, conflict='raise', group=None, **kwargs)
 dascore.Spool.conform_to_inventory	(self, *, on_unresolved='raise')
-dascore.Spool.cut	(self, annotations, /, **pads)
+dascore.Spool.cut	(self, annotations=None, /, *, tolerance=None, max_shift=None, conflict='raise', **kwargs)
 dascore.Spool.enrich	(self, inventory=None, *, attrs=True, coords=True, acquisition_key=None, time=None, on_missing='raise', conflict='raise', on_unresolved='warn')
 dascore.Spool.expand_by	(self, name, *, include=None, exclude=None, stamp=True)
+dascore.Spool.fill_gaps	(self, *args, fill_value=nan, samples=False, conflict='raise', **kwargs)
 dascore.Spool.get_contents	(self)
-dascore.Spool.get_coverage	(self, dim='time', *, tolerance=1.5, group=None, on_missing_dim='drop')
-dascore.Spool.get_gaps	(self, dim='time', *, tolerance=1.5, group=None, on_missing_dim='drop')
+dascore.Spool.get_coverage	(self, dim='time', *, tolerance=None, max_shift=None, group=None, on_missing_dim='drop')
+dascore.Spool.get_gaps	(self, dim='time', *, tolerance=None, max_shift=None, group=None, on_missing_dim='drop')
 dascore.Spool.get_patch_names	(patch_data, prefix='DAS', attrs=('acquisition_key', 'tag'), coords=('time',), sep='__', strip_extension=True)
 dascore.Spool.get_registered_namespaces	()
+dascore.Spool.get_unread_sources	(self)
 dascore.Spool.indexer	attribute
 dascore.Spool.io	namespace
 dascore.Spool.io.entry_point_group	constant
 dascore.Spool.io.name	constant
-dascore.Spool.io.to_xarray	(spool, dim='time', group=None, tolerance=1.5, conflict='raise', block_size=None)
+dascore.Spool.io.to_xarray	(spool, dim='time', group=None, tolerance=None, conflict='raise', block_size=None, max_shift=None)
 dascore.Spool.iterate	(self, *, max_in_flight=2)
 dascore.Spool.load	(self)
+dascore.Spool.load_coords	(self, *names)
 dascore.Spool.map	(self, func, *, client=None, size=None, progress='standard', **kwargs)
 dascore.Spool.remove_inventory	(self)
 dascore.Spool.select	(self, *, _attrs=None, _coords=None, samples=False, relative=False, **kwargs)
+dascore.Spool.set_backend	(self, backend)
+dascore.Spool.snap_coords	(self, *coords, reverse=False, step=None, max_shift=None)
 dascore.Spool.sort	(self, attribute)
 dascore.Spool.split	(self, size=None, count=None)
 dascore.Spool.spool_path	attribute
 dascore.Spool.stack	(patches, dim_vary=None, check_behavior='warn')
+dascore.Spool.unresolved_coords	attribute
 dascore.Spool.unselect	(self, *, _attrs=None, _coords=None, samples=False, relative=False, **kwargs)
-dascore.Spool.update	(self, progress='standard', *, client=None, paths=None, retry_unreadable=False)
+dascore.Spool.update	(self, progress='standard', *, client=None, paths=None, retry_unreadable=False, on_error='warn')
 dascore.Spool.viz	namespace
-dascore.Spool.viz.calendar	(spool, *, method='percent', tolerance=1.5, group=None, ax=None, show=False)
-dascore.Spool.viz.coverage	(spool, dim='time', *, tolerance=1.5, group=None, color=None, ax=None, show=False)
+dascore.Spool.viz.calendar	(spool, *, method='percent', tolerance=None, max_shift=None, group=None, ax=None, show=False)
+dascore.Spool.viz.coverage	(spool, dim='time', *, tolerance=None, max_shift=None, group=None, color=None, ax=None, show=False)
 dascore.Spool.viz.entry_point_group	constant
 dascore.Spool.viz.name	constant
 dascore.__version__	constant
@@ -285,8 +295,10 @@ dascore.exceptions.InvalidModelTagError	class
 dascore.exceptions.InvalidSpoolError	class
 dascore.exceptions.InvalidSpoolQueryError	class
 dascore.exceptions.InvalidTimeRangeError	class
+dascore.exceptions.LazyOperationError	class
 dascore.exceptions.MissingOptionalDependencyError	class
 dascore.exceptions.MissingPatchError	class
+dascore.exceptions.NumpyFallbackError	class
 dascore.exceptions.ParameterError	class
 dascore.exceptions.PatchAttributeError	class
 dascore.exceptions.PatchBroadcastError	class
@@ -296,12 +308,14 @@ dascore.exceptions.PatchDataError	class
 dascore.exceptions.PatchError	class
 dascore.exceptions.PickleFormatDisabledError	class
 dascore.exceptions.RemoteCacheError	class
+dascore.exceptions.ScanError	class
 dascore.exceptions.TimeError	class
 dascore.exceptions.TimeOverflowError	class
 dascore.exceptions.UnitError	class
 dascore.exceptions.UnknownCoordinateError	class
 dascore.exceptions.UnknownExampleError	class
 dascore.exceptions.UnknownFiberFormatError	class
+dascore.exceptions.UnknownFiberVersionError	class
 dascore.exceptions.UnresolvedPatchError	class
 dascore.exceptions.UnsupportedKeywordError	class
 dascore.get_config	()
@@ -340,10 +354,10 @@ dascore.io.patch_to_xarray	(patch, lazy_coords=False)
 dascore.io.read	(path, file_format=None, file_version=None, time=None, distance=None, snap=None, **kwargs)
 dascore.io.read_array	(path, windows=(), key='', file_format=None, file_version=None)
 dascore.io.save_annotation_set	(annotations, path, format='csv')
-dascore.io.scan	(path, file_format=None, file_version=None, ext=None, timestamp=None, progress='standard', snap=None)
-dascore.io.scan_payloads	(path, file_format=None, file_version=None, ext=None, timestamp=None, progress='standard', snap=None)
+dascore.io.scan	(path, file_format=None, file_version=None, ext=None, timestamp=None, progress='standard', snap=None, on_error='warn')
+dascore.io.scan_payloads	(path, file_format=None, file_version=None, ext=None, timestamp=None, progress='standard', snap=None, on_error='warn')
 dascore.io.scan_to_df	(path, file_format=None, file_version=None, ext=None, timestamp=None, progress='standard', exclude=('history',))
-dascore.io.spool_to_xarray	(spool, dim='time', group=None, tolerance=1.5, conflict='raise', block_size=None)
+dascore.io.spool_to_xarray	(spool, dim='time', group=None, tolerance=None, conflict='raise', block_size=None, max_shift=None)
 dascore.io.write	(patch_or_spool, path, file_format, file_version=None, **kwargs)
 dascore.io.xarray_to_patch	(data_array)
 dascore.models	module
@@ -352,8 +366,8 @@ dascore.proc	module
 dascore.read	(path, file_format=None, file_version=None, time=None, distance=None, snap=None, **kwargs)
 dascore.read_array	(path, windows=(), key='', file_format=None, file_version=None)
 dascore.reset_config	()
-dascore.scan	(path, file_format=None, file_version=None, ext=None, timestamp=None, progress='standard', snap=None)
-dascore.scan_payloads	(path, file_format=None, file_version=None, ext=None, timestamp=None, progress='standard', snap=None)
+dascore.scan	(path, file_format=None, file_version=None, ext=None, timestamp=None, progress='standard', snap=None, on_error='warn')
+dascore.scan_payloads	(path, file_format=None, file_version=None, ext=None, timestamp=None, progress='standard', snap=None, on_error='warn')
 dascore.scan_to_df	(path, file_format=None, file_version=None, ext=None, timestamp=None, progress='standard', exclude=('history',))
 dascore.set_config	(new_config=None, **kwargs)
 dascore.spool	(obj=None, *, index=None, **kwargs)
@@ -384,6 +398,7 @@ dascore.utils.time.NUMPY_TIME_UNIT_MAPPING	constant
 dascore.utils.time.dtype_time_like	(dtype_or_array)
 dascore.utils.time.is_datetime64	(obj)
 dascore.utils.time.is_timedelta64	(obj)
+dascore.utils.time.numpy_time	(value)
 dascore.utils.time.to_datetime64	(obj)
 dascore.utils.time.to_exact_fraction	(value, *, max_term=100000, rel_tol=0.0)
 dascore.utils.time.to_float	(obj)
@@ -396,5 +411,5 @@ dascore.warnings.SnapWarning	class
 dascore.write	(patch_or_spool, path, file_format, file_version=None, **kwargs)
 dascore.xarray	module
 dascore.xarray.patch_to_xarray	(patch, lazy_coords=False)
-dascore.xarray.spool_to_xarray	(spool, dim='time', group=None, tolerance=1.5, conflict='raise', block_size=None)
+dascore.xarray.spool_to_xarray	(spool, dim='time', group=None, tolerance=None, conflict='raise', block_size=None, max_shift=None)
 dascore.xarray.xarray_to_patch	(data_array)

@@ -19,6 +19,7 @@ import pint
 import pydantic
 from pint import DimensionalityError, Quantity, UndefinedUnitError, Unit
 from pint.facets.plain import PlainUnit
+from pint.util import ParserHelper, UnitsContainer
 from platformdirs import user_cache_path
 
 import dascore as dc
@@ -34,6 +35,16 @@ _PAREN_NUMBER = re.compile(
     r"[(\[](?=[^)\]]*[\d⁰¹²³⁴⁵⁶⁷⁸⁹])[\d⁰¹²³⁴⁵⁶⁷⁸⁹⁻\s.,eE+\-*/^]*[)\]]"
 )
 _EXPONENT_END = re.compile(r"(\^|\*\*)\s*$")
+# Temperature spellings found in files, e.g. "degrees C", "degreesC", "° C",
+# "degrees_Celsius"; pint reads the spaced ones as degree * coulomb (or farad).
+_DEGREE_TEMPERATURE = re.compile(
+    r"(?:(?<![^\W\d])[Dd]eg(?:ree)?s?\.?|°)[\s_]*(?:(C)(?:elsius)?|F(?:ahrenheit)?)\b"
+)
+
+
+def _normalize_temperature(text: str) -> str:
+    """Rewrite degree temperature spellings to degC or degF."""
+    return _DEGREE_TEMPERATURE.sub(lambda x: "degC" if x[1] else "degF", text)
 
 
 def _has_bracketed_factor(text: str) -> bool:
@@ -80,6 +91,7 @@ def get_registry():
             ureg.define("Radian=radians")
             # define strain
             ureg.define("strain=[]=ϵ")
+            ureg.preprocessors.append(_normalize_temperature)
             # allow multiplication with offset units.
             ureg.autoconvert_offset_to_baseunit = True
             # set the shortest display for units.
@@ -138,7 +150,20 @@ def _str_to_quant(quant_str):
         if isinstance(quant_str, Unit):
             quant_str = str(quant_str)  # ensure unit is converted to quantity
         ureg = get_registry()
-        return ureg.Quantity(quant_str)
+        quant = ureg.Quantity(quant_str)
+        # As in get_unit, an offset temperature in a compound (degC/s) is a
+        # difference; pint's expression parser makes it absolute instead.
+        try:
+            text = quant_str
+            for preprocess in ureg.preprocessors:
+                text = preprocess(text)
+            parsed = ParserHelper.from_string(text)
+            units = ureg.parse_units(str(UnitsContainer(parsed)))
+        except Exception:  # e.g. "inf s" or "1 m + 2 cm", which only Quantity reads
+            return quant
+        if any(x.startswith("delta_degree_") for x in units._units):
+            return ureg.Quantity(parsed.scale, units)
+        return quant
 
 
 # Anything get_quantity can resolve: a unit or quantity, a string naming
@@ -358,8 +383,26 @@ def _unit_to_str(unit: Unit) -> str:
     Unit is safe to use as a cache key.
     """
     with _UNIT_LOCK:
+        if _has_rounded_exponent(unit):
+            return _exact_unit_str(unit)
         # A dimensionless unit prints as "", which reads back as no units.
         return str(unit) or "dimensionless"
+
+
+def _has_rounded_exponent(unit: Unit) -> bool:
+    """True if the formatter, which keeps six digits, would round an exponent."""
+    powers = (np.asarray(x, dtype=float).item() for x in unit._units.values())
+    return any(float(f"{x:n}") != x for x in powers)
+
+
+def _exact_unit_str(unit: Unit) -> str:
+    """Write a unit term by term, each exponent as a full Python number."""
+    terms = []
+    for name, power in unit._units.items():
+        power = np.asarray(power, dtype=float).item()
+        exponent = int(power) if power.is_integer() else power
+        terms.append(f"{unit._REGISTRY.Unit(name)} ** {exponent}")
+    return " * ".join(terms)
 
 
 # The subset of quantity_like which names a unit; a numpy time value
@@ -395,6 +438,9 @@ def get_quantity_str(quant_value: unit_like) -> str | None:
     if isinstance(quant_value, Quantity):
         if quant_value.magnitude == 1.0:
             return _unit_to_str(quant_value.units)
+        if _has_rounded_exponent(quant_value.units):
+            units = _unit_to_str(quant_value.units)
+            return f"{float(quant_value.magnitude)!r} {units}"
         return str(quant_value)
     # What remains is a pint Unit: validate it by conversion.
     get_quantity(quant_value)

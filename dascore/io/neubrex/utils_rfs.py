@@ -1,7 +1,7 @@
 """Utilities functions for Neubrex IO support"""
 
 import dascore as dc
-from dascore.io.utils import stored_coord
+from dascore.io.utils import parse_units, stored_coord
 from dascore.utils.misc import maybe_get_items
 
 
@@ -27,7 +27,9 @@ def _get_coord_manager(h5fi, snap=True):
         where=h5fi,
         decode=lambda x: dc.to_datetime64(x / 1_000_000),
     )
-    distance = stored_coord(h5fi["depth"], snap, name="distance", where=h5fi)
+    depth = h5fi["depth"]
+    units = parse_units(depth.attrs.get("unit"))
+    distance = stored_coord(depth, snap, name="distance", where=h5fi, units=units)
     coords = {"time": time, "distance": distance}
     return dc.get_coord_manager(coords=coords, dims=("time", "distance"))
 
@@ -49,6 +51,8 @@ def _get_attr_dict(h5fi):
         "WellBoreID": "well_bore_id",
     }
     data_attrs = dict(h5fi["data"].attrs)
-    out = maybe_get_items(data_attrs, mapping)
+    # Names match whatever their case, as files state WellboreID.
+    lowered = {name.lower(): value for name, value in data_attrs.items()}
+    out = maybe_get_items(lowered, {x.lower(): y for x, y in mapping.items()})
     out["data_units"] = _get_data_units_and_type(data_attrs["DataUnitLabel"])
     return out

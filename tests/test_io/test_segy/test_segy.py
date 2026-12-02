@@ -1,16 +1,19 @@
 """Tests for SEGY format."""
 
 import tracemalloc
+import warnings
 
 import numpy as np
 import pytest
 
 import dascore as dc
 from dascore.exceptions import (
+    InvalidFiberFileError,
     InvalidSpoolError,
     PatchError,
 )
 from dascore.io.segy.core import SegyV1_0
+from dascore.units import get_quantity
 from dascore.utils.downloader import fetch
 from dascore.utils.misc import suppress_warnings
 
@@ -164,11 +167,12 @@ def _write_segy_file(
     date=(2016, 22, 1, 23, 59),
     text=None,
     ascii_text=False,
+    fields=None,
 ):
     """
-    Write a 3-trace SEG-Y file with the given byte order, revision bytes, date
-    and textual header lines (a dict of line number to content), stored as
-    EBCDIC or ASCII.
+    Write a 3-trace SEG-Y file with the given byte order, revision bytes, date,
+    textual header lines (a dict of line number to content), stored as EBCDIC
+    or ASCII, and trace header fields (a dict of name to per-trace values).
     """
     segyio = pytest.importorskip("segyio")
     data = np.arange(3 * 20, dtype=np.float32).reshape(3, 20)
@@ -185,7 +189,8 @@ def _write_segy_file(
         if text:
             fi.text[0] = segyio.tools.create_text_header(text)
         for num, trace in enumerate(data):
-            fi.header[num] = header
+            extra = {getattr(field, k): v[num] for k, v in (fields or {}).items()}
+            fi.header[num] = header | extra
             fi.trace[num] = trace
     with path.open("r+b") as fi:
         if ascii_text:
@@ -220,6 +225,8 @@ class TestSegyCompatibility:
             (13, "UTC File Time stamp: 2019/04/24 22:24:24.846233 (UTC)"),
             # As in Booth et al. (2020), doi:10.6084/m9.figshare.12410390.
             (11, "UTC Time stamp: 2019/04/24 22:24:24.846233 (UTC)"),
+            # As in conoco_segy_1.sgy.
+            (13, "GPS Time stamp: 2019/04/24 22:24:24.846233 (UTC)"),
         ],
     )
     @pytest.mark.parametrize("ascii_text", [False, True])
@@ -235,6 +242,12 @@ class TestSegyCompatibility:
         time = dc.spool(path)[0].get_coord("time")
         assert time.min() == np.datetime64("2019-04-24T22:24:24.846233")
         assert time.step == np.timedelta64(1, "ms")
+
+    def test_gps_time_stamp_file(self):
+        """A Silixa file stating a GPS time stamp starts at that stamp."""
+        pytest.importorskip("segyio")
+        time = dc.spool(fetch("conoco_segy_1.sgy"))[0].get_coord("time")
+        assert time.min() == np.datetime64("2017-07-28T18:05:57.734")
 
     @pytest.mark.parametrize(
         "stamp", ["2019/04/24 22:24:25.846233", "2019/13/24 22:24:24.846233"]
@@ -304,3 +317,181 @@ class TestSegyCompatibility:
             time=patch.get_coord("time") + dc.to_datetime64(start)
         )
         assert new.get_coord("time").min() == np.datetime64(start)
+
+
+def _write_unsigned_segy_file(path, samples=100, interval=500, ensemble=2):
+    """
+    Write a 2-trace SEG-Y file whose binary header states these samples per
+    trace, sample interval (us) and traces per ensemble, any above 32767.
+    """
+    segyio = pytest.importorskip("segyio")
+    data = np.arange(2 * samples, dtype=np.float32).reshape(2, samples)
+    spec = segyio.spec()
+    spec.format, spec.samples, spec.tracecount = 5, range(samples), 2
+    field = segyio.TraceField
+    header = {field.TRACE_SAMPLE_COUNT: samples, field.TRACE_SAMPLE_INTERVAL: interval}
+    header |= {field.YearDataRecorded: 2021, field.DayOfYear: 63}
+    with segyio.create(str(path), spec) as fi:
+        bin_field = segyio.BinField
+        fi.bin.update({bin_field.Interval: interval, bin_field.Traces: ensemble})
+        fi.bin.update({bin_field.SEGYRevision: 1, bin_field.SEGYRevisionMinor: 0})
+        for num, trace in enumerate(data):
+            fi.header[num], fi.trace[num] = header, trace
+    return path, data
+
+
+class TestSegyUnsignedHeader:
+    """Binary header counts and intervals are unsigned."""
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"samples": 40_000}, {"interval": 50_000}, {"ensemble": 40_000}],
+        ids=["samples", "interval", "ensemble"],
+    )
+    def test_detected_and_read(self, tmp_path, kwargs):
+        """A file with one past 32767 is detected and reads whole."""
+        path, data = _write_unsigned_segy_file(tmp_path / "wide.sgy", **kwargs)
+        assert dc.get_format(path) == ("segy", "1.0")
+        patch = dc.read(path)[0]
+        np.testing.assert_array_equal(patch.data, data.T)
+        step = np.timedelta64(kwargs.get("interval", 500), "us")
+        assert patch.get_coord("time").step == step
+
+
+class TestSegySampleCount:
+    """Trace headers stating another sample count than the binary header."""
+
+    def test_every_trace_agrees(self, tmp_path):
+        """A smaller count every trace header states is the count read."""
+        fields = {"TRACE_SAMPLE_COUNT": [15] * 3}
+        path, data = _write_segy_file(tmp_path / "short.sgy", fields=fields)
+        match = "binary header states 20 .* every trace header states 15"
+        with pytest.warns(UserWarning, match=match):
+            patch = dc.read(path)[0]
+        assert len(patch.get_coord("time")) == 15
+        np.testing.assert_array_equal(patch.data, data[:15])
+        np.testing.assert_array_equal(SegyV1_0().read_array(path), data[:15])
+
+    def test_counts_past_signed_range(self, tmp_path):
+        """A trace of more than 32767 samples reads them all."""
+        path, data = _write_unsigned_segy_file(tmp_path / "long.sgy", 40_000)
+        fiber_io = SegyV1_0()
+        np.testing.assert_array_equal(fiber_io.read_array(path), data.T)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            patch = fiber_io.read(path)[0]
+        assert len(patch.get_coord("time")) == 40_000
+
+    @pytest.mark.parametrize(
+        "counts, match",
+        [
+            ([19, 20, 20], r"different sample counts \(19, 20\)"),
+            ([25] * 3, "states 25 samples, more than the 20"),
+        ],
+    )
+    def test_counts_raise(self, tmp_path, counts, match):
+        """Counts disagreeing, or more than a trace holds, name the counts."""
+        fields = {"TRACE_SAMPLE_COUNT": counts}
+        path, _ = _write_segy_file(tmp_path / "counts.sgy", fields=fields)
+        with pytest.raises(InvalidFiberFileError, match=match):
+            dc.read(path)
+
+
+class TestSegyTracePositions:
+    """Tests for reading trace header positions as coordinates."""
+
+    def test_group_positions(self, tmp_path):
+        """
+        GroupX, GroupY and elevation become scaled x, y and z along channel,
+        NaN on an unlocated trace, and follow channel selection.
+        """
+        fields = {
+            "GroupX": (59907290, 59907170, 0),
+            "GroupY": (596656370, 596656280, 0),
+            "SourceGroupScalar": (-100, -100, -100),
+            "ReceiverGroupElevation": (3432375, 3424807, 0),
+            "ElevationScalar": (-1000, -1000, -1000),
+        }
+        path, _ = _write_segy_file(tmp_path / "geo.sgy", fields=fields)
+        patch = dc.spool(path)[0]
+        expected = {
+            "x": [599072.9, 599071.7, np.nan],
+            "y": [5966563.7, 5966562.8, np.nan],
+            "z": [3432.375, 3424.807, np.nan],
+        }
+        for name, values in expected.items():
+            assert patch.coords.dim_map[name] == ("channel",)
+            assert np.allclose(
+                patch.get_array(name), values, rtol=0, atol=1e-6, equal_nan=True
+            )
+        sub = dc.spool(path).select(channel=(1, 2))[0]
+        sub_x = sub.get_array("x")
+        assert np.allclose(sub_x, expected["x"][1:], rtol=0, atol=1e-6, equal_nan=True)
+
+    def test_cdp_positions(self, tmp_path):
+        """
+        Without group positions, CDP_X and CDP_Y give x and y, a positive
+        scalar multiplies, and zero elevations give no z.
+        """
+        fields = {
+            "CDP_X": (1, 2, 3),
+            "CDP_Y": (4, 5, 6),
+            "SourceGroupScalar": (10, 10, 10),
+        }
+        path, _ = _write_segy_file(tmp_path / "cdp.sgy", fields=fields)
+        patch = dc.spool(path)[0]
+        assert np.array_equal(patch.get_array("x"), [10.0, 20.0, 30.0])
+        assert np.array_equal(patch.get_array("y"), [40.0, 50.0, 60.0])
+        assert "z" not in patch.coords.coord_map
+
+    def test_no_positions(self, tmp_path):
+        """A file with no trace positions has only time and channel."""
+        path, _ = _write_segy_file(tmp_path / "plain.sgy")
+        assert set(dc.spool(path)[0].coords.coord_map) == {"time", "channel"}
+
+
+class TestSegyTextHeader:
+    """Tests for reading the textual header into attrs."""
+
+    @pytest.mark.parametrize("ascii_text", [False, True])
+    def test_silixa_strain_rate_scale(self, tmp_path, ascii_text):
+        """
+        Silixa's strain rate line, in EBCDIC or ASCII, sets the data type and
+        scaled units, and the header is kept line by line.
+        """
+        line = "AMPLITUDE VALUES PROPORTIONAL TO STRAINRATE; SC= X11600 TO NM/M/S"
+        path, _ = _write_segy_file(
+            tmp_path / "s.sgy", text={14: line}, ascii_text=ascii_text
+        )
+        attrs = dc.spool(path)[0].attrs
+        assert attrs.data_type == "strain_rate"
+        assert attrs.data_units == get_quantity("11600 nm/m/s")
+        assert f"C14 {line}" in attrs.segy_text_header.split("\n")
+
+    def test_strain_rate_without_scale(self):
+        """A strain rate line without a scale sets the data type only."""
+        pytest.importorskip("segyio")
+        attrs = dc.spool(fetch("conoco_segy_1.sgy"))[0].attrs
+        assert attrs.data_type == "strain_rate"
+        assert attrs.data_units is None
+        assert "C3 Manufacturer: Silixa" in attrs.segy_text_header.split("\n")
+
+    def test_consecutive_files_merge(self, tmp_path):
+        """Consecutive files whose text headers differ chunk into one patch."""
+        date = (2019, 114, 22, 24, 24)
+        for name, stamp in (("a", "24.000000"), ("b", "24.020000")):
+            text = {13: f"UTC Time stamp: 2019/04/24 22:24:{stamp} (UTC)"}
+            _write_segy_file(tmp_path / f"{name}.sgy", date=date, text=text)
+        out = dc.spool(tmp_path).update().chunk(time=None)
+        assert len(out) == 1
+        assert out[0].shape == (40, 3)
+        assert "24.000000" in out[0].attrs.segy_text_header
+
+    def test_blank_header(self, tmp_path):
+        """A blank textual header gives no attrs."""
+        path, _ = _write_segy_file(tmp_path / "blank.sgy")
+        with path.open("r+b") as fi:
+            fi.write(b"\x40" * 3200)
+        attrs = dc.spool(path)[0].attrs
+        assert "segy_text_header" not in attrs.model_dump()
+        assert attrs.data_type == ""

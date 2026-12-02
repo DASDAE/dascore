@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pickle
+import shutil
 from dataclasses import replace
 
 import h5py
@@ -17,7 +18,6 @@ from dascore.exceptions import (
     ParameterError,
     PatchAttributeError,
 )
-from dascore.io import core as io_core
 from dascore.utils.downloader import fetch
 
 
@@ -30,7 +30,9 @@ def path():
 @pytest.fixture(scope="module")
 def patch(path):
     """The patch read from the file."""
-    return dc.read(path)[0]
+    # the stored thing itself: a snapped label would make the read an
+    # operation on the array rather than the array
+    return dc.read(path, snap=False)[0]
 
 
 @pytest.fixture(scope="module")
@@ -40,14 +42,13 @@ def source(patch):
 
 
 @pytest.fixture()
-def reads(monkeypatch):
-    """Count the arrays the loader reads."""
-    calls = []
-    original = io_core._load_array_source
-    monkeypatch.setattr(
-        io_core, "_load_array_source", lambda x: calls.append(x) or original(x)
-    )
-    return calls
+def gone(path, tmp_path):
+    """The source of a copy of the file, deleted since, so any read raises."""
+    copy = tmp_path / "gone.h5"
+    shutil.copyfile(path, copy)
+    out = dc.read(copy, snap=False)[0]._source
+    copy.unlink()
+    return out
 
 
 class TestDescription:
@@ -76,11 +77,12 @@ class TestDescription:
 class TestLoad:
     """Loading gives exactly the described array."""
 
-    def test_load(self, source, patch, reads):
+    def test_load(self, source, patch):
         """The whole array loads, and numpy can ask for it."""
         assert np.array_equal(source.load(), patch.data)
         out = np.asarray(source, dtype=np.float32)
-        assert out.dtype == np.float32 and len(reads) == 2
+        assert out.dtype == np.float32
+        assert np.array_equal(out, patch.data.astype(np.float32))
 
     def test_stale_description(self, source):
         """An array which is not the one described is refused."""
@@ -94,7 +96,8 @@ class TestLoad:
             name = next(f"{x.name}/_coord_time" for x in fi["waveforms"].values())
             shape, dtype, expected = fi[name].shape, fi[name].dtype, fi[name][3:9]
         assert name.startswith("/")
-        coord = replace(source, key=name).describe(shape, dtype)
+        # the offsets the source holds are where the patch's data is
+        coord = replace(source._without_layout(), key=name).describe(shape, dtype)
         assert np.array_equal(coord[3:9].load(), expected)
 
     def test_stored_array_needs_hdf5(self, random_patch, tmp_path):
@@ -109,11 +112,12 @@ class TestLoad:
 class TestSlicing:
     """Slicing composes windows and reads nothing."""
 
-    def test_lazy(self, source, patch, reads):
+    def test_lazy(self, gone, path, patch):
         """Slices compose, and only `load` touches the file."""
-        sub = source[10:20, 5:][2:4]
+        # The file is gone while slicing, so a slice which read would raise.
+        sub = gone[10:20, 5:][2:4]
         assert sub.windows == ((12, 14), (5, patch.shape[1]))
-        assert not reads
+        shutil.copyfile(path, gone.path)
         assert np.array_equal(sub.load(), patch.data[12:14, 5:])
 
     def test_negative_and_open(self, source, patch):
@@ -187,6 +191,33 @@ class TestIdentity:
         assert replace(source, dtype=np.dtype("int8")).data_id == source.data_id
 
 
+class TestAnchored:
+    """A source kept to read later does not depend on the working directory."""
+
+    def test_relative_path_is_made_absolute(self, tmp_path, monkeypatch):
+        """A relative local path is pinned to where the process is now."""
+        monkeypatch.chdir(tmp_path)
+        source = ArraySource(path="a.h5", format="DASDAE", origin_id="abc")
+        pinned = source.anchored()
+        assert pinned.path == str(tmp_path / "a.h5")
+        # The array is the same one: its id is its own, not its place's.
+        assert pinned.data_id == source.data_id and pinned.anchored() is pinned
+
+    @pytest.mark.parametrize(
+        "source",
+        (
+            ArraySource.full((2, 3), 1.0),
+            # Named by where it is kept, so another path is another array.
+            ArraySource(path="a.h5", format="DASDAE"),
+            ArraySource(path="s3://bucket/a.h5", format="DASDAE", origin_id="abc"),
+        ),
+        ids=("constant", "named_by_place", "remote"),
+    )
+    def test_left_as_it_is(self, source):
+        """A constant, a source its path names, and a remote one are not changed."""
+        assert source.anchored() is source
+
+
 class TestSerialize:
     """A source survives JSON and pickle."""
 
@@ -211,13 +242,13 @@ class TestConstant:
         """A two dimensional block of NaN."""
         return ArraySource.full((2, 3), np.nan)
 
-    def test_full(self, nans, reads):
+    def test_full(self, nans):
         """A constant loads without a path, and gives what `np.full` would."""
         assert nans.filled and nans.loadable and not nans.path
         expected = np.full((2, 3), np.nan)
         assert np.array_equal(nans.load(), expected, equal_nan=True)
+        # With no path or format, reading a file for it would raise.
         assert np.asarray(nans).shape == (2, 3)
-        assert not reads
 
     def test_dtype_and_value(self):
         """The dtype follows the value, and the value is a plain scalar."""
@@ -230,11 +261,11 @@ class TestConstant:
         assert type(source.value) is float
         assert source == ArraySource.full((3,), 2.0, dtype="float32")
 
-    def test_slice(self, nans, reads):
+    def test_slice(self, nans):
         """Slicing gives a smaller constant, still without reading."""
         sub = nans[1:, :2]
         assert sub.filled and sub.load().shape == (1, 2)
-        assert np.isnan(sub.load()).all() and not reads
+        assert np.isnan(sub.load()).all()
 
     @pytest.mark.parametrize(
         ("value", "dtype", "match"),

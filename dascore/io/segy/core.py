@@ -13,8 +13,10 @@ from dascore.utils.misc import optional_import
 
 from .utils import (
     _get_coords,
+    _get_text_attrs,
     _open_segy,
     _parse_binary_header,
+    _sample_count,
     _write_segy,
 )
 
@@ -45,7 +47,7 @@ class SegyV1_0(FiberIO):  # noqa
         segyio = optional_import(self._package_name)
         stream, _ = _open_segy(resource, segyio)
         with stream:
-            shape = (len(stream.samples), len(stream.header))
+            shape = (_sample_count(stream, warn=False), len(stream.header))
             time, channel = windows_to_slices(windows, shape)
             channels = range(shape[1])[channel]
             out = np.empty((len(range(shape[0])[time]), len(channels)), stream.dtype)
@@ -66,12 +68,27 @@ class SegyV1_0(FiberIO):  # noqa
         -----
         Trace headers store the start in whole seconds; a Silixa textual
         header time stamp within that second refines it.
+
+        Trace header positions become x, y and z coordinates along channel:
+        GroupX and GroupY (else CDP_X and CDP_Y) and ReceiverGroupElevation,
+        with their scalars applied. Traces with x and y both zero get NaN.
+        z keeps the file's convention: Silixa writes receiver true vertical
+        depth (positive down) in ReceiverGroupElevation, so there z is depth.
+        Units are not set, since files often misstate their measurement system.
+
+        The textual header is kept, one line per row, as the
+        `segy_text_header` attr; it is per-file provenance, so merges do not
+        compare it (the first file's is kept) and the index does not store
+        it. Where it says the values are proportional to
+        strain rate (Silixa), `data_type` is "strain_rate", and a stated scale
+        to nm/m/s sets `data_units` (eg "11600 nm/m/s" for "SC= X11600 TO
+        NM/M/S"), so `patch.convert_units("nm/m/s")` applies it.
         """
         segyio = optional_import(self._package_name)
         fi, text = _open_segy(resource, segyio)
         with fi:
             coords = _get_coords(fi, text)
-            attrs = dc.PatchAttrs()
+            attrs = dc.PatchAttrs(**_get_text_attrs(text))
             dtype = str(fi.dtype)
         return [dc.PatchMeta(attrs=attrs, coords=coords, dtype=dtype)]
 

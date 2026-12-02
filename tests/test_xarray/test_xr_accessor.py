@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import warnings
 
 import numpy as np
@@ -47,6 +48,29 @@ class TestForwarding:
         out = data_array.dc.abs()
         assert isinstance(out, xr.DataArray)
         assert np.array_equal(out.values, patch.abs().data)
+
+    def test_a_window_answers_in_data_arrays(self, patch, data_array):
+        """What a window does comes back as a DataArray, as any method's does."""
+        import xarray as xr  # noqa: PLC0415
+
+        window = {"time": 5, "samples": True}
+        reduced = data_array.dc.window(**window).mean()
+        assert isinstance(reduced, xr.DataArray)
+        expected = patch.window(**window).mean().data
+        assert np.array_equal(reduced.values, expected, equal_nan=True)
+        applied = data_array.dc.window(time=16, samples=True).apply(np.negative)
+        assert isinstance(applied, xr.DataArray)
+        detrended = data_array.dc.window(time=16, samples=True).detrend("time")
+        assert isinstance(detrended, xr.DataArray)
+        expected = patch.window(time=16, samples=True).detrend("time").data
+        assert np.array_equal(detrended.values, expected)
+
+    def test_a_window_forwards_no_private_name(self, data_array):
+        """A private name is not the window's to answer, so copying finds none."""
+        windowed = data_array.dc.window(time=5, samples=True)
+        with pytest.raises(AttributeError):
+            windowed._not_there
+        assert copy.copy(windowed).mean().shape == windowed.mean().shape
 
     def test_arguments_reach_the_method(self, patch, data_array):
         """A method's own arguments are passed through untouched."""
@@ -539,6 +563,29 @@ class TestMemoryLookAhead:
         monkeypatch.setattr(accessor, "available_memory", lambda: 1)
         with pytest.raises(PatchConversionError, match="exceed what memory"):
             lazy_data_array.dc.announce_fallback()
+
+    @pytest.mark.parametrize("policy", ("raise", "warn", "ignore"))
+    def test_refused_whatever_the_fallback_setting(
+        self, monkeypatch, lazy_data_array, policy
+    ):
+        """The guard hears of a conversion the setting would hide or refuse."""
+        import dascore.xarray.accessor as accessor  # noqa: PLC0415
+        from dascore.config import config_context  # noqa: PLC0415
+        from dascore.utils.array_api import (  # noqa: PLC0415
+            backend_name,
+            warn_numpy_fallback,
+        )
+
+        def method(self):
+            """Convert as an operation with no kernel for the library does."""
+            warn_numpy_fallback("announce", backend_name(self.data))
+            return self.new(data=np.asarray(self.data))
+
+        monkeypatch.setattr(dc.Patch, "announce_fallback", method, raising=False)
+        monkeypatch.setattr(accessor, "available_memory", lambda: 1)
+        with config_context(numpy_fallback=policy):
+            with pytest.raises(PatchConversionError, match="exceed what memory"):
+                lazy_data_array.dc.announce_fallback()
 
     def test_the_same_method_runs_when_the_array_fits(
         self, monkeypatch, lazy_data_array

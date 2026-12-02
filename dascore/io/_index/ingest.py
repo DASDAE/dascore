@@ -16,16 +16,19 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import warnings
 from collections.abc import Hashable
 from dataclasses import dataclass, field, fields, replace
-from typing import SupportsInt, TypedDict, cast
+from functools import lru_cache
+from typing import SupportsInt, TypedDict, TypeVar, cast
 
 import numpy as np
 import pandas as pd
 
 from dascore.config import get_config
+from dascore.constants import MERGE_EXEMPT_ATTRS
 from dascore.core.attrs import PatchAttrs
 from dascore.core.source import _offsets_text
 from dascore.core.summary import PatchSummary, normalize_source_patch_key
@@ -49,10 +52,10 @@ from dascore.utils.time import to_datetime64, to_int, to_timedelta64
 
 _SANITIZE_RE = re.compile(r"[^a-z0-9_]+")
 
-# History, dims, and coords are structural, not scalar index columns.
+# Provenance, dims, and coords are not scalar index columns.
 # Index origin_id for patch lookup without loading data, and data_id for
 # provenance queries. Exclude both from merge conflicts (see _SOURCE_COLUMNS).
-_SKIPPED_ATTRS = frozenset({"history", "dims", "coords"})
+_SKIPPED_ATTRS = frozenset({*MERGE_EXEMPT_ATTRS, "dims", "coords"})
 
 
 @dataclass(frozen=True)
@@ -85,16 +88,11 @@ class _ExactFields(TypedDict):
     step_numerator: int | None
     step_denominator: int | None
     origin_offset: int | None
-
-
-class _SamplingFields(TypedDict):
-    """The CoordRecord fields saying how labels sit on the step."""
-
-    jittered: bool
-    gapped: bool
-    offset_min: float | None
-    offset_max: float | None
-    run_count: int | None
+    grid_origin: float | None
+    grid_step: float | None
+    grid_count: int | None
+    grid_first: int | None
+    grid_stride: int | None
 
 
 def stored_runs(records, kind: str, absolute: bool = True) -> tuple[tuple, ...]:
@@ -115,7 +113,7 @@ def stored_runs(records, kind: str, absolute: bool = True) -> tuple[tuple, ...]:
         else:
             ends = (float(record.min), float(record.max))
             ends += (None if step is None else float(step), None, None, None)
-        out.append((int(record.count), record.position, *ends))
+        out.append((int(record.count), *ends))
     return tuple(out)
 
 
@@ -128,7 +126,7 @@ def index_runs(rows, kind: str, absolute: bool = True) -> tuple[RunRecord, ...]:
     from the coordinate does.
     """
     out = []
-    for count, position, *ends in rows:
+    for count, *ends in rows:
         if kind == "time":
             ns = ends[3:]
             stamp = "M8[ns]" if absolute else "m8[ns]"
@@ -137,8 +135,7 @@ def index_runs(rows, kind: str, absolute: bool = True) -> tuple[RunRecord, ...]:
         else:
             low, high = float(ends[0]), float(ends[1])
             step = _null_or(ends[2], float)
-        position = _null_or(position, int)
-        out.append(RunRecord(int(count), low, high, step, position))
+        out.append(RunRecord(int(count), low, high, step))
     return tuple(out)
 
 
@@ -170,10 +167,11 @@ class CoordRecord:
     step_numerator: int | None = None
     step_denominator: int | None = None
     origin_offset: int | None = None
-    jittered: bool = False
-    gapped: bool = False
-    offset_min: float | None = None
-    offset_max: float | None = None
+    grid_origin: float | None = None
+    grid_step: float | None = None
+    grid_count: int | None = None
+    grid_first: int | None = None
+    grid_stride: int | None = None
     run_count: int | None = None
     data_id: str | None = None
     # the coord_runs rows of the definition, past its id and run number
@@ -269,6 +267,11 @@ def _to_ns(value) -> int:
     scalar here would give a coord one summary key on a fresh scan and
     another when the same coord is read back out of an index.
     """
+    # numpy scalars directly; to_int would route them through arrays
+    if isinstance(value, np.datetime64):
+        return int(to_datetime64(value).view(np.int64))
+    if isinstance(value, np.timedelta64):
+        return int(to_timedelta64(value).view(np.int64))
     return int(to_int(value))
 
 
@@ -279,6 +282,8 @@ def typed_value(value) -> TypedValue | None:
     Unit-bearing quantities are converted to base SI units; the canonical
     unit string is recorded so queries can convert consistently.
     """
+    if type(value) is str:  # the common attr, decided without the checks below
+        return TypedValue("str", value) if value else None
     if _is_missing(value):
         return None
     # containers/arrays are complex attrs: never indexable scalars (and
@@ -311,6 +316,7 @@ def typed_value(value) -> TypedValue | None:
     return None  # complex attrs (sequences, dicts, ...) are skipped
 
 
+@lru_cache(maxsize=4096)
 def _attr_name_status(name: str) -> str:
     """
     Classify an attr name for indexing: "ok", "skip", or "reserved".
@@ -537,16 +543,13 @@ def _coord_record(name: str, summary) -> CoordRecord | None:
         step_numerator=getattr(summary, "step_numerator", None),
         step_denominator=getattr(summary, "step_denominator", None),
         origin_offset=getattr(summary, "origin_offset", None),
+        grid_origin=getattr(summary, "grid_origin", None),
+        grid_step=getattr(summary, "grid_step", None),
+        grid_count=getattr(summary, "grid_count", None),
+        grid_first=getattr(summary, "grid_first", None),
+        grid_stride=getattr(summary, "grid_stride", None),
     )
-    # how the labels sit on the step, which the step columns state whether
-    # or not the row rebuilds a range
-    sampling = _SamplingFields(
-        jittered=bool(getattr(summary, "jittered", False)),
-        gapped=bool(getattr(summary, "gapped", False)),
-        offset_min=getattr(summary, "offset_min", None),
-        offset_max=getattr(summary, "offset_max", None),
-        run_count=getattr(summary, "run_count", None),
-    )
+    run_count = getattr(summary, "run_count", None)
     runs = _indexed_runs(summary)
     if dtype.kind in "mM":  # datetime64 ("M") / timedelta64 ("m")
         is_datetime = dtype.kind == "M"
@@ -560,7 +563,7 @@ def _coord_record(name: str, summary) -> CoordRecord | None:
             step_int=None if pd.isnull(step) else _to_ns(to_timedelta64(step)),
             runs=stored_runs(runs, "time", is_datetime),
             **exact,
-            **sampling,
+            run_count=run_count,
             **common,
         )
     if np.issubdtype(dtype, np.number):
@@ -577,7 +580,7 @@ def _coord_record(name: str, summary) -> CoordRecord | None:
             step_float=None if pd.isnull(step) else float(step),
             runs=stored_runs(runs, "num"),
             **exact,
-            **sampling,
+            run_count=run_count,
             **common,
         )
     if dtype.kind in "USO":
@@ -710,7 +713,7 @@ def summaries_to_records(
     for summary in summaries:
         by_source.setdefault(str(summary.source_path), []).append(summary)
     root = base_uri or relative_to
-    root_posix = str(root).replace("\\", "/") if root else None
+    root_posix = str(root).replace(os.sep, "/") if root else None
     root_prefix = root_posix.rstrip("/") if root_posix else None
     out = []
     # Names a directory renamed out from under the file which states them,
@@ -726,11 +729,17 @@ def summaries_to_records(
         for num, summary in enumerate(group):
             _warn_unstored_runs(path, summary)
             record = patch_record(summary)
-            if record.source_patch_key == "" and len(group) > 1:
+            key = record.source_patch_key
+            if len(group) == 1 and key and not key.startswith("/"):
+                # The source's only patch needs no key to be read back. An
+                # HDF5 dataset path is kept: a lazy read opens it directly
+                # rather than scanning the file again to find it.
+                record = replace(record, source_patch_key="")
+            elif not key and len(group) > 1:
                 # positional identity within the source, per design doc
                 record = replace(record, source_patch_key=str(num))
             patches.append(record)
-        posix_path = path.replace("\\", "/")
+        posix_path = path.replace(os.sep, "/")
         store_path = posix_path
         path_attrs = None
         if root_prefix is not None and (
@@ -795,6 +804,22 @@ _COORD_DEF_BOOLS = frozenset(
 )
 
 
+_Row = TypeVar("_Row")
+
+
+def _rows_by(frame: pd.DataFrame, row_type: type[_Row], column: str) -> dict:
+    """
+    A frame's rows grouped by an integral column, as `groupby` groups them.
+
+    One pass over the whole frame: iterating each group's own frame costs
+    a namedtuple class and a column lookup per group.
+    """
+    out: dict[int, list[_Row]] = {}
+    for row in iter_rows(frame, row_type):
+        out.setdefault(_int_key(getattr(row, column)), []).append(row)
+    return out
+
+
 def _int_key(key: Hashable) -> int:
     """Return a groupby key as an int; the row columns grouped on are integral."""
     return int(cast("SupportsInt", key))
@@ -813,6 +838,18 @@ def _py_scalar(value, as_bool: bool = False):
     return value
 
 
+def def_key_data_id(key) -> str | None:
+    """
+    Recover the coordinate's data_id from a stored def key.
+
+    Value-identity keys are ``fp:{data_id}`` (see CoordRecord.def_key);
+    any other prefix names a summary, not the values.
+    """
+    if not (isinstance(key, str) and key.startswith("fp:")):
+        return None
+    return key[3:]
+
+
 def coord_record(link, cdef, runs: tuple[tuple, ...] = ()) -> CoordRecord:
     """
     The coordinate record a stored link, its definition and its runs describe.
@@ -823,7 +860,7 @@ def coord_record(link, cdef, runs: tuple[tuple, ...] = ()) -> CoordRecord:
     return CoordRecord(
         coord_name=link.coord_name,
         coord_dims=link.coord_dims,
-        data_id=_py_scalar(cdef.data_id),
+        data_id=def_key_data_id(cdef.def_key),
         dtype=link.dtype,
         runs=runs,
         **{
@@ -893,23 +930,15 @@ def assemble_source_records(
         if not attrs.empty
         else {}
     )
-    link_groups = (
-        {_int_key(k): v for k, v in links.groupby("patch_row")}
-        if not links.empty
-        else {}
-    )
-    patches_by_source = (
-        {_int_key(k): v for k, v in patches.groupby("source_row")}
-        if not patches.empty
-        else {}
-    )
+    link_groups = _rows_by(links, PatchCoordRow, "patch_row")
+    patches_by_source = _rows_by(patches, PatchRow, "source_row")
     out = []
     for src in iter_rows(sources, SourceRow):
         sub = patches_by_source.get(int(src.source_row))
         if sub is None:
             continue
         patch_records = []
-        for patch in iter_rows(sub, PatchRow):
+        for patch in sub:
             pid = int(patch.patch_row)
             typed = {}
             for col, value in attr_rows.get(pid, {}).items():
@@ -919,7 +948,7 @@ def assemble_source_records(
                         kind=kind, value=_py_scalar(value), units=units
                     )
             coords = []
-            for link in iter_rows(link_groups.get(pid, pd.DataFrame()), PatchCoordRow):
+            for link in link_groups.get(pid, ()):
                 row = int(link.coord_row)
                 coords.append(coord_record(link, def_map[row], def_runs.get(row, ())))
             patch_records.append(

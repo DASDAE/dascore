@@ -8,14 +8,16 @@ from typing import Any, TypeVar, cast
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel
+from pint import Quantity, Unit
 
 import dascore as dc
 from dascore.constants import PatchType, namespace_select_type
 from dascore.core.attrs import PatchAttrs
 from dascore.exceptions import InvalidSpoolQueryError, ParameterError
+from dascore.units import get_quantity, get_quantity_str
 from dascore.utils.misc import (
     glob_to_regex,
+    is_range,
     order_range_tuple,
     sanitize_range_param,
 )
@@ -135,6 +137,48 @@ def normalize_range_forms(value):
     return value
 
 
+def _unit_spellings(value) -> list | None:
+    """
+    A unit's forms as given and as attrs store it, or None for no unit.
+
+    A unit object is given as its quantity, which an extra attr holding a
+    quantity is indexed by. ``?`` and ``[`` are glob syntax no unit uses,
+    though older unit parsers skip them.
+    """
+    if isinstance(value, str) and {"?", "["} & set(value):
+        return None
+    if not isinstance(value, str | Quantity | Unit):
+        return None
+    try:
+        quantity = get_quantity(value)
+        stored = get_quantity_str(quantity)
+    except Exception:  # not a unit
+        return None
+    if stored is None:
+        return None
+    if not isinstance(value, str):
+        return [quantity, stored]
+    return [value, stored] if value != stored else [stored]
+
+
+def _read_unit_selector(name: str, value):
+    """
+    Read a ``*_units`` attr's selector as units, in the spelling attrs store.
+
+    Attrs store ``strain`` as ``ϵ``, so its name, its symbol and a quantity
+    select alike. A string keeps its own spelling too, for an extra attr
+    stored as given. The spellings form a list, so they compare exactly
+    rather than as a glob; a value which isn't a unit is left as it is.
+    """
+    if not name.endswith("_units"):
+        return value
+    if isinstance(value, list | set | frozenset | np.ndarray) or (
+        isinstance(value, tuple) and not is_range(value)
+    ):
+        return [y for x in value for y in (_unit_spellings(x) or [x])]
+    return _unit_spellings(value) or value
+
+
 def resolve_selector_namespaces(
     known_attrs: Collection[str],
     known_coords: Collection[str],
@@ -214,7 +258,14 @@ def resolve_selector_namespaces(
                 f"spool. Attributes: {sorted(known_attrs)}; "
                 f"coordinates: {sorted(known_coords)}."
             )
+            if name in {"network", "station", "instrument_id"}:  # 0.1.x attrs
+                msg += (
+                    f" {name!r} moved into acquisition_key "
+                    "(network.fiber_array.location.acquisition); select on "
+                    "that, e.g. acquisition_key='NET.*'."
+                )
             raise InvalidSpoolQueryError(msg)
+    attrs = {k: _read_unit_selector(k, v) for k, v in attrs.items()}
     return attrs, coords
 
 
@@ -441,33 +492,51 @@ def _filter_multicolumn_range(query_dict, df, bool_index):
     return bool_index
 
 
+def _is_number(value) -> bool:
+    """Whether a bound is a bare number; a Python int past 64 bits is one too."""
+    if hasattr(value, "units"):  # a quantity
+        return False
+    return isinstance(value, int) or np.asarray(value).dtype.kind in "iuf"
+
+
 def _convert_range_bounds(range_tuple, func):
     """
     Apply a time conversion to each bound of a range.
 
     Unbounded (None) ends are left alone; converting them would produce NaT,
     which compares False against everything and would silently empty the query.
+    A number past what nanosecond times hold becomes the nearest time they
+    do, so it opens its side or leaves no time inside, as the index query
+    reads it (see `_numbers_on_times`); the load raises as `Patch.select` does.
     """
-    return tuple(None if x is None else func(x) for x in range_tuple)
+
+    def _convert(bound):
+        try:
+            return func(bound)
+        except OverflowError:
+            if not _is_number(bound):
+                raise
+            extreme = np.timedelta64(np.iinfo(np.int64).max, "ns")
+            return func(0) + extreme * int(np.sign(bound))
+
+    return tuple(None if x is None else _convert(x) for x in range_tuple)
 
 
 def _convert_times(df, some_dict):
     """Convert query values to datetime/timedelta values."""
     if not some_dict:
         return some_dict
-    # convert queries related to datetime into datetime64
-    datetime_cols = set(df.select_dtypes(include=np.datetime64).columns)
-    non_min_max_cols = {x.replace("_min", "") for x in datetime_cols}
-    datetime_keys = (datetime_cols & set(some_dict)) | (
-        non_min_max_cols & set(some_dict)
-    )
-    for key in datetime_keys:
-        some_dict[key] = _convert_range_bounds(some_dict[key], to_datetime64)
-    # convert queries related to time delta into timedelta64
-    timedelta_cols = set(df.select_dtypes(include=np.timedelta64).columns)
-    timedelta_keys = timedelta_cols & set(some_dict)
-    for key in timedelta_keys:
-        some_dict[key] = _convert_range_bounds(some_dict[key], to_timedelta64)
+    # Queries on datetime or timedelta columns, and on dimensions whose
+    # {key}_min and {key}_max columns both are, take that kind.
+    keys = set(some_dict)
+    for kind, func in (
+        (np.datetime64, to_datetime64),
+        (np.timedelta64, to_timedelta64),
+    ):
+        cols = set(df.select_dtypes(include=kind).columns)
+        dims = {x for x in keys if {f"{x}_min", f"{x}_max"} <= cols}
+        for key in (cols & keys) | dims:
+            some_dict[key] = _convert_range_bounds(some_dict[key], func)
     return some_dict
 
 
@@ -501,19 +570,10 @@ def yield_range_tuple_from_kwargs(df, kwargs) -> Generator[tuple[str, tuple]]:
 
     Will also convert values based on dtypes in dataframe, eg
     time=(1, 10) will convert to
-    time=(np.timedelta64(1, 's'), np.timedelta64(10, 's')) provided columns
-    'time_min' and 'time_max' are datetime columns.
+    time=(np.datetime64(1, 's'), np.datetime64(10, 's')) provided columns
+    'time_min' and 'time_max' are datetime columns, and likewise to
+    timedelta64 for timedelta columns.
     """
-
-    def _maybe_convert_dtype_to_date(range_tuple, name, df):
-        """Convert dtypes of slice if needed."""
-        datetime_cols = set(df.select_dtypes(include=np.datetime64).columns)
-        if {f"{name}_min", f"{name}_max"}.issubset(datetime_cols):
-            range_tuple = tuple(
-                to_datetime64(x) if x is not None else None for x in range_tuple
-            )
-        return range_tuple
-
     # find keys which correspond to column ranges
     col_set = set(df.columns)
     valid_minmax_kwargs = {
@@ -524,8 +584,7 @@ def yield_range_tuple_from_kwargs(df, kwargs) -> Generator[tuple[str, tuple]]:
     # ensure exactly one column is found
     for name in valid_minmax_kwargs:
         range_tuple = sanitize_range_param(kwargs[name])
-        out = _maybe_convert_dtype_to_date(range_tuple, name, df)
-        yield name, out
+        yield name, _convert_times(df, {name: range_tuple})[name]
 
 
 def adjust_segments(df, ignore_bad_kwargs=False, **kwargs):
@@ -638,60 +697,12 @@ def get_dim_names_from_columns(df: pd.DataFrame) -> list[str]:
     Returns the names of columns which represent and range in the dataframe.
 
     For example, time_min, time_max, time_step would be returned if in dataframe.
+    Only a trailing suffix ends a name, so lag_max_min, lag_max_max and
+    lag_max_step give lag_max.
     """
     cols = set(df.columns)
-    possible_dims = {
-        x.replace("_min", "").replace("_max", "").replace("_step", "") for x in cols
-    }
-    out = {
-        x for x in possible_dims if {f"{x}_min", f"{x}_max", f"{x}_step"}.issubset(cols)
-    }
-    return sorted(out)
-
-
-def fill_defaults_from_pydantic(df, base_model: type[BaseModel]):
-    """
-    Fill missing columns in dataframe with defaults from base_model.
-
-    If the missing column has no default value, raise ValueError.
-
-    Parameters
-    ----------
-    df
-        A dataframe
-    base_model
-        A pydantic BaseModel
-    """
-    fields = base_model.model_fields
-    missing = set(fields) - set(df.columns)
-    required = {x for x in missing if fields[x].is_required()}
-    if any(required):
-        msg = f"Missing required value: {required}"
-        raise ValueError(msg)
-    fill = {x: fields[x].default for x in missing}
-    return df.assign(**fill)
-
-
-def list_ser_to_str(ser: pd.Series) -> pd.Series:
-    """Convert a column of str sequences to a string with commas separating values."""
-
-    def _is_null(val) -> bool:
-        if pd.api.types.is_scalar(val):
-            return bool(pd.isnull(val))
-        if isinstance(val, (list | tuple | np.ndarray)):
-            return bool(pd.isnull(np.asarray(val, dtype=object)).any())
-        null = pd.isnull(val)
-        return bool(null.any()) if isinstance(null, np.ndarray) else bool(null)
-
-    values = [
-        ""
-        if _is_null(x)
-        else ",".join(str(item) for item in x)
-        if isinstance(x, (list | tuple | np.ndarray))
-        else str(x)
-        for x in ser.values
-    ]
-    return pd.Series(values, index=ser.index, dtype=object)
+    names = (x.removesuffix("_min") for x in cols if x.endswith("_min"))
+    return sorted(x for x in names if {f"{x}_max", f"{x}_step"} <= cols)
 
 
 def _column_or_value(df, col, value):

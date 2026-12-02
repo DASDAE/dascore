@@ -1137,6 +1137,23 @@ class TestInventorySelect:
         assert len(out) == 2
         assert set(out.get_contents()["distance_max"]) == {150.0}
 
+    def test_buffer_type_short_name(self, two_patch_spool, inventory):
+        """The buffer type selects and expands by its short name."""
+        segments = (
+            FiberSegment(distance_min=0.0, distance_max=250.0, buffer_type="bare"),
+            FiberSegment(
+                distance_min=250.0, distance_max=500.0, buffer_type="loose_tube"
+            ),
+        )
+        inv = _replace_path(inventory, optical_components=segments)
+        spool = two_patch_spool.attach_inventory(inv)
+        loose, bare = (spool.select(buffer_type=x) for x in ("loose_tube", "bare"))
+        assert len(loose) == len(bare) == 2
+        # Each keeps only its own channels.
+        loose_df, bare_df = loose.get_contents(), bare.get_contents()
+        assert bare_df["distance_max"].max() < loose_df["distance_min"].min()
+        assert len(spool.expand_by("buffer_type")) == 4
+
     def test_a_channel_level_name_nothing_matches_keeps_nothing(
         self, two_patch_spool, inventory
     ):
@@ -1355,7 +1372,7 @@ class TestSelectSeesPendingEnrichment:
         assert all(x.attrs.gauge_length == 10.0 for x in selected)
         # Attached alone, the bare row names no entry and is not selected.
         attached = bare.attach_inventory(inventory).select(gauge_length=10.0)
-        assert attached.get_contents()["tag"].tolist() == (
+        assert [x.attrs.tag for x in attached] == (
             ["keyed"] if with_a_stated_row else []
         )
 
@@ -1426,6 +1443,15 @@ class TestSelectSeesPendingEnrichment:
         with pytest.raises(PatchError, match="time coordinate"):
             enriched.select(tag="random")[0]
 
+    def test_a_dated_row_beside_a_lag_time_row_resolves_alone(self, patch, two_epochs):
+        """With no pending time, the dated row resolves at its own instants."""
+        when = patch.get_coord("time").min()
+        lag = patch.update_coords(time=patch.get_coord("time").values - when)
+        spool = dc.spool([patch, lag.update_attrs(tag="lag")])
+        spool = spool.attach_inventory(two_epochs)
+        tags = spool.select(gauge_length=12.0).get_contents()["tag"].tolist()
+        assert tags == ["random"]
+
 
 class TestSelectPartlyHeldCoord:
     """
@@ -1488,6 +1514,14 @@ class TestSelectPartlyHeldCoord:
         path.unlink()
         out = lazy.select(tag="held").select(y=(40.005, 40.02))
         assert self._extents(out) == [("held", 15, 49)]
+
+    def test_view_without_holders(self, spool):
+        """A view whose rows all lack the coordinate leaves the fiber to judge."""
+        bare = spool.select(tag="bare")
+        out = bare.select(y=(40.02, 40.03))
+        enriched = dc.spool(list(bare.enrich(attrs=False, coords=("y",))))
+        expected = enriched.select(y=(40.02, 40.03))
+        assert self._extents(out) == self._extents(expected) == [("bare", 60, 90)]
 
     def test_open_range_does_not_veto_a_flag(self, spool):
         """A range open at both ends asks nothing, so `samples` still works."""
@@ -1783,12 +1817,16 @@ class TestSelectorEdgeShapes:
             with pytest.raises(InvalidSpoolQueryError, match="lo > hi"):
                 len(spool.select(gauge_length=(20.0, 5.0)))
 
-    def test_units_are_spelled_the_way_a_patch_spells_them(self, patch, inventory):
+    @pytest.mark.parametrize("selector", ["m / s", get_quantity("m/s")])
+    def test_units_are_spelled_the_way_a_patch_spells_them(
+        self, patch, inventory, selector
+    ):
         """
         The inventory models units as a quantity; a patch carries a string.
 
         The same fact stored two ways would never match one selector, so
-        the inventory's answer is rendered the way a header states it.
+        the inventory's answer is rendered the way a header states it, and
+        a quantity selects it as it selects the patch (#1761).
         """
         described = _replace_acquisition(inventory, data_units="m/s")
         spool = dc.spool(
@@ -1797,7 +1835,7 @@ class TestSelectorEdgeShapes:
                 patch.update_attrs(tag="blank", data_units=""),
             ]
         ).attach_inventory(described)
-        out = sorted(spool.select(data_units="m / s").get_contents()["tag"])
+        out = sorted(spool.select(data_units=selector).get_contents()["tag"])
         assert out == ["blank", "stated"]
 
     def test_a_wildcard_crosses_a_newline(self, inventory):
@@ -3098,8 +3136,11 @@ class TestChannelSelectEdges:
             inventory,
             distance_map=DistanceMap(
                 channel=(float(distance.min()), float(distance.max())),
-                instrument_distance=(float(distance.min()), float(distance.max())),
-                distance=(100.0, 100.0 + float(distance.max() - distance.min())),
+                acquisition_distance=(float(distance.min()), float(distance.max())),
+                optical_distance=(
+                    100.0,
+                    100.0 + float(distance.max() - distance.min()),
+                ),
             ),
         )
         channels = dc.Patch(
@@ -3197,8 +3238,11 @@ class TestChannelSelectEdges:
             inventory,
             distance_map=DistanceMap(
                 channel=(float(distance.min()), float(distance.max())),
-                instrument_distance=(float(distance.min()), float(distance.max())),
-                distance=(100.0, 100.0 + float(distance.max() - distance.min())),
+                acquisition_distance=(float(distance.min()), float(distance.max())),
+                optical_distance=(
+                    100.0,
+                    100.0 + float(distance.max() - distance.min()),
+                ),
             ),
         )
         stacked = patch.data[:3][..., np.newaxis]
@@ -3317,6 +3361,55 @@ class TestChannelSelectAlignment:
             rows = np.searchsorted(whole, piece.get_array("distance"))
             assert np.array_equal(piece.data, source.data[rows])
 
+    @pytest.fixture()
+    def swapped(self, inventory, patch):
+        """The example inventory, its zones swapped just after the patch."""
+        path = inventory.networks[0].fiber_arrays[0].optical_paths[0]
+        other = {"north": "south", "south": "north"}
+        labels = tuple(
+            x.new(value=other[x.value]) if x.group == "zone" else x for x in path.labels
+        )
+        time = patch.get_coord("time")
+        return _split_epochs(
+            inventory, time.max() + time.step / 2, second={"labels": labels}
+        )
+
+    @pytest.fixture()
+    def layouts(self, patch):
+        """
+        Narrow, coarse and fine layouts first, then the whole one either side
+        of the swap; the coarse and fine ones share an envelope.
+        """
+        time = patch.get_coord("time")
+        span = time.max() - time.min() + time.step
+        first = [
+            patch.select(distance=(0, 50)),
+            patch.decimate(distance=2, filter_type=None),
+            patch.select(distance=(0, 298)),
+        ]
+        out = [
+            x.update_coords(time_min=time.min() - (5 - i) * span)
+            for i, x in enumerate(first)
+        ]
+        return out + [
+            patch.update_coords(time_min=time.min() + x * span) for x in (-1, 0, 1, 2)
+        ]
+
+    @pytest.mark.parametrize("verb", ["select", "unselect"])
+    def test_rows_placed_alike_share_nothing_else(self, layouts, swapped, verb):
+        """Selecting the spool gives what selecting each patch alone gives, in order."""
+        spool = dc.spool(layouts).attach_inventory(swapped)
+        together = list(getattr(spool, verb)(zone="north"))
+        alone = [
+            out
+            for x in layouts
+            for out in getattr(dc.spool(x).attach_inventory(swapped), verb)(
+                zone="north"
+            )
+        ]
+        assert together
+        assert all(x.equals(y) for x, y in zip(together, alone, strict=True))
+
 
 def _float_grid_pair(distance, span):
     """A patch on a given float grid, and an inventory annotating its middle."""
@@ -3336,8 +3429,8 @@ def _float_grid_pair(distance, span):
         gauge_length=10.0,
         sample_rate=1.0 / dc.to_float(patch.get_coord("time").step),
         distance_map=DistanceMap(
-            instrument_distance=(float(distance.min()), float(distance.max())),
-            distance=(0.0, span),
+            acquisition_distance=(float(distance.min()), float(distance.max())),
+            optical_distance=(0.0, span),
         ),
     )
     path = OpticalPath(
@@ -3433,11 +3526,18 @@ class TestChannelUnits:
         assert shapes["feet"] == patch.shape
         assert shapes["random"] == (100, patch.shape[1])
 
+    def test_former_coordinate_name_raises(self, patch, inventory):
+        """Selection refuses instrument_distance as enrichment does."""
+        old = patch.rename_coords(distance="instrument_distance")
+        spool = dc.spool(old).attach_inventory(inventory)
+        with pytest.raises(PatchError, match="former name of 'acquisition_distance'"):
+            spool.select(zone="north")
+
     def test_incompatible_units_raise(self, patch, inventory):
         """A coordinate which is not a length cannot be a distance."""
         seconds = patch.set_units(distance="s")
         spool = dc.spool(seconds).attach_inventory(inventory)
-        with pytest.raises(UnitError, match="instrument_distance"):
+        with pytest.raises(UnitError, match="acquisition_distance"):
             spool.select(zone="north")
 
 

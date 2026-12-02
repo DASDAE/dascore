@@ -8,14 +8,14 @@ import shutil
 import tempfile
 from collections.abc import Sequence
 from contextlib import contextmanager, suppress
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 from h5py import File as H5pyFile
-from h5py import h5t
+from h5py import h5t, h5z
 
 from dascore.compat import UPath
 from dascore.config import get_config
@@ -24,6 +24,7 @@ from dascore.utils.misc import (
     _maybe_make_parent_directory,
     _maybe_unpack,
     iterate,
+    optional_import,
     unbyte,
 )
 from dascore.utils.remote_io import (
@@ -208,6 +209,14 @@ def get_h5py_file(handle) -> H5pyFile:
     return handle
 
 
+@cache
+def _register_filter_plugins():
+    """Import hdf5plugin once, if installed, registering filters HDF5 lacks (eg ZFP)."""
+    # Best effort: a broken install must not stop unfiltered files opening.
+    with suppress(Exception):
+        optional_import("hdf5plugin", on_missing="ignore")
+
+
 def open_h5_resource(
     resource,
     *,
@@ -235,6 +244,7 @@ def open_h5_resource(
     open_kwargs_getter
         Callback which returns backend-specific kwargs for remote file opens.
     """
+    _register_filter_plugins()
     if isinstance(resource, _ManagedH5pyFile):
         return resource
     if isinstance(resource, H5pyFile):
@@ -484,6 +494,27 @@ def stored_byte_layout(dataset) -> tuple[tuple[int, ...], int] | None:
     found: list[tuple[tuple[int, ...], int]] = []
     iterate(lambda x: found.append((x.chunk_offset, x.byte_offset)))
     return tuple(x for _, x in sorted(found)), chunks[0]
+
+
+def _load_missing_filters(dataset) -> bool:
+    """
+    Import hdf5plugin for the filters a dataset needs which HDF5 lacks.
+
+    Return True if that made them all available, as when hdf5plugin was
+    installed after the first file opened; raise naming them if it is absent.
+    """
+    plist = dataset.id.get_create_plist()
+    filters = (plist.get_filter(i) for i in range(plist.get_nfilters()))
+    missing = {
+        code: f"HDF5 filter {code} {unbyte(name)}".strip()
+        for code, _, _, name in filters
+        if not h5z.filter_avail(code)
+    }
+    if not missing:
+        return False
+    need = f"reading data compressed with {', '.join(missing.values())}"
+    optional_import("hdf5plugin", required_for=need)
+    return all(h5z.filter_avail(x) for x in missing)
 
 
 def h5_matches_structure(h5file: H5pyFile, structure: Sequence[str]):

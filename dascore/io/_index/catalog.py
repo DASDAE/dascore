@@ -36,10 +36,16 @@ import pandas as pd
 import dascore as dc
 from dascore.compat import UPath
 from dascore.config import config_context, get_config
-from dascore.constants import PROGRESS_LEVELS, ExecutorType, namespace_select_type
+from dascore.constants import (
+    PROGRESS_LEVELS,
+    SOURCE_ATTRS,
+    WARN_LEVELS,
+    ExecutorType,
+    namespace_select_type,
+)
 from dascore.core.summary import normalize_source_patch_key
 from dascore.exceptions import InvalidIndexError, MissingPatchError, ParameterError
-from dascore.io._index.backend import get_backend
+from dascore.io._index.backend import _LINEAGE_ATTRS, get_backend
 from dascore.io._index.indexer import DBDirectoryIndexer, scan_unit_stats, snap_text
 from dascore.io._index.ingest import SourceRecord, patch_record, summaries_to_records
 from dascore.io._index.query import (
@@ -57,6 +63,8 @@ from dascore.utils.misc import (
     is_range,
 )
 from dascore.utils.paths import coerce_to_local_path, is_local_path, is_memory_uri
+from dascore.utils.pd import _is_number
+from dascore.utils.time import to_float, to_int, to_timedelta64
 
 if TYPE_CHECKING:
     from dascore.core.coords import BaseCoord
@@ -65,6 +73,26 @@ if TYPE_CHECKING:
 # alone cannot interleave multi-patch files); ordinal and patch row stay
 # the deterministic tiebreak inside the ORDER BY.
 _DIRECTORY_ORDER = ("coord", "time", True)
+
+
+def _as_durations(value: tuple) -> tuple:
+    """
+    A range on durations: numbers and text in seconds, time quantities too.
+
+    A range of numbers alone stays one, which the query reads in seconds on
+    durations (`_numbers_on_times`), so a number past what nanoseconds hold
+    raises only at load, as `Patch.select` does.
+    """
+    if all(x is None or _is_number(x) for x in value):
+        return value
+    out = []
+    for bound in value:
+        if hasattr(bound, "units"):
+            bound = to_timedelta64(to_float(bound)) if bound.check("[time]") else bound
+        elif isinstance(bound, str) or np.asarray(bound).dtype.kind in "iuf":
+            bound = to_timedelta64(bound)
+        out.append(bound)
+    return tuple(out)
 
 
 def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
@@ -85,12 +113,18 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
     populations correct.
 
     Selectors on non-numeric coordinates (time ranges, string ranges)
-    pass through unchanged.
+    pass through unchanged, except on a coordinate held only as durations,
+    where numbers, text and time quantities become durations as
+    `Patch.select` reads them.
     """
-    meta = backend.coord_meta(set(coords))
-    numeric = set(meta.loc[meta["value_kind"] == "num", "coord_name"])
+    meta = backend._coord_rows(coords)
+    numeric = {x for x in coords if "num" in meta.named(x)["value_kind"]}
     query_coords, residual_coords = {}, {}
     for name, value in coords.items():
+        kinds = zip(*(meta.named(name)[x] for x in ("value_kind", "is_relative")))
+        durations = [x == "time" and bool(y) for x, y in kinds]
+        if is_range(value) and durations and all(durations):
+            value = _as_durations(value)
         canonical = _canonical_range(value) if name in numeric else None
         query_coords[name] = value
         residual_coords[name] = value if canonical is None else canonical
@@ -104,9 +138,9 @@ def _reject_string_coords(backend, coords: dict) -> None:
     could only raise at load. The index records each definition's kind,
     and a name spelled as a string everywhere can be answered now.
     """
-    meta = backend.coord_meta(set(coords))
+    meta = backend._coord_rows(coords)
     for name in coords:
-        kinds = set(meta.loc[meta["coord_name"] == name, "value_kind"])
+        kinds = set(meta.named(name)["value_kind"])
         if kinds and kinds <= {"str"}:
             msg = f"String coordinate {name!r} does not support relative selection."
             raise InvalidSpoolQueryError(msg)
@@ -215,6 +249,26 @@ def resolve_against_root(
     if root is None or "://" in text or os.path.isabs(text):
         return path
     return root / path
+
+
+def resolve_texts_against_root(paths: pd.Series, root: Path) -> list[str]:
+    """
+    Apply `resolve_against_root` to a column of paths under a local root.
+
+    The index stores relative paths in POSIX form, which join the root as
+    text just as pathlib prints the joined path, so a whole index resolves
+    without a path object per row; "." (a source that is the root itself)
+    is the root. Other platforms join through pathlib.
+    """
+    if os.sep != "/":
+        return [str(resolve_against_root(x, root)) for x in paths]
+    base = str(root)
+    prefix = "" if base == "." else base if base.endswith("/") else f"{base}/"
+    texts = (str(x) for x in paths)
+    return [
+        x if "://" in x or x.startswith("/") else base if x == "." else prefix + x
+        for x in texts
+    ]
 
 
 def _patch_path(patch: dc.Patch) -> str:
@@ -419,10 +473,14 @@ def directory_decodes(resolver, sources) -> dict:
     """
     if not isinstance(resolver, FileResolver) or resolver._root is None:
         return {}
-    out = {}
+    out, by_format = {}, {}
     for path, file_format, version in sources:
-        fiber_io = FiberIO.manager.get_fiberio(format=file_format, version=version)
-        out[str(path)] = (_resolve_snap(fiber_io, resolver._snap), resolver._max_shift)
+        # a format's decode is the same for every one of its sources
+        if (decode := by_format.get((file_format, version))) is None:
+            io = FiberIO.manager.get_fiberio(format=file_format, version=version)
+            decode = (_resolve_snap(io, resolver._snap), resolver._max_shift)
+            by_format[(file_format, version)] = decode
+        out[str(path)] = decode
     return out
 
 
@@ -619,6 +677,28 @@ def _forget_what_a_trim_invalidates(df: pd.DataFrame, residuals=()) -> pd.DataFr
     return df.assign(**forgotten)
 
 
+def _without_unstated_attrs(df: pd.DataFrame, backend) -> pd.DataFrame:
+    """
+    Drop the attr columns none of the rows state ("" or null).
+
+    The index of the patches the rows load would hold no such attr. The
+    envelope columns of a coordinate the query pivoted (marked by its
+    private `_{name}_dims`) keep a name an attr shares, and the ids every
+    patch carries keep theirs where the index forgot them.
+    """
+    pivoted = [
+        x[1 : -len("_dims")]
+        for x in map(str, df.columns)
+        if x.startswith("_") and x.endswith("_dims")
+    ]
+    shadowed = {f"{x}_{y}" for x in pivoted for y in ("min", "max", "step", "units")}
+    names = df.columns.intersection(
+        list(backend.attr_names() - shadowed - set(_LINEAGE_ATTRS))
+    )
+    unstated = [x for x in names if not (df[x].notna() & (df[x] != "")).any()]
+    return df.drop(columns=unstated)
+
+
 def _coord_from_envelope(envelope, name: str, units=None) -> BaseCoord | None:
     """
     The coordinate a stashed envelope describes, or None if it cannot.
@@ -669,6 +749,21 @@ def _extremes_coord(envelope, units=None) -> object | None:
 
     units = units if isinstance(units, str) and units else None
     return get_coord(values=np.array(values), units=units)
+
+
+def _bound_numbers(value, unit, kind: str) -> list:
+    """
+    A range's bounds as numbers, in ``unit`` or as epoch or duration ns.
+
+    A quantity on a coordinate with no unit gives its SI magnitudes.
+    """
+    if hasattr(value, "magnitudes"):
+        nameless = unit is None or pd.isna(unit)
+        value = value.magnitudes if nameless else value.magnitudes_in(unit)
+    if kind == "num":
+        return [None if x is None else float(x) for x in value]
+    convert = dc.to_datetime64 if kind == "time" else dc.to_timedelta64
+    return [None if x is None else to_int(convert(x)) for x in value]
 
 
 _SOURCE_SUFFIX = "_source_envelope"
@@ -726,13 +821,14 @@ def _source_envelopes(df: pd.DataFrame, residuals) -> dict[str, pd.Series]:
     the reader did has to be recovered from the coordinate the row
     describes, and the envelope columns are about to be replayed onto,
     so the untrimmed values are kept aside here while they are still
-    true.
+    true. Relative selections keep them too, as planning's sample grid.
     """
-    names = _hintable_names(residuals)
+    names = _hintable_names(residuals) | {x for c, _, r in residuals if r for x in c}
     if not names:
         return {}
     # A coordinate riding a dimension is trimmed by a selection on that
-    # dimension, and the reverse; the envelopes state neither, so a view
+    # dimension, and the reverse; the envelopes follow that only as a
+    # range holding what loads, not the samples themselves, so a view
     # naming one leaves every coordinate in it to the patch.
     named = {name for coords, _, _ in residuals for name in coords}
     if "dims" in df and any(
@@ -775,10 +871,14 @@ class PatchCatalog:
         ids: tuple | None = None,
         default_order: tuple | None = None,
         stamps: Mapping | None = None,
+        presented: Mapping | None = None,
     ):
         self._backend = backend
         # attrs an operation stamped on every row, name -> presented dtype
         self._stamps = dict(stamps or {})
+        # and those only some rows state, as a union's members, presented
+        # in their dtype but not stamped by plans over this catalog
+        self._presented = dict(presented or {})
         self.resolver = resolver
         self._syncer = syncer
         self._queries = tuple(queries)
@@ -794,6 +894,9 @@ class PatchCatalog:
         self._ids = None if ids is None else tuple(int(x) for x in ids)
         self._revision = revision or _CatalogRevision()
         self._df_cache = _RevisionCache()
+        # the relation without the last selection's riders trimmed: enough
+        # to load from, and cheaper (see `_load_df`)
+        self._load_cache = _RevisionCache()
         self._item_read_revision = -1
         self._live_cache = _RevisionCache()
         # Source records for rebuilding an in-memory backend (set by
@@ -830,7 +933,19 @@ class PatchCatalog:
         # stamps hold only when every member states the same ones
         stamps = catalogs[0]._stamps if catalogs else {}
         stamps = stamps if all(x._stamps == stamps for x in catalogs) else {}
-        out = cls(resolver=resolver, stamps=stamps)
+        # but each keeps its presented dtype unless a member states it
+        # otherwise or carries it unstamped
+        shown = [x._presented | x._stamps for x in catalogs]
+        stated = {x: y for own in shown for x, y in own.items()}
+        presented = {
+            name: dtype
+            for name, dtype in stated.items()
+            if all(
+                own.get(name) == dtype or name not in {*own, *x.attr_names()}
+                for own, x in zip(shown, catalogs, strict=True)
+            )
+        }
+        out = cls(resolver=resolver, stamps=stamps, presented=presented)
         backend = out.backend
         # Collect and merge every member's records before writing:
         # write_sources replaces at (base_uri, source_path) grain, so
@@ -908,7 +1023,7 @@ class PatchCatalog:
         # the format's default named, so a union can compare two spools;
         # keyed as the rows store the path, which is POSIX
         snaps = {
-            str(x.source_path).replace("\\", "/"): _resolve_snap(
+            str(x.source_path).replace(os.sep, "/"): _resolve_snap(
                 FiberIO.manager.get_fiberio(
                     format=x.source_format, version=x.source_version
                 ),
@@ -1082,6 +1197,7 @@ class PatchCatalog:
             ids=self._ids if isinstance(ids, _Keep) else ids,
             default_order=self._default_order,
             stamps=self._stamps,
+            presented=self._presented,
         )
         return out
 
@@ -1094,16 +1210,20 @@ class PatchCatalog:
         copied and no relation is realized here.
         """
         name = str(attribute)
-        coords = self.backend.coord_names()
+        coords, attrs = self.backend.coord_names(), self.backend.attr_names()
         if name in coords:
             spec = ("coord", name, ascending)
-        elif name in self.backend.attr_names():
+        elif name in attrs:
             spec = ("attr", name, ascending)
         elif name.endswith("_min") and name.removesuffix("_min") in coords:
             spec = ("coord", name.removesuffix("_min"), ascending)
         else:
-            msg = "Invalid attribute. Please use a valid attribute such as: 'time'"
-            raise IndexError(msg)
+            msg = (
+                f"Cannot sort by {name!r}: it is neither an attribute nor a "
+                f"coordinate of this spool. Attributes: {sorted(attrs)}; "
+                f"coordinates: {sorted(coords)}."
+            )
+            raise ParameterError(msg)
         return self._view(self._queries, self._residuals, order=spec)
 
     @property
@@ -1152,6 +1272,18 @@ class PatchCatalog:
         """The directory syncer keeping this catalog current, or None."""
         return self._syncer
 
+    def unread_sources(self) -> list[Path | UPath]:
+        """
+        Sources the index walked whose scans gave no patches, sorted.
+
+        Only a catalog over an indexed directory, live or read-only, walks
+        sources; any other catalog returns an empty list.
+        """
+        root = getattr(self.resolver, "_root", None)
+        if root is None:
+            return []
+        return [root / rel for rel in sorted(self.backend.unread_sources())]
+
     def ordered_rows(self) -> tuple[int, ...]:
         """
         The view's patch ids in presentation order (ids only, cheap).
@@ -1162,7 +1294,7 @@ class PatchCatalog:
         the membership unfiltered would ignore them entirely, and letting
         SQL order the result would undo the arrangement.
         """
-        if self._has_relative_selection():
+        if self._drops_sql_rows():
             return tuple(self.to_df()["_patch_row"])
         if self._ids is not None and self._order is None:
             if not self._queries:
@@ -1189,7 +1321,7 @@ class PatchCatalog:
         start = 0 if item.start is None else operator.index(item.start)
         stop = None if item.stop is None else operator.index(item.stop)
         step = 1 if item.step is None else operator.index(item.step)
-        if ids is None and self._has_relative_selection():
+        if ids is None and self._drops_sql_rows():
             ids = self.ordered_rows()
         if (
             ids is None
@@ -1228,6 +1360,7 @@ class PatchCatalog:
         with self._revision.lock:
             self._revision.value += 1
             self._df_cache.clear()
+            self._load_cache.clear()
             self._live_cache.clear()
 
     def _cold_live_values(self) -> tuple | None:
@@ -1300,7 +1433,7 @@ class PatchCatalog:
         existence-only predicate excludes patches without the coordinate.
         """
         query = resolve_query(
-            self.backend.attr_names(),
+            self.backend.attr_names() | SOURCE_ATTRS,
             self.backend.coord_names(),
             _attrs=_attrs,
             _coords=_coords,
@@ -1358,8 +1491,29 @@ class PatchCatalog:
         hidden or renamed private so chunk merge-compatibility (which
         compares all non-private columns) is not spuriously blocked.
         """
+        return self._frame(riders=True)
+
+    def _load_df(self) -> pd.DataFrame:
+        """
+        `to_df` as loading needs it, with the same rows.
+
+        Loading applies every selection to the patch it reads, so it needs
+        no coordinate's envelope trimmed by a selection which did not name
+        it. The last selection's riders are left as they were, wider than
+        what loads, which saves rebuilding them for a spool that is only
+        loaded. Earlier selections trim theirs, as later ones select rows
+        by them, so the rows are those of `to_df`.
+        """
         with self._revision.lock:
             if (cached := self._df_cache.get(self._revision.value)) is not None:
+                return cached
+        return self._frame(riders=False)
+
+    def _frame(self, riders: bool) -> pd.DataFrame:
+        """Build (or fetch) the relation, trimming riders only if ``riders``."""
+        cache = self._df_cache if riders else self._load_cache
+        with self._revision.lock:
+            if (cached := cache.get(self._revision.value)) is not None:
                 return cached
             df = self.backend.query(
                 list(self._queries) or None,
@@ -1390,19 +1544,23 @@ class PatchCatalog:
                 patch_local_adjusted_envelopes,
             )
 
-            df = patch_local_adjusted_envelopes(df, self._residuals, drop_empty=False)
+            df = patch_local_adjusted_envelopes(
+                df, self._residuals, drop_empty=False, riders=riders
+            )
             df = self._clipped_to_runs(df)
             df = _forget_what_a_trim_invalidates(df, self._residuals).reset_index(
                 drop=True
             )
+            # after every step which drops rows, so it follows the rows kept
+            df = _without_unstated_attrs(df, self.backend)
             # the index drops blanks, so a stamp's column may be partial or absent
-            for name, dtype in self._stamps.items():
+            for name, dtype in (self._presented | self._stamps).items():
                 column = df.get(name, pd.Series(None, index=df.index, dtype=object))
                 filled = column.fillna("") if dtype == "str" else column
                 df[name] = filled.astype(dtype)
             # Re-read the revision: bootstrapping the backend above can
             # bump it, and this frame reflects the state after that.
-            return self._df_cache.set(df, self._revision.value)
+            return cache.set(df, self._revision.value)
 
     def _trimmed_names(self) -> set[str]:
         """The coordinates a value range trims, which may end in a hole."""
@@ -1438,9 +1596,54 @@ class PatchCatalog:
             df = clip_to_runs(df, name, indexed, read)
         return df
 
-    def _has_relative_selection(self) -> bool:
-        """Whether patch-relative bounds can remove SQL candidate rows."""
-        return any(relative and not samples for _, samples, relative in self._residuals)
+    def _ranges_may_empty(self) -> bool:
+        """
+        Whether value ranges may leave a row SQL kept holding no sample.
+
+        A range narrower than a step may fall between two samples, so the
+        widest step the index states for the coordinate in each unit settles
+        it; ranges on one coordinate bound it together, and one open on a
+        side reaches the row's last label. Ranges on coordinates sharing a
+        dimension trim each other, which SQL can't see; a coordinate riding
+        another's dimension in any patch may share one.
+        """
+        ranges: dict[str, list] = {}
+        for coords, samples, relative in self._residuals:
+            for name, value in () if samples or relative else coords.items():
+                ranges.setdefault(name, []).append(value)
+        if len(ranges) > 1 and set(ranges) & self.backend.associated_coord_names():
+            return True
+        for name, values in ranges.items():
+            meta = self.backend._coord_rows([name]).named(name)
+            kinds = {
+                "dur" if kind == "time" and relative else kind
+                for kind, relative in zip(meta["value_kind"], meta["is_relative"])
+            }
+            if kinds <= {"str"}:  # labels have no lattice
+                continue
+            if len(kinds) > 1:
+                return True
+            kind = kinds.pop()
+            for unit, (number, ticks) in self.backend.widest_steps(name).items():
+                if (step := number if kind == "num" else ticks) is None:
+                    continue
+                try:
+                    bounds = [_bound_numbers(x, unit, kind) for x in values]
+                except (TypeError, ValueError, NotImplementedError):
+                    return True
+                lows, highs = (
+                    [y[i] for y in bounds if y[i] is not None] for i in (0, 1)
+                )
+                if not (lows and highs):
+                    break
+                if min(highs) - max(lows) < step:
+                    return True
+        return False
+
+    def _drops_sql_rows(self) -> bool:
+        """Whether the relation can drop rows SQL kept, so positions need it."""
+        relative = any(rel and not samples for _, samples, rel in self._residuals)
+        return relative or self._ranges_may_empty()
 
     def _requires_full_relation(self) -> bool:
         """Keep exact positional filtering for regex and complex coordinate trims."""
@@ -1460,28 +1663,31 @@ class PatchCatalog:
                 )
             ):
                 return True
-        return self._runs_may_trim()
+        return self._runs_may_trim() or self._ranges_may_empty()
 
     def __len__(self) -> int:
         with self._revision.lock:
             if (live := self._cold_live_values()) is not None:
                 return len(live)
-            if (df := self._df_cache.get(self._revision.value)) is not None:
-                return len(df)
+            # either relation counts: they hold the same rows
+            for cache in (self._df_cache, self._load_cache):
+                if (df := cache.get(self._revision.value)) is not None:
+                    return len(df)
             # Relative windows and absolute windows after a sample trim can
             # remove rows SQL kept. Count their projected relation so length
             # agrees with positional access, contents, and iteration.
             patch_local = False
             for _, samples, relative in self._residuals:
                 if relative and not samples:
-                    return len(self.to_df())
+                    return len(self._load_df())
                 if samples or relative:
                     patch_local = True
                 elif patch_local:
-                    return len(self.to_df())
-            # A range landing in a hole drops a row SQL kept.
-            if self._runs_may_trim():
-                return len(self.to_df())
+                    return len(self._load_df())
+            # A range landing in a hole, or holding no sample, drops a row SQL
+            # kept.
+            if self._runs_may_trim() or self._ranges_may_empty():
+                return len(self._load_df())
             # Otherwise SQL candidacy already accounts for every drop, so the
             # count matches len(to_df()) without projecting or pivoting.
             return self.backend.count(list(self._queries) or None, patch_rows=self._ids)
@@ -1499,11 +1705,11 @@ class PatchCatalog:
                 ):
                     # Repeated positional reads amortize projection through the
                     # existing full-frame cache; a one-off preview stays bounded.
-                    df = self.to_df()
+                    df = self._load_df()
                 else:
                     if index < 0:
                         index = range(len(self))[index]
-                    df = self.window(slice(index, index + 1)).to_df()
+                    df = self.window(slice(index, index + 1))._load_df()
                     index = 0
             row = df.iloc[index].to_dict()
             self._item_read_revision = self._revision.value
@@ -1614,7 +1820,7 @@ class PatchCatalog:
         """
         with self._revision.lock:
             live = self._cold_live_values()
-            df = None if live is not None else self.to_df()
+            df = None if live is not None else self._load_df()
         if live is not None:
             yield from live
             return
@@ -1652,18 +1858,23 @@ class PatchCatalog:
         client: ExecutorType | None = None,
         paths=None,
         retry_unreadable: bool = False,
+        on_error: WARN_LEVELS = "warn",
     ) -> PatchCatalog:
         """Sync a directory-backed catalog with the filesystem."""
         # The scan itself is long-running file IO; it manages its own
         # state, so only the cache invalidation needs the revision lock.
-        if self._syncer is not None:
-            self._syncer.update(
-                paths,
-                progress=progress,
-                client=client,
-                retry_unreadable=retry_unreadable,
-            )
-        self._invalidate()
+        try:
+            if self._syncer is not None:
+                self._syncer.update(
+                    paths,
+                    progress=progress,
+                    client=client,
+                    retry_unreadable=retry_unreadable,
+                    on_error=on_error,
+                )
+        finally:
+            # A strict update can raise after committing removals and moves.
+            self._invalidate()
         return self
 
     def remove(self, source_paths: Sequence[str], base_uri: str = "") -> PatchCatalog:

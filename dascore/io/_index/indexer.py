@@ -15,6 +15,7 @@ import json
 import math
 import os
 import stat
+import sys
 import tempfile
 import warnings
 from contextlib import suppress
@@ -27,7 +28,7 @@ import pandas as pd
 import dascore as dc
 from dascore.compat import UPath
 from dascore.config import config_attr, config_context, get_config
-from dascore.constants import INDEX_NAME, PROGRESS_LEVELS, ExecutorType
+from dascore.constants import INDEX_NAME, PROGRESS_LEVELS, WARN_LEVELS, ExecutorType
 from dascore.exceptions import InvalidIndexVersionError
 from dascore.io._index.backend import get_backend
 from dascore.io._index.ingest import (
@@ -37,7 +38,11 @@ from dascore.io._index.ingest import (
 )
 from dascore.io.core import _directory_members, is_directory_format
 from dascore.utils.identity import _snap_names
-from dascore.utils.misc import _iter_filesystem
+from dascore.utils.misc import (
+    _iter_filesystem,
+    suppress_warnings,
+    validate_warn_level,
+)
 from dascore.utils.paths import (
     coerce_to_local_path,
     directory_writable,
@@ -82,10 +87,63 @@ def scan_unit_stats(path) -> tuple[int | None, int | None]:
     return status.st_mtime_ns, status.st_size
 
 
-def _scan_batch(paths, config, snap=None):
-    """Scan a source batch using the caller's DASCore configuration."""
+def _per_directory(parse):
+    """
+    Wrap a parser of a source's hive path attrs to run once per directory.
+
+    Only the directories holding a source name its hive keys, so sources
+    sharing a directory (a renamed folder's files) share the result.
+    """
+    cache = {}
+
+    def parsed(rel: str):
+        parent = rel.rpartition("/")[0]
+        if parent not in cache:
+            cache[parent] = parse(rel)
+        return cache[parent]
+
+    return parsed
+
+
+def _module_name(filename: str) -> str | None:
+    """The name of the loaded module defined in a file, if any."""
+    modules = list(sys.modules.items())
+    return next(
+        (n for n, m in modules if getattr(m, "__file__", None) == filename), None
+    )
+
+
+def _scan_batch(paths, config, parent_pid, snap=None, on_error="warn"):
+    """
+    Scan a source batch using the caller's DASCore configuration.
+
+    Returns the summaries and the warnings the scan raised. Where the
+    caller's warning filters do not reach the worker (another process, or a
+    thread when filters are context-local, as on free-threaded builds),
+    warnings are recorded with the module, file and line that raised them,
+    for the caller to replay; otherwise they are emitted directly.
+    """
+    context_local = getattr(sys.flags, "context_aware_warnings", False)
     with config_context(config):
-        return dc.scan(paths, progress=None, snap=snap)
+        if os.getpid() == parent_pid and not context_local:
+            return dc.scan(paths, progress=None, snap=snap, on_error=on_error), []
+        with suppress_warnings(action="always", record=True) as caught:
+            summaries = dc.scan(paths, progress=None, snap=snap, on_error=on_error)
+        records = [
+            (str(w.message), w.category, _module_name(w.filename), w.filename, w.lineno)
+            for w in caught
+        ]
+        return summaries, records
+
+
+def _replay_warning(message, category, module, filename, lineno):
+    """Warn as the recorded module would, sharing its once-per-location registry."""
+    # Passing module=None explicitly would drop the warning unfiltered.
+    options = {}
+    if (source := sys.modules.get(module or "")) is not None:
+        registry = vars(source).setdefault("__warningregistry__", {})
+        options = {"module": module, "registry": registry}
+    warnings.warn_explicit(message, category, filename, lineno, **options)
 
 
 def snap_text(snap) -> str:
@@ -93,7 +151,7 @@ def snap_text(snap) -> str:
     return json.dumps(None if snap is None else _snap_names(snap))
 
 
-def _scan_with_client(paths, client, progress, snap=None):
+def _scan_with_client(paths, client, progress, snap=None, on_error="warn"):
     """Collect ordered scan batches from a caller-owned executor."""
     # Standard-library pools expose capacity here. Map-only clients can omit
     # it; host CPU count still gives them several batches to schedule.
@@ -102,14 +160,23 @@ def _scan_with_client(paths, client, progress, snap=None):
         workers = os.cpu_count() or 1
     size = max(1, math.ceil(len(paths) / (4 * workers)))
     batches = [paths[start : start + size] for start in range(0, len(paths), size)]
-    func = partial(_scan_batch, config=get_config(), snap=snap)
+    func = partial(
+        _scan_batch,
+        config=get_config(),
+        snap=snap,
+        on_error=on_error,
+        parent_pid=os.getpid(),
+    )
     results = client.map(func, batches)
     summaries = []
     try:
         for batch in track(
             results, "Scanning file batches", progress, length=len(batches)
         ):
-            summaries.extend(batch)
+            batch_summaries, caught = batch
+            summaries.extend(batch_summaries)
+            for record in caught:
+                _replay_warning(*record)
     finally:
         # Retained exception tracebacks must not keep queued work alive.
         # Map-only clients are also allowed to return a plain iterable.
@@ -351,7 +418,7 @@ class DBDirectoryIndexer:
         """Return True when a directory is itself one FiberIO scan unit."""
         return is_directory_format(path)
 
-    def _walk(self, scopes=None) -> dict[str, tuple[int, int, Path]]:
+    def _walk(self, scopes=None, on_error="warn") -> dict[str, tuple[int, int, Path]]:
         """
         Walk the spool directory (or only scopes), honoring scan units.
 
@@ -367,17 +434,19 @@ class DBDirectoryIndexer:
         files: dict[str, tuple[int, int, Path]] = {}
         if scopes is None or not self.path.is_dir():
             # A vanished root raises here rather than reading as deletions.
-            self._walk_root(self.path, files)
+            self._walk_root(self.path, files, on_error)
         for scope in scopes or ():
             # A scope that no longer exists contributes nothing, so its rows
             # are pruned as stale.
             if (root := self.path / scope).exists():
-                self._walk_root(root, files)
+                self._walk_root(root, files, on_error)
         return files
 
-    def _walk_root(self, root: Path, files: dict) -> None:
+    def _walk_root(self, root: Path, files: dict, on_error="warn") -> None:
         """Add the scan units under one root to files."""
-        gen = _iter_filesystem(root, ext=self.ext, include_directories=True)
+        gen = _iter_filesystem(
+            root, ext=self.ext, include_directories=True, on_error=on_error
+        )
         signal = None
         while True:
             try:
@@ -455,14 +524,14 @@ class DBDirectoryIndexer:
             if rel in stored:
                 continue
             new_by_stats.setdefault((mtime, size), []).append(rel)
+        keys = _per_directory(lambda rel: set(hive_path_attrs(rel, warn=False)))
         moves: dict[str, str] = {}
         for stats, olds in old_by_stats.items():
             news = new_by_stats.get(stats, ())
             if len(olds) != 1 or len(news) != 1:
                 continue  # ambiguous match: fall back to rescan
             old, new = olds[0], news[0]
-            old_keys = set(hive_path_attrs(old, warn=False))
-            if old_keys - set(hive_path_attrs(new, warn=False)):
+            if keys(old) - keys(new):
                 continue
             moves[old] = new
         return moves
@@ -501,6 +570,7 @@ class DBDirectoryIndexer:
         *,
         client: ExecutorType | None = None,
         retry_unreadable: bool = False,
+        on_error: WARN_LEVELS = "warn",
     ) -> Self:
         """
         Update the index: scan new/changed sources, drop removed ones.
@@ -519,8 +589,11 @@ class DBDirectoryIndexer:
         drops its old row. None, or an index that was rebuilt or never
         finished its first update, walks everything.
         retry_unreadable also rescans walked sources that gave no patches.
+        on_error says what the walk and scan do about a source they cannot
+        read: warn and skip, raise ScanError, or skip silently.
         """
         progress = validate_progress_level(progress)
+        on_error = validate_warn_level(on_error, "on_error")
         self._check_decode()
         legacy = self.path / ".dascore_index.h5"
         if legacy.exists() and self._is_legacy_or_foreign_index(legacy):
@@ -553,7 +626,7 @@ class DBDirectoryIndexer:
             warnings.warn(msg, UserWarning, stacklevel=2)
         scoped = paths is not None and not unfinished
         scopes = self._scopes(paths, stored) if scoped else None
-        files = self._walk(scopes)
+        files = self._walk(scopes, on_error)
         if scopes is None:
             stale = [path for path in stored if path not in files]
         else:
@@ -569,7 +642,8 @@ class DBDirectoryIndexer:
         # new path, instead of carrying the empty row across.
         moves = {old: new for old, new in moves.items() if old not in retry}
         if moves:
-            new_attrs = {old: hive_path_attrs(new) for old, new in moves.items()}
+            attrs = _per_directory(hive_path_attrs)
+            new_attrs = {old: attrs(new) for old, new in moves.items()}
             self._backend.move_sources(moves, new_attrs)
             moved_targets = set(moves.values())
             stale = [rel for rel in stale if rel not in moves]
@@ -586,9 +660,16 @@ class DBDirectoryIndexer:
             # scanned under the decode the index records, as reads are
             with config_context(max_shift=self.max_shift):
                 summaries = (
-                    dc.scan(scan_paths, progress=progress, snap=self.snap)
+                    dc.scan(
+                        scan_paths,
+                        progress=progress,
+                        snap=self.snap,
+                        on_error=on_error,
+                    )
                     if client is None
-                    else _scan_with_client(scan_paths, client, progress, self.snap)
+                    else _scan_with_client(
+                        scan_paths, client, progress, self.snap, on_error
+                    )
                 )
             # scan reports absolute source paths; stat maps use them too
             records = summaries_to_records(
