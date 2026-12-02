@@ -290,6 +290,9 @@ class CoordSummary(DascoreBaseModel):
     grid_stride: int | None = None
     # How many segments the coordinate is; None when unknown.
     run_count: int | None = None
+    # 1 where labels with no step ascend, -1 where they descend; None for
+    # one sample or labels in no order, and where the step's sign says it.
+    direction: int | None = None
     # Left out of the repr, which a long list would swamp.
     runs: tuple[RunRecord, ...] | None = Field(default=None, repr=False)
 
@@ -3643,6 +3646,10 @@ get_coord(start=0.0, stop=20.0, step=1.0)
                 update.update(zip(_EXACT_GRID_FIELDS, terms, strict=True))
         elif grid is not None and (terms := _float_grid_terms(grid, self.dtype)):
             update.update(zip(_FLOAT_GRID_FIELDS, terms, strict=True))
+        stepless = grid is None or "step" in update
+        ordered = np.dtype(self.dtype).kind in "iufmM"  # objects may not compare
+        if stepless and ordered and self.ndim == 1 and len(self) > 1:
+            update["direction"] = self._direction() or None
         return update
 
     def _repr_fields(self) -> tuple[tuple[str, Text, bool], ...]:

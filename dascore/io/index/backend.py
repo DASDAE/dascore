@@ -1422,8 +1422,8 @@ class SQLiteIndexBackend:
             "SELECT pc.patch_row, pc.coord_name, pc.coord_dims, cd.def_key, "
             "cd.value_kind, pc.dtype, cd.is_relative, cd.units, cd.is_exact, "
             "cd.min_float, cd.max_float, cd.step_float, "
-            "cd.min_int, cd.max_int, cd.step_int, cd.min_str, cd.max_str "
-            "FROM patch_coords pc "
+            "cd.min_int, cd.max_int, cd.step_int, cd.min_str, cd.max_str, "
+            "cd.direction FROM patch_coords pc "
             "JOIN coord_defs cd ON cd.coord_row = pc.coord_row"
         )
         most = len(ids) * 4 >= self._patch_count()
@@ -1478,6 +1478,10 @@ class SQLiteIndexBackend:
             # concatenates a coordinate riding the merged dimension
             dims = dict(zip(pids, group["coord_dims"]))
             out[f"_{name}_dims"] = out["patch_row"].map(dims)
+            # which way the coordinate runs where no step's sign says it
+            if (ways := group["direction"]).notna().any():
+                ways = dict(zip(pids, ways.to_numpy(float, na_value=np.nan)))
+                out[f"_{name}_direction"] = out["patch_row"].map(ways)
             # the ORIGINAL unit spelling, matching the native envelope
             # values; chunk partitioning normalizes compatible spellings
             # to one unit per dimensionality before using this. Object

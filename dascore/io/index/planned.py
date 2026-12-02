@@ -285,6 +285,8 @@ def _coord_record_from_row(
         exact = dict(zip(_EXACT_GRID_FIELDS, terms))
     elif isinstance(grid, Grid) and (terms := _float_grid_terms(grid, dtype)):
         exact, length = dict(zip(_FLOAT_GRID_FIELDS, terms)), grid.count
+    # a step's sign says which way its labels run, and one label runs neither
+    way = row.get(f"_{name}_direction") if step is None and lo != hi else None
     summary = CoordSummary(
         dtype=dtype,
         min=lo,
@@ -294,6 +296,7 @@ def _coord_record_from_row(
         dims=dims,
         len=length,
         data_id=data_id,
+        direction=None if way is None or pd.isnull(way) else int(way),
         **exact,
     )
     record = _coord_record(name, summary)
@@ -673,7 +676,7 @@ def _cell_key(value):
 def _record_cells(name: str) -> tuple[str, ...]:
     """The row cells `_coord_record_from_row` reads for coordinate ``name``."""
     ends = tuple(f"{name}_{x}" for x in ("min", "max", "step"))
-    private = ("units", "coord_dtype", "def_key", "grid")
+    private = ("units", "coord_dtype", "def_key", "grid", "direction")
     return ends + tuple(f"_{name}_{x}" for x in private)
 
 

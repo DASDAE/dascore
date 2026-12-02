@@ -2114,12 +2114,71 @@ def _cell_labels(df, name, group_attrs, sampling_tolerance) -> pd.Series:
         lone &= stated.transform("nunique") == 1
         lone &= ~_inside_stated(start, stop, step, base, lone)
         samp = samp.mask(lone, stated.transform("first")).astype(np.int64)
+    samp = _split_directions(df, name, samp, base, step.isna() & ~lone)
     # spelled once per distinct pair: there are few, and rows many
     # both are labels counted from zero, so one integer names the pair
     width = int(samp.max()) + 1 if len(samp) else 1
     codes, distinct = pd.factorize(base.to_numpy(np.int64) * width + samp.to_numpy())
     spelled = np.array([f"{x // width}_{x % width}" for x in distinct.tolist()])
     return pd.Series(spelled[codes], index=df.index, dtype="str")
+
+
+def _label_directions(df: pd.DataFrame, name: str) -> np.ndarray:
+    """
+    Which way each row's labels with no step run (±1.0).
+
+    NaN where the row has a step, holds one label, or states no direction.
+    """
+    if (stated := df.get(f"_{name}_direction")) is None:
+        return np.full(len(df), np.nan)
+    several = df[f"{name}_min"] != df[f"{name}_max"]
+    ways = pd.to_numeric(stated).where(df[f"{name}_step"].isna() & several)
+    return ways.to_numpy(dtype=float, copy=True)
+
+
+def _split_directions(df, name, samp, base, rows) -> pd.Series:
+    """
+    The sampling labels with the step-less ``rows`` split by direction.
+
+    Descending rows take a label of their own. A row running neither way
+    (one sample, labels in no order) goes with the nearest row of its
+    ``base`` group which does.
+    """
+    ways = _label_directions(df, name)
+    if not (ways < 0).any():
+        return samp
+    out, at = samp.to_numpy(copy=True), np.flatnonzero(rows)
+    if np.isnan(ways[at]).any():
+        ways[at] = _nearest_directions(df, name, base, at, ways[at])
+    out[at[ways[at] < 0]] = out.max() + 1
+    return pd.Series(out, index=samp.index)
+
+
+def _nearest_directions(df, name, base, at, ways) -> np.ndarray:
+    """Directions of the rows ``at``, a missing one its nearest neighbour's."""
+    ends = df[[f"{name}_min", f"{name}_max", "_patch_row"]].iloc[at]
+    part = ends.set_axis(["low", "high", "id"], axis=1).set_axis(at)
+    part = part.assign(base=base.to_numpy()[at], way=ways)
+    part = part.sort_values(["base", "low", "high", "id"])
+    group, stated = part["base"], part["way"].notna()
+    after = part.where(stated).groupby(group)[["low", "way"]].bfill()
+    # of the rows before, the one reaching furthest
+    reach = part["high"].where(stated).groupby(group).cummax()
+    furthest = part.where(stated & (part["high"] == reach))
+    before = furthest.groupby(group)[["high", "way"]].ffill()
+    nearer = after["low"] - part["high"] < part["low"] - before["high"]
+    beside = before["way"].where(~nearer, after["way"]).fillna(after["way"])
+    return part["way"].fillna(beside).loc[at].to_numpy()
+
+
+def _other_directions(df: pd.DataFrame, rows, name: str) -> dict[str, pd.Series]:
+    """The directions ``rows``, one per output, state for dimensions but ``name``."""
+    cols = [x for x in df.columns if x.startswith("_") and x.endswith("_direction")]
+    return {
+        x: df[x].iloc[rows].reset_index(drop=True)
+        for x in cols
+        if x != f"_{name}_direction"
+    }
 
 
 def _inside_stated(start, stop, step, base, rows) -> pd.Series:
@@ -2307,7 +2366,8 @@ def _cell_seams(sub, name, tolerance, max_shift, cells=None) -> pd.DataFrame:
     own = _own_steps(lattice)
     cells = np.zeros(len(sub), np.intp) if cells is None else np.asarray(cells)
     # a cell holding a descending row is taken descending
-    signs = pd.Series(np.sign(to_float(step.to_numpy())) < 0)
+    signs = pd.Series(to_float(step.to_numpy()) < 0)
+    signs |= _label_directions(sub, name) < 0
     forward = np.where(signs.groupby(cells).transform("any"), -1, 1).astype(np.int64)
     low, high = _numbers(start.to_numpy()), _numbers(stop.to_numpy())
     first = np.where(forward > 0, low, -high)
@@ -3848,7 +3908,8 @@ def build_chunk_plan(
             if not whole.all():
                 lo, hi = _member_samples(lo, hi, *windows, [x[rows] for x in lattice])
             if labels is not None:
-                lo, hi, none = _labelled(lo, hi, s1[rel_src], *windows, labels[rows])
+                ends = s1[rel_src], s2[rel_src]
+                lo, hi, none = _labelled(lo, hi, *ends, *windows, labels[rows])
         # A member whose window holds none of its samples drops (#1008).
         overlap_ok = (lo <= hi) & ~none
         if not overlap_ok.all():
@@ -3948,6 +4009,7 @@ def build_chunk_plan(
     # before a deferred error outranks that error, exactly as the
     # per-partition loop raised them.
     carried = _carried_columns(sorted_df, codes, seg_starts, name, conflict, active)
+    carried |= _other_directions(sorted_df, seg_starts, name)
     if deferred is not None:
         raise deferred
     if size_diagnostics:
@@ -4055,6 +4117,17 @@ def build_chunk_plan(
     outputs, members = _describe_pieces(
         outputs, members, pieces, kept_df, src_rows, name, label_dtype
     )
+    if outputs[f"{name}_step"].isna().any():
+        # an output runs as its stretch's seams were judged, unless labels in
+        # no order joined it; single samples alone join ascending
+        known = ~pd.isnull(step_all) | (start_all == stop_all)
+        known |= ~np.isnan(_label_directions(sorted_df, name))
+        known = np.logical_and.reduceat(known, seg_starts)
+        forward = sorted_df["_forward"].to_numpy()[seg_starts]
+        ways = np.where(known, forward, np.nan)[repeats]
+        several = members["output_id"][members[min_name] != members[max_name]]
+        ways[~outputs["output_id"].isin(several).to_numpy()] = 1
+        outputs[f"_{name}_direction"] = ways
     if labels is not None:  # kept labels state the step selecting them infers
         ends = (members[x].to_numpy() for x in (min_name, max_name))
         held = (members["output_id"], labels[src_rows], *ends)
@@ -4260,6 +4333,7 @@ def build_concat_plan(
                 blanked[col] = sorted_df[col].where(structural)
     policed_df = sorted_df.assign(**blanked)
     carried = _carried_columns(policed_df, codes, seg_starts, name, conflict, active)
+    carried |= _other_directions(sorted_df, seg_starts, name)
     data: dict[str, Any] = {k: v.reset_index(drop=True) for k, v in carried.items()}
     if "data_units" in sorted_df.columns:
         # Data units scale the data, so assembly converts every member to
@@ -4299,6 +4373,9 @@ def build_concat_plan(
             data[unit_col] = known.groupby(codes, sort=True).first().to_numpy()
         if step_name in sorted_df.columns:
             data[step_name] = _concatenated_steps(sorted_df, codes, name)
+            if sorted_df[step_name].isna().any():
+                ways = _concatenated_directions(sorted_df, codes, name)
+                data[f"_{name}_direction"] = ways
     if "dims" in sorted_df.columns:
         dims = sorted_df["dims"].to_numpy()[seg_starts].astype(str)
         new_dim = np.array([name not in d.split(",") for d in dims])
@@ -4544,6 +4621,25 @@ def _concatenated_steps(sorted_df: pd.DataFrame, codes: np.ndarray, name: str):
     return first.where(one_step & contiguous).to_numpy()
 
 
+def _concatenated_directions(sorted_df: pd.DataFrame, codes, name: str) -> np.ndarray:
+    """
+    Which way each output's joined labels run (±1.0), NaN where neither.
+
+    They run one way where each member does and each seam continues it.
+    """
+    ends = pd.concat([sorted_df[f"{name}_{x}"] for x in ("min", "max")])
+    low, high = np.split(_order_key(ends), 2)  # ranked together
+    steps = _directions(sorted_df[f"{name}_step"])
+    ways = np.where(np.isnan(steps), _label_directions(sorted_df, name), steps)
+    ways = np.where(low == high, np.nan, np.nan_to_num(ways))  # one label fits any
+    head = np.r_[True, codes[1:] != codes[:-1]]
+    up, down = low > np.roll(high, 1), high < np.roll(low, 1)
+    seams = np.where(head, np.nan, np.where(up, 1.0, np.where(down, -1.0, 0.0)))
+    runs = pd.Series(np.r_[ways, seams]).groupby(np.r_[codes, codes])
+    least, most = runs.min().to_numpy(), runs.max().to_numpy()
+    return np.where((least == most) & (least != 0), least, np.nan)
+
+
 def _sample_lattices(rows: pd.DataFrame, name: str):
     """
     Each row's source sample grid: (base, stride, den, phase, width, min, max).
@@ -4662,19 +4758,20 @@ def _member_samples(firsts, lasts, starts, ends, lattice):
     return lo, hi
 
 
-def _labelled(lo, hi, firsts, starts, ends, labels):
+def _labelled(lo, hi, firsts, lasts, starts, ends, labels):
     """
     Place each member whose row holds its labels by those labels.
 
-    Such a member spans its labels from its ``first`` (past any an earlier
-    row overlapped) in its window ``[start, end)``; the mask returned marks
-    those holding none. Other members keep ``lo`` and ``hi``.
+    Such a member spans its labels from its ``first`` to its ``last`` (short
+    of any an earlier row overlapped) in its window ``[start, end)``; the mask
+    returned marks those holding none. Other members keep ``lo`` and ``hi``.
     """
     lo, hi, none = lo.copy(), hi.copy(), np.zeros(len(lo), dtype=bool)
     for num in np.flatnonzero([x is not None for x in labels]):
         held = labels[num][0]
         first = np.searchsorted(held, max(firsts[num], starts[num]))
         stop = np.searchsorted(held, ends[num])
+        stop = min(stop, np.searchsorted(held, lasts[num], side="right"))
         if first < stop:
             lo[num], hi[num] = held[first], held[stop - 1]
         else:
@@ -4709,8 +4806,11 @@ def _inferred_steps(outputs, name, ids, labels, lows, highs):
     specs = zip(outputs["output_id"], outputs[f"_{name}_stretch"], strict=True)
     for num, (out, spec) in enumerate(specs):
         if spec == "labels" and all(x is not None for x in held[out]):
-            # as the index states the step of the patch that loads
-            coord = get_coord(data=np.concatenate(held[out]))
+            # as the index states the step of the patch that loads, whose
+            # members go last first where any descends
+            parts = held[out]
+            down = any(len(x) > 1 and (x[1:] < x[:-1]).all() for x in parts)
+            coord = get_coord(data=np.concatenate(parts[::-1] if down else parts))
             steps[num] = coord.to_summary().step
     steps = pd.Series(steps, index=outputs.index)
     if lows.dtype.kind in "mM":
@@ -5200,6 +5300,7 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
         same = _normalize_numeric_units(df, name)  # one unit per dimensionality
         ends = _order_key(pd.concat([same[f"{name}_min"], same[f"{name}_max"]]))
         down = _directions(df[f"{name}_step"]) < 0
+        down |= _label_directions(df, name) < 0
         first = np.where(down, -ends[len(df) :], ends[: len(df)])
         order = np.lexsort((df["_patch_row"].to_numpy()[pos], first[pos], req))
         req, pos = req[order], pos[order]
