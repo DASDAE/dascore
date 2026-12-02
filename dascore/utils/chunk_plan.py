@@ -3071,23 +3071,35 @@ def _carried_columns(
     name: str,
     conflict: str,
     active: np.ndarray,
+    outputs: tuple[np.ndarray, ...] | None = None,
 ) -> dict[str, pd.Series]:
     """
-    Resolve every partition's carried columns at once (spec 2.5/6.4).
+    Resolve every output's carried columns at once (spec 2.5/6.4).
 
     Dims and def keys are single-valued by construction. Public attrs
     must hold equal values per partition, policed by `conflict`: a
     missing value (null or "") is a value like any other, equal to
     another missing one and nothing else, so a member which never
     recorded an attr conflicts with one which did. Returns a mapping of
-    column -> one carried value per partition (null where a partition
-    does not carry the column), in the order columns ride onto outputs.
+    column -> one carried value per output (null where an output does
+    not carry the column), in the order columns ride onto outputs.
     A conflict raises for the first active partition (in output order)
     and its first conflicting column, exactly as per-partition policing
     did; partitions which produced no outputs (`active` False) are never
     policed. Coordinates riding `name` are policed only for being held
     (`_mark_riders`) and carry no envelope.
+
+    `outputs` holds each output's partition and the row it loads first,
+    then every output's member rows end to end and where each output's
+    begin; None means each partition is one output of all its rows. The
+    looser policies settle an attr as loading the output does, by its own
+    members: "keep_first" takes the first one's, "drop" leaves out what
+    they do not share, and the data units are the first any states.
     """
+    if outputs is None:
+        every = np.arange(len(sorted_df))
+        outputs = np.arange(len(seg_starts)), seg_starts, every, seg_starts
+    parts, heads, member_rows, opens = outputs
     sorted_df, riders = _mark_riders(sorted_df, name)
     n_parts = len(seg_starts)
     first = sorted_df.iloc[seg_starts].reset_index(drop=True)
@@ -3128,16 +3140,7 @@ def _carried_columns(
         # outside the relation's contract, so the eager error is fine.
         # dropna=False: a member which recorded nothing is a distinct value.
         nunique[part_index] = grouped.nunique(dropna=False).to_numpy()
-        # no conflict: exactly one distinct value
-        single = nunique <= 1
-        conflicted = ~single & active[:, None]
-        # The first *row* of each partition, not `grouped.first()`, which
-        # skips nulls and would resurrect the old first-known rule. Only
-        # active partitions: `known_only` on the rest could meet an
-        # unhashable value, as the comment above says.
-        firsts = pd.DataFrame(index=range(n_parts), columns=policed, dtype=object)
-        stated = known_only(first.loc[part_index, policed])
-        firsts.loc[part_index] = stated.to_numpy()
+        conflicted = (nunique > 1) & active[:, None]
         # Dims are a partition key and group attrs never conflict within
         # one, so neither reaches the conflict policy here.
         raising = conflicted & (owned | (conflict == "raise"))
@@ -3150,19 +3153,35 @@ def _carried_columns(
                 "this restriction."
             )
             raise CoordMergeError(msg)
-        keep_first = conflict == "keep_first"
-        for index, col in enumerate(policed):
-            # keep_first carries the first member's value; drop omits the
-            # column for that partition (null after assembly).
-            keeps = single[:, index] | (conflicted[:, index] & keep_first)
-            if not (keeps & active).any():
-                continue  # dropped by every active partition: omit entirely
-            values = firsts[col]
+        # Only active partitions have outputs, and `known` holds their rows.
+        place = np.cumsum(rows) - 1
+        lead, held = place[heads], place[member_rows]
+        coords = _identified_coords(sorted_df)
+        for index, (col, disputed) in enumerate(zip(policed, conflicted.any(axis=0))):
+            values = known[col].astype(object)
+            keeps = None
+            if disputed and col == "data_units":
+                # loading converts members to the first units any states
+                owner = np.repeat(
+                    np.arange(len(opens)), np.diff(np.r_[opens, len(held)])
+                )
+                stated = values.iloc[held].groupby(owner).first()
+                carried[col] = stated.reset_index(drop=True)
+                continue
+            if disputed and conflict == "drop":
+                if _coord_owner(col, coords) is None:
+                    each = pd.factorize(values)[0][held]  # -1 where missing
+                    ends = (x.reduceat(each, opens) for x in (np.minimum, np.maximum))
+                    keeps = np.equal(*ends)
+                else:  # equal envelopes need not be one coordinate
+                    keeps = ~conflicted[parts, index]
+                if not keeps.any():
+                    continue  # dropped by every output: omit entirely
             if col in riders:
                 # the derived catalog describes riders from the members
-                marker = values.map(lambda x: str(x).startswith(_RIDES))
-                keeps = keeps & ~marker.to_numpy(dtype=bool)
-            carried[col] = values if keeps.all() else values.where(keeps)
+                values = values.mask(values.astype(str).str.startswith(_RIDES))
+            out = values.iloc[lead].reset_index(drop=True)
+            carried[col] = out if keeps is None else out.where(keeps)
     # Structural (dimension) def keys carry — single-valued by
     # partitioning — and canonical units carry for every dimension, the
     # chunked one included (partition-constant: units are a
@@ -3196,8 +3215,8 @@ def _carried_columns(
     for col, mask in extras.items():
         if not (mask & active).any():
             continue
-        values = first[col]
-        carried[col] = values if mask.all() else values.where(mask)
+        values = first[col] if mask.all() else first[col].where(mask)
+        carried[col] = values.take(parts).reset_index(drop=True)
     return carried
 
 
@@ -3947,7 +3966,20 @@ def build_chunk_plan(
     # partitions are exempt, and a conflict in a partition processed
     # before a deferred error outranks that error, exactly as the
     # per-partition loop raised them.
-    carried = _carried_columns(sorted_df, codes, seg_starts, name, conflict, active)
+    nothing = np.empty(0, dtype=np.intp)  # no partition may have outputs
+    member_ids = np.concatenate([nothing, *m_out_ids])
+    src_rows = np.concatenate([nothing, *m_src])
+    repeats = np.repeat(np.arange(n_parts), fed_counts)
+    opens = np.flatnonzero(np.diff(member_ids, prepend=-1))
+    steps = _published(ksteps, kadopted)
+    # a descending output loads its members from the top down
+    down = np.logical_and.reduceat(to_float(steps[src_rows]) < 0, opens)
+    heads = np.where(down, np.r_[opens[1:], len(src_rows)] - 1, opens)
+    held = np.flatnonzero(keep_row)[src_rows]
+    feeds = (repeats, held[heads], held, opens)
+    carried = _carried_columns(
+        sorted_df, codes, seg_starts, name, conflict, active, feeds
+    )
     if deferred is not None:
         raise deferred
     if size_diagnostics:
@@ -4002,28 +4034,23 @@ def build_chunk_plan(
             )
         raise _NoOutputError(msg)
     # Assemble the outputs table: envelopes and step, then the carried
-    # columns (each partition's single value repeated over its outputs),
-    # then the ids.
-    repeats = np.repeat(np.arange(n_parts), fed_counts)
+    # columns, then the ids.
     data: dict[str, Any] = {
         min_name: np.concatenate(out_starts),
         max_name: np.concatenate(out_stops),
         f"{name}_step": part_steps[repeats],
         **({f"_{name}_coord_dtype": min(stored)} if stated else {}),  # as loaded
     }
-    for col, values in carried.items():
-        data[col] = values.take(repeats).reset_index(drop=True)
+    data |= carried
     data["output_id"] = np.concatenate(out_ids)
     if has_dtype:
         data["_dtype"] = np.concatenate(dtype_parts)
     outputs = pd.DataFrame(data)
-    src_rows = np.concatenate(m_src)
     unchanged = (
         (np.concatenate(m_lo) == korig_min[src_rows])
         & (np.concatenate(m_hi) == korig_max[src_rows])
         & ~kmod[src_rows]
     )
-    member_ids = np.concatenate(m_out_ids)
     if kadopted.any():
         # an output only of adopted samples states no step, as they don't
         alone = pd.Series(kadopted[src_rows]).groupby(member_ids).all()
@@ -4036,7 +4063,7 @@ def build_chunk_plan(
             "_patch_row": kpids[src_rows],
             min_name: np.concatenate(m_lo),
             max_name: np.concatenate(m_hi),
-            f"{name}_step": _published(ksteps, kadopted)[src_rows],
+            f"{name}_step": steps[src_rows],
             "_modified": ~unchanged,
         }
     )
@@ -4260,17 +4287,7 @@ def build_concat_plan(
                 blanked[col] = sorted_df[col].where(structural)
     policed_df = sorted_df.assign(**blanked)
     carried = _carried_columns(policed_df, codes, seg_starts, name, conflict, active)
-    data: dict[str, Any] = {k: v.reset_index(drop=True) for k, v in carried.items()}
-    if "data_units" in sorted_df.columns:
-        # Data units scale the data, so assembly converts every member to
-        # the first units any member states rather than letting a loosened
-        # policy splice differently scaled samples (`concatenate_planned`).
-        # The row has to say the same, or it would describe kilometre-scaled
-        # samples by a first member's silence -- or, under `drop`, not at all.
-        first_stated = known_only(sorted_df[["data_units"]])["data_units"]
-        first_stated = first_stated.groupby(codes, sort=True).first()
-        if first_stated.notna().any():
-            data["data_units"] = first_stated.reset_index(drop=True)
+    data: dict[str, Any] = dict(carried)
     if has_envelope and not along.all():
         # rows gaining the dimension have no values along it; what their
         # column holds belongs to a coordinate the new dimension replaces

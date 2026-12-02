@@ -84,9 +84,11 @@ assert len(merged) == len(spool.get_gaps()) + len(spool.get_coverage())
 
 All other attributes (not grouping attributes, not dimensions) must be equal within a group. `conflict` decides what happens when they aren't:
 
-- `"raise"` (default) raises an error;
-- `"drop"` leaves the attribute out;
-- `"keep_first"` uses the first member's value, set or not.
+- `"raise"` (default) raises an error, even where no single output would hold two values;
+- `"drop"` leaves the attribute out of each output whose own members disagree;
+- `"keep_first"` gives each output its own first member's value, set or not. The first member is the one loaded first: along the dimension, the highest for descending data.
+
+An output's row therefore states what its patch carries. Differing data units are not chosen this way: members convert to the first units any of them states, as `concatenate` converts them.
 
 A missing value (null or `""`) counts as a value, so an attribute one member set and another didn't is a conflict; the output can only state one thing. History, the SEG-Y text header (`segy_text_header`) and ids are never checked: the output carries the first member's history and text header, and derives its ids from all its members and how they were laid out (see [Keys, IDs and Rows](identity.qmd#weak-and-strong-data_id)). Merging members whose histories differ, such as processed with unprocessed data, warns.
 

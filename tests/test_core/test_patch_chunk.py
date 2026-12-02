@@ -850,6 +850,208 @@ class TestChunkMerge:
             assert len(spool.fill_gaps(time=9, samples=True, fill_value=np.nan)) == 1
 
 
+class TestCarriedAttrs:
+    """Each output's row states what its loaded patch carries (#986)."""
+
+    # what contiguous patches hold, by the attr's kind
+    values = (
+        ("a", "b"),
+        (1, 2),
+        (1.5, 2.5),
+        (np.datetime64("2020-01-01", "ns"), np.datetime64("2021-01-01", "ns")),
+        ("a", None, "", "b"),
+        ("", None, "b"),
+        (1, None, 2),
+    )
+
+    @staticmethod
+    def _patch(start, size=100, descending=False, **attrs):
+        """A patch of `size` samples a millisecond apart, `start` ms in."""
+        base = np.datetime64("2020-01-01", "ns")
+        time = base + np.arange(start, start + size) * np.timedelta64(1, "ms")
+        data = np.arange(start, start + size)[:, None] * np.ones(2)
+        if descending:
+            time, data = time[::-1], data[::-1]
+        coords = {"time": time, "distance": np.arange(2.0)}
+        attrs = {k: v for k, v in attrs.items() if v is not None}
+        return dc.Patch(
+            data=data, coords=coords, dims=("time", "distance"), attrs=attrs
+        )
+
+    def _patches(self, values, name="foo", **kwargs):
+        """Contiguous patches, each holding one of `values`."""
+        return [
+            self._patch(num * 100, **{name: value}, **kwargs)
+            for num, value in enumerate(values)
+        ]
+
+    @pytest.fixture(params=("memory", "directory"))
+    def make_spool(self, request, tmp_path):
+        """A function making a spool of patches, in memory or on disk."""
+
+        def make(patches):
+            if request.param == "memory":
+                return dc.spool(patches)
+            for num, patch in enumerate(patches):
+                patch.io.write(tmp_path / f"{num}.h5", "dasdae")
+            return dc.spool(tmp_path).update()
+
+        return make
+
+    @staticmethod
+    def _stated(values):
+        """The values with every missing one None."""
+        return [None if pd.isnull(x) or x == "" else x for x in values]
+
+    def _check(self, spool, expected, name="foo"):
+        """Rows, patches and selections of a spool all hold `expected`."""
+        contents = spool.get_contents()
+        rows = contents[name] if name in contents else [None] * len(contents)
+        assert self._stated(rows) == expected
+        assert self._stated(getattr(x.attrs, name, None) for x in spool) == expected
+        for value in {x for x in expected if x is not None}:
+            got = [getattr(x.attrs, name) for x in spool.select(**{name: value})]
+            assert got == [x for x in expected if x == value]
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    @pytest.mark.parametrize("values", values, ids=str)
+    def test_one_patch_per_output(self, make_spool, values, conflict):
+        """An output of one patch carries that patch's value."""
+        out = make_spool(self._patches(values)).chunk(time=0.1, conflict=conflict)
+        self._check(out, self._stated(values))
+
+    @pytest.mark.parametrize(
+        "conflict, expected",
+        (
+            ("keep_first", ["a", "a", "b", "b", "b"]),
+            ("drop", ["a", None, "b", "b", "b"]),
+        ),
+    )
+    def test_outputs_spanning_patches(self, make_spool, conflict, expected):
+        """An output spanning patches applies the policy to its own alone."""
+        spool = make_spool(self._patches(("a", "b", "b")))
+        out = spool.chunk(time=0.07, keep_partial=True, conflict=conflict)
+        self._check(out, expected)
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    def test_missing_is_a_value(self, make_spool, conflict):
+        """A missing first value is kept, or conflicts; null and "" agree."""
+        spool = make_spool(self._patches((None, "", "b")))
+        # 150 ms windows: null beside "", then "" beside "b"
+        out = spool.chunk(time=0.15, overlap=0.05, conflict=conflict)
+        self._check(out, [None, None])
+        ends = spool.chunk(time=0.2, keep_partial=True, conflict=conflict)
+        self._check(ends, [None, "b"])
+
+    @pytest.mark.parametrize(
+        "conflict, expected",
+        (
+            ("keep_first", ["a", "a", "a", "a", "b"]),
+            ("drop", ["a", "a", None, None, "b"]),
+        ),
+    )
+    def test_overlapping_windows(self, make_spool, conflict, expected):
+        """Windows which overlap each carry their own patches' value."""
+        patches = self._patches(("a", "b"))
+        out = make_spool(patches).chunk(time=0.06, overlap=0.03, conflict=conflict)
+        self._check(out, expected)
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    def test_emptied_patch_does_not_count(self, make_spool, conflict):
+        """A patch wholly inside an earlier one is no member of any output."""
+        patches = [self._patch(0, foo="a"), self._patch(20, size=40, foo="b")]
+        out = make_spool(patches).chunk(time=None, conflict=conflict)
+        self._check(out, ["a"])
+
+    def test_trimmed_patch(self, make_spool):
+        """A patch an overlap trims counts only where its samples are kept."""
+        patches = [self._patch(0, foo="a"), self._patch(50, foo="b")]
+        out = make_spool(patches).chunk(time=0.05, conflict="drop")
+        self._check(out, ["a", "a", "b"])
+
+    @pytest.mark.parametrize(
+        "conflict, expected", (("keep_first", ["b", "a"]), ("drop", [None, "a"]))
+    )
+    def test_descending(self, make_spool, conflict, expected):
+        """The first of descending patches is the one which starts highest."""
+        spool = make_spool(self._patches(("a", "b"), descending=True))
+        out = spool.chunk(time=0.15, keep_partial=True, conflict=conflict)
+        self._check(out, expected)
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    def test_data_units(self, make_spool, conflict):
+        """Outputs state the first units of their own patches, all converted."""
+        patches = self._patches((None, "m", "km", "km"), name="data_units")
+        out = make_spool(patches).chunk(time=0.15, keep_partial=True, conflict=conflict)
+        rows = [get_quantity(x) for x in out.get_contents()["data_units"]]
+        assert rows == [get_quantity(x.attrs.data_units) for x in out]
+        assert rows == [get_quantity(x) for x in ("m", "m", "km")]
+
+    def test_raise_polices_the_stretch(self, make_spool):
+        """Raising is for the whole stretch, though no output holds two values."""
+        spool = make_spool(self._patches(("a", "b")))
+        for kwargs in ({}, {"conflict": "raise"}):
+            with pytest.raises(CoordMergeError, match="foo"):
+                spool.chunk(time=0.1, **kwargs)
+
+    def test_dropped_everywhere(self, make_spool):
+        """An attr no output carries is no column."""
+        spool = make_spool(self._patches(("a", "b")))
+        out = spool.chunk(time=None, conflict="drop")
+        assert "foo" not in out.get_contents().columns
+
+    def test_dropped_coordinate(self, make_spool):
+        """A coordinate every output drops leaves no envelope behind as an attr."""
+        values = ([0.0, 2.0], [2.0, 0.0], [5.0, 9.0], [9.0, 5.0])
+        patches = [
+            x.update_coords(channel=("distance", np.array(y)))
+            for x, y in zip(self._patches("aaaa"), values, strict=True)
+        ]
+        out = make_spool(patches).chunk(time=0.2, conflict="drop")
+        assert not [x for x in out.get_contents() if "channel" in x]
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    def test_chained_and_rechunked(self, make_spool, conflict):
+        """Chunking again, along either dimension, still agrees."""
+        out = make_spool(self._patches(("a", "b"))).chunk(time=0.1, conflict=conflict)
+        other = out.chunk(distance=1, keep_partial=True, conflict=conflict)
+        self._check(other, ["a", "a", "b", "b"])
+        again = out.chunk(time=0.05, conflict=conflict)
+        self._check(again, ["a", "a", "b", "b"])
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    def test_chunked_fill(self, make_spool, conflict):
+        """Windows over a fill, gap ones too, agree with their patches."""
+        patches = [self._patch(0, foo="a"), self._patch(150, foo="b")]
+        filled = make_spool(patches).fill_gaps(time=0.2)
+        out = filled.chunk(time=0.025, conflict=conflict)
+        rows = self._stated(out.get_contents()["foo"])
+        assert rows == self._stated(x.attrs.get("foo") for x in out)
+        assert rows[:4] == ["a"] * 4
+        assert rows[-4:] == ["b"] * 4
+
+    @pytest.mark.parametrize(
+        "conflict, expected", (("keep_first", ["a", "b"]), ("drop", [None, "b"]))
+    )
+    def test_concatenate(self, make_spool, conflict, expected):
+        """Concatenated outputs carry what their own patches agree on."""
+        spool = make_spool(self._patches(("a", "b", "b", "b")))
+        self._check(spool.concatenate(time=2, conflict=conflict), expected)
+
+    @pytest.mark.parametrize(
+        "conflict, expected",
+        (("keep_first", ["a", "a", "b"]), ("drop", ["a", None, "b"])),
+    )
+    def test_cut(self, make_spool, conflict, expected):
+        """A cut window carries what the patches it joins agree on."""
+        spool = make_spool(self._patches(("a", "b")))
+        start = spool.get_contents()["time_min"].min()
+        ms = np.timedelta64(1, "ms")
+        windows = [(10, 50), (50, 150), (120, 160)]
+        windows = np.array([[start + a * ms, start + b * ms] for a, b in windows])
+        self._check(spool.cut(time=windows, conflict=conflict), expected)
+
+
 def _bare_assembler():
     """An assembler with no frames, for direct streaming-merge tests."""
     return PatchAssembler(load_patch=None, merge_kwargs={}, plan_dim="time")
