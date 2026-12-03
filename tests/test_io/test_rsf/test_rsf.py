@@ -426,6 +426,13 @@ class TestRsfAttrs:
         assert {i: v for i, v in dict(patch.attrs).items() if i not in skip} == expected
         assert patch.attrs.history == ("pass_filter(time:(None, 10))", "a n1:99 b")
 
+    def test_direction_attr_kept(self, fractional_patch, tmp_path):
+        """An attr named for which way a coordinate runs is the user's own."""
+        patch = fractional_patch.update_attrs(time_direction="towards wellhead")
+        dc.write(patch, tmp_path / "d.rsf", "rsf")
+        attrs = dc.spool(tmp_path / "d.rsf")[0].attrs
+        assert attrs["time_direction"] == "towards wellhead"
+
     @pytest.mark.parametrize(
         "name, value",
         [("note", 'say "hi'), ("note", "a\nb"), ("my-note", 5)],

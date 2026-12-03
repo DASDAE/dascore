@@ -93,9 +93,10 @@ def _is_one_binding(line: str) -> bool:
 def _get_attr_lines(patch) -> list[str]:
     """Return a key=value line per attr that is set and not stored elsewhere."""
     # the history has its own lines, a read derives the ids from the file,
-    # and an attr named for a coordinate's field repeats the coordinate.
+    # and an attr named for a coordinate's field repeats the coordinate,
+    # but for the way it runs, which only the index states.
     skip = {"history", "origin_id", "data_id"}
-    fields = dc.core.CoordSummary.model_fields
+    fields = dc.core.CoordSummary.model_fields.keys() - {"direction"}
     skip |= {f"{x}_{y}" for x in patch.coords.coord_map for y in fields}
     out = []
     for name, value in patch.attrs.model_dump(exclude_defaults=True).items():
