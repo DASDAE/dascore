@@ -324,29 +324,33 @@ def _run_blocks(fid, header, key=""):
     return run
 
 
-def _read_sample_range(blocks, header, start=0, stop=None):
+def _read_sample_range(blocks, header, start=0, stop=None, distance_slice=slice(None)):
     """
-    Read time samples ``start`` to ``stop`` (half-open) of a run's packets.
+    Copy the requested time samples and channels from a run's packets.
 
-    Each packet carries a header the samples must skip, so stripping them
-    leaves a view numpy cannot stride over and any read copies. A packet
-    is therefore the smallest unit read: only those the range touches
-    are.
+    Slice each packet before copying so neither the output nor an intermediate
+    array retains samples outside the requested window.
     """
-    num_channels = header["num_channels"]
+    num_channels = int(header["num_channels"])
     num_samples = int(header["num_samples"])
     dtype = np.dtype(header["dtype"])
     total = len(blocks) * num_samples
     start = max(start, 0)
     stop = total if stop is None else min(stop, total)
-    if stop <= start:
-        return np.empty((0, num_channels), dtype=dtype)
+    width = len(range(*distance_slice.indices(num_channels)))
+    data = np.empty((max(stop - start, 0), width), dtype=dtype)
+    if not data.size:
+        return data
     first, last = start // num_samples, (stop - 1) // num_samples
-    # Create a view that skips headers
-    packets = blocks[first : last + 1, header["header_size"] :]
-    data = packets.view(dtype).reshape(-1, num_channels)
-    offset = start - first * num_samples
-    return data[offset : offset + (stop - start)]
+    for index in range(first, last + 1):
+        packet = blocks[index, header["header_size"] :].view(dtype)
+        packet = packet.reshape(num_samples, num_channels)
+        offset = index * num_samples
+        lo, hi = max(start, offset), min(stop, offset + num_samples)
+        data[lo - start : hi - start] = packet[
+            lo - offset : hi - offset, distance_slice
+        ]
+    return data
 
 
 def _scan_runs(rid, attr_class=PatchAttrs):
