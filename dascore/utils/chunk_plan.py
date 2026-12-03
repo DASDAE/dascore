@@ -1910,10 +1910,8 @@ def _sampling_group(step: pd.Series, tolerance: float) -> pd.Series:
     return pd.Series(labels, index=step.index)
 
 
-def _cell_tolerance(tolerance: GapTolerance | None, sub, name):
+def _cell_tolerance(tolerance: GapTolerance, sub, name):
     """Resolve an absolute tolerance into one cell's own units."""
-    if tolerance is None:
-        return None
     units = sub[f"_{name}_units"].iloc[0] if f"_{name}_units" in sub else ...
     return tolerance.resolve(sub[f"{name}_min"].dtype, units, name)
 

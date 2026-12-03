@@ -1101,6 +1101,26 @@ class TestSteplessDirection:
             assert self._times(spool.chunk(time=None)) == [[12, 10, 7, 6], [7, 9, 10]]
             self._check_same(spool)
 
+    @pytest.mark.parametrize("method", ["select", "cut"])
+    def test_window_keeps_one_unordered_label(self, make, method):
+        """A window leaving one unordered label keeps its sample when merged."""
+        patch = _patch(np.array([5.0, 12, 10, 7, 6]))
+        spool = make(patch)
+        window = getattr(spool, method)(time=[[9, 11]])
+        (selected,) = window
+        assert np.array_equal(selected.get_array("time"), [10.0])
+        assert np.array_equal(selected.data, patch.data[:, 2:3])
+        (merged,) = window.chunk(time=None)
+        assert merged.equals(selected)
+
+    @pytest.mark.parametrize("method", ["select", "cut"])
+    def test_window_between_unordered_labels_is_empty(self, make, method):
+        """A window inside the envelope but between labels returns no patches."""
+        spool = make(np.array([5.0, 12, 10, 7, 6]))
+        window = getattr(spool, method)(time=[[8, 9]])
+        assert list(window) == []
+        assert list(window.chunk(time=None)) == []
+
     def test_repeated_label_runs_neither_way(self, make):
         """Concatenated labels repeating one run neither way, as they load."""
         spool = make(np.array([10.0, 10]), np.array([9.0, 7, 6]))
