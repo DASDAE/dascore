@@ -86,9 +86,9 @@ All other attributes (not grouping attributes, not dimensions) must be equal wit
 
 - `"raise"` (default) raises an error, even where no single output would hold two values;
 - `"drop"` leaves the attribute out of each output whose own members disagree;
-- `"keep_first"` gives each output its own first member's value, set or not. The first member is the one loaded first: along the dimension, the highest for descending data.
+- `"keep_first"` gives each output its own first member's value, set or not. The first member is the one loaded first: the lowest along the dimension, or the highest for descending data.
 
-An output's row therefore states what its patch carries. Differing data units are not chosen this way: members convert to the first units any of them states, as `concatenate` converts them.
+An output's row therefore states what its patch carries. Data units are the exception: under `"raise"` differing units are a conflict like any other, while under `"drop"` and `"keep_first"` each output's members convert to the units of the lowest member along the dimension which states any, descending data included, as `Spool.concatenate` converts them. A member with no data units is taken to be in those units already. The row states the units and the dtype the output loads in, so integer data converted to other units is stated, and loads, as floats.
 
 A missing value (null or `""`) counts as a value, so an attribute one member set and another didn't is a conflict; the output can only state one thing. History, the SEG-Y text header (`segy_text_header`) and ids are never checked: the output carries the first member's history and text header, and derives its ids from all its members and how they were laid out (see [Keys, IDs and Rows](identity.qmd#weak-and-strong-data_id)). Merging members whose histories differ, such as processed with unprocessed data, warns.
 
