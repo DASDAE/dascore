@@ -387,6 +387,8 @@ def attrs_patch(fractional_patch):
         "n1": 7,
         "dascore_note": "prefixed",
         "time_min": 0.0,
+        # named for no field of the coordinate the index states
+        "time_direction": "towards wellhead",
         "history": HISTORY,
     }
     return fractional_patch.update(attrs=attrs)
@@ -425,13 +427,6 @@ class TestRsfAttrs:
         expected = {i: v for i, v in dict(attrs_patch.attrs).items() if i not in skip}
         assert {i: v for i, v in dict(patch.attrs).items() if i not in skip} == expected
         assert patch.attrs.history == ("pass_filter(time:(None, 10))", "a n1:99 b")
-
-    def test_direction_attr_kept(self, fractional_patch, tmp_path):
-        """An attr named for which way a coordinate runs is the user's own."""
-        patch = fractional_patch.update_attrs(time_direction="towards wellhead")
-        dc.write(patch, tmp_path / "d.rsf", "rsf")
-        attrs = dc.spool(tmp_path / "d.rsf")[0].attrs
-        assert attrs["time_direction"] == "towards wellhead"
 
     @pytest.mark.parametrize(
         "name, value",

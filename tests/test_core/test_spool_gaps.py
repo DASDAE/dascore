@@ -238,6 +238,54 @@ class TestGetGaps:
         with pytest.raises(ParameterError, match="Cannot report on"):
             gappy_spool.get_gaps("not_a_dim")
 
+    @staticmethod
+    def _spools(tmp_path, *patches):
+        """The patches in memory, and as DASDAE files in a directory."""
+        for num, patch in enumerate(patches):
+            dc.write(patch, tmp_path / f"p{num}.h5", "DASDAE")
+        return dc.spool(list(patches)), dc.spool(tmp_path).update()
+
+    @staticmethod
+    def _gridded(*ranges, units=None):
+        """Patches whose time runs from start to stop on step, each."""
+        coords = (get_coord(start=a, stop=b, step=c) for a, b, c in ranges)
+        dims = ("distance", "time")
+        out = [
+            dc.Patch(np.zeros((2, len(x))), {"distance": [0, 1], "time": x}, dims)
+            for x in coords
+        ]
+        return [x.set_units(time=units) for x in out] if units else out
+
+    def test_descending_gaps_in_order(self, tmp_path):
+        """Several gaps of a descending cell come in coordinate order."""
+        ranges = [(100.0, 90.0, -1.0), (80.0, 70.0, -1.0), (60.0, 50.0, -1.0)]
+        for spool in self._spools(tmp_path, *self._gridded(*ranges)):
+            gaps = spool.get_gaps("time")
+            assert gaps["time_min"].tolist() == [60.0, 80.0]
+
+    def test_integer_gap_sizes(self, tmp_path):
+        """Integer labels report integer gap sizes."""
+        ranges = [(0, 100, 10), (101, 201, 10), (400, 500, 10)]
+        for spool in self._spools(tmp_path, *self._gridded(*ranges)):
+            gaps = spool.get_gaps("time")
+            assert gaps["gap_size"].tolist() == [209]
+            assert gaps["gap_size"].dtype.kind == "i"
+
+    def test_tied_cells_keep_their_order(self, tmp_path):
+        """Cells starting together are numbered as their first patches come."""
+        ranges = [(0.0, 10.0, 1.0), (12.0, 20.0, 1.0)]
+        patches = [
+            *self._gridded(*ranges, units="s"),
+            *self._gridded(*ranges, units="ms"),
+        ]
+        for spool in self._spools(tmp_path, *patches):
+            gaps = spool.get_gaps("time", tolerance=dc.get_quantity("2.5 ms"))
+            # the seconds patches come first, so their cell is the first
+            steps = gaps.sort_values("group_id")["time_step"]
+            assert len(steps) == 2 and steps.iloc[0] == pytest.approx(
+                1000 * steps.iloc[1]
+            )
+
 
 class TestQuantityTolerance:
     """Reports whose tolerance is stated in the coordinate's own units."""
