@@ -58,7 +58,7 @@ def _open_xarray_dataset(resource: H5Reader):
     Open one NetCDF-4 resource as an xarray dataset without downloading it.
 
     NetCDF-4 is HDF5, so DASCore hands the streaming ``h5py`` handle it already
-    uses for format detection to xarray's ``h5netcdf`` engine. Remote resources
+    uses for format detection to ``h5netcdf`` and xarray. Remote resources
     are read over the network via ``h5py`` range requests (the same streaming
     and no-range fallback path as remote HDF5) rather than being materialized
     locally first. The ``netCDF4`` C engine is not used here because it requires
@@ -69,10 +69,15 @@ def _open_xarray_dataset(resource: H5Reader):
     ``IOResourceManager``.
     """
     xr = optional_import("xarray")
-    # h5netcdf is the streaming-capable engine; import here for a clear error.
-    optional_import("h5netcdf")
+    h5netcdf = optional_import("h5netcdf")
     h5_file = get_h5py_file(resource)
-    return xr.open_dataset(h5_file, engine="h5netcdf")
+    # xarray >= 2026.12 takes any Mapping, as h5py and h5netcdf files are, for
+    # a zarr store, so the file goes in wrapped in a data store, opened as
+    # xarray's h5netcdf engine opens one (phony dims named on access).
+    nc_file = h5netcdf.File(
+        h5_file, mode="r", decode_vlen_strings=True, phony_dims="access"
+    )
+    return xr.open_dataset(xr.backends.H5NetCDFStore(nc_file))
 
 
 def _open_classic_dataset(resource: BinaryReader):
