@@ -86,13 +86,16 @@ class ExplicitSelectCatalog:
     def _with_directions(self, source):
         """The rows stating which way the labels a parent's trim kept run."""
         residuals = getattr(self.parent, "residuals", ())
+        # each file is scanned once, however many of its rows are read
+        files, rows = {}, source.set_index("_patch_row", drop=False)
         for name in self.ranges:
             if not (picked := _selected(residuals, name, source)):
                 continue
 
             def read(row, name=name):
-                rows = source[source["_patch_row"] == row["_patch_row"]]
-                return known_coordinates(self.parent, rows, name).get(row["_patch_row"])
+                held = rows.loc[[row["_patch_row"]]]
+                found = known_coordinates(self.parent, held, name, files)
+                return found.get(row["_patch_row"])
 
             paths = source.get("source_path")
             source = with_directions(source, name, read, picked, paths)

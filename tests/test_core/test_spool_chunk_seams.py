@@ -1180,6 +1180,23 @@ class TestSteplessDirection:
         with pytest.warns(DASCoreWarning, match="Read the 'time' labels"):
             selected.get_coverage("distance")
 
+    def test_window_scans_a_file_once(self, tmp_path, monkeypatch):
+        """A window reads which way its rows run with one scan of their file."""
+        times = (100.0 * x + np.array([5.0, 12, 10, 7, 6]) for x in range(20))
+        dc.write(dc.spool([_patch(x) for x in times]), tmp_path / "a.h5", "DASDAE")
+        spool = dc.spool(tmp_path).update().select(time=(0, 2000))
+        scans, scan = [], dc.scan_payloads
+
+        def counted(*args, **kwargs):
+            scans.append(args)
+            return scan(*args, **kwargs)
+
+        monkeypatch.setattr(dc, "scan_payloads", counted)  # a performance guard
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
+            assert len(spool.select(time=[[0, 2000]])) == 20
+        assert len(scans) <= 2  # for the directions, and for the window
+
     def test_repeated_label_runs_neither_way(self, make):
         """Concatenated labels repeating one run neither way, as they load."""
         spool = make(np.array([10.0, 10]), np.array([9.0, 7, 6]))

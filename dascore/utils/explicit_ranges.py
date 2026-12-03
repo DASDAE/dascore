@@ -287,10 +287,14 @@ def _row_dims(row, name: str, dims_map: Mapping) -> set[str]:
     return set(stated.split(",")) if isinstance(stated, str) else set()
 
 
-def known_coordinates(catalog, rows, name: str) -> dict:
-    """Find exact coordinates, replaying shared-dimension residuals in metadata."""
+def known_coordinates(catalog, rows, name: str, files=None) -> dict:
+    """
+    Find exact coordinates, replaying shared-dimension residuals in metadata.
+
+    ``files`` caches each source file's scanned coordinates across calls.
+    """
     out = {}
-    files = {}
+    files = {} if files is None else files
     residuals = getattr(catalog, "residuals", ())
     selectors = {x for coords, _, _ in residuals for x in coords}
     dims_map = catalog.backend.coord_dims_map() if selectors else {}
