@@ -44,7 +44,7 @@ A coordinate of several segments is stored as several runs, one per segment, eac
 
 A coordinate with more than `dascore.config.max_index_runs` (256) segments is stored by range and segment count only, with a warning naming the file. Anything that needs its runs reads them from the file.
 
-An index written by an older DASCore, whose schema version differs, is deleted and rebuilt when opened, since it is a cache of the files.
+An index written by an older DASCore, whose schema version differs, is emptied and rebuilt in place when opened, since it is a cache of the files (see [Version checks](#version-checks)).
 
 ### What else is kept
 
@@ -60,7 +60,7 @@ An index on `time_min` keeps a narrow selection from reading every row. Overlap 
 
 The index is a cache, and the files are the truth. An update removes rows for deleted files, then rescans new and changed files and replaces their rows, a batch of files per transaction. An update interrupted part way keeps the batches it wrote, each written as the scan moves past it, and the next one scans only the files still missing or changed; an error raised under `on_error="raise"` likewise leaves the batches written before it. A kept batch stores the files it could not read, such as those whose optional dependency is missing, as unreadable; the interrupted update never gives the missing-dependency warning for them, and they are rescanned when they change or under `update(retry_unreadable=True)`. Removing a file removes its patches, attributes, and coordinate links with it. Coordinate definitions nothing uses any more may be kept for reuse.
 
-Patch row numbers are never reused. If you keep a view of a spool across an update, patches that disappeared simply drop out of it; their old row numbers can never point at a newer file's patch.
+Patch row numbers are never reused, even by an index rebuilt for a new schema version. If you keep a view of a spool across an update, patches that disappeared simply drop out of it; their old row numbers can never point at a newer file's patch.
 
 `update(paths=...)` looks only at the given files or folders. Inside them it rescans, prunes, and finds moved files, including files moved in from elsewhere. Files moved out, and changes anywhere else, wait for a full update. This also works on a brand-new index, so you can index a large archive one folder at a time. The exception is an index DASCore just rebuilt, or whose first update was interrupted: it ignores `paths` with a warning and scans everything once.
 
@@ -71,13 +71,13 @@ A directory index remembers the `snap` and `max_shift` settings it was scanned w
 The index checks its schema version before writing anything:
 
 - **Not a DASCore index, or incomplete:** raises an error telling you to delete it. DASCore never tries to repair it.
-- **Older schema version:** rebuilt automatically from the files.
+- **Older schema version:** emptied in place, under the write lock, then rebuilt from the files on first use, which walks the whole directory. The file is never replaced, so every process holding it open or reopening it by path sees the same index, and a process that found it outdated before another rebuilt it uses the rebuilt one. A directory spool unpickled in a worker process reopens the index the same way.
 - **Newer schema version:** left untouched, with an error. Upgrade DASCore, or give the older version its own `index`.
 - **Read-only** (see `dc.spool`'s `index` argument): raises on any version mismatch.
 
 ### Concurrency
 
-Many processes can read the index at once; writes take turns. Setup and updates hold the write lock for the whole transaction and wait up to 30 seconds for it. This relies on the filesystem's locking working correctly, so network filesystems with weak locking are not supported.
+Many processes can read the index at once; writes take turns. Setup, a rebuild, and each batch of an update hold the write lock for their transaction and wait up to 30 seconds for it. Between batches other processes may write, and readers see the batches written so far. This relies on the filesystem's locking working correctly, so network filesystems with weak locking are not supported.
 
 ## Path attributes
 

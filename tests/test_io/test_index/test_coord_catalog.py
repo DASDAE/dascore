@@ -499,7 +499,7 @@ class TestOlderIndex:
         path = tmp_path / "index.sqlite3"
         get_backend(path).close()
         self._as_version_40(path)
-        with pytest.raises(InvalidIndexVersionError, match="delete it and rebuild"):
+        with pytest.raises(InvalidIndexVersionError, match="older than supported"):
             get_backend(path)
 
     def test_directory_spool_rebuilds(self, tmp_path):

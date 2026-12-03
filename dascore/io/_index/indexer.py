@@ -29,7 +29,6 @@ import dascore as dc
 from dascore.compat import UPath
 from dascore.config import config_attr, config_context, get_config
 from dascore.constants import INDEX_NAME, PROGRESS_LEVELS, WARN_LEVELS, ExecutorType
-from dascore.exceptions import InvalidIndexVersionError
 from dascore.io._index.backend import get_backend
 from dascore.io._index.ingest import (
     SourceRecord,
@@ -327,19 +326,33 @@ class DBDirectoryIndexer:
         self.path = Path(coerce_to_local_path(path)).absolute()
         self.index_path = Path(self._find_index_path(index_path))
         self.snap, self.max_shift = snap, get_config().max_shift
-        try:
-            self._backend = get_backend(self.index_path)
-        except InvalidIndexVersionError:
-            # The index is a disposable cache and the file already
-            # identified itself as a dascore spool index of another
-            # schema version; rebuild it rather than asking the user to.
-            self.index_path.unlink()
-            self._backend = get_backend(self.index_path)
-            self._backend.clear()  # marks it rebuilt, not new
+        self._open()
+
+    def _open(self) -> None:
+        """Open the index, as a new indexer or an unpickled one does."""
+        # The index is a disposable cache: one of an older schema version is
+        # emptied in place, under the write lock, and marked rebuilt.
+        self._backend = get_backend(self.index_path, rebuild_outdated=True)
         # Schema creation alone is not a successful directory scan. Read the
         # transactional marker so a new process retries an interrupted first
         # update instead of trusting a merely nonempty SQLite file.
         self._check_decode()
+
+    def __getstate__(self) -> dict:
+        """Pickle without the connection and what was read through it."""
+        state = dict(self.__dict__)
+        for name in ("_backend", "_initial_update_done", "_reset"):
+            state.pop(name, None)
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        """
+        Reopen the index as opening it does: one of an older schema version
+        is rebuilt in place, and the scan marker is read from the file rather
+        than unpickled.
+        """
+        self.__dict__.update(state)
+        self._open()
 
     def _check_decode(self) -> None:
         """
