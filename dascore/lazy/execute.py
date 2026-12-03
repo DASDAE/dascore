@@ -256,11 +256,12 @@ class Step:
         chain holds fixed.
     key
         What a chain compiled with this step is specialized to: the kernel
-        and how many kernels had been registered when it was resolved, the
-        operation's class and id, `static`, the shape and dtype of each of
-        `arrays`, the contract and what it makes of the boxes, and the shape
-        and dtype the metadata stated. None when the chain is not to be
-        reused.
+        and how many kernels had been registered when `key` was first read
+        (it is cached), the operation's class and id, `static`, the shape
+        and dtype of each array in `arrays` (the type of an entry which is
+        not one, and the structure of a container), the contract and what
+        it makes of the boxes, and the shape and dtype the metadata stated.
+        None when the chain is not to be reused.
     """
 
     processor: Any
