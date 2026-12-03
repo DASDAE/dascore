@@ -3220,6 +3220,34 @@ def _carried_columns(
     return carried
 
 
+def _unit_converted_dtypes(dtypes, units, member_units, member_dtypes, opens):
+    """
+    Each output's dtype once loading converts its members to its data units.
+
+    `dtypes` and `units` hold each output's, `member_units` and
+    `member_dtypes` each member's, output by output from `opens`. A member
+    stating other units converts as it loads, which floats integer data.
+    """
+    # patch_assembly imports this module
+    from dascore.utils.patch_assembly import _converted_dtype  # noqa: PLC0415
+
+    owner = np.repeat(np.arange(len(opens)), np.diff(np.r_[opens, len(member_units)]))
+    target = units.to_numpy(dtype=object)[owner]
+    stated = known_only(pd.Series(member_units, dtype=object)).to_numpy()
+    moved = pd.notna(stated) & pd.notna(target) & (stated != target)
+    out, cache = dtypes.copy(), {}
+    for num in np.flatnonzero(moved):
+        output, dtype = owner[num], member_dtypes[num]
+        if not out[output] or not isinstance(dtype, str) or not dtype:
+            continue  # an unknown dtype stays unknown
+        key = (out[output], dtype, stated[num], target[num])
+        if key not in cache:
+            converted = _converted_dtype(dtype, stated[num], target[num])
+            cache[key] = str(np.result_type(np.dtype(out[output]), converted))
+        out[output] = cache[key]
+    return out
+
+
 def _uniform_dtype_str(value, cache: dict[str, str]) -> str:
     """
     The assembled dtype string for a single-dtype partition.
@@ -4045,6 +4073,10 @@ def build_chunk_plan(
     data["output_id"] = np.concatenate(out_ids)
     if has_dtype:
         data["_dtype"] = np.concatenate(dtype_parts)
+        if conflict != "raise" and "data_units" in carried:
+            units = sorted_df["data_units"].to_numpy(dtype=object)[held]
+            args = (carried["data_units"], units, dtype_all[held], opens)
+            data["_dtype"] = _unit_converted_dtypes(data["_dtype"], *args)
     outputs = pd.DataFrame(data)
     unchanged = (
         (np.concatenate(m_lo) == korig_min[src_rows])

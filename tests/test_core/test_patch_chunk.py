@@ -987,6 +987,17 @@ class TestCarriedAttrs:
         assert rows == [get_quantity(x.attrs.data_units) for x in out]
         assert rows == [get_quantity(x) for x in ("m", "m", "km")]
 
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    def test_filled_data_units(self, make_spool, conflict):
+        """A fill of integers converted to other units keeps their fractions."""
+        patches = [self._patch(0, data_units="m"), self._patch(150, data_units="mm")]
+        patches = [x.new(data=x.data.astype(np.int64)) for x in patches]
+        filled = make_spool(patches).fill_gaps(time=0.2, conflict=conflict)
+        (patch,) = filled.chunk(time=None, conflict=conflict)
+        converted = patches[1].convert_units("m")
+        start = converted.get_coord("time").min()
+        assert np.array_equal(patch.select(time=(start, None)).data, converted.data)
+
     def test_raise_polices_the_stretch(self, make_spool):
         """Raising is for the whole stretch, though no output holds two values."""
         spool = make_spool(self._patches(("a", "b")))
