@@ -271,20 +271,47 @@ class TestGetGaps:
             assert gaps["gap_size"].tolist() == [209]
             assert gaps["gap_size"].dtype.kind == "i"
 
-    def test_tied_cells_keep_their_order(self, tmp_path):
-        """Cells starting together are numbered as their first patches come."""
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_tied_sampling_cells_keep_coarser_first(self, tmp_path, reverse):
+        """Cells starting together keep coarser positive sampling first."""
         ranges = [(0.0, 10.0, 1.0), (12.0, 20.0, 1.0)]
         patches = [
             *self._gridded(*ranges, units="s"),
             *self._gridded(*ranges, units="ms"),
         ]
+        if reverse:
+            patches.reverse()
         for spool in self._spools(tmp_path, *patches):
             gaps = spool.get_gaps("time", tolerance=dc.get_quantity("2.5 ms"))
-            # the seconds patches come first, so their cell is the first
-            steps = gaps.sort_values("group_id")["time_step"]
+            # the seconds patches have the coarser sampling
+            ordered = gaps.sort_values("group_id")
+            assert ordered["group_id"].tolist() == [0, 1]
+            steps = ordered["time_step"]
             assert len(steps) == 2 and steps.iloc[0] == pytest.approx(
                 1000 * steps.iloc[1]
             )
+
+    @pytest.mark.parametrize("method", ["get_gaps", "get_coverage"])
+    def test_structural_report_ties_ignore_input_order(self, tmp_path, method):
+        """Distinct distance coordinates break otherwise tied report cells."""
+        patches = [
+            dc.Patch(
+                np.zeros((3, 3)),
+                {"distance": np.array(distance, float), "time": np.array(time, float)},
+                DIMS,
+            )
+            for distance, time in (
+                ([0, 1, 3], [0, 3, 10]),
+                ([0, 1, 3], [20, 23, 30]),
+                ([0, 2, 3], [0, 3, 10]),
+                ([0, 2, 3], [40, 43, 50]),
+            )
+        ]
+        for spool in self._spools(tmp_path, *patches):
+            forward = getattr(spool, method)("time")
+            backward = getattr(spool[::-1], method)("time")
+            assert sorted(forward["group_id"]) == [0, 1]
+            pd.testing.assert_frame_equal(forward, backward)
 
 
 class TestQuantityTolerance:

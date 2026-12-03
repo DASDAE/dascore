@@ -113,7 +113,6 @@ from dascore.utils.chunk_plan import (
     _SOURCE_COLUMNS,
     ChunkPlan,
     _drop_emptied,
-    _drop_patch_local_empty,
     _ensure_patch_row,
     _narrow,
     _precision,
@@ -2963,15 +2962,20 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         base = _ensure_patch_row(self._df.reset_index(drop=True))
         working = base.drop(columns=list(self._drop_columns), errors="ignore")
         key = "_index_row" if "_index_row" in working.columns else "_patch_row"
-        files = {}
-        read = partial(self._read_coord, key=key, files=files)
+        files, names = {}, set()
+
+        def read(row, name):
+            names.add(name)
+            return self._read_coord(row, name, key, files)
+
         paths = base.get("source_path")
-        working = _drop_patch_local_empty(working)
-        picked = _selected(self._catalog.residuals, dim)
-        ways = partial(read, name=dim)
-        working = with_directions(working, dim, ways, picked, paths)
+        residuals = self._catalog.residuals
+        selected = {x for coords, _, _ in residuals for x in coords}
+        working = _drop_emptied(working, selected, read)
+        picked = _selected(residuals, dim)
+        working = with_directions(working, dim, partial(read, name=dim), picked, paths)
         working = self._with_runs(working, dim, read)
-        _warn_read({dim}, files)
+        _warn_read(names, files)
         return working
 
     def get_gaps(

@@ -187,6 +187,9 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
         trimmed = any(_stepless_trim(x, row[lo], row[hi]) for x in stretches or ())
         if (stretches is None or trimmed) and (coord := read(row)) is not None:
             coord = coord.select((row[lo], row[hi]))[0] if trimmed else coord
+            if trimmed and not len(coord):
+                cut.append(index)
+                continue
             stretches = coord._run_records()
         if len(stretches or ()) < 2:
             continue
@@ -3468,13 +3471,16 @@ def _ordered_cells(df: pd.DataFrame, name: str, group_attrs, carried):
     )
     df = _adopt_lone_steps(df, name, cells)
     grouped = df.groupby(cells, sort=False)
-    # each cell's first row, cells as they first appear, which ties keep
-    firsts = sorted((rows[0], label) for label, rows in grouped.indices.items())
-    firsts = {label: row for row, label in firsts}
+    firsts = {label: rows[0] for label, rows in grouped.indices.items()}
     mins = grouped[f"{name}_min"].min()
-    stated = {k: tuple(df[x].iat[v] for x in carried) for k, v in firsts.items()}
+    keys = list(dict.fromkeys([*carried, *_cell_columns(df, name)]))
+    stated = {k: tuple(str(df[x].iat[v]) for x in keys) for k, v in firsts.items()}
+    # Structural values break visible ties; the sampling suffix includes
+    # direction and is stable, unlike the first-seen structural prefix.
+    # Descending suffix order keeps coarser positive sampling first.
     order = sorted(
-        firsts, key=lambda label: (mins[label], [str(x) for x in stated[label]])
+        firsts,
+        key=lambda label: (mins[label], stated[label], -int(label.split("_")[1])),
     )
     codes, labels = pd.factorize(cells.to_numpy())
     place = dict(zip(order, range(len(order)), strict=True))

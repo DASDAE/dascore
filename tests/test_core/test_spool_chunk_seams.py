@@ -898,6 +898,18 @@ class TestSteplessDirection:
         assert len(spool.get_coverage("time")) == 2
         assert not len(spool.get_gaps("time"))
 
+    @pytest.mark.parametrize("method", ["get_gaps", "get_coverage"])
+    def test_tied_report_cells_ignore_input_order(self, make, method):
+        """Opposite directions starting together keep their report group IDs."""
+        times = [
+            np.array(x, float)
+            for x in ([0, 3, 10], [20, 23, 30], [10, 7, 0], [50, 47, 40])
+        ]
+        forward = getattr(make(*times), method)("time")
+        backward = getattr(make(*times[::-1]), method)("time")
+        assert sorted(forward["group_id"]) == [0, 1]
+        pd.testing.assert_frame_equal(forward, backward)
+
     @pytest.mark.parametrize("dtype", ["float64", "int64", "M8[ns]"])
     @pytest.mark.parametrize("sign", [1, -1])
     def test_earlier_patch_wins(self, make, sign, dtype):
@@ -914,9 +926,13 @@ class TestSteplessDirection:
         )
         # a cut gives the shared samples to the same patch
         if dtype == "float64":
-            cut = {len(x.get_array("time")): x for x in spool.cut(time=[[0, 2000]])}
-            assert np.array_equal(cut[3].data, _patch(first).data)
-            assert np.array_equal(cut[1].get_array("time"), expected[-1:])
+            cut = sorted(spool.cut(time=[[0, 2000]]), key=lambda x: x.shape[-1])
+            assert len(cut) == 2
+            tail, head = cut
+            assert np.array_equal(head.get_array("time"), first)
+            assert np.array_equal(head.data, _patch(first).data)
+            assert np.array_equal(tail.get_array("time"), expected[-1:])
+            assert np.array_equal(tail.data, later.data[:, -1:] + 100)
         self._check_reports(spool)
 
     def test_windows_split_by_direction(self, make):
@@ -1100,6 +1116,56 @@ class TestSteplessDirection:
             warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
             assert self._times(spool.chunk(time=None)) == [[12, 10, 7, 6], [7, 9, 10]]
             self._check_same(spool)
+
+    @pytest.mark.parametrize("method", ["select", "cut"])
+    def test_window_keeps_one_unordered_label(self, make, method):
+        """A window leaving one unordered label keeps its sample when merged."""
+        patch = _patch(np.array([5.0, 12, 10, 7, 6]))
+        spool = make(patch)
+        window = getattr(spool, method)(time=[[9, 11]])
+        (selected,) = window
+        assert np.array_equal(selected.get_array("time"), [10.0])
+        assert np.array_equal(selected.data, patch.data[:, 2:3])
+        (merged,) = window.chunk(time=None)
+        assert merged.equals(selected)
+
+    @pytest.mark.parametrize("method", ["select", "cut"])
+    def test_window_between_unordered_labels_is_empty(self, make, method):
+        """A window inside the envelope but between labels returns no patches."""
+        spool = make(np.array([5.0, 12, 10, 7, 6]))
+        window = getattr(spool, method)(time=[[8, 9]])
+        assert list(window) == []
+        assert list(window.chunk(time=None)) == []
+
+    @pytest.mark.parametrize("segmented", [False, True])
+    def test_empty_unordered_selection_has_no_coverage(self, make, segmented):
+        """Selecting between unordered labels leaves no covered range."""
+        coord = get_coord(data=np.array([5.0, 12, 10, 7, 6]))
+        if segmented:
+            other = get_coord(data=np.array([20.0, 23, 26]))
+            coord = get_coord(
+                runs=(*coord.runs, *other.runs),
+                sources={**coord.sources, **other.sources},
+            )
+        spool = make(_patch(coord)).select(time=(8, 9))
+        if segmented:
+            # Only segmented coordinates have indexed runs that clip contents.
+            assert spool.get_contents().empty
+        assert spool.get_coverage("time").empty
+        assert spool.chunk_plan(time=None).outputs.empty
+
+    def test_report_warns_for_read_coordinate(self, tmp_path):
+        """The read warning names the coordinate whose labels the report read."""
+        patch = dc.Patch(
+            np.zeros((4, 5)),
+            {"distance": np.arange(4.0), "time": np.array([5.0, 12, 10, 7, 6])},
+            DIMS,
+        )
+        spool = TestSteplessWindows._spool("directory", tmp_path, patch)
+        # a trim of time labels in no order is read, whichever dim is reported
+        selected = spool.select(time=(6, 12))
+        with pytest.warns(DASCoreWarning, match="Read the 'time' labels"):
+            selected.get_coverage("distance")
 
     def test_repeated_label_runs_neither_way(self, make):
         """Concatenated labels repeating one run neither way, as they load."""
