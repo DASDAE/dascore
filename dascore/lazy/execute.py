@@ -247,15 +247,20 @@ class Step:
     Attributes
     ----------
     arrays
-        The arrays of the plan, wherever in it they are, in a fixed order;
-        a compiled chain is handed them as arguments.
+        In a fixed order, the plan's arrays (in its values, and in plain
+        tuples, lists, dicts and named tuples inside them, not subclasses)
+        and the entries the processor names in `plan_arrays`, arrays or
+        not; a compiled chain is handed them as arguments.
     static
-        The plan without its arrays, which a compiled chain holds fixed.
+        The plan with each of `arrays` replaced by a slot, which a compiled
+        chain holds fixed.
     key
-        What a chain compiled with this step is specialized to: the kernel,
-        the operation's id, `static`, the shape and dtype of each array,
-        the contract and what it makes of the boxes, and the shape and
-        dtype the metadata stated. None when the chain is not to be reused.
+        What a chain compiled with this step is specialized to: the kernel
+        and how many kernels had been registered when it was resolved, the
+        operation's class and id, `static`, the shape and dtype of each of
+        `arrays`, the contract and what it makes of the boxes, and the shape
+        and dtype the metadata stated. None when the chain is not to be
+        reused.
     """
 
     processor: Any
