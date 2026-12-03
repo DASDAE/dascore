@@ -994,8 +994,11 @@ class PatchAssembler:
         cannot be named without reading it, when a source is no longer
         what the index recorded, or when a file did not deliver the array
         its row predicted, so the caller can start over on the patch path.
+        Members in other units, the same quantity spelled otherwise (1 m
+        and 100 cm) included, load as patches, which converts them.
         """
-        if len({meta.attrs.data_units for meta in metas}) > 1:
+        units = metas[0].attrs.data_units
+        if not all(units_match(x.attrs.data_units, units) for x in metas[1:]):
             return None
         dims = metas[0].dims
         axis = dims.index(merge_dim)

@@ -2133,7 +2133,8 @@ class TestConformBoundaryPolicy:
         at all, and conform's own default reports it rather than
         quietly returning an empty spool.
         """
-        # follows `patch`, since one covering the same times is no member
+        # starts where `patch` ends: a patch covering the same times would be
+        # no member of the merge, so its key could not be dropped
         time = patch.get_coord("time")
         other = patch.update_attrs(acquisition_key="DAS.R2D1..OTHER")
         other = other.update_coords(time_min=time.max() + time.step)
@@ -2141,6 +2142,21 @@ class TestConformBoundaryPolicy:
         assert "acquisition_key" not in merged.get_contents().columns
         with pytest.raises(UnresolvedPatchError, match="does not describe"):
             merged.attach_inventory(path_epochs).conform_to_inventory()
+
+    def test_a_patch_the_merge_covers_keeps_the_key(self, patch, path_epochs):
+        """
+        A patch covering the same times as an earlier one is no member.
+
+        Its key conflicts with nothing, so the row keeps the first patch's,
+        as the merged patch does, and conform resolves it.
+        """
+        other = patch.update_attrs(acquisition_key="DAS.R2D1..OTHER")
+        merged = dc.spool([patch, other]).chunk(time=None, group="tag", conflict="drop")
+        assert merged.get_contents()["acquisition_key"].tolist() == ["DAS.R2D1..RAW"]
+        assert merged[0].attrs.acquisition_key == "DAS.R2D1..RAW"
+        conformed = merged.attach_inventory(path_epochs).conform_to_inventory()
+        alone = dc.spool(patch).attach_inventory(path_epochs).conform_to_inventory()
+        assert conformed == alone
 
 
 class TestConformMembership:

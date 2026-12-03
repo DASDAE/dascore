@@ -853,15 +853,11 @@ class TestChunkMerge:
 class TestCarriedAttrs:
     """Each output's row states what its loaded patch carries (#986)."""
 
-    # what contiguous patches hold, by the attr's kind
+    # what contiguous patches hold, by the attr's kind, missing ones included
     values = (
-        ("a", "b"),
-        (1, 2),
-        (1.5, 2.5),
-        (np.datetime64("2020-01-01", "ns"), np.datetime64("2021-01-01", "ns")),
         ("a", None, "", "b"),
-        ("", None, "b"),
         (1, None, 2),
+        (np.datetime64("2020-01-01", "ns"), np.datetime64("2021-01-01", "ns")),
     )
 
     @staticmethod
@@ -892,9 +888,7 @@ class TestCarriedAttrs:
         def make(patches):
             if request.param == "memory":
                 return dc.spool(patches)
-            for num, patch in enumerate(patches):
-                patch.io.write(tmp_path / f"{num}.h5", "dasdae")
-            return dc.spool(tmp_path).update()
+            return _write_spool(tmp_path, patches)
 
         return make
 
@@ -923,14 +917,24 @@ class TestCarriedAttrs:
     @pytest.mark.parametrize(
         "conflict, expected",
         (
-            ("keep_first", ["a", "a", "b", "b", "b"]),
-            ("drop", ["a", None, "b", "b", "b"]),
+            ("keep_first", ["a", "a", "b", "b", "b", "b"]),
+            ("drop", ["a", None, "b", "b", "b", "b"]),
         ),
     )
     def test_outputs_spanning_patches(self, make_spool, conflict, expected):
-        """An output spanning patches applies the policy to its own alone."""
+        """An output spanning patches, overlapping others, applies the policy alone."""
         spool = make_spool(self._patches(("a", "b", "b")))
-        out = spool.chunk(time=0.07, keep_partial=True, conflict=conflict)
+        # 70 ms windows every 50 ms: a, a beside b, b, b beside b, b, b
+        out = spool.chunk(time=0.07, overlap=0.02, keep_partial=True, conflict=conflict)
+        self._check(out, expected)
+
+    @pytest.mark.parametrize(
+        "conflict, expected", (("keep_first", ["b", "b"]), ("drop", ["b", None]))
+    )
+    def test_stated_then_missing(self, make_spool, conflict, expected):
+        """A member missing the value the one before it states conflicts with it."""
+        spool = make_spool(self._patches(("b", "b", None)))
+        out = spool.chunk(time=0.15, keep_partial=True, conflict=conflict)
         self._check(out, expected)
 
     @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
@@ -942,19 +946,6 @@ class TestCarriedAttrs:
         self._check(out, [None, None])
         ends = spool.chunk(time=0.2, keep_partial=True, conflict=conflict)
         self._check(ends, [None, "b"])
-
-    @pytest.mark.parametrize(
-        "conflict, expected",
-        (
-            ("keep_first", ["a", "a", "a", "a", "b"]),
-            ("drop", ["a", "a", None, None, "b"]),
-        ),
-    )
-    def test_overlapping_windows(self, make_spool, conflict, expected):
-        """Windows which overlap each carry their own patches' value."""
-        patches = self._patches(("a", "b"))
-        out = make_spool(patches).chunk(time=0.06, overlap=0.03, conflict=conflict)
-        self._check(out, expected)
 
     @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
     def test_emptied_patch_does_not_count(self, make_spool, conflict):
@@ -998,6 +989,71 @@ class TestCarriedAttrs:
         start = converted.get_coord("time").min()
         assert np.array_equal(patch.select(time=(start, None)).data, converted.data)
 
+    def _in_units(self, units, dtypes, descending=False):
+        """Contiguous patches, each in one of `units` and `dtypes`."""
+        patches = self._patches(units, name="data_units", descending=descending)
+        return [x.new(data=x.data.astype(y)) for x, y in zip(patches, dtypes)]
+
+    def _check_dtypes(self, spool):
+        """Each row states the dtype and data units its patch loads in."""
+        contents = spool.get_contents()
+        assert list(contents["dtype"]) == [str(x.data.dtype) for x in spool]
+        rows = [get_quantity(x) for x in self._stated(contents["data_units"])]
+        assert rows == [get_quantity(x.attrs.data_units) for x in spool]
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    @pytest.mark.parametrize(
+        "units, dtypes, descending",
+        (
+            (("m", "mm"), ("int64", "int64"), False),  # integers convert to floats
+            (("m", "mm"), ("float64", "float32"), False),  # the float64 holds both
+            (("m", "mm", "km"), ("float32", "int16", "float32"), False),
+            (("m", "m", "cm"), ("int8", "uint8", "float16"), False),  # in load order
+            (("m", "m", "cm"), ("int8", "uint8", "float16"), True),  # top down
+            (("m", "100 cm"), ("int16", "int16"), False),  # one quantity
+        ),
+        ids=str,
+    )
+    def test_dtype(self, make_spool, units, dtypes, descending, conflict):
+        """Rows state the dtype loading members converted to one unit gives."""
+        spool = make_spool(self._in_units(units, dtypes, descending))
+        for kwargs in ({"time": None}, {"time": 0.15, "keep_partial": True}):
+            self._check_dtypes(spool.chunk(conflict=conflict, **kwargs))
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    def test_cut_data_units(self, make_spool, conflict):
+        """A cut window joining integers in two units states what it loads."""
+        spool = make_spool(self._in_units(("m", "mm"), ("int64", "int64")))
+        start = spool.get_contents()["time_min"].min()
+        ms = np.timedelta64(1, "ms")
+        windows = [(10, 50), (50, 150), (120, 160)]
+        windows = np.array([[start + a * ms, start + b * ms] for a, b in windows])
+        self._check_dtypes(spool.cut(time=windows, conflict=conflict))
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    def test_units_which_cannot_convert(self, make_spool, conflict):
+        """Units no conversion joins fail loading their output, not the others."""
+        bad = self._in_units(("m", "s"), ("int32", "int32"))
+        bad = [x.update_attrs(tag="bad") for x in bad]
+        good = self._patch(0, data_units="m", tag="good")
+        out = make_spool([*bad, good]).chunk(time=None, conflict=conflict)
+        assert out.select(tag="good")[0].attrs.tag == "good"
+        with pytest.raises(UnitError):
+            out.select(tag="bad")[0]
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    def test_cut_units_which_cannot_convert(self, make_spool, conflict):
+        """A cut its tolerance joins across a gap is one window, failing to load."""
+        patches = [self._patch(0, data_units="m"), self._patch(110, data_units="s")]
+        spool = make_spool(patches)
+        start = spool.get_contents()["time_min"].min()
+        ms = np.timedelta64(1, "ms")
+        window = np.array([[start, start + 209 * ms]])
+        out = spool.cut(time=window, tolerance=20 * ms, conflict=conflict)
+        assert len(out) == 1
+        with pytest.raises(UnitError):
+            out[0]
+
     def test_raise_polices_the_stretch(self, make_spool):
         """Raising is for the whole stretch, though no output holds two values."""
         spool = make_spool(self._patches(("a", "b")))
@@ -1006,10 +1062,11 @@ class TestCarriedAttrs:
                 spool.chunk(time=0.1, **kwargs)
 
     def test_dropped_everywhere(self, make_spool):
-        """An attr no output carries is no column."""
-        spool = make_spool(self._patches(("a", "b")))
-        out = spool.chunk(time=None, conflict="drop")
-        assert "foo" not in out.get_contents().columns
+        """An attr no output carries is no column, of the plan or the contents."""
+        spool = make_spool(self._patches(("a", "b", "c")))
+        kwargs = {"time": 0.15, "keep_partial": True, "conflict": "drop"}
+        assert "foo" not in spool.chunk_plan(**kwargs).outputs.columns
+        assert "foo" not in spool.chunk(**kwargs).get_contents().columns
 
     def test_dropped_coordinate(self, make_spool):
         """A coordinate every output drops leaves no envelope behind as an attr."""
