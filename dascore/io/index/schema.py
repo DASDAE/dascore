@@ -274,8 +274,8 @@ class CoordDefRow(NamedTuple):
     # where the summary said nothing of them.
     run_count: int | None
     # 1 where a coordinate with no step ascends, -1 where it descends, 0
-    # where its labels run neither way; NULL for one sample, and where the
-    # step's sign says it.
+    # where its labels run neither way; NULL for one sample, for unknown or
+    # text labels, and where the step's sign says it.
     direction: int | None
 
 

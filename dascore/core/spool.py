@@ -669,10 +669,11 @@ def _warn_read(names, files: dict) -> None:
     if not files:
         return
     msg = (
-        f"Planning read the {', '.join(map(repr, sorted(names)))} labels "
-        f"of {len(files)} file(s), since the index holds only the ends "
-        "of a coordinate with no step. To plan from the index alone, "
-        "write the data on a grid, eg snapped with Spool.snap_coords."
+        f"Read the {', '.join(map(repr, sorted(names)))} labels of "
+        f"{len(files)} file(s), since the index holds only the ends and "
+        "direction of a coordinate with no step. To plan or report from "
+        "the index alone, write the data on a grid, eg snapped with "
+        "Spool.snap_coords."
     )
     warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
 
@@ -2709,6 +2710,13 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         outputs = working.drop(
             columns=["_patch_row", *_SOURCE_COLUMNS], errors="ignore"
         ).assign(output_id=ids, **(stamp or {}))
+        # a trim of labels in no order may run one way, which a plan or
+        # report on the output reads (`with_directions`)
+        trimmed = working.get("_modified", pd.Series(False, index=working.index))
+        trimmed = trimmed.fillna(False).to_numpy(dtype=bool)[:, None]
+        ways = [x for x in outputs if x.startswith("_") and x.endswith("_direction")]
+        if ways:
+            outputs[ways] = outputs[ways].mask(trimmed & (outputs[ways] == 0))
         members = pd.DataFrame(
             {
                 "output_id": ids,
@@ -2790,29 +2798,35 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # a member a selection emptied holds nothing to plan
         selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
         working = _drop_emptied(working, selected, read)
-        working = with_directions(working, read, base.get("source_path"))
+        # which way what a selection kept runs, of the planned coordinates
+        # and of those the outputs carry
+        for name in dict.fromkeys([dim, *cut_dims, *selected]):
+            if name is not None:
+                ways = partial(read, name=name)
+                working = with_directions(working, name, ways, base.get("source_path"))
         # a sample or relative selection resolves against the whole patch at
         # load, so its runs cannot be planned apart
         local = any(s or r for _, s, r in self._catalog.residuals)
         for name in (dim, *cut_dims) if cut and dim is not None and not local else ():
-            working = self._with_runs(working, name, modified=True)
+            working = self._with_runs(working, name, read, modified=True)
         if labels and dim is not None:
             working = with_labels(working, dim, partial(read, name=dim))
         _warn_read(names, files)
         base = base[base["_patch_row"].isin(working["_patch_row"])]
         return base.reset_index(drop=True), working.reset_index(drop=True)
 
-    def _with_runs(self, df: pd.DataFrame, dim: str, modified=False) -> pd.DataFrame:
+    def _with_runs(self, df: pd.DataFrame, dim: str, read, modified=False):
         """
         The relation with each patch cut at the gaps between its segments.
 
         The index states a coordinate's runs (see
         [`with_runs`](`dascore.utils.chunk_plan.with_runs`)); one stored
-        without them, past `max_index_runs`, is read from its source.
+        without them, past `max_index_runs`, or trimmed where it runs in no
+        order, is read from its source with ``read(row, dim)``.
         """
         if df.empty or "_patch_row" not in df.columns:
             return df
-        catalog, files = self._catalog, {}
+        catalog = self._catalog
         residuals, key = catalog.residuals, "_index_row"
         key = key if key in df.columns else "_patch_row"
         indexed = catalog.backend.coord_runs(dim, df[key].dropna().unique())
@@ -2820,7 +2834,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             # a sample or relative selection resolves against the loaded
             # coordinate, which the stored runs do not know, so it is read
             indexed = dict.fromkeys(indexed)
-        read = partial(self._read_coord, name=dim, key=key, files=files)
+        read = partial(read, name=dim)
         return with_runs(df, dim, indexed, read, modified=modified, key=key)
 
     def _read_coord(self, row, name: str, key: str | None, files: dict):
@@ -2923,29 +2937,30 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         )
         return plan
 
-    def _report_relation(self) -> pd.DataFrame:
+    def _report_relation(self, dim: str) -> pd.DataFrame:
         """
-        Return the relation a gap report reads: the rows the spool presents.
+        Return the relation a gap report on ``dim`` reads: the rows the spool
+        presents, cut at their segments.
 
         Unlike [`_plan_frames`](`dascore.core.spool.Spool._plan_frames`)
         a plan-backed spool is never collapsed to its members. Chunk
         collapses because re-planning a dimension replaces the plan; a
         report describes the patches the spool actually holds, so it
         reads the plan's outputs. The catalog has already replayed residual
-        selections into those envelopes. No dimension is needed: the whole
-        relation is returned and the caller picks its columns.
+        selections into those envelopes. The whole relation is returned and
+        the caller picks its columns. A row a trim may have put in order is
+        read to tell which way ``dim`` runs.
         """
         base = _ensure_patch_row(self._df.reset_index(drop=True))
         working = base.drop(columns=list(self._drop_columns), errors="ignore")
-        files, names = {}, set()
-
-        def read(row, name):
-            names.add(name)
-            return self._read_coord(row, name, "_patch_row", files)
-
+        key = "_index_row" if "_index_row" in working.columns else "_patch_row"
+        files = {}
+        read = partial(self._read_coord, key=key, files=files)
         paths = base.get("source_path")
-        working = with_directions(_drop_patch_local_empty(working), read, paths)
-        _warn_read(names, files)
+        working = _drop_patch_local_empty(working)
+        working = with_directions(working, dim, partial(read, name=dim), paths)
+        working = self._with_runs(working, dim, read)
+        _warn_read({dim}, files)
         return working
 
     def get_gaps(
@@ -3042,7 +3057,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert late.get_gaps(tolerance=1.5).empty
         """
         out = build_gap_frame(
-            self._with_runs(self._report_relation(), dim),
+            self._report_relation(dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3124,7 +3139,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert (random_spool().get_coverage()["coverage"] == 1).all()
         """
         out = build_coverage_frame(
-            self._with_runs(self._report_relation(), dim),
+            self._report_relation(dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -4106,7 +4121,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 # a plan's outputs state a placeholder coordinate dtype
                 # for the same reason they state no def key
                 *[c for c in df.columns if _private(c, "_coord_dtype")],
-                # a trim to one label, or to even ones, leaves it stated
+                # a trim to one label, or to evenly spaced ones, keeps the
+                # source's direction, which the patch it loads states as None
                 *[c for c in df.columns if _private(c, "_direction")],
                 # what a coordinate spanned before this view trimmed it
                 # says how the view reached its envelopes, not what the

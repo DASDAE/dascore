@@ -233,11 +233,14 @@ def _as_plan_units(patch, kwargs, row) -> dict:
         numeric = is_range(ranged) and all(
             v is None
             or v is Ellipsis
-            or isinstance(v, int | float | np.integer | np.floating)
+            or (
+                isinstance(v, int | float | np.integer | np.floating)
+                and not isinstance(v, np.timedelta64)
+            )  # numpy counts it an integer
             for v in ranged
         )
         # only numeric magnitudes carry the plan's unit; time trims are
-        # absolute datetimes and pass through untouched
+        # absolute datetimes or durations and pass through untouched
         if name not in coord_map or no_units or not numeric:
             out[name] = value
             continue
