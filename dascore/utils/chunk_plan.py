@@ -3474,7 +3474,11 @@ def _ordered_cells(df: pd.DataFrame, name: str, group_attrs, carried):
     firsts = {label: rows[0] for label, rows in grouped.indices.items()}
     mins = grouped[f"{name}_min"].min()
     keys = list(dict.fromkeys([*carried, *_cell_columns(df, name)]))
-    stated = {k: tuple(str(df[x].iat[v]) for x in keys) for k, v in firsts.items()}
+    # each value's text, then its type, so 1.5 and "1.5" stay apart
+    stated = {
+        k: tuple((str(y := df[x].iat[v]), type(y).__name__) for x in keys)
+        for k, v in firsts.items()
+    }
     # Structural values break visible ties; the sampling suffix includes
     # direction and is stable, unlike the first-seen structural prefix.
     # Descending suffix order keeps coarser positive sampling first.

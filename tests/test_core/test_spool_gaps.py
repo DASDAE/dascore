@@ -313,6 +313,22 @@ class TestGetGaps:
             assert sorted(forward["group_id"]) == [0, 1]
             pd.testing.assert_frame_equal(forward, backward)
 
+    @pytest.mark.parametrize("method", ["get_gaps", "get_coverage"])
+    def test_typed_group_ties_ignore_input_order(self, tmp_path, method):
+        """A group value and its text break otherwise tied report cells."""
+        times = ([0.0, 1, 2], [12.0, 13, 14], [0.0, 1, 2], [22.0, 23, 24])
+        patches = [
+            dc.Patch(np.zeros((2, 3)), {"distance": [0, 1], "time": time}, DIMS)
+            for time in times
+        ]
+        shots = (1.5, 1.5, "1.5", "1.5")
+        patches = [x.update_attrs(shot=y) for x, y in zip(patches, shots)]
+        for spool in self._spools(tmp_path, *patches):
+            forward = getattr(spool, method)("time", group="shot")
+            backward = getattr(spool[::-1], method)("time", group="shot")
+            assert sorted(forward["group_id"]) == [0, 1]
+            pd.testing.assert_frame_equal(forward, backward)
+
 
 class TestQuantityTolerance:
     """Reports whose tolerance is stated in the coordinate's own units."""
