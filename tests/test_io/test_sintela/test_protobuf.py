@@ -2173,6 +2173,7 @@ class TestWindowedTimeseriesReads:
             assert actual[0].equals(expected, only_required_attrs=True)
             assert spooled[0].equals(expected, only_required_attrs=True)
             _assert_bounded_storage(actual[0].data)
+            # Relative spool selections trim only after materializing the patch.
             if selectors.get("samples"):
                 _assert_bounded_storage(spooled[0].data)
 

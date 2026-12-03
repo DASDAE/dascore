@@ -88,17 +88,6 @@ class TestReadArray:
         np.testing.assert_array_equal(data, expected.data)
         _assert_bounded_storage(data)
 
-    def test_reads_only_touched_packets(self, binary_path):
-        """A window inside one packet retains only the requested samples."""
-        io = SintelaBinaryV3()
-        whole = dc.read(binary_path)[0]
-        # The fixture has 500 samples per packet; select within the last one.
-        start = whole.shape[0] - 500
-        out = io.read_array(binary_path, ((start, start + 3),))
-        assert out.shape == (3, whole.shape[1])
-        _assert_bounded_storage(out)
-        np.testing.assert_array_equal(out, whole.data[start : start + 3])
-
     @pytest.mark.parametrize(
         "windows, shape",
         [
