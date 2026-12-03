@@ -1251,6 +1251,55 @@ class TestSteplessDirection:
         assert [len(x.get_coverage("time")) for x in views] == counts == [2, 3]
         assert [len(x.get_gaps("time")) for x in views] == [0, 0]
 
+    def test_dropping_nan_puts_labels_in_order(self, make):
+        """A selection dropping a NaN label runs the way the rest do."""
+        down, up = np.array([10.0, 8, 7.5, 7, np.nan]), np.array([7.0, 8, 9.75, 13])
+        spool = make(down, up).select(time=(7, 13))
+        merged = sorted(self._times(spool.chunk(time=None)))
+        assert merged == [[7, 8, 9.75, 13], [10, 8, 7.5, 7]]
+        self._check_same(spool)
+        # so does a window after it
+        self._check_same(spool.select(time=[[7, 10]]))
+
+    def test_window_keeping_nan_runs_neither_way(self, make):
+        """A window holding a NaN label runs neither way, as it loads."""
+        spool = make(np.array([10.0, 8, 7, 1, np.nan])).select(time=[[1, 10]])
+        spool = spool + dc.spool([_patch(np.array([6.5, 8, 9.75, 13]))])
+        loaded = dc.spool([*spool])
+        merged = [self._times(x.chunk(time=None)) for x in (spool, loaded)]
+        np.testing.assert_equal(merged[0], merged[1])  # NaN labels alike
+        assert len(spool.get_coverage("time")) == len(loaded.get_coverage("time"))
+
+    def test_selection_keeping_one_label_runs_no_way(self, make):
+        """A selection keeping one label of a descending patch states no way."""
+        spool = make(np.array([10.0, 8, 7, 1])).select(time=(6.5, 7.5))
+        self._check_same(spool, _patch(np.array([6, 7, 9.2, 13])))
+
+    def test_concatenated_segments_keep_their_gap(self, make):
+        """A concatenation's segments with no step report the gap between them."""
+        joined = make(np.array([0.0, 2, 3, 7]), np.array([10.0, 11, 15, 16]))
+        joined = joined.concatenate(time=None)
+        spool = joined + dc.spool([_patch(np.array([10.0, 6, 3, 2]))])
+        gaps = spool.get_gaps("time")[["time_min", "time_max"]].to_numpy().tolist()
+        loaded = dc.spool([*spool]).get_gaps("time")[["time_min", "time_max"]]
+        assert gaps == loaded.to_numpy().tolist() == [[7, 10]]
+        # and a selection of them reads which way what it keeps runs
+        trimmed = joined.select(time=(6.5, 11))
+        self._check_same(trimmed, _patch(np.array([11.0, 6, 3, 2])))
+
+    def test_overlapping_grids_concatenated_read_no_file(self, tmp_path):
+        """Concatenating overlapping grids plans and reports from the index."""
+        patches = [_patch(np.arange(10.0)), _patch(np.arange(5.0, 15))]
+        spool = TestSteplessWindows._spool("directory", tmp_path, *patches)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DASCoreWarning)  # labels out of order
+            joined = spool.concatenate(time=None)
+        for path in tmp_path.glob("*.h5"):
+            path.unlink()  # so any read fails
+        assert len(joined.chunk_plan(time=None).outputs) == 1
+        assert len(joined.get_coverage("time")) == 1
+        assert joined.get_gaps("time").empty
+
 
 class TestPlanRecords:
     """chunk_plan says why each output starts, and what the fit did."""

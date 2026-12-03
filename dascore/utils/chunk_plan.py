@@ -182,9 +182,9 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
     for index in np.flatnonzero(candidates.to_numpy()):
         row = df.iloc[index]
         stretches = indexed[row[key]]
-        # a trim of a segment in no order may run one way, as the trimmed
-        # coordinate's own segments say
-        trimmed = any(_unordered_trim(x, row[lo], row[hi]) for x in stretches or ())
+        # a trim of a segment with no step may change which way it runs (it
+        # may keep one label), as the trimmed coordinate's own segments say
+        trimmed = any(_stepless_trim(x, row[lo], row[hi]) for x in stretches or ())
         if (stretches is None or trimmed) and (coord := read(row)) is not None:
             coord = coord.select((row[lo], row[hi]))[0] if trimmed else coord
             stretches = coord._run_records()
@@ -202,9 +202,9 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
     return cut, out
 
 
-def _unordered_trim(run, low, high) -> bool:
-    """Whether the envelope ``low`` to ``high`` trims a run of labels in no order."""
-    return run.step is None and run.direction == 0 and (run.min < low or run.max > high)
+def _stepless_trim(run, low, high) -> bool:
+    """Whether the envelope ``low`` to ``high`` trims a run of labels with no step."""
+    return run.step is None and (run.min < low or run.max > high)
 
 
 def with_runs(df, dim: str, indexed, read, modified=False, key="_patch_row"):
@@ -288,39 +288,70 @@ def with_labels(df: pd.DataFrame, dim: str, read) -> pd.DataFrame:
     return out.drop(index=empty)
 
 
-def with_directions(df: pd.DataFrame, name: str, read, paths=None) -> pd.DataFrame:
+def with_directions(df, name: str, read, picked=0, paths=None) -> pd.DataFrame:
     """
-    The relation with each row a trim may have put in order stating which
-    way its ``name`` coordinate runs.
+    The relation with each row stating which way its ``name`` labels run
+    as they load, where a trim may have changed it.
 
-    A trim of labels with no step running one way runs that way, but one
-    of labels in no order may run either. Such a row, as a selection may
-    be, is read with ``read(row)``, which gives its coordinate as it loads,
-    or None where its source can't say. So is a plan's output stating no
-    direction, as one holding part of such a row does. ``paths`` holds each
-    row's source path, where known.
+    The index states the way of a whole coordinate with no step, which a
+    trim keeps only where it keeps several labels running one way: a
+    trim may keep one label, and dropping NaNs may put labels in order.
+    ``picked`` says how a selection or trim of ``name`` reached the rows
+    (see `_unsure_ways`), those it trimmed being ``_modified``. A row whose
+    way it may have changed is read with ``read(row)``, which gives its
+    coordinate as it loads, or None where its source can't say; so is a
+    plan's output stating no way. ``paths`` holds each row's source path,
+    where known.
     """
     if df.empty or not {f"{name}_{x}" for x in ("min", "max", "step")} <= set(df):
         return df
-    col, low, high = f"_{name}_direction", df[f"{name}_min"], df[f"{name}_max"]
-    stated = df.get(col, pd.Series(np.nan, index=df.index))
-    ways = pd.to_numeric(stated).to_numpy(dtype=float, copy=True)
-    stale = (np.isnan(ways) | (ways == 0)) & (low != high).to_numpy()
-    stale &= (df[f"{name}_step"].isna() & low.notna()).to_numpy()
-    if not stale.any():
-        return df
-    trimmed = df.get("_modified", pd.Series(False, index=df.index))
-    trimmed = trimmed.fillna(False).to_numpy(dtype=bool)
-    paths = pd.Series("", index=df.index) if paths is None else paths
-    planned = paths.reindex(df.index).astype(str).str.startswith("plan://")
-    # a plan states the way of what it loads, unless it could not tell
-    stale &= (np.isnan(ways) & (trimmed | planned)) | ((ways == 0) & trimmed)
+    col = f"_{name}_direction"
+    ways, several = _stated_ways(df, name), _stepless(df, name)
+    stale = _unsure_ways(df, name, picked)
+    if paths is not None and (unknown := several & np.isnan(ways)).any():
+        planned = paths.reindex(df.index).astype(str).str.startswith("plan://")
+        stale |= unknown & planned.to_numpy()
     for num in np.flatnonzero(stale):
         if (coord := read(df.iloc[num])) is not None:
-            values = np.asarray(coord.values)
-            values = values[(values >= low.iloc[num]) & (values <= high.iloc[num])]
-            ways[num] = _run_way(values) if values.dtype.kind in "iufmM" else np.nan
-    return df.assign(**{col: ways})
+            ways[num] = _run_way(np.asarray(coord.values))
+    return df.assign(**{col: ways}) if stale.any() else df
+
+
+def _stated_ways(df: pd.DataFrame, name: str) -> np.ndarray:
+    """Each row's stated direction along ``name``, NaN where none."""
+    stated = df.get(f"_{name}_direction", pd.Series(np.nan, index=df.index))
+    return pd.to_numeric(stated).to_numpy(dtype=float, copy=True)
+
+
+def _stepless(df: pd.DataFrame, name: str) -> np.ndarray:
+    """Which rows hold several ``name`` labels with no step."""
+    low, high = df[f"{name}_min"], df[f"{name}_max"]
+    return (df[f"{name}_step"].isna() & low.notna() & (low != high)).to_numpy()
+
+
+def _selected(residuals, name: str) -> int:
+    """
+    How ``residuals`` select ``name``: 0 not at all, 1 by values, which mark
+    the rows they trim, 2 by samples or relative values, which do not.
+    """
+    reached = [samples or relative for coords, samples, relative in residuals]
+    reached = [x for x, (coords, _, _) in zip(reached, residuals) if name in coords]
+    return 0 if not reached else 2 if any(reached) else 1
+
+
+def _unsure_ways(df: pd.DataFrame, name: str, picked: int) -> np.ndarray:
+    """
+    Which rows' stated directions a selection or trim of ``name`` may have
+    changed (``picked``, as `_selected` says, or 1 for a plan's trim): any
+    trimmed row with no step, and any it reached stating no way, since a
+    selection keeps all of an untrimmed row running one way.
+    """
+    if not picked or picked == 2:
+        return _stepless(df, name) & bool(picked)
+    ways = _stated_ways(df, name)
+    trimmed = df.get("_modified", pd.Series(False, index=df.index))
+    trimmed = trimmed.fillna(False).to_numpy(dtype=bool)
+    return _stepless(df, name) & (trimmed | ~np.isin(ways, (-1.0, 1.0)))
 
 
 def _run_way(values: np.ndarray) -> float:
@@ -1910,10 +1941,8 @@ def _sampling_group(step: pd.Series, tolerance: float) -> pd.Series:
     return pd.Series(labels, index=step.index)
 
 
-def _cell_tolerance(tolerance: GapTolerance | None, sub, name):
+def _cell_tolerance(tolerance: GapTolerance, sub, name):
     """Resolve an absolute tolerance into one cell's own units."""
-    if tolerance is None:
-        return None
     units = sub[f"_{name}_units"].iloc[0] if f"_{name}_units" in sub else ...
     return tolerance.resolve(sub[f"{name}_min"].dtype, units, name)
 
@@ -4500,7 +4529,7 @@ def build_concat_plan(
             data[unit_col] = known.groupby(codes, sort=True).first().to_numpy()
         if step_name in sorted_df.columns:
             data[step_name] = _concatenated_steps(sorted_df, codes, name)
-            if sorted_df[step_name].isna().any():
+            if pd.isnull(data[step_name]).any():  # which way those with no step run
                 ways = _concatenated_directions(sorted_df, codes, name)
                 data[f"_{name}_direction"] = ways
     if "dims" in sorted_df.columns:
@@ -5429,30 +5458,71 @@ def _owned(df, same, name, req, pos, join, spans, ways):
     return lo, hi, keep
 
 
-def _trimmed_coordinates(df, positions, catalog, sources, dim) -> dict:
-    """The ``dim`` coordinates of the rows of `df` at ``positions``, by patch row."""
-    held = sources["_patch_row"].isin(df["_patch_row"].iloc[np.unique(positions)])
-    return known_coordinates(catalog, sources[held], dim)
+def _clipped_pieces(df, dim, req, pos, edge, found, ends=None):
+    """
+    Each window's piece of its row at ``pos`` along ``dim``, from ``ends``
+    (else the row's envelope): its first and last labels in the window, and
+    whether it holds any. ``found`` holds, by patch row, the coordinates
+    of the rows the windows trim.
+    """
+    has, mins, maxs, spans, bounds = edge
+    lo, hi = (mins[pos], maxs[pos]) if ends is None else ends
+    held = np.ones(len(pos), dtype=bool)
+    trim = np.flatnonzero(has[pos] & ~spans[req])
+    low, high = bounds(req[trim], pos[trim])
+    low, high = np.maximum(low, lo[trim]), np.minimum(high, hi[trim])
+    units = df.get(f"_{dim}_units", pd.Series(None, index=df.index))
+    order = np.argsort(pos[trim], kind="stable")
+    for at in np.split(order, np.flatnonzero(np.diff(pos[trim][order])) + 1):
+        if not len(at):
+            continue
+        row = df.iloc[pos[trim][at[0]]]
+        if (coord := found.get(row["_patch_row"])) is None:
+            msg = f"No {dim!r} labels in {row.get('source_path')!r}: "
+            raise MissingPatchError(msg + "coordinate metadata is unavailable.")
+        unit = stated_units(units.iloc[pos[trim][at[0]]])
+        lo[trim[at]], hi[trim[at]], held[trim[at]] = _sample_bounds(
+            coord, low[at], high[at], unit
+        )
+    return lo, hi, held
 
 
-def _piece_ways(df, name, req, pos, edge, catalog, sources, known) -> np.ndarray:
+def _window_ways(df, name, req, pos, edge, found) -> np.ndarray:
     """
-    Which way each window's piece of its row runs: as the row states, or,
-    of a row in no order, as its labels in the window run. The coordinates
-    read go in ``known``.
+    Which way each window's piece of its row runs, to order the pieces: as
+    the row states, or, of a row in no order, as its labels in the window
+    run. ``found`` holds, by patch row, the coordinates of the rows the
+    windows trim.
     """
-    stated = df.get(f"_{name}_direction", pd.Series(np.nan, index=df.index))
-    ways = pd.to_numeric(stated).to_numpy(dtype=float)[pos]
+    ways = _stated_ways(df, name)[pos]
     has, _, _, spans, bounds = edge
-    trim = has[pos] & ~spans[req]
-    if not (redo := np.flatnonzero(trim & (ways == 0))).size:
+    redo = np.flatnonzero(has[pos] & ~spans[req] & (ways == 0))
+    if not redo.size:
         return ways
-    coords = known[name] = _trimmed_coordinates(df, pos[trim], catalog, sources, name)
     rows = df["_patch_row"].to_numpy()[pos]
     for x, low, high in zip(redo, *bounds(req[redo], pos[redo]), strict=True):
-        if (coord := coords.get(rows[x])) is not None:
+        if (coord := found.get(rows[x])) is not None:
             values = np.asarray(coord.values)
             ways[x] = _run_way(values[(values >= low) & (values <= high)])
+    return ways
+
+
+def _piece_ways(df, dim, pos, lo, hi, found) -> np.ndarray:
+    """
+    Which way each piece of its row at ``pos``, from ``lo`` to ``hi``, runs
+    as it loads (±1.0, 0.0 for neither, NaN for one label or unknown).
+
+    A piece of the whole row runs as the row states; a trimmed one of a
+    row with no step runs as its labels in ``found`` do.
+    """
+    ways = _stated_ways(df, dim)[pos]
+    rows = df["_patch_row"].to_numpy()[pos]
+    mins, maxs = (df[f"{dim}_{x}"].to_numpy()[pos] for x in ("min", "max"))
+    trimmed = ((lo != mins) | (hi != maxs)) & df[f"{dim}_step"].isna().to_numpy()[pos]
+    for num in np.flatnonzero(trimmed):
+        if (coord := found.get(rows[num])) is not None:
+            values = np.asarray(coord.values)
+            ways[num] = _run_way(values[(values >= lo[num]) & (values <= hi[num])])
     return ways
 
 
@@ -5495,53 +5565,35 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
             )
         found.append((req[keep], pos[keep]))
     req, pos = (np.concatenate(x) for x in zip(*found))
-    keep, clipped, narrowed = np.ones(len(req), dtype=bool), {}, {name}
-    known: dict = {}  # each dim's coordinates of the rows its windows trim
+    keep, clipped, narrowed, turned = np.ones(len(req), dtype=bool), {}, {name}, {}
+    known = {}  # each dim's coordinates of the rows its windows trim
+    for dim, (has, _, _, spans, _) in edges.items():
+        rows = df["_patch_row"].iloc[np.unique(pos[has[pos] & ~spans[req]])]
+        held = sources[sources["_patch_row"].isin(rows)]
+        known[dim] = known_coordinates(catalog, held, dim)
+    owned = None
     if join is not None:  # a window's pieces in their sources' order, so an
         # overlap's earlier source comes first, and keeps what it holds (rule 6)
         same = _normalize_numeric_units(df, name)  # one unit per dimensionality
         ends = _order_key(pd.concat([same[f"{name}_min"], same[f"{name}_max"]]))
-        ways = _piece_ways(df, name, req, pos, edges[name], catalog, sources, known)
+        ways = _window_ways(df, name, req, pos, edges[name], known[name])
         down = (_directions(df[f"{name}_step"]) < 0)[pos] | (ways < 0)
         first = np.where(down, -ends[len(df) :][pos], ends[: len(df)][pos])
         order = np.lexsort((df["_patch_row"].to_numpy()[pos], first, req))
         req, pos, ways = req[order], pos[order], ways[order]
-        owned_lo, owned_hi, owned = _owned(
-            df, same, name, req, pos, join, edges[name][3], ways
-        )
-        keep &= owned
+        owned = _owned(df, same, name, req, pos, join, edges[name][3], ways)
+        keep &= owned[2]
     modified = df.get("_modified", pd.Series(False, index=df.index))
     modified = modified.fillna(False).to_numpy(dtype=bool)[pos]
-    turned = {}  # which way the pieces of labels in no order run
-    for dim, (has, mins, maxs, spans, bounds) in edges.items():
-        lo, hi = mins[pos], maxs[pos]
-        if (stated := f"_{dim}_direction") in df:
-            turned[stated] = pd.to_numeric(df[stated]).to_numpy(float)[pos]
-        if dim == name and join is not None:
-            lo, hi = owned_lo.astype(lo.dtype), owned_hi.astype(hi.dtype)
-        trim = np.flatnonzero(has[pos] & ~spans[req])
-        low, high = bounds(req[trim], pos[trim])
-        low, high = np.maximum(low, lo[trim]), np.minimum(high, hi[trim])
-        coords = known.get(dim)
-        if coords is None:
-            coords = _trimmed_coordinates(df, pos[trim], catalog, sources, dim)
-        units = df.get(f"_{dim}_units", pd.Series(None, index=df.index))
-        order = np.argsort(pos[trim], kind="stable")
-        for at in np.split(order, np.flatnonzero(np.diff(pos[trim][order])) + 1):
-            if not len(at):
-                continue
-            row = df.iloc[pos[trim][at[0]]]
-            if (coord := coords.get(row["_patch_row"])) is None:
-                msg = f"No {dim!r} labels in {row.get('source_path')!r}: "
-                raise MissingPatchError(msg + "coordinate metadata is unavailable.")
-            unit = stated_units(units.iloc[pos[trim][at[0]]])
-            out = _sample_bounds(coord, low[at], high[at], unit)
-            lo[trim[at]], hi[trim[at]], held = out
-            keep[trim[at]] &= held
-            if pd.isnull(row[f"{dim}_step"]) and row.get(stated, 1) not in (1, -1):
-                values, ways = np.asarray(coord.values), turned[stated]
-                for x in trim[at]:
-                    ways[x] = _run_way(values[(values >= lo[x]) & (values <= hi[x])])
+    for dim, edge in edges.items():
+        has, mins, maxs, _, _ = edge
+        ends = None
+        if dim == name and owned is not None:
+            ends = (owned[0].astype(mins.dtype), owned[1].astype(maxs.dtype))
+        lo, hi, held = _clipped_pieces(df, dim, req, pos, edge, known[dim], ends)
+        keep &= held
+        if f"_{dim}_direction" in df:  # which way each piece runs as it loads
+            turned[dim] = _piece_ways(df, dim, pos, lo, hi, known[dim])
         changed = (lo != mins[pos]) | (hi != maxs[pos])
         modified |= changed
         holes = own.get(f"{dim}_min", df[f"{dim}_min"]) != df[f"{dim}_min"]
@@ -5555,7 +5607,8 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
     spans = {f"{name}_min": f"_{name}_src_low", f"{name}_max": f"_{name}_src_high"}
     whole = df.assign(**{x: df[y].fillna(df[x]) for x, y in spans.items() if y in df})
     outputs = _carry_grids(plan.outputs, plan.members, whole, name)
-    outputs = outputs.assign(**{x: y[keep] for x, y in turned.items()})
+    turned = {f"_{x}_direction": y[keep] for x, y in turned.items()}
+    outputs = outputs.assign(**turned)
     return replace(plan, outputs=outputs.assign(_request_row=req[keep]))
 
 

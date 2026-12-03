@@ -1701,6 +1701,19 @@ class SQLiteIndexBackend:
             out[patch_row] = index_runs(stored, kind, not relative) if stored else None
         return out
 
+    def coord_lengths(self, name: str, patch_rows) -> dict[int, int]:
+        """The sample count of coordinate ``name``, by patch row, where known."""
+        sql = (
+            "SELECT pc.patch_row, cd.length FROM patch_coords pc "
+            "JOIN coord_defs cd ON cd.coord_row = pc.coord_row "
+            "WHERE pc.coord_name = ? AND cd.length IS NOT NULL "
+            "AND pc.patch_row IN (SELECT value FROM json_each(?))"
+        )
+        ids = json.dumps([int(x) for x in patch_rows])
+        with self._lock:
+            rows = self._con.execute(sql, [name, ids]).fetchall()
+        return {int(row): int(length) for row, length in rows}
+
     def patch_runs(self, patch_rows) -> dict[int, dict[str, CoordRecord]]:
         """
         Each patch's coordinates of several runs, as records, by patch row.

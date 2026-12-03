@@ -118,7 +118,9 @@ from dascore.utils.chunk_plan import (
     _narrow,
     _precision,
     _resolve_group_attrs,
+    _selected,
     _structural,
+    _unsure_ways,
     build_chunk_plan,
     build_concat_plan,
     build_coverage_frame,
@@ -2704,19 +2706,22 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         rows = self._df.reset_index(drop=True)
         working = rows.reset_index(drop=True)
+        if "_patch_row" in working and "_index_row" not in working:
+            # each row's runs, which the output keeps, are found by its patch row
+            working = working.assign(_index_row=working["_patch_row"])
         ids = np.arange(len(working), dtype=np.int64)
         # outputs are not file rows: source bookkeeping stays on the
         # members (where loading needs it), never on the derived rows
         outputs = working.drop(
             columns=["_patch_row", *_SOURCE_COLUMNS], errors="ignore"
         ).assign(output_id=ids, **(stamp or {}))
-        # a trim of labels in no order may run one way, which a plan or
-        # report on the output reads (`with_directions`)
-        trimmed = working.get("_modified", pd.Series(False, index=working.index))
-        trimmed = trimmed.fillna(False).to_numpy(dtype=bool)[:, None]
-        ways = [x for x in outputs if x.startswith("_") and x.endswith("_direction")]
-        if ways:
-            outputs[ways] = outputs[ways].mask(trimmed & (outputs[ways] == 0))
+        # a trim may change which way labels with no step run, so the
+        # output states none, and a plan or report reads it (`with_directions`)
+        residuals = self._catalog.residuals
+        for name in {x for coords, _, _ in residuals for x in coords}:
+            if (way := f"_{name}_direction") in outputs and f"{name}_min" in outputs:
+                unsure = _unsure_ways(working, name, _selected(residuals, name))
+                outputs[way] = outputs[way].mask(unsure)
         members = pd.DataFrame(
             {
                 "output_id": ids,
@@ -2774,6 +2779,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         if same_dim and any(s or r for _, s, r in resolver.parent_residuals):
             same_dim = False
         base = collapse_working_df(self._catalog) if same_dim else None
+        collapsed = base is not None
         # a collapsed member is cut where its output's runs say (eg the
         # segments a concatenation kept), else each row at its own seams
         cut = runs
@@ -2798,12 +2804,15 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # a member a selection emptied holds nothing to plan
         selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
         working = _drop_emptied(working, selected, read)
-        # which way what a selection kept runs, of the planned coordinates
-        # and of those the outputs carry
+        # which way what a selection or a collapsed plan's trim kept runs, of
+        # the planned coordinates and of those the outputs carry
+        residuals = self._catalog.residuals
         for name in dict.fromkeys([dim, *cut_dims, *selected]):
             if name is not None:
+                picked = _selected(residuals, name) or int(collapsed and name == dim)
                 ways = partial(read, name=name)
-                working = with_directions(working, name, ways, base.get("source_path"))
+                paths = base.get("source_path")
+                working = with_directions(working, name, ways, picked, paths)
         # a sample or relative selection resolves against the whole patch at
         # load, so its runs cannot be planned apart
         local = any(s or r for _, s, r in self._catalog.residuals)
@@ -2958,7 +2967,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         read = partial(self._read_coord, key=key, files=files)
         paths = base.get("source_path")
         working = _drop_patch_local_empty(working)
-        working = with_directions(working, dim, partial(read, name=dim), paths)
+        picked = _selected(self._catalog.residuals, dim)
+        ways = partial(read, name=dim)
+        working = with_directions(working, dim, ways, picked, paths)
         working = self._with_runs(working, dim, read)
         _warn_read({dim}, files)
         return working

@@ -63,10 +63,9 @@ SET_ASIDE = {
     # The flag `map` sets on all but one of the spools a split gives, so one
     # progress bar shows.
     ("spool", "utils/misc.py"): {"_no_progress"},
-    # A parameter named `coord` holding a netCDF variable, an index's
-    # coordinate record or an xarray coordinate.
+    # A parameter named `coord` holding a netCDF variable or an xarray
+    # coordinate.
     ("coord", "io/netcdf/utils.py"): {"attrs", "name"},
-    ("coord", "io/index/planned.py"): {"coord_name", "is_relative", "value_kind"},
     ("coord", "xarray/patch.py"): {"attrs", "dims"},
     # The `.coords` of a summary, a query, a plan or an xarray object, a mapping.
     **{

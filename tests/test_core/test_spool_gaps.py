@@ -1349,6 +1349,18 @@ class TestConcatenatedRuns:
         want = dc.spool([patch]).chunk(x=2 * step, keep_partial=True)
         assert [x.get_coord("x") for x in got] == [x.get_coord("x") for x in want]
 
+    def test_selection_joined_to_another_keeps_its_segments(self):
+        """A selection of a concatenation, joined with another spool, keeps its gap."""
+
+        def patch(start):
+            coords = {"time": start + np.arange(3.0)}
+            return dc.Patch(data=np.zeros(3), coords=coords, dims=("time",))
+
+        joined = dc.spool([patch(0), patch(10)]).concatenate(time=None)
+        spool = joined.select(time=(1, 11)) + dc.spool([patch(30)])
+        assert spool.get_gaps().equals(dc.spool(list(spool)).get_gaps())
+        assert len(spool.get_gaps()) == 2
+
     def test_concatenating_chunks_keeps_each_sample_once(self):
         """Members a plan trimmed load trimmed, so no sample repeats."""
         spool = dc.get_example_spool("random_das")
