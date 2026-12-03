@@ -73,6 +73,7 @@ from dascore.utils.chunk_plan import (
     _forget,
     _own_dtypes,
     _SampleTracker,
+    _selected,
     grid_fits,
     patch_local_adjusted_envelopes,
     stretch_coordinate,
@@ -1643,8 +1644,9 @@ def derived_catalog(
     )
     if parent is not None and "_index_row" in sources.columns:
         concat = mode == "concat"
+        picked = _selected(residuals, name, sources) if concat else 0
         records = _with_parent_runs(
-            records, parent.backend, trims, sources, name, concat
+            records, parent.backend, trims, sources, name, concat, picked
         )
     if snapped:
         records = _with_snapped(records, snapped)
@@ -1672,7 +1674,7 @@ def _with_snapped(records, snapped) -> list:
 
 
 def _with_parent_runs(
-    records, parent_backend, trims, sources, name: str, concat: bool = False
+    records, parent_backend, trims, sources, name: str, concat=False, picked=0
 ) -> list:
     """
     The records with the runs their members' coordinates hold in the parent.
@@ -1683,7 +1685,9 @@ def _with_parent_runs(
     kept its identity, and so equals each member's. None takes runs along
     the planned dimension, which the plan cut at its holes (or filled),
     except a concatenation's, which keeps each member's runs as segments.
-    Members find their runs through the parent's patch rows (``_index_row``).
+    Members find their runs through the parent's patch rows (``_index_row``),
+    and ``picked`` says how the parent's selections reach ``name`` (see
+    `_selected`).
     """
     # whole columns as lists, which box as iterating them does, only faster
     index_rows = dict(
@@ -1716,7 +1720,7 @@ def _with_parent_runs(
                 several = len(ids) > 1 and not coord.data_id
                 if concat and coord.coord_name == name:
                     group = rows.get_group(int(patch.source_patch_key))
-                    held_runs = (runs, lengths, ways)
+                    held_runs = (runs, lengths, ways, picked)
                     coord = _segment_runs(coord, group, held_runs, index_rows, name)
                 if parent is None or planned or several:
                     coords.append(coord)
@@ -1735,15 +1739,16 @@ def _segment_runs(record, members, parent, index_rows, name: str):
     A concatenated coordinate's runs: each member's, or the member as one.
 
     ``parent`` holds the parent's runs and coordinate lengths by patch row,
-    and the members' directions by their own. Labels with no step running
-    one way keep each member as a segment; where such a member is trimmed,
-    or its length unknown, only loading tells its segments, so the record
-    states several and no runs, which a report reads.
+    the members' directions by their own, and how its selections reach
+    ``name``. Labels with no step running one way keep each member as a
+    segment; where a selection may have dropped some of such a member's
+    labels, or its length is unknown, only loading tells its segments, so
+    the record states several and no runs, which a report reads.
     """
     kind, absolute = record.value_kind, not record.is_relative
     if f"{name}_step" not in members:  # a dimension the concatenation made
         return record
-    runs, lengths, ways = parent
+    runs, lengths, ways, picked = parent
     records = []
     for row in members.to_dict("records"):
         held = runs.get(index_rows.get(row["_patch_row"]), {}).get(record.coord_name)
@@ -1761,11 +1766,14 @@ def _segment_runs(record, members, parent, index_rows, name: str):
             return record  # labels not running one way are one list
         if pd.isnull(step):
             count = lengths.get(index_rows.get(row["_patch_row"]))
-            trimmed = row.get("_modified")
-            if count is None or (pd.notna(trimmed) and bool(trimmed)):
-                return replace(record, **_NO_GRID, run_count=len(members), runs=())
             way = ways.get(row["_patch_row"])
             way = None if way is None or pd.isnull(way) else int(way)
+            trimmed = row.get("_modified")
+            # a selection keeping the envelope may still drop labels (NaN
+            # ones), unless they run one way, as `_unsure_ways` says
+            unsure = picked == 2 or (picked == 1 and way not in (1, -1))
+            if count is None or unsure or (pd.notna(trimmed) and bool(trimmed)):
+                return replace(record, **_NO_GRID, run_count=len(members), runs=())
             records.append(RunRecord(count, low, high, None, way))
             continue
         count = round(to_float(high - low) / abs(to_float(step))) + 1

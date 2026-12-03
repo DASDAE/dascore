@@ -1366,6 +1366,24 @@ class TestSteplessDirection:
         trimmed = joined.select(time=(6.5, 11))
         self._check_same(trimmed, _patch(np.array([11.0, 6, 3, 2])))
 
+    @pytest.mark.parametrize(
+        "first, selection",
+        [
+            ([0.0, 2, np.nan, 3, 7], {"time": (0, 16)}),  # drops the NaN label
+            ([7.0, 0, 2, 3, 6], {"time": (1, 5), "samples": True}),
+        ],
+    )
+    def test_concatenated_selection_in_order(self, make, first, selection):
+        """A concatenation of a selection putting labels in order states so."""
+        spool = make(np.array(first), np.array([10.0, 11, 15, 16]))
+        joined = spool.select(**selection).concatenate(time=None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
+            self._check_same(joined, _patch(np.array([10.0, 6, 3, 2])))
+            gaps = [x.get_gaps("time") for x in (joined, dc.spool([*joined]))]
+        pd.testing.assert_frame_equal(*gaps)
+        assert len(gaps[0]) == 1
+
     def test_overlapping_grids_concatenated_read_no_file(self, tmp_path):
         """Concatenating overlapping grids plans and reports from the index."""
         patches = [_patch(np.arange(10.0)), _patch(np.arange(5.0, 15))]
