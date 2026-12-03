@@ -61,6 +61,8 @@ A later patch which starts sooner than that overlaps: each sample is kept once a
 
 [`Spool.get_gaps`](`dascore.core.spool.Spool.get_gaps`) and [`Spool.get_coverage`](`dascore.core.spool.Spool.get_coverage`) use the same grouping. A `get_coverage` row is one group under rules 1–3. A `get_gaps` row is a seam rule 4 starts a new stretch at, under the same `tolerance` and `max_shift`, with the samples it is missing; a seam 1.3 steps wide is listed, missing none, unless `tolerance` spans it. On a spool of unplanned patches, merging gives one patch per coverage row plus one per gap. The reports describe the rows a spool currently shows, not a plan's members, so a chunked spool reports on its chunked patches, and re-chunking it need not reproduce those counts.
 
+A selection that keeps no labels contributes no coverage. Within each kind of label (datetimes, timedeltas, numbers), report groups are ordered by their minimum and displayed grouping values, with structural and sampling differences (including direction) breaking ties. Reordering the same patches does not change their order within a kind; the kinds themselves appear in the order they first occur.
+
 ```{python}
 import numpy as np
 
