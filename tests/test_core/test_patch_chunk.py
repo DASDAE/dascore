@@ -1021,6 +1021,27 @@ class TestCarriedAttrs:
             self._check_dtypes(spool.chunk(conflict=conflict, **kwargs))
 
     @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
+    @pytest.mark.parametrize("dtype, expected", (("", "int16"), ("not a dtype", "")))
+    def test_index_unknown_dtype(self, tmp_path, conflict, dtype, expected):
+        """Unknown member dtypes leave the row's pre-conversion dtype intact."""
+        patches = self._in_units(("m", "mm"), ("int16", "int16"))
+        index = _write_spool(tmp_path, patches).indexer.index_path
+        # The first member stays in metres; the known second dtype converts.
+        with closing(sqlite3.connect(index)) as con:
+            con.execute(
+                "UPDATE patches SET dtype = ? "
+                "WHERE time_min = (SELECT MIN(time_min) FROM patches)",
+                (dtype,),
+            )
+            con.commit()
+        # Open the edited index read-only so its metadata is not rescanned.
+        spool = dc.spool(index=index)
+        assert spool.get_contents()["dtype"].tolist() == [dtype, "int16"]
+        contents = spool.chunk(time=None, conflict=conflict).get_contents()
+        assert contents["dtype"].tolist() == [expected]
+        assert contents["data_units"].tolist() == ["m"]
+
+    @pytest.mark.parametrize("conflict", ("keep_first", "drop"))
     def test_cut_data_units(self, make_spool, conflict):
         """A cut window joining integers in two units states what it loads."""
         spool = make_spool(self._in_units(("m", "mm"), ("int64", "int64")))
