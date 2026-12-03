@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import timedelta
+from itertools import zip_longest
 from typing import Any
 
 import numpy as np
@@ -280,6 +281,11 @@ class RunRecord:
     max: Any
     step: Any = None
     direction: int | None = None
+
+    def __setstate__(self, state):
+        """Unpickle, a record pickled before ``direction`` stating none."""
+        for field, value in zip_longest(fields(self), state):
+            object.__setattr__(self, field.name, value)
 
 
 # --- mesh edges for plotting

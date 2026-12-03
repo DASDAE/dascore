@@ -691,7 +691,10 @@ class SQLiteIndexBackend:
             c = defs_needed[key]
             values = (getattr(c, name) for name in columns)
             def_rows.append((next_id, key, *values))
-            run_rows.extend((next_id, num, *run) for num, run in enumerate(c.runs))
+            # a run pickled before a column was added lacks it
+            for num, run in enumerate(c.runs):
+                pad = (None,) * (len(CoordRunRow._fields) - len(run) - 2)
+                run_rows.append((next_id, num, *run, *pad))
             mapping[key] = next_id
             next_id += 1
         self._bulk_insert("coord_defs", CoordDefRow._fields, def_rows)

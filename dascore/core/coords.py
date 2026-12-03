@@ -292,12 +292,19 @@ class CoordSummary(DascoreBaseModel):
     grid_stride: int | None = None
     # How many segments the coordinate is; None when unknown.
     run_count: int | None = None
-    # 1 where labels with no step ascend, -1 where they descend, 0 where
-    # they run neither way; None for one sample, and where the step's sign
-    # says it.
+    # 1 where a coordinate with no step ascends, -1 where it descends, 0
+    # where its labels run neither way; None for one sample, for unknown
+    # or text labels, and where the step's sign says it.
     direction: int | None = None
     # Left out of the repr, which a long list would swamp.
     runs: tuple[RunRecord, ...] | None = Field(default=None, repr=False)
+
+    def __setstate__(self, state):
+        """Unpickle, a summary pickled before a field was added taking its default."""
+        held = state["__dict__"]
+        for name, field in type(self).model_fields.items():
+            held.setdefault(name, field.get_default(call_default_factory=True))
+        super().__setstate__(state)
 
     @property
     def is_range_like(self) -> bool:
