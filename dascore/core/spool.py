@@ -3856,7 +3856,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Only root spools can update. Directory roots re-index, single-file roots
         rescan, and in-memory roots are already current. Derived spools raise; update
         their root and reapply the operations. Spools reading an index read-only
-        (see [`spool`](`dascore.spool`)) raise.
+        (see [`spool`](`dascore.spool`)) raise. A directory update writes the
+        files it scans a batch at a time, so an interrupted one keeps the
+        batches it wrote and the next update scans only the rest.
 
         Parameters
         ----------
@@ -3890,8 +3892,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             unsupported version, or a reader error): "warn" (the default)
             skips it with a warning, "raise" raises a
             [`ScanError`](`dascore.exceptions.ScanError`), and "ignore" skips
-            it silently. A raise leaves new and changed sources unrecorded,
-            so the next update scans them again. Skipped sources are listed
+            it silently. A raise keeps the batches written before it, and
+            the next update scans the rest. Skipped sources are listed
             by [`get_unread_sources`](`dascore.core.spool.Spool.get_unread_sources`).
             Other spools ignore it.
 
@@ -3908,8 +3910,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Missing optional dependencies are handled per batch, so an unreadable
         batch can raise even if other batches contain readable files. The
         caller is responsible for executor support and initialization.
-        Use one writer and no concurrent readers while updating a directory
-        spool.
+        Use one writer while updating a directory spool; readers may read
+        meanwhile and see the batches written so far.
         """
         from dascore.io._index.catalog import LiveResolver  # noqa: PLC0415
 

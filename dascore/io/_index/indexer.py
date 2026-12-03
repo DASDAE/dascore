@@ -18,7 +18,7 @@ import stat
 import sys
 import tempfile
 import warnings
-from contextlib import suppress
+from contextlib import closing, suppress
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Self
@@ -35,8 +35,13 @@ from dascore.io._index.ingest import (
     SourceRecord,
     hive_path_attrs,
     summaries_to_records,
+    warn_path_overrides,
 )
-from dascore.io.core import _directory_members, is_directory_format
+from dascore.io.core import (
+    _directory_members,
+    _iter_scan_steps,
+    is_directory_format,
+)
 from dascore.utils.identity import _snap_names
 from dascore.utils.misc import (
     _iter_filesystem,
@@ -50,6 +55,14 @@ from dascore.utils.paths import (
 )
 from dascore.utils.progress import track, validate_progress_level
 from dascore.warnings import DASCoreWarning
+
+# An update writes the sources it scans this many at a time, each batch in
+# its own transaction as the scan moves past it (once the scan has found a
+# patch), so an interrupted update keeps the batches written before it.
+# Large enough that the commit and the write's fixed costs vanish beside
+# scanning the batch; small enough to bound the memory held and the work
+# an interrupt loses.
+_UPDATE_BATCH = 500
 
 
 def _directory_signature(path: Path) -> tuple[int, int]:
@@ -151,14 +164,41 @@ def snap_text(snap) -> str:
     return json.dumps(None if snap is None else _snap_names(snap))
 
 
+def _scan_in_batches(paths, progress, snap=None, on_error="warn"):
+    """Yield (paths, summaries) per run of `_UPDATE_BATCH` paths, in order."""
+    position = {str(path): num for num, path in enumerate(paths)}
+    start, num, summaries, found = 0, 0, [], False
+    # One scan, not one a batch, keeps one progress display and one report
+    # of files an optional dependency is missing for. It marks each input
+    # it reaches, so a run is yielded once scanned, patches or not.
+    results = _iter_scan_steps(paths, progress=progress, snap=snap, on_error=on_error)
+    with closing(results):
+        for patch, source in results:
+            if patch is None:
+                # The inputs are the paths, except that a directory no format
+                # claims is replaced by its members, which stay in the run.
+                num = position.get(str(source), num)
+            found = found or patch is not None
+            # Runs wait for the first patch: a scan which finds none raises
+            # at its end if a dependency was missing, and must not first
+            # store the files it skipped as unreadable.
+            while found and num >= start + _UPDATE_BATCH:
+                yield paths[start : start + _UPDATE_BATCH], summaries
+                start, summaries = start + _UPDATE_BATCH, []
+            if patch is not None:
+                summaries.append(patch.summary)
+    yield paths[start:], summaries
+
+
 def _scan_with_client(paths, client, progress, snap=None, on_error="warn"):
-    """Collect ordered scan batches from a caller-owned executor."""
+    """Yield (paths, summaries) per batch scanned by a caller-owned executor."""
     # Standard-library pools expose capacity here. Map-only clients can omit
     # it; host CPU count still gives them several batches to schedule.
     workers = getattr(client, "_max_workers", None)
     if not isinstance(workers, int) or workers < 1:
         workers = os.cpu_count() or 1
-    size = max(1, math.ceil(len(paths) / (4 * workers)))
+    # No larger than a serial update's batch, as each is written in one go.
+    size = max(1, min(_UPDATE_BATCH, math.ceil(len(paths) / (4 * workers))))
     batches = [paths[start : start + size] for start in range(0, len(paths), size)]
     func = partial(
         _scan_batch,
@@ -168,21 +208,22 @@ def _scan_with_client(paths, client, progress, snap=None, on_error="warn"):
         parent_pid=os.getpid(),
     )
     results = client.map(func, batches)
-    summaries = []
+    tracked = None
     try:
-        for batch in track(
-            results, "Scanning file batches", progress, length=len(batches)
-        ):
-            batch_summaries, caught = batch
-            summaries.extend(batch_summaries)
+        tracked = track(results, "Scanning file batches", progress, len(batches))
+        # tracked first, so it runs out, and its display ends, before batches
+        for (summaries, caught), batch in zip(tracked, batches):
             for record in caught:
                 _replay_warning(*record)
+            yield batch, summaries
     finally:
+        # A display held by this frame would outlive an interrupt otherwise.
+        if closer := getattr(tracked, "close", None):
+            closer()
         # Retained exception tracebacks must not keep queued work alive.
         # Map-only clients are also allowed to return a plain iterable.
         if closer := getattr(results, "close", None):
             closer()
-    return summaries
 
 
 def _path_digest(path) -> str:
@@ -313,7 +354,9 @@ class DBDirectoryIndexer:
         marker = metadata["last_indexed_ns"]
         decode = (snap_text(self.snap), self.max_shift)
         stored = (metadata["snap"], metadata["max_shift"])
-        if stored != decode and marker > 0:
+        # Rows an interrupted first update wrote are as stale; it leaves
+        # them under the marker 0, or -1 after a rebuild.
+        if stored != decode and (marker > 0 or self._backend.holds_sources()):
             msg = (
                 f"The index of {self.path} was scanned with snap={stored[0]} "
                 f"and max_shift={stored[1]}; rescanning its files with "
@@ -563,6 +606,73 @@ class DBDirectoryIndexer:
             ]
         return stale
 
+    def _scan_changed(self, changed, files, progress, client, on_error) -> None:
+        """
+        Scan the changed sources and write them, one batch per transaction.
+
+        Each batch is written in its own transaction as the scan moves past
+        it, so an interrupted update keeps the batches it wrote and the next
+        scans only the rest; all writes stay on the calling thread.
+        """
+        # Only changed paths are rescanned, so the stat maps handed to
+        # summaries_to_records need only cover them — not the whole
+        # archive (a large mostly-unchanged directory otherwise built
+        # full-archive mtime/size maps for a tiny update). Scan reports
+        # absolute source paths; the stat maps use them too.
+        stats = [files[rel] for rel in changed]
+        scan_paths = [path for _, _, path in stats]
+        mtimes = {str(path): mtime for mtime, _, path in stats}
+        sizes = {str(path): size for _, size, path in stats}
+        overridden: dict[str, str] = {}  # reported once, not once a batch
+        ordinal = None  # carried between batches rather than queried
+        # scanned under the decode the index records, as reads are
+        with config_context(max_shift=self.max_shift):
+            batches = (
+                _scan_in_batches(scan_paths, progress, self.snap, on_error)
+                if client is None
+                else _scan_with_client(
+                    scan_paths, client, progress, self.snap, on_error
+                )
+            )
+            with closing(batches):
+                for done, summaries in batches:
+                    records = summaries_to_records(
+                        summaries,
+                        relative_to=str(self.path),
+                        mtimes_ns=mtimes,
+                        sizes_bytes=sizes,
+                        overridden=overridden,
+                    )
+                    ordinal = self._backend.write_sources(
+                        self._placeholders(done, records, files), ordinal
+                    )
+        warn_path_overrides(overridden, stacklevel=3)
+
+    def _placeholders(self, paths, records, files) -> list[SourceRecord]:
+        """
+        Add a row to records for each scanned path that gave no patches.
+
+        Every visited path gets a sources row, even when scanning produced
+        no patches (e.g. a non-fiber file). Otherwise such files look "new"
+        on every update and force perpetual rescans.
+        """
+        recorded = {rec.source_path for rec in records}
+        for path in paths:
+            if (rel := self._rel(path)) in recorded:
+                continue
+            mtime, size, _ = files[rel]
+            records.append(
+                SourceRecord(
+                    source_path=rel,
+                    source_format="",
+                    format_version="",
+                    mtime_ns=mtime,
+                    size_bytes=size,
+                    path_attrs=hive_path_attrs(rel, warn=False) or None,
+                )
+            )
+        return records
+
     def update(
         self,
         paths=None,
@@ -582,6 +692,9 @@ class DBDirectoryIndexer:
         units (e.g. XMLBinary) are rescanned whole when any member file
         changes. Renamed/moved sources are detected by their unchanged
         stats and rewritten in place, never rescanned (see _detect_moves).
+        Changed sources are scanned and written in batches, each in its own
+        transaction as the scan moves past it, so an interrupted update
+        keeps the batches it wrote and the next one scans only the rest.
         An optional client scans batches of changed sources; all database
         changes stay in the calling thread. The caller owns the client.
         Paths (files or directories under the root) limit the walk, rescans
@@ -590,7 +703,8 @@ class DBDirectoryIndexer:
         finished its first update, walks everything.
         retry_unreadable also rescans walked sources that gave no patches.
         on_error says what the walk and scan do about a source they cannot
-        read: warn and skip, raise ScanError, or skip silently.
+        read: warn and skip, raise ScanError, or skip silently. A raise
+        leaves the removals, moves and batches written before it.
         """
         progress = validate_progress_level(progress)
         on_error = validate_warn_level(on_error, "on_error")
@@ -651,52 +765,7 @@ class DBDirectoryIndexer:
         if stale:
             self._backend.delete_sources(stale)
         if changed:
-            # Only changed paths are rescanned, so the stat maps handed to
-            # summaries_to_records need only cover them — not the whole
-            # archive (a large mostly-unchanged directory otherwise built
-            # full-archive mtime/size maps for a tiny update).
-            changed_stats = {rel: files[rel] for rel in changed}
-            scan_paths = [stat[2] for stat in changed_stats.values()]
-            # scanned under the decode the index records, as reads are
-            with config_context(max_shift=self.max_shift):
-                summaries = (
-                    dc.scan(
-                        scan_paths,
-                        progress=progress,
-                        snap=self.snap,
-                        on_error=on_error,
-                    )
-                    if client is None
-                    else _scan_with_client(
-                        scan_paths, client, progress, self.snap, on_error
-                    )
-                )
-            # scan reports absolute source paths; stat maps use them too
-            records = summaries_to_records(
-                summaries,
-                relative_to=str(self.path),
-                mtimes_ns={str(p): m for (m, _, p) in changed_stats.values()},
-                sizes_bytes={str(p): s for (_, s, p) in changed_stats.values()},
-            )
-            # Every visited path gets a sources row, even when scanning
-            # produced no patches (e.g. a non-fiber file). Otherwise such
-            # files look "new" on every update and force perpetual
-            # rescans.
-            recorded = {rec.source_path for rec in records}
-            for rel in set(changed) - recorded:
-                mtime, size, _ = files[rel]
-                records.append(
-                    SourceRecord(
-                        source_path=rel,
-                        source_format="",
-                        format_version="",
-                        mtime_ns=mtime,
-                        size_bytes=size,
-                        path_attrs=hive_path_attrs(rel, warn=False) or None,
-                    )
-                )
-            if records:
-                self._backend.write_sources(records)
+            self._scan_changed(changed, files, progress, client, on_error)
         if stale or changed or moves or not self._initial_update_done:
             # Directory archives present in time order; ingest assigns
             # walk-order ordinals, so each sync renumbers to keep the

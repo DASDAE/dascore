@@ -17,7 +17,7 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import replace
 from functools import cache, cached_property, wraps
 from graphlib import CycleError, TopologicalSorter
@@ -2316,6 +2316,23 @@ def _handle_missing_optionals(output_count, optional_dep_dict):
 
 
 def _iter_scan_results(
+    path: ScanInput, *args, **kwargs
+) -> Generator[tuple[dc.PatchMeta, int], None, None]:
+    """
+    Yield raw scan results with dispatcher-owned source information.
+
+    Each result is tagged with the index of the input it came from, which
+    is the only thing that tells a file's second patch apart from the same
+    file scanned twice: both spell one source path and, for a format which
+    names no patch within a file, one key.
+    """
+    with closing(_iter_scan_steps(path, *args, **kwargs)) as steps:
+        for patch, tag in steps:
+            if patch is not None:
+                yield patch, tag
+
+
+def _iter_scan_steps(
     path: ScanInput,
     file_format: str | None = None,
     file_version: str | None = None,
@@ -2325,14 +2342,10 @@ def _iter_scan_results(
     *,
     snap: snap_type | None = None,
     on_error: WARN_LEVELS = "warn",
-) -> Generator[tuple[dc.PatchMeta, int], None, None]:
+) -> Generator[tuple[dc.PatchMeta, int] | tuple[None, Any], None, None]:
     """
-    Yield raw scan results with dispatcher-owned source information.
-
-    Each result is tagged with the index of the input it came from, which
-    is the only thing that tells a file's second patch apart from the same
-    file scanned twice: both spell one source path and, for a format which
-    names no patch within a file, one key.
+    Yield `_iter_scan_results`' results, and (None, input) as the scan
+    reaches each input, whether it gives patches or not.
     """
     output_count = 0
     input_index = -1
@@ -2354,6 +2367,7 @@ def _iter_scan_results(
                 min_length=20,
             )
             for patch_source, (format_, version) in tracker:
+                yield None, patch_source
                 input_index += 1
                 if isinstance(patch_source, dc.PatchMeta):
                     # A patch scans as the metadata describing it, which is

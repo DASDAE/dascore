@@ -53,15 +53,15 @@ def _stamp_index_version(directory, version):
 
 @pytest.fixture()
 def scan_calls(monkeypatch):
-    """Count dc.scan invocations (the content-rescan choke point)."""
+    """Record the scans an update makes (the content-rescan choke point)."""
     calls = []
-    real = dc.scan
+    real = indexer_mod._iter_scan_steps
 
     def wrapper(*args, **kwargs):
         calls.append(args)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(dc, "scan", wrapper)
+    monkeypatch.setattr(indexer_mod, "_iter_scan_steps", wrapper)
     return calls
 
 

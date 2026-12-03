@@ -713,12 +713,16 @@ class SQLiteIndexBackend:
                 (time.time_ns(),),
             )
 
-    def write_sources(self, records: list[SourceRecord]) -> None:
+    def write_sources(
+        self, records: list[SourceRecord], next_ordinal: int | None = None
+    ) -> int:
         """
         Insert or replace sources and all dependent rows, atomically.
 
         Rows are batched per table (attrs grouped by column signature)
-        rather than inserted one at a time.
+        rather than inserted one at a time. New sources take ordinals from
+        next_ordinal, or after the largest stored one when it is None;
+        returns the ordinal a next write would start from.
         """
         with self._transaction():
             paths = [record.source_path for record in records]
@@ -727,9 +731,12 @@ class SQLiteIndexBackend:
             # sources append after every existing position. Read both
             # before the delete below discards them.
             kept_ordinals = self._existing_ordinals(paths)
-            max_df = self._fetch_df("SELECT max(ordinal) AS m FROM sources")
-            max_ordinal = max_df["m"].iloc[0]
-            next_ordinal = 0 if pd.isnull(max_ordinal) else int(max_ordinal) + 1
+            # No index serves max(ordinal), so a writer in batches passes
+            # the next ordinal on instead of scanning the table each time.
+            if next_ordinal is None:
+                max_df = self._fetch_df("SELECT max(ordinal) AS m FROM sources")
+                max_ordinal = max_df["m"].iloc[0]
+                next_ordinal = 0 if pd.isnull(max_ordinal) else int(max_ordinal) + 1
             patch_row = first_row = self._patch_row_floor()
             self._delete_by_paths(paths)
             column_map, skip_units = self._ensure_attr_columns(records)
@@ -819,6 +826,7 @@ class SQLiteIndexBackend:
             # marker; only mark_initial_update_done (after renumbering
             # succeeds) may set it, or an interruption here would defeat
             # the reopen recovery path.
+        return next_ordinal
 
     # Batch size for IN (...) parameter lists; SQLite caps bound
     # variables (32766 by default) so large replacements must chunk.
@@ -1596,6 +1604,10 @@ class SQLiteIndexBackend:
             self._execute(
                 "UPDATE meta_data SET last_indexed_ns = -1, max_time_span = 0"
             )
+
+    def holds_sources(self) -> bool:
+        """Whether the index holds any source."""
+        return not self._fetch_df("SELECT 1 FROM sources LIMIT 1").empty
 
     def holds_runs(self) -> bool:
         """Whether any coordinate the index holds is several runs."""

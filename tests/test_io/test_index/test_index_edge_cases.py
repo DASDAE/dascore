@@ -1107,7 +1107,6 @@ class TestIndexerEdges:
         os.utime(old, ns=(stamp, stamp))
         indexer = DBDirectoryIndexer(tmp_path)
         monkeypatch.setattr(indexer, "_directory_format", lambda path: path == unit)
-        monkeypatch.setattr(dc, "scan", lambda *_args, **_kwargs: [])
         indexer.update(progress=None)
         before = tuple(
             indexer._backend.source_stats().loc[0, ["mtime_ns", "size_bytes"]]
