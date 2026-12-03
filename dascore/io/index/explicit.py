@@ -87,7 +87,7 @@ class ExplicitSelectCatalog:
         """The rows stating which way the labels a parent's trim kept run."""
         residuals = getattr(self.parent, "residuals", ())
         for name in self.ranges:
-            if not (picked := _selected(residuals, name)):
+            if not (picked := _selected(residuals, name, source)):
                 continue
 
             def read(row, name=name):

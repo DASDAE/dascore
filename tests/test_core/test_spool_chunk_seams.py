@@ -1117,6 +1117,19 @@ class TestSteplessDirection:
             assert self._times(spool.chunk(time=None)) == [[12, 10, 7, 6], [7, 9, 10]]
             self._check_same(spool)
 
+    @pytest.mark.parametrize("samples, window", [(True, (1, 5)), (False, (1, 4))])
+    def test_rider_selection_puts_labels_in_order(self, make, samples, window):
+        """A selection of a coordinate riding time reads which way the rest run."""
+        times = (np.array(x) for x in ([5.0, 12, 10, 7, 6], [6.0, 7, 9, 10, 13]))
+        patches = [_patch(x).update_coords(channel=("time", range(5))) for x in times]
+        spool = make(*patches).select(channel=window, samples=samples)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
+            merged = self._times(spool.chunk(time=None))
+            assert merged == [[12, 10, 7, 6], [7, 9, 10, 13]]
+            self._check_same(spool)
+            self._check_same(spool.select(time=[[6, 13]]))
+
     @pytest.mark.parametrize("method", ["select", "cut"])
     def test_window_keeps_one_unordered_label(self, make, method):
         """A window leaving one unordered label keeps its sample when merged."""

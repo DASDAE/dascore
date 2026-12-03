@@ -2717,10 +2717,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # a trim may change which way labels with no step run, so the
         # output states none, and a plan or report reads it (`with_directions`)
         residuals = self._catalog.residuals
-        for name in {x for coords, _, _ in residuals for x in coords}:
-            if (way := f"_{name}_direction") in outputs and f"{name}_min" in outputs:
-                unsure = _unsure_ways(working, name, _selected(residuals, name))
-                outputs[way] = outputs[way].mask(unsure)
+        for way in [x for x in outputs if x[:1] == "_" and x.endswith("_direction")]:
+            if f"{(name := way[1 : -len('_direction')])}_min" in outputs:
+                picked = _selected(residuals, name, working)
+                outputs[way] = outputs[way].mask(_unsure_ways(working, name, picked))
         members = pd.DataFrame(
             {
                 "output_id": ids,
@@ -2808,7 +2808,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         residuals = self._catalog.residuals
         for name in dict.fromkeys([dim, *cut_dims, *selected]):
             if name is not None:
-                picked = _selected(residuals, name) or int(collapsed and name == dim)
+                picked = _selected(residuals, name, working) or int(
+                    collapsed and name == dim
+                )
                 ways = partial(read, name=name)
                 paths = base.get("source_path")
                 working = with_directions(working, name, ways, picked, paths)
@@ -2972,7 +2974,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         residuals = self._catalog.residuals
         selected = {x for coords, _, _ in residuals for x in coords}
         working = _drop_emptied(working, selected, read)
-        picked = _selected(residuals, dim)
+        picked = _selected(residuals, dim, working)
         working = with_directions(working, dim, partial(read, name=dim), picked, paths)
         working = self._with_runs(working, dim, read)
         _warn_read(names, files)

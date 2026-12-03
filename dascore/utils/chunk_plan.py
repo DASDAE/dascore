@@ -332,14 +332,24 @@ def _stepless(df: pd.DataFrame, name: str) -> np.ndarray:
     return (df[f"{name}_step"].isna() & low.notna() & (low != high)).to_numpy()
 
 
-def _selected(residuals, name: str) -> int:
+def _selected(residuals, name: str, df: pd.DataFrame) -> int:
     """
     How ``residuals`` select ``name``: 0 not at all, 1 by values, which mark
-    the rows they trim, 2 by samples or relative values, which do not.
+    the rows they trim, 2 by samples or relative values, which do not, or
+    by a coordinate riding ``name`` in ``df``, whose trim no row states.
     """
-    reached = [samples or relative for coords, samples, relative in residuals]
-    reached = [x for x, (coords, _, _) in zip(reached, residuals) if name in coords]
+    reached = []
+    for coords, samples, relative in residuals:
+        rides = any(_rides(df, x, name) for x in coords if x != name)
+        if name in coords or rides:
+            reached.append(samples or relative or rides)
     return 0 if not reached else 2 if any(reached) else 1
+
+
+def _rides(df: pd.DataFrame, coord: str, name: str) -> bool:
+    """Whether any row of ``df`` holds ``coord`` along dimension ``name``."""
+    dims = df.get(f"_{coord}_dims")
+    return dims is not None and bool(_names_dim(dims, name).any())
 
 
 def _unsure_ways(df: pd.DataFrame, name: str, picked: int) -> np.ndarray:
