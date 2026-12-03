@@ -955,7 +955,7 @@ class TestSteplessDirection:
         assert [20, 17, 16, 15] in self._times(merged)
 
     def test_unordered_joins_as_before(self):
-        """Labels in no order state no direction, so go with what they are beside."""
+        """Labels in no order run neither way, so go with what they are beside."""
         spool = dc.spool([_patch(x) for x in (self.down, np.array([6.0, 2, 4]))])
         assert len(spool.chunk(time=None)) == 1
 
@@ -1023,6 +1023,69 @@ class TestSteplessDirection:
         con.close()
         rebuilt = dc.spool(tmp_path).update()
         assert self._times(rebuilt.chunk(time=None)) == [[8, 6, 5], [7, 9, 10]]
+
+    def _check_same(self, spool, *patches):
+        """The spool, given the patches, merges and reports as its loaded patches."""
+        spool = spool + dc.spool(list(patches))
+        loaded = dc.spool([*spool])
+        assert self._times(spool.chunk(time=None)) == self._times(
+            loaded.chunk(time=None)
+        )
+        assert len(spool.get_coverage("time")) == len(loaded.get_coverage("time"))
+
+    def test_segments_run_their_own_ways(self, make):
+        """Segments of one coordinate running different ways join their own."""
+        down, up = (get_coord(data=np.array(x)) for x in ([10.0, 8, 7], [1.0, 3, 6]))
+        sources = {**down.sources, **up.sources}
+        coord = get_coord(runs=(*down.runs, *up.runs), sources=sources)
+        spool = make(_patch(coord), np.array([6.0, 8, 9, 11]))
+        merged = self._times(spool.chunk(time=None))
+        assert sorted(merged) == [[1, 3, 6, 8, 9, 11], [10, 8, 7]]
+        self._check_reports(spool)
+
+    @pytest.mark.parametrize(
+        "down, unordered, merged, up",
+        [
+            # labels in no order inside a descending patch add nothing to it
+            ([10, 8, 5, 0], [6, 8, 7], [10, 8, 5, 0], [5, 7, 8]),
+            # and a merge keeping part of them reads which way that part runs
+            ([10, 9, 5, 4.5], [6, 4, 7, 3], [10, 9, 5, 4.5, 4, 3], [3.5, 6, 9]),
+        ],
+    )
+    def test_merge_states_what_it_loads(self, make, down, unordered, merged, up):
+        """A merge states the way it loads, whatever patches it left out."""
+        spool = make(*(np.array(x, float) for x in (down, unordered)))
+        spool = spool.chunk(time=None)
+        assert self._times(spool) == [merged]
+        self._check_same(spool, _patch(np.array(up)))
+
+    @pytest.mark.parametrize("window", [(6, 12), [[6, 12]]])
+    def test_selection_puts_labels_in_order(self, make, window):
+        """A selection leaving labels in no order running one way says so."""
+        spool = make(np.array([5.0, 12, 10, 7, 6]), self.up).select(time=window)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
+            assert self._times(spool.chunk(time=None)) == [[12, 10, 7, 6], [7, 9, 10]]
+            self._check_same(spool)
+
+    def test_repeated_label_runs_neither_way(self, make):
+        """Concatenated labels repeating one run neither way, as they load."""
+        spool = make(np.array([10.0, 10]), np.array([9.0, 7, 6]))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DASCoreWarning)  # labels out of order
+            joined = spool.concatenate(time=None)
+            self._check_same(joined, _patch(np.array([6.0, 8, 9])))
+
+    def test_far_apart_times(self):
+        """Times centuries apart are compared without overflowing."""
+        days = (
+            ["1700-01-01", "1700-01-03", "1700-01-04"],
+            ["2199-12-30"],
+            ["2200-01-04", "2200-01-02", "2200-01-01"],
+        )
+        spool = dc.spool([_patch(np.array(x, dtype="M8[ns]")) for x in days])
+        assert len(spool.chunk(time=None)) == 3
+        assert len(spool.get_coverage("time")) == 2
 
 
 class TestPlanRecords:

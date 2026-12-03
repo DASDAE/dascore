@@ -255,7 +255,9 @@ def _conformed_run(run, dtype) -> RunRecord:
         name: ensure_consistent_dtype(fields.get(name), name, dtype)
         for name in ("min", "max", "step")
     }
-    return RunRecord(int(fields["count"]), **values)
+    way = fields.get("direction")  # a dump as text holds "None"
+    way = None if way is None or str(way) == "None" else int(way)
+    return RunRecord(int(fields["count"]), **values, direction=way)
 
 
 class CoordSummary(DascoreBaseModel):
@@ -290,8 +292,9 @@ class CoordSummary(DascoreBaseModel):
     grid_stride: int | None = None
     # How many segments the coordinate is; None when unknown.
     run_count: int | None = None
-    # 1 where labels with no step ascend, -1 where they descend; None for
-    # one sample or labels in no order, and where the step's sign says it.
+    # 1 where labels with no step ascend, -1 where they descend, 0 where
+    # they run neither way; None for one sample, and where the step's sign
+    # says it.
     direction: int | None = None
     # Left out of the repr, which a long list would swamp.
     runs: tuple[RunRecord, ...] | None = Field(default=None, repr=False)
@@ -3595,7 +3598,8 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             except TypeError:
                 bounds = None
             low, high = (_get_nullish(self.dtype),) * 2 if bounds is None else bounds
-            out.append(RunRecord(len(run), low, high, step))
+            way = None if grid or bounds is None else self._labels_direction(run)
+            out.append(RunRecord(len(run), low, high, step, way))
         return tuple(out)
 
     # --- identity, summary and display
@@ -3646,11 +3650,18 @@ get_coord(start=0.0, stop=20.0, step=1.0)
                 update.update(zip(_EXACT_GRID_FIELDS, terms, strict=True))
         elif grid is not None and (terms := _float_grid_terms(grid, self.dtype)):
             update.update(zip(_FLOAT_GRID_FIELDS, terms, strict=True))
-        stepless = grid is None or "step" in update
-        ordered = np.dtype(self.dtype).kind in "iufmM"  # objects may not compare
-        if stepless and ordered and self.ndim == 1 and len(self) > 1:
-            update["direction"] = self._direction() or None
+        if grid is None or "step" in update:
+            update["direction"] = self._labels_direction()
         return update
+
+    def _labels_direction(self, run=None) -> int | None:
+        """Which way labels with no step run, of one ``run`` if given."""
+        ordered = np.dtype(self.dtype).kind in "iufmM"  # objects may not compare
+        if self._partial or self.ndim != 1 or not ordered:
+            return None
+        if (len(self) if run is None else len(run)) < 2:
+            return None
+        return self._direction() if run is None else self._run_direction(run)
 
     def _repr_fields(self) -> tuple[tuple[str, Text, bool], ...]:
         fields = super()._repr_fields()

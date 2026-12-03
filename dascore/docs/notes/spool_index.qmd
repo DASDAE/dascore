@@ -37,13 +37,13 @@ A `coord_defs` row describes a coordinate the same way the coordinate describes 
 
 - its range, and its step if it is one grid (one list of labels, or several segments, states none);
 - how many segments it has (`run_count`);
-- which way it runs where no step's sign says it (`direction`: 1 ascending, -1 descending, empty for one sample or labels in no order). Each segment of a coordinate runs the way the coordinate does.
+- which way it runs where no step's sign says it (`direction`: 1 ascending, -1 descending, 0 for labels in no order, empty for one sample).
 
 Range coordinates also store their exact grid (`step_numerator`, `step_denominator`, `origin_offset`, and `length`, the sample count). Float ranges store the terms of the grid their labels are spaced on (`grid_origin`, `grid_step`, `grid_count`, and `grid_first` and `grid_stride`, where the labels start in it and how far apart): a patch cut from a longer grid keeps that grid's rounding, which its own start and step don't rebuild, and selections place its samples from these. `is_exact` marks rows that can rebuild every value of the coordinate without opening the file. Range columns are named by storage type: `*_int` for nanosecond times and durations, `*_float` for numbers, and `*_str` for text.
 
 ### Segments and runs
 
-A coordinate of several segments is stored as several runs, one per segment, each with its sample count, range, and step (none for a segment of labels). Segments share no grid, so a run says nothing of the samples a gap lacks; the gaps are the seams between runs. In-memory coordinates produce the same run records (`dascore.utils.gaps.RunRecord`) and the same code reads them, so a spool in memory and a directory of the same patches report identical gaps.
+A coordinate of several segments is stored as several runs, one per segment, each with its sample count, range, and step (none for a segment of labels, which states its `direction` instead). Segments share no grid, so a run says nothing of the samples a gap lacks; the gaps are the seams between runs. In-memory coordinates produce the same run records (`dascore.utils.gaps.RunRecord`) and the same code reads them, so a spool in memory and a directory of the same patches report identical gaps.
 
 A coordinate with more than `dascore.config.max_index_runs` (256) segments is stored by range and segment count only, with a warning naming the file. Anything that needs its runs reads them from the file.
 

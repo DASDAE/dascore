@@ -271,13 +271,15 @@ class RunRecord:
     A coordinate states its segments as these, and a spool index stores
     them as rows, so the gap questions below get one answer whichever is
     asked. ``count`` samples span the labels ``min`` to ``max``; ``step``
-    is a grid segment's own, None for labels.
+    is a grid segment's own, None for labels, whose ``direction`` says
+    which way they run as a coordinate's does.
     """
 
     count: int
     min: Any
     max: Any
     step: Any = None
+    direction: int | None = None
 
 
 # --- mesh edges for plotting

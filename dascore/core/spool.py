@@ -129,6 +129,7 @@ from dascore.utils.chunk_plan import (
     subdivision_pieces,
     unknown_riders,
     window_plan,
+    with_directions,
     with_labels,
     with_runs,
 )
@@ -2789,6 +2790,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # a member a selection emptied holds nothing to plan
         selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
         working = _drop_emptied(working, selected, read)
+        working = with_directions(working, read, base.get("source_path"))
         # a sample or relative selection resolves against the whole patch at
         # load, so its runs cannot be planned apart
         local = any(s or r for _, s, r in self._catalog.residuals)
@@ -2935,7 +2937,16 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         """
         base = _ensure_patch_row(self._df.reset_index(drop=True))
         working = base.drop(columns=list(self._drop_columns), errors="ignore")
-        return _drop_patch_local_empty(working)
+        files, names = {}, set()
+
+        def read(row, name):
+            names.add(name)
+            return self._read_coord(row, name, "_patch_row", files)
+
+        paths = base.get("source_path")
+        working = with_directions(_drop_patch_local_empty(working), read, paths)
+        _warn_read(names, files)
+        return working
 
     def get_gaps(
         self,

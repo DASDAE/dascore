@@ -285,8 +285,8 @@ def _coord_record_from_row(
         exact = dict(zip(_EXACT_GRID_FIELDS, terms))
     elif isinstance(grid, Grid) and (terms := _float_grid_terms(grid, dtype)):
         exact, length = dict(zip(_FLOAT_GRID_FIELDS, terms)), grid.count
-    # a step's sign says which way its labels run, and one label runs neither
-    way = row.get(f"_{name}_direction") if step is None and lo != hi else None
+    # a step's sign says which way its labels run
+    way = row.get(f"_{name}_direction") if step is None else None
     summary = CoordSummary(
         dtype=dtype,
         min=lo,

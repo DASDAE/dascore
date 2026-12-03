@@ -168,9 +168,10 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
     The rows cut between their segments, and each segment clipped to its row.
 
     Returns the positions of the rows cut, and ``(position, low, high,
-    step, first)`` for each segment which survives its row's envelope,
-    ``first`` being the segment's first label, or None where its stated
-    step is rounded off its true spacing, so no lattice counts from it.
+    step, first, direction)`` for each segment which survives its row's
+    envelope, ``first`` being the segment's first label, or None where its
+    stated step is rounded off its true spacing, so no lattice counts from
+    it.
     """
     lo, hi = f"{dim}_min", f"{dim}_max"
     cut, out = [], []
@@ -191,7 +192,8 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
             exact = step is None or isinstance(span, float)
             exact = exact or (stretch.count - 1) * step == span
             if low <= high:
-                out.append((index, low, high, step, stretch.min if exact else None))
+                first = stretch.min if exact else None
+                out.append((index, low, high, step, first, stretch.direction))
     return cut, out
 
 
@@ -220,6 +222,8 @@ def with_runs(df, dim: str, indexed, read, modified=False, key="_patch_row"):
         _set_column(split, col, [x[num] for x in stretches], like)
     # each stretch's samples count from its own first label
     split[f"_{dim}_source_envelope"] = [{names[0]: x[4]} for x in stretches]
+    if (way := f"_{dim}_direction") in split:  # and runs its own way
+        split[way] = np.array([x[5] for x in stretches], dtype=float)
     # a segment is no longer its source's whole range
     ends = [f"_{dim}_src_{x}" for x in ("low", "high", "step")]
     split = split.drop(columns=ends, errors="ignore")
@@ -274,6 +278,49 @@ def with_labels(df: pd.DataFrame, dim: str, read) -> pd.DataFrame:
     return out.drop(index=empty)
 
 
+def with_directions(df: pd.DataFrame, read, paths=None) -> pd.DataFrame:
+    """
+    The relation with each row a trim may have put in order stating its way.
+
+    A trim of labels with no step running one way runs that way, but one
+    of labels in no order may run either. Such a row, as a selection or a
+    plan's output may be, is read with ``read(row, name)``, which gives its
+    coordinate as it loads, or None where its source can't say. ``paths``
+    holds each row's source path, where known.
+    """
+    cols = [x for x in df.columns if x.startswith("_") and x.endswith("_direction")]
+    for col in cols:
+        name = col[1 : -len("_direction")]
+        if not {f"{name}_{x}" for x in ("min", "max", "step")} <= set(df):
+            continue
+        ways = pd.to_numeric(df[col]).to_numpy(dtype=float, copy=True)
+        low, high = df[f"{name}_min"], df[f"{name}_max"]
+        stale = np.isnan(ways) | (ways == 0)
+        stale &= (df[f"{name}_step"].isna() & low.notna() & (low != high)).to_numpy()
+        if not stale.any():
+            continue
+        trimmed = df["_modified"].fillna(False) if "_modified" in df else False
+        if paths is not None:
+            plan = paths.reindex(df.index).astype(str).str.startswith("plan://")
+            trimmed = trimmed | plan
+        for num in np.flatnonzero(stale & np.asarray(trimmed, dtype=bool)):
+            if (coord := read(df.iloc[num], name)) is not None:
+                values = np.asarray(coord.values)
+                values = values[(values >= low.iloc[num]) & (values <= high.iloc[num])]
+                ways[num] = _run_way(values)
+        df = df.assign(**{col: ways})
+    return df
+
+
+def _run_way(values: np.ndarray) -> float:
+    """Which way labels run (±1.0, 0.0 for neither), NaN for fewer than two."""
+    if len(values) < 2:
+        return np.nan
+    if (values[1:] > values[:-1]).all():
+        return 1.0
+    return -1.0 if (values[1:] < values[:-1]).all() else 0.0
+
+
 def clip_to_runs(df: pd.DataFrame, dim: str, indexed, read) -> pd.DataFrame:
     """
     The relation with each row's envelope narrowed to the samples it holds.
@@ -286,7 +333,8 @@ def clip_to_runs(df: pd.DataFrame, dim: str, indexed, read) -> pd.DataFrame:
     cut, stretches = _stretches(df, dim, indexed, read)
     if not cut:
         return df
-    reached = pd.DataFrame(stretches, columns=["row", "low", "high", "step", "_"])
+    names = ["row", "low", "high", "step", "first", "direction"]
+    reached = pd.DataFrame(stretches, columns=names)
     bounds = reached.groupby("row").agg(low=("low", "min"), high=("high", "max"))
     out = df.copy(deep=False)
     rows = bounds.index.to_numpy(dtype=np.int64)
@@ -2125,7 +2173,7 @@ def _cell_labels(df, name, group_attrs, sampling_tolerance) -> pd.Series:
 
 def _label_directions(df: pd.DataFrame, name: str) -> np.ndarray:
     """
-    Which way each row's labels with no step run (±1.0).
+    Which way each row's labels with no step run (±1.0, 0.0 for neither).
 
     NaN where the row has a step, holds one label, or states no direction.
     """
@@ -2148,27 +2196,45 @@ def _split_directions(df, name, samp, base, rows) -> pd.Series:
     if not (ways < 0).any():
         return samp
     out, at = samp.to_numpy(copy=True), np.flatnonzero(rows)
-    if np.isnan(ways[at]).any():
-        ways[at] = _nearest_directions(df, name, base, at, ways[at])
-    out[at[ways[at] < 0]] = out.max() + 1
+    ways = np.where(ways == 0, np.nan, ways)[at]
+    if np.isnan(ways).any():
+        ways = _nearest_directions(df, name, base, at, ways)
+    out[at[ways < 0]] = out.max() + 1
     return pd.Series(out, index=samp.index)
 
 
 def _nearest_directions(df, name, base, at, ways) -> np.ndarray:
     """Directions of the rows ``at``, a missing one its nearest neighbour's."""
     ends = df[[f"{name}_min", f"{name}_max", "_patch_row"]].iloc[at]
-    part = ends.set_axis(["low", "high", "id"], axis=1).set_axis(at)
-    part = part.assign(base=base.to_numpy()[at], way=ways)
-    part = part.sort_values(["base", "low", "high", "id"])
-    group, stated = part["base"], part["way"].notna()
-    after = part.where(stated).groupby(group)[["low", "way"]].bfill()
-    # of the rows before, the one reaching furthest
-    reach = part["high"].where(stated).groupby(group).cummax()
-    furthest = part.where(stated & (part["high"] == reach))
-    before = furthest.groupby(group)[["high", "way"]].ffill()
-    nearer = after["low"] - part["high"] < part["low"] - before["high"]
-    beside = before["way"].where(~nearer, after["way"]).fillna(after["way"])
-    return part["way"].fillna(beside).loc[at].to_numpy()
+    # as floats, which far-apart times subtract in without overflowing
+    low, high = (_floats(ends[f"{name}_{x}"]) for x in ("min", "max"))
+    group = base.to_numpy()[at]
+    order = np.lexsort((ends["_patch_row"].to_numpy(), high, low, group))
+    low, high, group, way = low[order], high[order], group[order], ways[order]
+    count, places = len(order), np.arange(len(order))
+    _, group = np.unique(group, return_inverse=True)
+    stated = ~np.isnan(way)
+    # the first row stating a direction from each on, in its group
+    after = np.minimum.accumulate(np.where(stated, places, count)[::-1])[::-1]
+    after = np.where(after < count, after, 0)
+    after_way = np.where(group[after] == group, way[after], np.nan)
+    after_low = np.where(group[after] == group, low[after], np.nan)
+    # of the rows before, the one reaching furthest (the last of equals):
+    # rows ranked by group, then reach, so a later group outranks this one
+    pair = np.lexsort((high, group))
+    rank = np.empty(count, dtype=np.int64)
+    new = (np.diff(group[pair]) != 0) | (np.diff(high[pair]) != 0)
+    rank[pair] = np.cumsum(np.r_[False, new])
+    before = np.maximum.accumulate(np.where(stated, rank * count + places, -1))
+    before = np.where(before >= 0, before % count, 0)
+    held = stated[before] & (group[before] == group)
+    before_way = np.where(held, way[before], np.nan)
+    before_high = np.where(held, high[before], np.nan)
+    nearer = after_low - high < low - before_high
+    beside = np.where(nearer | np.isnan(before_way), after_way, before_way)
+    out = np.empty(count)
+    out[order] = np.where(stated, way, beside)
+    return out
 
 
 def _other_directions(df: pd.DataFrame, rows, name: str) -> dict[str, pd.Series]:
@@ -4117,21 +4183,17 @@ def build_chunk_plan(
     outputs, members = _describe_pieces(
         outputs, members, pieces, kept_df, src_rows, name, label_dtype
     )
-    if outputs[f"{name}_step"].isna().any():
-        # an output runs as its stretch's seams were judged, unless labels in
-        # no order joined it; single samples alone join ascending
-        known = ~pd.isnull(step_all) | (start_all == stop_all)
-        known |= ~np.isnan(_label_directions(sorted_df, name))
-        known = np.logical_and.reduceat(known, seg_starts)
-        forward = sorted_df["_forward"].to_numpy()[seg_starts]
-        ways = np.where(known, forward, np.nan)[repeats]
-        several = members["output_id"][members[min_name] != members[max_name]]
-        ways[~outputs["output_id"].isin(several).to_numpy()] = 1
-        outputs[f"_{name}_direction"] = ways
+    if stepless := outputs[f"{name}_step"].isna().any():
+        whole = (korig_min[src_rows], korig_max[src_rows])
+        ways = _output_directions(outputs, members, kept_df, src_rows, whole, name)
     if labels is not None:  # kept labels state the step selecting them infers
         ends = (members[x].to_numpy() for x in (min_name, max_name))
         held = (members["output_id"], labels[src_rows], *ends)
-        outputs[f"{name}_step"] = _inferred_steps(outputs, name, *held)
+        outputs[f"{name}_step"], inferred = _inferred_steps(outputs, name, *held)
+        if stepless:  # and which way they run
+            ways = np.where(np.isnan(inferred), ways, inferred)
+    if stepless:
+        outputs[f"_{name}_direction"] = ways
     members["shift"] = shift_all[src_rows]
     outputs = _carry_grids(outputs, members, sorted_df, name)
     # integers counted in ticks go back to the frame's floats
@@ -4501,6 +4563,20 @@ def _directions(steps: pd.Series) -> np.ndarray:
     return np.array([direction(x) for x in steps], dtype=float)
 
 
+def _floats(values: pd.Series) -> np.ndarray:
+    """Envelope values as floats, times as nanoseconds; NaN for text."""
+    if values.dtype.kind in "mMiuf":
+        out = _numbers(values.to_numpy()).astype(np.float64)
+        return np.where(values.isna(), np.nan, out)
+    out = np.full(len(values), np.nan)
+    families = values.map(_value_family).to_numpy()
+    for family in {x for x in families if x} - {"text"}:
+        mask = families == family
+        native = _coerce(values[mask], family).to_numpy()
+        out[mask] = _numbers(native).astype(np.float64)
+    return out
+
+
 def _value_family(value) -> str:
     """The kind of an envelope value: datetime, timedelta, number, or text."""
     if pd.isnull(value):
@@ -4623,21 +4699,25 @@ def _concatenated_steps(sorted_df: pd.DataFrame, codes: np.ndarray, name: str):
 
 def _concatenated_directions(sorted_df: pd.DataFrame, codes, name: str) -> np.ndarray:
     """
-    Which way each output's joined labels run (±1.0), NaN where neither.
+    Which way each output's joined labels run (±1.0, 0.0 for neither).
 
     They run one way where each member does and each seam continues it.
+    NaN where the output holds one label, or a member states no direction.
     """
     ends = pd.concat([sorted_df[f"{name}_{x}"] for x in ("min", "max")])
     low, high = np.split(_order_key(ends), 2)  # ranked together
+    stated = sorted_df.get(f"_{name}_direction", pd.Series(np.nan, sorted_df.index))
     steps = _directions(sorted_df[f"{name}_step"])
-    ways = np.where(np.isnan(steps), _label_directions(sorted_df, name), steps)
-    ways = np.where(low == high, np.nan, np.nan_to_num(ways))  # one label fits any
+    ways = np.where(np.isnan(steps), pd.to_numeric(stated).to_numpy(float), steps)
+    # one label fits any way (two equal ones run none); 2.0 marks no direction
+    ways = np.where((low == high) & (ways != 0), np.nan, np.nan_to_num(ways, nan=2.0))
     head = np.r_[True, codes[1:] != codes[:-1]]
     up, down = low > np.roll(high, 1), high < np.roll(low, 1)
     seams = np.where(head, np.nan, np.where(up, 1.0, np.where(down, -1.0, 0.0)))
     runs = pd.Series(np.r_[ways, seams]).groupby(np.r_[codes, codes])
     least, most = runs.min().to_numpy(), runs.max().to_numpy()
-    return np.where((least == most) & (least != 0), least, np.nan)
+    out = np.where(least == most, least, 0.0)
+    return np.where(np.isnan(least) | (most == 2), np.nan, out)
 
 
 def _sample_lattices(rows: pd.DataFrame, name: str):
@@ -4787,12 +4867,42 @@ def _sorted_labels(values, dtype):
     return values[order].astype(dtype), order, values
 
 
+def _output_directions(outputs, members, kept, src_rows, whole, name) -> np.ndarray:
+    """
+    Which way each output's labels run (±1.0, 0.0 for neither), as loaded.
+
+    An output runs as its stretch's seams were judged where each member
+    of several labels runs that way, and neither way where one runs
+    otherwise. It is NaN where it holds one label, where a member's row
+    states no direction, and where a member holds part of a row in no
+    order, which may run one way. ``src_rows`` places the members in
+    ``kept``, whose envelopes are ``whole``.
+    """
+    lo, hi = (members[f"{name}_{x}"].to_numpy() for x in ("min", "max"))
+    steps = _directions(kept[f"{name}_step"])[src_rows]
+    ways = np.where(np.isnan(steps), _label_directions(kept, name)[src_rows], steps)
+    forward = kept["_forward"].to_numpy()[src_rows]
+    trimmed = (lo != whole[0]) | (hi != whole[1])
+    # 0: one label, 1: runs forward, 2: runs otherwise, 3: not known
+    code = np.where(ways == forward, 1, 2)
+    code = np.where(np.isnan(ways) | ((ways == 0) & trimmed), 3, code)
+    code = pd.Series(np.where(lo != hi, code, 0)).groupby(members["output_id"].values)
+    code = code.max().reindex(outputs["output_id"]).to_numpy()
+    first = pd.Series(forward).groupby(members["output_id"].values).first()
+    first = first.reindex(outputs["output_id"]).to_numpy(dtype=float)
+    out = np.select([code <= 1, code == 2], [first, 0.0], np.nan)
+    one = outputs[f"{name}_min"].to_numpy() == outputs[f"{name}_max"].to_numpy()
+    return np.where(one, np.nan, out)
+
+
 def _inferred_steps(outputs, name, ids, labels, lows, highs):
     """
-    Each output's step with no grid, as its members' labels infer it.
+    Each output's step with no grid, and which way it runs, as its members'
+    labels infer them.
 
     ``ids`` names the output of each member, which holds ``labels`` (see
     `_sorted_labels`, None where not read) from ``lows`` to ``highs``.
+    Directions are NaN where the labels were not read.
     """
     held: dict = {}
     for out, label, low, high in zip(ids, labels, lows, highs, strict=True):
@@ -4803,6 +4913,7 @@ def _inferred_steps(outputs, name, ids, labels, lows, highs):
             label = stored[np.sort(order[first:stop])]
         held.setdefault(out, []).append(label)
     steps = outputs[f"{name}_step"].astype(object).to_numpy(copy=True)
+    ways = np.full(len(steps), np.nan)
     specs = zip(outputs["output_id"], outputs[f"_{name}_stretch"], strict=True)
     for num, (out, spec) in enumerate(specs):
         if spec == "labels" and all(x is not None for x in held[out]):
@@ -4811,11 +4922,13 @@ def _inferred_steps(outputs, name, ids, labels, lows, highs):
             parts = held[out]
             down = any(len(x) > 1 and (x[1:] < x[:-1]).all() for x in parts)
             coord = get_coord(data=np.concatenate(parts[::-1] if down else parts))
-            steps[num] = coord.to_summary().step
+            summary = coord.to_summary()
+            steps[num] = summary.step
+            ways[num] = np.nan if summary.direction is None else summary.direction
     steps = pd.Series(steps, index=outputs.index)
     if lows.dtype.kind in "mM":
-        return pd.to_timedelta(steps)
-    return steps.astype(outputs[f"{name}_step"].dtype)
+        return pd.to_timedelta(steps), ways
+    return steps.astype(outputs[f"{name}_step"].dtype), ways
 
 
 def _snapped_cuts(cuts, start, step) -> list:
@@ -5310,8 +5423,11 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
         keep &= owned
     modified = df.get("_modified", pd.Series(False, index=df.index))
     modified = modified.fillna(False).to_numpy(dtype=bool)[pos]
+    turned = {}  # which way the pieces of labels in no order run
     for dim, (has, mins, maxs, spans, bounds) in edges.items():
         lo, hi = mins[pos], maxs[pos]
+        if (stated := f"_{dim}_direction") in df:
+            turned[stated] = pd.to_numeric(df[stated]).to_numpy(float)[pos]
         if dim == name and join is not None:
             lo, hi = owned_lo.astype(lo.dtype), owned_hi.astype(hi.dtype)
         trim = np.flatnonzero(has[pos] & ~spans[req])
@@ -5322,15 +5438,20 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
         units = df.get(f"_{dim}_units", pd.Series(None, index=df.index))
         order = np.argsort(pos[trim], kind="stable")
         for at in np.split(order, np.flatnonzero(np.diff(pos[trim][order])) + 1):
-            row = df.iloc[pos[trim][at[0]]] if len(at) else None
-            if row is not None and (coord := coords.get(row["_patch_row"])) is None:
+            if not len(at):
+                continue
+            row = df.iloc[pos[trim][at[0]]]
+            if (coord := coords.get(row["_patch_row"])) is None:
                 msg = f"No {dim!r} labels in {row.get('source_path')!r}: "
                 raise MissingPatchError(msg + "coordinate metadata is unavailable.")
-            if row is not None:
-                unit = stated_units(units.iloc[pos[trim][at[0]]])
-                out = _sample_bounds(coord, low[at], high[at], unit)
-                lo[trim[at]], hi[trim[at]], held = out
-                keep[trim[at]] &= held
+            unit = stated_units(units.iloc[pos[trim][at[0]]])
+            out = _sample_bounds(coord, low[at], high[at], unit)
+            lo[trim[at]], hi[trim[at]], held = out
+            keep[trim[at]] &= held
+            if pd.isnull(row[f"{dim}_step"]) and row.get(stated, 1) not in (1, -1):
+                values, ways = np.asarray(coord.values), turned[stated]
+                for x in trim[at]:
+                    ways[x] = _run_way(values[(values >= lo[x]) & (values <= hi[x])])
         changed = (lo != mins[pos]) | (hi != maxs[pos])
         modified |= changed
         holes = own.get(f"{dim}_min", df[f"{dim}_min"]) != df[f"{dim}_min"]
@@ -5344,6 +5465,7 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
     spans = {f"{name}_min": f"_{name}_src_low", f"{name}_max": f"_{name}_src_high"}
     whole = df.assign(**{x: df[y].fillna(df[x]) for x, y in spans.items() if y in df})
     outputs = _carry_grids(plan.outputs, plan.members, whole, name)
+    outputs = outputs.assign(**{x: y[keep] for x, y in turned.items()})
     return replace(plan, outputs=outputs.assign(_request_row=req[keep]))
 
 

@@ -61,8 +61,8 @@ class TestCoordinateRecords:
         time = _time_record(gapped_patch)
         assert time.step_int is None and not time.is_exact
         assert time.run_count == len(time.runs) == 2
-        # (count, ..., step in ns): each run states its own step
-        assert [x[-1] for x in time.runs] == [4_000_000] * 2
+        # (count, ..., step in ns, direction): each run states its own step
+        assert [x[-2] for x in time.runs] == [4_000_000] * 2
 
     def test_jittered(self):
         """Labels off the grid of a stated step are one run, with no step."""

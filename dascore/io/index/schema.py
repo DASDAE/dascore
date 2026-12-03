@@ -34,7 +34,8 @@ from typing import NamedTuple, get_args, get_type_hints
 # when an index written by an older dascore would be read wrongly rather
 # than merely incompletely -- including when what a *stored value* means
 # changes, not only when a column does.
-# Version 44 keeps which way a coordinate with no step runs (`direction`).
+# Version 44 keeps which way a coordinate with no step, and each of its
+# segments, runs (`direction`).
 # Version 43 reads Aragon HDAS netCDF-4 exports as ARAGON_NETCDF, not
 # NETCDF_CF.
 # Version 42 keeps a float grid's own terms, so a patch cut from a longer
@@ -272,8 +273,9 @@ class CoordDefRow(NamedTuple):
     # them when there are several and no more than max_index_runs. NULL
     # where the summary said nothing of them.
     run_count: int | None
-    # 1 where a coordinate with no step ascends, -1 where it descends; NULL
-    # for one sample or labels in no order, and where the step's sign says it.
+    # 1 where a coordinate with no step ascends, -1 where it descends, 0
+    # where its labels run neither way; NULL for one sample, and where the
+    # step's sign says it.
     direction: int | None
 
 
@@ -295,6 +297,9 @@ class CoordRunRow(NamedTuple):
     min_int: int | None
     max_int: int | None
     step_int: int | None
+    # which way the segment runs where it has no step, as a definition's
+    # direction says
+    direction: int | None
 
 
 class PatchCoordRow(NamedTuple):
