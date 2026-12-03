@@ -305,15 +305,16 @@ def with_directions(df: pd.DataFrame, name: str, read, paths=None) -> pd.DataFra
     col, low, high = f"_{name}_direction", df[f"{name}_min"], df[f"{name}_max"]
     stated = df.get(col, pd.Series(np.nan, index=df.index))
     ways = pd.to_numeric(stated).to_numpy(dtype=float, copy=True)
+    stale = (np.isnan(ways) | (ways == 0)) & (low != high).to_numpy()
+    stale &= (df[f"{name}_step"].isna() & low.notna()).to_numpy()
+    if not stale.any():
+        return df
     trimmed = df.get("_modified", pd.Series(False, index=df.index))
     trimmed = trimmed.fillna(False).to_numpy(dtype=bool)
     paths = pd.Series("", index=df.index) if paths is None else paths
     planned = paths.reindex(df.index).astype(str).str.startswith("plan://")
     # a plan states the way of what it loads, unless it could not tell
-    stale = (np.isnan(ways) & (trimmed | planned)) | ((ways == 0) & trimmed)
-    stale &= (df[f"{name}_step"].isna() & low.notna() & (low != high)).to_numpy()
-    if not stale.any():
-        return df
+    stale &= (np.isnan(ways) & (trimmed | planned)) | ((ways == 0) & trimmed)
     for num in np.flatnonzero(stale):
         if (coord := read(df.iloc[num])) is not None:
             values = np.asarray(coord.values)
@@ -2219,28 +2220,34 @@ def _nearest_directions(df, name, base, at, ways) -> np.ndarray:
     group = base.to_numpy()[at]
     order = np.lexsort((df["_patch_row"].to_numpy()[at], high, low, group))
     low, high, group, way = low[order], high[order], group[order], ways[order]
-    stated, places = ~np.isnan(way), np.arange(len(order), dtype=float)
-    # in its group, the next row stating a direction, and of those before,
-    # the one reaching furthest (the last of equals)
-    floor = np.iinfo(np.int64).min if high.dtype.kind == "i" else -np.inf
-    reach = pd.Series(np.where(stated, high, floor)).groupby(group).cummax()
-    furthest = stated & (high == reach.to_numpy())
-    near = pd.DataFrame({"after": places, "before": places})
-    near = near.where(np.c_[stated, furthest]).groupby(group)
-    after = near["after"].bfill().to_numpy()
-    before = near["before"].ffill().to_numpy()
-    held = ~np.isnan(after), ~np.isnan(before)
-    after, before = (np.nan_to_num(x).astype(np.intp) for x in (after, before))
+    count, places = len(order), np.arange(len(order))
+    _, group = np.unique(group, return_inverse=True)
+    stated = ~np.isnan(way)
+    # the first row stating a direction from each on, in its group
+    after = np.minimum.accumulate(np.where(stated, places, count)[::-1])[::-1]
+    held = after < count
+    after = np.where(held, after, 0)
+    held &= group[after] == group
+    # of the rows before, the one reaching furthest (the last of equals):
+    # rows ranked by group, then reach, so a later group outranks this one
+    pair = np.lexsort((high, group))
+    rank = np.empty(count, dtype=np.int64)
+    new = (np.diff(group[pair]) != 0) | (np.diff(high[pair]) != 0)
+    rank[pair] = np.cumsum(np.r_[False, new])
+    before = np.maximum.accumulate(np.where(stated, rank * count + places, -1))
+    behind = before >= 0
+    before = np.where(behind, before % count, 0)
+    behind &= group[before] == group
     # the gaps to both, where they differ, exactly: nanoseconds far apart
     # overflow int64
-    both = held[0] & held[1] & (way[after] != way[before])
+    both = held & behind & (way[after] != way[before])
     ends = [x[both] for x in (low[after], high, low, high[before])]
     ends = [x.astype(object) for x in ends] if high.dtype.kind == "i" else ends
-    nearer = np.zeros(len(order), dtype=bool)
+    nearer = np.zeros(count, dtype=bool)
     nearer[both] = ends[0] - ends[1] < ends[2] - ends[3]
-    beside = np.where(held[0] & (nearer | ~held[1]), way[after], way[before])
-    out = np.empty(len(order))
-    out[order] = np.where(stated, way, np.where(held[0] | held[1], beside, np.nan))
+    beside = np.where(held & (nearer | ~behind), way[after], way[before])
+    out = np.empty(count)
+    out[order] = np.where(stated, way, np.where(held | behind, beside, np.nan))
     return out
 
 
