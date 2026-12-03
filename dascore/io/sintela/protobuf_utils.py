@@ -1607,6 +1607,8 @@ def read_payload(resource, *, snap: snap_type = False, windows: windows_type = (
     data, coords, attrs = _decode_family(parsed, meta, snap=snap)
     slices = windows_to_slices(windows, data.shape)
     coords, data = coords.isel(dict(zip(coords.dims, slices, strict=True)), array=data)
+    if data.base is not None and data.nbytes < data.base.nbytes:
+        data = data.copy()
     return data, coords, attrs
 
 
