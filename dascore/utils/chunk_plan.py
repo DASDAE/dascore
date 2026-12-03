@@ -3233,18 +3233,33 @@ def _unit_converted_dtypes(dtypes, units, member_units, member_dtypes, opens):
 
     owner = np.repeat(np.arange(len(opens)), np.diff(np.r_[opens, len(member_units)]))
     target = units.to_numpy(dtype=object)[owner]
-    stated = known_only(pd.Series(member_units, dtype=object)).to_numpy()
-    moved = pd.notna(stated) & pd.notna(target) & (stated != target)
-    out, cache = dtypes.copy(), {}
-    for num in np.flatnonzero(moved):
-        output, dtype = owner[num], member_dtypes[num]
-        if not out[output] or not isinstance(dtype, str) or not dtype:
-            continue  # an unknown dtype stays unknown
-        key = (out[output], dtype, stated[num], target[num])
-        if key not in cache:
-            converted = _converted_dtype(dtype, stated[num], target[num])
-            cache[key] = str(np.result_type(np.dtype(out[output]), converted))
-        out[output] = cache[key]
+    moved = np.flatnonzero(member_units != target)
+    stated, target = member_units[moved], target[moved]
+    known = pd.notna(stated) & pd.notna(target) & (stated != "")
+    out, moved, owners = dtypes.copy(), moved[known], owner[moved[known]]
+    if not len(moved):
+        return out
+    # promote once per kind of member, then hand each output its result
+    kinds = (out[owners], member_dtypes[moved], stated[known], target[known])
+    key = np.zeros(len(moved), dtype=np.int64)
+    for values in kinds:
+        codes, uniques = pd.factorize(values, use_na_sentinel=False)
+        key = key * len(uniques) + codes
+    _, firsts, codes = np.unique(key, return_index=True, return_inverse=True)
+    promoted = np.array(
+        [
+            str(np.result_type(np.dtype(x), _converted_dtype(dtype, *change)))
+            if x and isinstance(dtype, str) and dtype
+            else x  # an unknown dtype stays unknown
+            for x, dtype, *change in zip(*(x[firsts] for x in kinds))
+        ],
+        dtype=object,
+    )
+    out[owners] = promoted[codes]
+    pairs = np.unique(owners * len(firsts) + codes) // len(firsts)
+    for output in np.unique(pairs[np.diff(pairs, prepend=-1) == 0]):
+        # members converting to different dtypes: the output holds them all
+        out[output] = str(np.result_type(*promoted[codes[owners == output]]))
     return out
 
 
