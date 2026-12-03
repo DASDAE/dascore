@@ -18,6 +18,15 @@ from dascore.utils.downloader import fetch
 from dascore.warnings import SnapWarning
 
 
+def _assert_bounded_storage(data):
+    """The returned array must not retain any larger NumPy backing array."""
+    array = np.asarray(data)
+    base = array
+    while isinstance(base, np.ndarray):
+        assert base.nbytes <= array.nbytes
+        base = base.base
+
+
 class TestScanSintelaBinary:
     """Tests for scanning a binary file."""
 
@@ -49,51 +58,50 @@ class TestReadArray:
         """The example Sintela binary recording."""
         return fetch("sintela_binary_v3_test_1.raw")
 
-    def test_matches_default(self, binary_path):
-        """The override returns what the read-and-trim default returns."""
+    @pytest.mark.parametrize(
+        "time", [(None, None), (3, 11), (499, 502), (500, 1000), (-3, None)]
+    )
+    @pytest.mark.parametrize("distance", [(None, None), (2, 6)])
+    def test_matches_default(self, binary_path, time, distance):
+        """Full and partial windows match slicing across and within packets."""
         io = SintelaBinaryV3()
-        patch = dc.spool(binary_path)[0]
-        out = io.read_array(binary_path, ((3, 11), (2, 6)))
+        out = io.read_array(binary_path, (time, distance))
         expected = (
             io.read(binary_path, source_patch_key="")[0]
-            .select(samples=True, time=(3, 11), distance=(2, 6))
+            .select(samples=True, time=time, distance=distance)
             .data
         )
         assert out.dtype == expected.dtype
         assert np.array_equal(out, expected)
-        assert np.array_equal(out, patch.data[3:11, 2:6])
 
-    def test_reads_only_touched_packets(self, binary_path):
-        """A window inside one packet copies that packet, not the file."""
-        io = SintelaBinaryV3()
-        with open(binary_path, "rb") as fi:
-            header = _get_complete_header(fi)
-        samples, channels = header["num_samples"], header["num_channels"]
-        packets = header["num_packets"]
-        if packets < 2:
-            pytest.skip("file holds one packet")
-        # a window wholly inside the last packet, so a whole-file read is
-        # visible in what the returned view is backed by
-        start = (packets - 1) * samples
-        out = io.read_array(binary_path, ((start, start + 3),))
-        assert out.shape == (3, channels)
-        assert out.base is not None
-        whole = packets * samples * channels * np.dtype(header["dtype"]).itemsize
-        assert out.base.nbytes < whole
-        # and it is the right packet
-        expected = (
-            io.read(binary_path, source_patch_key="")[0]
-            .select(samples=True, time=(start, start + 3))
-            .data
-        )
-        assert np.array_equal(out, expected)
+    @pytest.mark.parametrize("api", ["read", "spool"])
+    @pytest.mark.parametrize("time", [(None, None), (3, 4), (499, 502)])
+    def test_narrow_read_retains_only_window(self, binary_path, api, time):
+        """A narrow public read retains only its selected sample array."""
+        selectors = dict(samples=True, time=time, distance=(0, 5))
+        if api == "read":
+            patch = dc.read(binary_path, **selectors)[0]
+        else:
+            patch = dc.spool(binary_path).select(**selectors)[0]
+        expected = dc.read(binary_path)[0].select(**selectors)
+        data = np.asarray(patch.data)
+        np.testing.assert_array_equal(data, expected.data)
+        _assert_bounded_storage(data)
 
-    def test_empty_window(self, binary_path):
-        """A window past the end is empty, with the right width and dtype."""
+    @pytest.mark.parametrize(
+        "windows, shape",
+        [
+            (((10**9, 10**9 + 5),), (0, 662)),
+            (((3, 3), (2, 6)), (0, 4)),
+            (((3, 11), (2, 2)), (8, 0)),
+        ],
+    )
+    def test_empty_window(self, binary_path, windows, shape):
+        """Empty windows preserve the requested width, length, and dtype."""
         io = SintelaBinaryV3()
         whole = io.read_array(binary_path, ())
-        out = io.read_array(binary_path, ((10**9, 10**9 + 5),))
-        assert out.shape == (0, whole.shape[1])
+        out = io.read_array(binary_path, windows)
+        assert out.shape == shape
         assert out.dtype == whole.dtype
 
 

@@ -30,6 +30,15 @@ from dascore.utils.io import IOResourceManager
 pytest.importorskip("google.protobuf")
 
 
+def _assert_bounded_storage(data):
+    """The returned array must not retain any larger NumPy backing array."""
+    array = np.asarray(data)
+    base = array
+    while isinstance(base, np.ndarray):
+        assert base.nbytes <= array.nbytes
+        base = base.base
+
+
 @pytest.fixture(scope="module")
 def sintela_protobuf_path():
     """Return the registered Sintela protobuf test file."""
@@ -2163,6 +2172,10 @@ class TestWindowedTimeseriesReads:
         else:
             assert actual[0].equals(expected, only_required_attrs=True)
             assert spooled[0].equals(expected, only_required_attrs=True)
+            _assert_bounded_storage(actual[0].data)
+            # Relative spool selections trim only after materializing the patch.
+            if selectors.get("samples"):
+                _assert_bounded_storage(spooled[0].data)
 
     def test_late_meta_and_bad_headers(self, write_sintela_file):
         """Skipping samples still collects later META and validates all headers."""
@@ -2206,20 +2219,32 @@ class TestWindowedTimeseriesReads:
         expected = dc.read(windowed_path)[0].select(**selectors)
         actual = dc.read(windowed_path, **selectors)[0]
         assert actual.equals(expected, only_required_attrs=True)
+        _assert_bounded_storage(actual.data)
 
     @pytest.mark.parametrize(
         "builder", [_build_band_payloads, _build_real_fft_payloads]
     )
-    def test_other_families(self, write_sintela_file, builder):
-        """BAND and FFT selections retain the existing full-decoder fallback."""
+    @pytest.mark.parametrize("api", ["read", "array"])
+    @pytest.mark.parametrize("time", [(None, None), (0, 1)])
+    @pytest.mark.parametrize("distance", [(None, None), (0, 1)])
+    def test_other_families(self, write_sintela_file, builder, api, time, distance):
+        """BAND and FFT windows release the full fallback decode after selecting."""
         path = write_sintela_file("other_family_window.pb", builder())
         full = dc.read(path)[0]
-        actual = dc.read(path, time=(0, 1), distance=(0, 1), samples=True)[0]
-        expected = full.select(time=(0, 1), distance=(0, 1), samples=True)
-        assert actual.equals(expected, only_required_attrs=True)
+        selectors = dict(time=time, distance=distance, samples=True)
+        expected = full.select(**selectors)
+        if api == "read":
+            actual = dc.read(path, **selectors)[0]
+            assert actual.equals(expected, only_required_attrs=True)
+            data = actual.data
+        else:
+            data = SintelaProtobufV1().read_array(path, windows=(time, distance))
+            np.testing.assert_array_equal(data, expected.data)
+        _assert_bounded_storage(data)
 
-    def test_header_after_samples(self, write_sintela_file):
-        """A packet without a leading header can still be read through fallback."""
+    @pytest.mark.parametrize("api", ["read", "array"])
+    def test_header_after_samples(self, write_sintela_file, api):
+        """Unusual TS layouts retain only the selected fallback samples."""
         records = _build_ts_payloads(5)
         cls = _get_test_proto_messages()["TimeseriesPacket"]
         reordered = []
@@ -2231,10 +2256,16 @@ class TestWindowedTimeseriesReads:
             reordered.append((tag, samples + payload[: -len(samples)]))
         path = write_sintela_file("reordered_window.pb", reordered)
         full = dc.read(path)[0]
-        actual = dc.read(path, time=(4, 7), samples=True)[0]
-        assert actual.equals(
-            full.select(time=(4, 7), samples=True), only_required_attrs=True
-        )
+        selectors = dict(time=(4, 7), distance=(0, 1), samples=True)
+        expected = full.select(**selectors)
+        if api == "read":
+            actual = dc.read(path, **selectors)[0]
+            assert actual.equals(expected, only_required_attrs=True)
+            data = actual.data
+        else:
+            data = SintelaProtobufV1().read_array(path, windows=((4, 7), (0, 1)))
+            np.testing.assert_array_equal(data, expected.data)
+        _assert_bounded_storage(data)
 
     def test_large_packet_tails_are_skipped(self, windowed_path, monkeypatch):
         """Tails above the existing seek threshold need not cross the IO boundary."""
