@@ -103,15 +103,16 @@ class SintelaBinaryV3(FiberIO):
         """
         Slice the memory-mapped packet payloads.
 
-        Only the header and the requested block leave the file; the map
-        skips each packet's header, so the window indexes samples.
+        Copy only the requested samples and channels from each mapped packet
+        into an array that owns the selected window.
         """
         header = _get_complete_header(resource)
         blocks = _run_blocks(resource, header, key)
         shape = (len(blocks) * int(header["num_samples"]), header["num_channels"])
         time_slice, dist_slice = windows_to_slices(windows, shape)
-        data = _read_sample_range(blocks, header, time_slice.start, time_slice.stop)
-        return np.asarray(data[:, dist_slice])
+        return _read_sample_range(
+            blocks, header, time_slice.start, time_slice.stop, dist_slice
+        )
 
 
 class SintelaProtobufV1(FiberIO):
@@ -198,6 +199,9 @@ class SintelaProtobufV1(FiberIO):
                     coords, data = coords.select(data, **options, **selectors)
             if not np.size(data):
                 return dc.spool([])
+            # Even a contiguous selection can keep a larger decode buffer alive.
+            if data.base is not None and data.nbytes < data.base.nbytes:
+                data = data.copy()
             patches = [dc.Patch(data=data, coords=coords, attrs=attrs)]
             _check_snap_names(patches, snap, self)
             if (source := kwargs.get("_provenance_source")) is not None:
