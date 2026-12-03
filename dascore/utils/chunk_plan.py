@@ -2354,14 +2354,26 @@ def _integer_ticks(df: pd.DataFrame, name: str) -> pd.DataFrame:
     A frame holds integer labels as floats, exactly only under 2**53; past
     that they stay floats, and `_fit_grids` fits them no grid.
     """
-    cols = [f"{name}_min", f"{name}_max"]
+    ticks = _tick_rows(df, name)
+    return df if ticks is None or not ticks.all() else _as_ticks(df, name)
+
+
+def _tick_rows(df: pd.DataFrame, name: str) -> np.ndarray | None:
+    """Which rows hold integer labels exactly; None where none are floats."""
+    values = df[[f"{name}_min", f"{name}_max"]].to_numpy()
+    if values.dtype.kind != "f":
+        return None
     stored = df.get(f"_{name}_coord_dtype", pd.Series(None, index=df.index))
-    values = df[cols].to_numpy()
-    if values.dtype.kind != "f" or not stored.astype(str).str.match("u?int").all():
-        return df
-    if not ((np.abs(values) < 2**53) & (values == np.rint(values))).all():
-        return df
-    return df.astype(dict.fromkeys(cols, np.int64))
+    ticks = stored.astype(str).str.match("u?int").to_numpy(dtype=bool)
+    if ticks.any():
+        exact = (np.abs(values) < 2**53) & (values == np.rint(values))
+        ticks = ticks & exact.all(axis=1)
+    return ticks
+
+
+def _as_ticks(df: pd.DataFrame, name: str) -> pd.DataFrame:
+    """The relation with its labels, integers, as int64 ticks."""
+    return df.astype(dict.fromkeys([f"{name}_min", f"{name}_max"], np.int64))
 
 
 def _own_label_at(
@@ -3413,28 +3425,40 @@ def _gap_carried_columns(df: pd.DataFrame, name: str, group_attrs) -> list[str]:
 
 
 def _ordered_cells(df: pd.DataFrame, name: str, group_attrs, carried):
-    """Yield the rows of each cell of `df`, rows of one kind, in report order."""
+    """
+    The rows of `df`, rows of one kind, with lone steps adopted, and each
+    row's cell numbered in report order (-1 for none).
+    """
     cells = _cell_labels(
         df, name, group_attrs, dc.get_config().sampling_group_tolerance
     )
     df = _adopt_lone_steps(df, name, cells)
     grouped = df.groupby(cells, sort=False)
-    groups = grouped.groups
+    # each cell's first row, cells as they first appear, which ties keep
+    firsts = sorted((rows[0], label) for label, rows in grouped.indices.items())
+    firsts = {label: row for row, label in firsts}
     mins = grouped[f"{name}_min"].min()
-    stated = {
-        label: tuple(df.loc[index, x].iloc[0] for x in carried)
-        for label, index in groups.items()
-    }
+    stated = {k: tuple(df[x].iat[v] for x in carried) for k, v in firsts.items()}
     order = sorted(
-        groups, key=lambda label: (mins[label], [str(x) for x in stated[label]])
+        firsts, key=lambda label: (mins[label], [str(x) for x in stated[label]])
     )
-    for label in order:
-        yield df.loc[groups[label]]
+    codes, labels = pd.factorize(cells.to_numpy())
+    place = dict(zip(order, range(len(order)), strict=True))
+    return df, np.array([place.get(x, -1) for x in labels] + [-1])[codes]
+
+
+def _tick_cells(df: pd.DataFrame, name: str, codes, count: int) -> np.ndarray:
+    """Which cells, numbered by ``codes``, `_integer_ticks` counts in ticks alone."""
+    if (ticks := _tick_rows(df, name)) is None:
+        return np.zeros(count, dtype=bool)
+    held = codes >= 0
+    return np.bincount(codes[held], ~ticks[held], count) == 0
 
 
 def _cell_gaps(df: pd.DataFrame, name: str, group_attrs, tolerance, max_shift):
     """
-    Yield `(cell rows, gaps in that cell)` for every cell in `df`.
+    Yield `(cell rows, gaps in that cell)` for every cell in `df`, the
+    rows holding the columns a report shows.
 
     A gap is each seam `_cell_seams` opens a stretch at, so it is exactly
     where chunk with the same arguments splits. Cells come in envelope-min
@@ -3445,31 +3469,69 @@ def _cell_gaps(df: pd.DataFrame, name: str, group_attrs, tolerance, max_shift):
     thing that always tells two cells apart: sampling group and
     structural def keys partition without being shown. Rows stating the
     dimension in several kinds report each kind alone, as a spool of that
-    kind would, in order of the kinds' first rows.
+    kind would, in order of the kinds' first rows. The cells of a kind are
+    judged at once, in one call for each way `_integer_ticks` counts them.
+    """
+    carried = _gap_carried_columns(df, name, group_attrs)
+    shown = list(dict.fromkeys([*_dim_columns(df, name), *carried]))
+    parts = [_normalize_chunk_units(x, name) for x in _kind_parts(df)] or [df]
+    group_id = 0
+    for part in parts:
+        part, codes = _ordered_cells(part, name, group_attrs, carried)
+        count = codes.max(initial=-1) + 1
+        gaps, ticks = {}, _tick_cells(part, name, codes, count)
+        for convert in np.unique(ticks):
+            batch = np.flatnonzero(ticks == convert)
+            judged = (codes, batch, group_id, carried, tolerance, max_shift)
+            gaps |= _judged_gaps(part, name, *judged, convert)
+        order, part = np.argsort(codes, kind="stable"), part[shown]
+        ends = np.searchsorted(codes[order], np.arange(count + 1))
+        for num, (start, stop) in enumerate(pairwise(ends)):
+            yield group_id + num, part.iloc[order[start:stop]], gaps[num]
+        group_id += count
+
+
+def _judged_gaps(
+    df, name, codes, cells, first_id, carried, tolerance, max_shift, ticks
+):
+    """
+    The gaps in each of ``cells``, judged in one call, by cell number.
+
+    ``codes`` numbers each row's cell of ``df`` (-1 for none). A gap's
+    ``group_id`` is ``first_id`` plus its cell's number, and ``ticks``
+    says whether the cells count their labels in ticks.
     """
     min_name, max_name, step_name = _dim_columns(df, name)
-    carried = _gap_carried_columns(df, name, group_attrs)
-    parts = [_normalize_chunk_units(x, name) for x in _kind_parts(df)] or [df]
-    cells = (y for x in parts for y in _ordered_cells(x, name, group_attrs, carried))
-    for group_id, sub in enumerate(cells):
-        tol = _cell_tolerance(tolerance, sub, name)
-        seams = _cell_seams(_integer_ticks(sub, name), name, tol, max_shift)
-        found = (seams["_joined"] == "gap").to_numpy() & seams["_keep"].to_numpy()
-        opened = seams[found].sort_values("_gap_min")
-        low, high = opened["_gap_min"].to_numpy(), opened["_gap_max"].to_numpy()
-        # the row opening each gap states the step, signed as the coordinate is
-        gaps = pd.DataFrame(
-            {
-                min_name: low.astype(sub[min_name].dtype),
-                max_name: high.astype(sub[max_name].dtype),
-                step_name: sub.loc[opened.index, step_name].to_numpy(),
-                "gap_size": high - low,
-                "missing": opened["_missing"].to_numpy(),
-                "group_id": np.full(len(opened), group_id, dtype=np.int64),
-            }
-            | {x: sub[x].iloc[:1].repeat(len(opened)).to_numpy() for x in carried}
-        )
-        yield group_id, sub, gaps
+    local = np.full(codes.max() + 2, -1)
+    local[cells] = np.arange(len(cells))
+    local = local[codes]  # each row's cell among these, -1 for none
+    rows = np.flatnonzero(local >= 0)
+    sub, local = (df, local) if len(rows) == len(df) else (df.take(rows), local[rows])
+    sub = _as_ticks(sub, name) if ticks else sub
+    _, heads = np.unique(local, return_index=True)
+    heads = rows[heads]  # each cell's first row
+    if tolerance is not None:  # each cell's own, in its own units
+        tolerance = [_cell_tolerance(tolerance, df.iloc[[x]], name) for x in heads]
+    seams = _cell_seams(sub, name, tolerance, max_shift, local)
+    found = (seams["_joined"] == "gap").to_numpy() & seams["_keep"].to_numpy()
+    low, high = seams["_gap_min"].to_numpy(), seams["_gap_max"].to_numpy()
+    opened = np.flatnonzero(found)
+    opened = opened[np.lexsort((low[opened], local[opened]))]  # cell, then place
+    cell, low, high = local[opened], low[opened], high[opened]
+    # the row opening each gap states the step, signed as the coordinate is
+    gaps = pd.DataFrame(
+        {
+            min_name: low.astype(df[min_name].dtype),
+            max_name: high.astype(df[max_name].dtype),
+            step_name: df[step_name].iloc[rows[opened]].to_numpy(),
+            "gap_size": high - low,
+            "missing": seams["_missing"].to_numpy()[opened],
+            "group_id": (first_id + cells[cell]).astype(np.int64),
+        }
+        | {x: df[x].iloc[heads].to_numpy()[cell] for x in carried}
+    )
+    ends = np.searchsorted(cell, np.arange(len(cells) + 1))
+    return {x: gaps.iloc[a:b] for x, (a, b) in zip(cells, pairwise(ends), strict=True)}
 
 
 def _empty_report(columns: dict) -> pd.DataFrame:
