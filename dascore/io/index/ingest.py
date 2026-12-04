@@ -114,7 +114,7 @@ def stored_runs(records, kind: str, absolute: bool = True) -> tuple[tuple, ...]:
         else:
             ends = (float(record.min), float(record.max))
             ends += (None if step is None else float(step), None, None, None)
-        out.append((int(record.count), *ends, record.direction))
+        out.append((int(record.count), *ends))
     return tuple(out)
 
 
@@ -127,7 +127,7 @@ def index_runs(rows, kind: str, absolute: bool = True) -> tuple[RunRecord, ...]:
     from the coordinate does.
     """
     out = []
-    for count, *ends, way in rows:
+    for count, *ends in rows:
         if kind == "time":
             ns = ends[3:]
             stamp = "M8[ns]" if absolute else "m8[ns]"
@@ -136,7 +136,7 @@ def index_runs(rows, kind: str, absolute: bool = True) -> tuple[RunRecord, ...]:
         else:
             low, high = float(ends[0]), float(ends[1])
             step = _null_or(ends[2], float)
-        out.append(RunRecord(int(count), low, high, step, _null_or(way, int)))
+        out.append(RunRecord(int(count), low, high, step))
     return tuple(out)
 
 

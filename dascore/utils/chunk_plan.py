@@ -77,7 +77,6 @@ from dascore.utils.misc import (
     express_range_for_coord,
     get_middle_value,
     is_range,
-    is_strictly_monotonic,
     order_range_tuple,
     stated_units,
 )
@@ -169,10 +168,9 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
     The rows cut between their segments, and each segment clipped to its row.
 
     Returns the positions of the rows cut, and ``(position, low, high,
-    step, first, direction)`` for each segment which survives its row's
-    envelope, ``first`` being the segment's first label, or None where its
-    stated step is rounded off its true spacing, so no lattice counts from
-    it.
+    step, first)`` for each segment which survives its row's envelope,
+    ``first`` being the segment's first label, or None where its stated
+    step is rounded off its true spacing, so no lattice counts from it.
     """
     lo, hi = f"{dim}_min", f"{dim}_max"
     cut, out = [], []
@@ -182,14 +180,7 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
     for index in np.flatnonzero(candidates.to_numpy()):
         row = df.iloc[index]
         stretches = indexed[row[key]]
-        # a trim of a segment with no step may change which way it runs (it
-        # may keep one label), as the trimmed coordinate's own segments say
-        trimmed = any(_stepless_trim(x, row[lo], row[hi]) for x in stretches or ())
-        if (stretches is None or trimmed) and (coord := read(row)) is not None:
-            coord = coord.select((row[lo], row[hi]))[0] if trimmed else coord
-            if trimmed and not len(coord):
-                cut.append(index)
-                continue
+        if stretches is None and (coord := read(row)) is not None:
             stretches = coord._run_records()
         if len(stretches or ()) < 2:
             continue
@@ -200,14 +191,8 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
             exact = step is None or isinstance(span, float)
             exact = exact or (stretch.count - 1) * step == span
             if low <= high:
-                first = stretch.min if exact else None
-                out.append((index, low, high, step, first, stretch.direction))
+                out.append((index, low, high, step, stretch.min if exact else None))
     return cut, out
-
-
-def _stepless_trim(run, low, high) -> bool:
-    """Whether the envelope ``low`` to ``high`` trims a run of labels with no step."""
-    return run.step is None and (run.min < low or run.max > high)
 
 
 def with_runs(df, dim: str, indexed, read, modified=False, key="_patch_row"):
@@ -235,8 +220,6 @@ def with_runs(df, dim: str, indexed, read, modified=False, key="_patch_row"):
         _set_column(split, col, [x[num] for x in stretches], like)
     # each stretch's samples count from its own first label
     split[f"_{dim}_source_envelope"] = [{names[0]: x[4]} for x in stretches]
-    if (way := f"_{dim}_direction") in split:  # and runs its own way
-        split[way] = np.array([x[5] for x in stretches], dtype=float)
     # a segment is no longer its source's whole range
     ends = [f"_{dim}_src_{x}" for x in ("low", "high", "step")]
     split = split.drop(columns=ends, errors="ignore")
@@ -291,91 +274,6 @@ def with_labels(df: pd.DataFrame, dim: str, read) -> pd.DataFrame:
     return out.drop(index=empty)
 
 
-def with_directions(df, name: str, read, picked=0, paths=None) -> pd.DataFrame:
-    """
-    The relation with each row stating which way its ``name`` labels run
-    as they load, where a trim may have changed it.
-
-    The index states the way of a whole coordinate with no step, which a
-    trim keeps only where it keeps several labels running one way: a
-    trim may keep one label, and dropping NaNs may put labels in order.
-    ``picked`` says how a selection or trim of ``name`` reached the rows
-    (see `_unsure_ways`), those it trimmed being ``_modified``. A row whose
-    way it may have changed is read with ``read(row)``, which gives its
-    coordinate as it loads, or None where its source can't say; so is a
-    plan's output stating no way. ``paths`` holds each row's source path,
-    where known.
-    """
-    if df.empty or not {f"{name}_{x}" for x in ("min", "max", "step")} <= set(df):
-        return df
-    col = f"_{name}_direction"
-    ways, several = _stated_ways(df, name), _stepless(df, name)
-    stale = _unsure_ways(df, name, picked)
-    if paths is not None and (unknown := several & np.isnan(ways)).any():
-        planned = paths.reindex(df.index).astype(str).str.startswith("plan://")
-        stale |= unknown & planned.to_numpy()
-    for num in np.flatnonzero(stale):
-        if (coord := read(df.iloc[num])) is not None:
-            ways[num] = _run_way(np.asarray(coord.values))
-    return df.assign(**{col: ways}) if stale.any() else df
-
-
-def _stated_ways(df: pd.DataFrame, name: str) -> np.ndarray:
-    """Each row's stated direction along ``name``, NaN where none."""
-    stated = df.get(f"_{name}_direction", pd.Series(np.nan, index=df.index))
-    return pd.to_numeric(stated).to_numpy(dtype=float, copy=True)
-
-
-def _stepless(df: pd.DataFrame, name: str) -> np.ndarray:
-    """Which rows hold several ``name`` labels with no step."""
-    low, high = df[f"{name}_min"], df[f"{name}_max"]
-    return (df[f"{name}_step"].isna() & low.notna() & (low != high)).to_numpy()
-
-
-def _selected(residuals, name: str, df: pd.DataFrame) -> int:
-    """
-    How ``residuals`` select ``name``: 0 not at all, 1 by values, which mark
-    the rows they trim, 2 by samples or relative values, which do not, or
-    by a coordinate riding ``name`` in ``df``, whose trim no row states.
-    """
-    reached = []
-    for coords, samples, relative in residuals:
-        rides = any(_rides(df, x, name) for x in coords if x != name)
-        if name in coords or rides:
-            reached.append(samples or relative or rides)
-    return 0 if not reached else 2 if any(reached) else 1
-
-
-def _rides(df: pd.DataFrame, coord: str, name: str) -> bool:
-    """Whether any row of ``df`` holds ``coord`` along dimension ``name``."""
-    dims = df.get(f"_{coord}_dims")
-    return dims is not None and bool(_names_dim(dims, name).any())
-
-
-def _unsure_ways(df: pd.DataFrame, name: str, picked: int) -> np.ndarray:
-    """
-    Which rows' stated directions a selection or trim of ``name`` may have
-    changed (``picked``, as `_selected` says, or 1 for a plan's trim): any
-    trimmed row with no step, and any it reached stating no way, since a
-    selection keeps all of an untrimmed row running one way.
-    """
-    if not picked or picked == 2:
-        return _stepless(df, name) & bool(picked)
-    ways = _stated_ways(df, name)
-    trimmed = df.get("_modified", pd.Series(False, index=df.index))
-    trimmed = trimmed.fillna(False).to_numpy(dtype=bool)
-    return _stepless(df, name) & (trimmed | ~np.isin(ways, (-1.0, 1.0)))
-
-
-def _run_way(values: np.ndarray) -> float:
-    """Which way labels run (±1.0, 0.0 for neither), NaN for fewer than two."""
-    if len(values) < 2:
-        return np.nan
-    if not is_strictly_monotonic(values):
-        return 0.0
-    return 1.0 if values[0] < values[-1] else -1.0
-
-
 def clip_to_runs(df: pd.DataFrame, dim: str, indexed, read) -> pd.DataFrame:
     """
     The relation with each row's envelope narrowed to the samples it holds.
@@ -388,8 +286,7 @@ def clip_to_runs(df: pd.DataFrame, dim: str, indexed, read) -> pd.DataFrame:
     cut, stretches = _stretches(df, dim, indexed, read)
     if not cut:
         return df
-    names = ["row", "low", "high", "step", "first", "direction"]
-    reached = pd.DataFrame(stretches, columns=names)
+    reached = pd.DataFrame(stretches, columns=["row", "low", "high", "step", "_"])
     bounds = reached.groupby("row").agg(low=("low", "min"), high=("high", "max"))
     out = df.copy(deep=False)
     rows = bounds.index.to_numpy(dtype=np.int64)
@@ -1954,8 +1851,10 @@ def _sampling_group(step: pd.Series, tolerance: float) -> pd.Series:
     return pd.Series(labels, index=step.index)
 
 
-def _cell_tolerance(tolerance: GapTolerance, sub, name):
+def _cell_tolerance(tolerance: GapTolerance | None, sub, name):
     """Resolve an absolute tolerance into one cell's own units."""
+    if tolerance is None:
+        return None
     units = sub[f"_{name}_units"].iloc[0] if f"_{name}_units" in sub else ...
     return tolerance.resolve(sub[f"{name}_min"].dtype, units, name)
 
@@ -2400,26 +2299,14 @@ def _integer_ticks(df: pd.DataFrame, name: str) -> pd.DataFrame:
     A frame holds integer labels as floats, exactly only under 2**53; past
     that they stay floats, and `_fit_grids` fits them no grid.
     """
-    ticks = _tick_rows(df, name)
-    return df if ticks is None or not ticks.all() else _as_ticks(df, name)
-
-
-def _tick_rows(df: pd.DataFrame, name: str) -> np.ndarray | None:
-    """Which rows hold integer labels exactly; None where none are floats."""
-    values = df[[f"{name}_min", f"{name}_max"]].to_numpy()
-    if values.dtype.kind != "f":
-        return None
+    cols = [f"{name}_min", f"{name}_max"]
     stored = df.get(f"_{name}_coord_dtype", pd.Series(None, index=df.index))
-    ticks = stored.astype(str).str.match("u?int").to_numpy(dtype=bool)
-    if ticks.any():
-        exact = (np.abs(values) < 2**53) & (values == np.rint(values))
-        ticks = ticks & exact.all(axis=1)
-    return ticks
-
-
-def _as_ticks(df: pd.DataFrame, name: str) -> pd.DataFrame:
-    """The relation with its labels, integers, as int64 ticks."""
-    return df.astype(dict.fromkeys([f"{name}_min", f"{name}_max"], np.int64))
+    values = df[cols].to_numpy()
+    if values.dtype.kind != "f" or not stored.astype(str).str.match("u?int").all():
+        return df
+    if not ((np.abs(values) < 2**53) & (values == np.rint(values))).all():
+        return df
+    return df.astype(dict.fromkeys(cols, np.int64))
 
 
 def _own_label_at(
@@ -2490,8 +2377,7 @@ def _cell_seams(sub, name, tolerance, max_shift, cells=None) -> pd.DataFrame:
     own = _own_steps(lattice)
     cells = np.zeros(len(sub), np.intp) if cells is None else np.asarray(cells)
     # a cell holding a descending row is taken descending
-    signs = pd.Series(to_float(step.to_numpy()) < 0)
-    signs |= _label_directions(sub, name) < 0
+    signs = pd.Series(np.sign(to_float(step.to_numpy())) < 0)
     forward = np.where(signs.groupby(cells).transform("any"), -1, 1).astype(np.int64)
     low, high = _numbers(start.to_numpy()), _numbers(stop.to_numpy())
     first = np.where(forward > 0, low, -high)
@@ -3248,6 +3134,18 @@ def _mark_riders(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, set[str]]:
     return df.assign(**marked), set(marked)
 
 
+def _member_codes(values: pd.Series, rows: int, members: np.ndarray) -> np.ndarray:
+    """
+    Code each member by its value, alike where the values are; -1 where missing.
+
+    `values` holds the rows' values labelled by their positions among
+    `rows` rows, and `members` names the member rows.
+    """
+    codes = np.full(rows, -1, dtype=np.intp)
+    codes[values.index.to_numpy()] = pd.factorize(values)[0]
+    return codes[members]
+
+
 def _carried_columns(
     sorted_df: pd.DataFrame,
     codes: np.ndarray,
@@ -3255,23 +3153,36 @@ def _carried_columns(
     name: str,
     conflict: str,
     active: np.ndarray,
+    outputs: tuple[np.ndarray, ...] | None = None,
 ) -> dict[str, pd.Series]:
     """
-    Resolve every partition's carried columns at once (spec 2.5/6.4).
+    Resolve every output's carried columns at once (spec 2.5/6.4).
 
     Dims and def keys are single-valued by construction. Public attrs
     must hold equal values per partition, policed by `conflict`: a
     missing value (null or "") is a value like any other, equal to
     another missing one and nothing else, so a member which never
     recorded an attr conflicts with one which did. Returns a mapping of
-    column -> one carried value per partition (null where a partition
-    does not carry the column), in the order columns ride onto outputs.
+    column -> one carried value per output (null where an output does
+    not carry the column), in the order columns ride onto outputs.
     A conflict raises for the first active partition (in output order)
     and its first conflicting column, exactly as per-partition policing
     did; partitions which produced no outputs (`active` False) are never
     policed. Coordinates riding `name` are policed only for being held
     (`_mark_riders`) and carry no envelope.
+
+    `outputs` is four arrays, of rows given as positions in `sorted_df`:
+    each output's partition, the row it loads first, every output's member
+    rows end to end, and the output each of those belongs to. None means
+    each partition is one output of all its rows. The looser policies
+    settle an attr as loading the output does, by its own members:
+    "keep_first" takes the first one's, "drop" leaves out what they do not
+    share, and the data units are the first any states.
     """
+    if outputs is None:
+        every = np.arange(len(sorted_df))
+        outputs = np.arange(len(seg_starts)), seg_starts, every, codes
+    parts, heads, member_rows, owner = outputs
     sorted_df, riders = _mark_riders(sorted_df, name)
     n_parts = len(seg_starts)
     first = sorted_df.iloc[seg_starts].reset_index(drop=True)
@@ -3312,16 +3223,7 @@ def _carried_columns(
         # outside the relation's contract, so the eager error is fine.
         # dropna=False: a member which recorded nothing is a distinct value.
         nunique[part_index] = grouped.nunique(dropna=False).to_numpy()
-        # no conflict: exactly one distinct value
-        single = nunique <= 1
-        conflicted = ~single & active[:, None]
-        # The first *row* of each partition, not `grouped.first()`, which
-        # skips nulls and would resurrect the old first-known rule. Only
-        # active partitions: `known_only` on the rest could meet an
-        # unhashable value, as the comment above says.
-        firsts = pd.DataFrame(index=range(n_parts), columns=policed, dtype=object)
-        stated = known_only(first.loc[part_index, policed])
-        firsts.loc[part_index] = stated.to_numpy()
+        conflicted = (nunique > 1) & active[:, None]
         # Dims are a partition key and group attrs never conflict within
         # one, so neither reaches the conflict policy here.
         raising = conflicted & (owned | (conflict == "raise"))
@@ -3334,19 +3236,39 @@ def _carried_columns(
                 "this restriction."
             )
             raise CoordMergeError(msg)
-        keep_first = conflict == "keep_first"
-        for index, col in enumerate(policed):
-            # keep_first carries the first member's value; drop omits the
-            # column for that partition (null after assembly).
-            keeps = single[:, index] | (conflicted[:, index] & keep_first)
-            if not (keeps & active).any():
-                continue  # dropped by every active partition: omit entirely
-            values = firsts[col]
+        # Only active partitions have outputs, and `known` holds their rows,
+        # labelled by their positions. Disputed attrs settle over each
+        # output's own members: the data units are the first any states, as
+        # loading converts members to them, and "drop" keeps what they share.
+        # A coordinate's equal envelopes need not be one coordinate, so it
+        # keeps the partition's verdict.
+        coords = _identified_coords(sorted_df)
+        opens = np.flatnonzero(np.diff(owner, prepend=-1))
+        for index, (col, disputed) in enumerate(zip(policed, conflicted.any(axis=0))):
+            values = known[col].astype(object)
+            keeps = None
+            if disputed and col == "data_units":
+                each = _member_codes(values, len(sorted_df), member_rows)
+                stated = np.flatnonzero(each >= 0)
+                firsts = stated[np.diff(owner[stated], prepend=-1) != 0]
+                units = pd.Series(None, index=range(len(parts)), dtype=object)
+                units.iloc[owner[firsts]] = values.loc[member_rows[firsts]].to_numpy()
+                carried[col] = units
+                continue
+            if disputed and conflict == "drop":
+                if _coord_owner(col, coords) is None:
+                    each = _member_codes(values, len(sorted_df), member_rows)
+                    ends = (x.reduceat(each, opens) for x in (np.minimum, np.maximum))
+                    keeps = np.equal(*ends)
+                else:
+                    keeps = ~conflicted[parts, index]
+                if not keeps.any():
+                    continue  # dropped by every output: omit entirely
             if col in riders:
                 # the derived catalog describes riders from the members
-                marker = values.map(lambda x: str(x).startswith(_RIDES))
-                keeps = keeps & ~marker.to_numpy(dtype=bool)
-            carried[col] = values if keeps.all() else values.where(keeps)
+                values = values.mask(values.astype(str).str.startswith(_RIDES))
+            out = values.loc[heads].reset_index(drop=True)
+            carried[col] = out if keeps is None else out.where(keeps)
     # Structural (dimension) def keys carry — single-valued by
     # partitioning — and canonical units carry for every dimension, the
     # chunked one included (partition-constant: units are a
@@ -3363,12 +3285,11 @@ def _carried_columns(
         # dtype that grid's values are stated in: a row is all an output
         # with no members has to rebuild the coordinate from, and an
         # integer coordinate rebuilt from the frame's float envelope
-        # would not match the same coordinate on its neighbours; and the
-        # way it runs, which its step may not say
+        # would not match the same coordinate on its neighbours
         part_cols = [
             key
             for x in sorted(dim_names)
-            for suffix in ("_def_key", "_grid", "_coord_dtype", "_direction")
+            for suffix in ("_def_key", "_grid", "_coord_dtype")
             if (key := f"_{x}{suffix}") in columns
         ]
         coord_names = set(police_dims[part].split(",")) | {name}
@@ -3381,9 +3302,83 @@ def _carried_columns(
     for col, mask in extras.items():
         if not (mask & active).any():
             continue
-        values = first[col]
-        carried[col] = values if mask.all() else values.where(mask)
+        values = first[col] if mask.all() else first[col].where(mask)
+        carried[col] = values.take(parts).reset_index(drop=True)
     return carried
+
+
+def _unit_converted_dtypes(dtypes, units, rows, members, owner, down):
+    """
+    Each output's dtype as loading builds it, converting members to its units.
+
+    `dtypes`, `units` and `down` (whether it descends) hold each output's;
+    `rows` is the frame of the members' rows, which `members` names, and
+    `owner` each member's output, output by output. Loading converts a
+    member stating other units, which floats integer data, then promotes
+    the members one at a time in the order it loads them, the top one first
+    when descending (`_cast_chain`). Only an output with a member to convert
+    changes, and not one with a member stating no dtype or units it cannot
+    convert: loading settles those.
+    """
+    # patch_assembly imports this module
+    from dascore.utils.patch_assembly import (  # noqa: PLC0415
+        _cast_chain,
+        _converted_dtype,
+    )
+
+    out = dtypes.copy()
+    # coded once per row and output rather than per member; -1 is no units
+    stated = rows["data_units"].to_numpy(dtype=object)
+    codes, names = pd.factorize(np.concatenate([stated, units.to_numpy(dtype=object)]))
+    codes[np.r_[np.asarray(names == ""), False][codes]] = -1
+    mine, theirs = codes[: len(stated)][members], codes[len(stated) :][owner]
+    moves = np.flatnonzero((mine >= 0) & (theirs >= 0) & (mine != theirs))
+    if not len(moves):
+        return out
+    # each member's dtype as loaded, converted once per kind of member
+    loaded, kinds = pd.factorize(rows["_dtype"].to_numpy(), use_na_sentinel=False)
+    loaded = loaded[members]
+    alike, firsts = _alike([loaded[moves], mine[moves], theirs[moves]])
+    kinds = list(kinds)
+    for row in moves[firsts]:
+        dtype, args = kinds[loaded[row]], (names[mine[row]], names[theirs[row]])
+        try:  # np.dtype reads None as float64
+            kinds.append(str(_converted_dtype(dtype, *args)) if dtype else None)
+        except (TypeError, UnitError):  # no dtype, or units it cannot convert
+            kinds.append(None)
+    loaded[moves] = len(kinds) - len(firsts) + alike
+    # every member of those outputs, in the order it loads: the top one
+    # first when descending
+    hit = np.zeros(len(out), dtype=bool)
+    hit[owner[moves]] = True
+    held = np.flatnonzero(hit[owner])
+    which = owner[held]
+    opens = np.flatnonzero(np.diff(owner, prepend=-1))
+    ends = opens + np.r_[opens[1:], len(owner)] - 1
+    order = loaded[np.where(down[which], ends[which] - held, held)]
+    # A dtype loaded already changes nothing when it comes again, so the
+    # first of each dtype an output loads decides its promotion.
+    fresh = ~pd.Series(which * len(kinds) + order).duplicated().to_numpy()
+    which, order = which[fresh], order[fresh]
+    begin = np.flatnonzero(np.diff(which, prepend=-1))
+    outputs, count = which[begin], np.diff(np.r_[begin, len(which)])
+    table = np.full((len(outputs), count.max()), -1, dtype=np.intp)
+    rank = np.arange(len(which)) - np.repeat(begin, count)
+    table[np.repeat(np.arange(len(outputs)), count), rank] = order
+    alike, firsts = _alike(list(table.T))
+    found = []
+    for line in table[firsts]:
+        chain, dtype = [kinds[x] for x in line[line >= 0]], None
+        if all(isinstance(x, str) for x in chain):  # np.dtype reads None as float64
+            try:
+                dtype = str(_cast_chain(chain)[0][-1])
+            except TypeError:  # "" or another dtype numpy cannot read
+                pass
+        found.append(dtype)
+    settled = np.array([x is not None for x in found])[alike]
+    found = pd.Series(found, dtype=object).to_numpy()[alike]
+    out[outputs[settled]] = found[settled]
+    return out
 
 
 def _uniform_dtype_str(value, cache: dict[str, str]) -> str:
@@ -3472,47 +3467,28 @@ def _gap_carried_columns(df: pd.DataFrame, name: str, group_attrs) -> list[str]:
 
 
 def _ordered_cells(df: pd.DataFrame, name: str, group_attrs, carried):
-    """
-    The rows of `df`, rows of one kind, with lone steps adopted, and each
-    row's cell numbered in report order (-1 for none).
-    """
+    """Yield the rows of each cell of `df`, rows of one kind, in report order."""
     cells = _cell_labels(
         df, name, group_attrs, dc.get_config().sampling_group_tolerance
     )
     df = _adopt_lone_steps(df, name, cells)
     grouped = df.groupby(cells, sort=False)
-    firsts = {label: rows[0] for label, rows in grouped.indices.items()}
+    groups = grouped.groups
     mins = grouped[f"{name}_min"].min()
-    keys = list(dict.fromkeys([*carried, *_cell_columns(df, name)]))
-    # each value's text, then its type, so 1.5 and "1.5" stay apart
     stated = {
-        k: tuple((str(y := df[x].iat[v]), type(y).__name__) for x in keys)
-        for k, v in firsts.items()
+        label: tuple(df.loc[index, x].iloc[0] for x in carried)
+        for label, index in groups.items()
     }
-    # Structural values break visible ties; the sampling suffix includes
-    # direction and is stable, unlike the first-seen structural prefix.
-    # Descending suffix order keeps coarser positive sampling first.
     order = sorted(
-        firsts,
-        key=lambda label: (mins[label], stated[label], -int(label.split("_")[1])),
+        groups, key=lambda label: (mins[label], [str(x) for x in stated[label]])
     )
-    codes, labels = pd.factorize(cells.to_numpy())
-    place = dict(zip(order, range(len(order)), strict=True))
-    return df, np.array([place.get(x, -1) for x in labels] + [-1])[codes]
-
-
-def _tick_cells(df: pd.DataFrame, name: str, codes, count: int) -> np.ndarray:
-    """Which cells, numbered by ``codes``, `_integer_ticks` counts in ticks alone."""
-    if (ticks := _tick_rows(df, name)) is None:
-        return np.zeros(count, dtype=bool)
-    held = codes >= 0
-    return np.bincount(codes[held], ~ticks[held], count) == 0
+    for label in order:
+        yield df.loc[groups[label]]
 
 
 def _cell_gaps(df: pd.DataFrame, name: str, group_attrs, tolerance, max_shift):
     """
-    Yield `(cell rows, gaps in that cell)` for every cell in `df`, the
-    rows holding the columns a report shows.
+    Yield `(cell rows, gaps in that cell)` for every cell in `df`.
 
     A gap is each seam `_cell_seams` opens a stretch at, so it is exactly
     where chunk with the same arguments splits. Cells come in envelope-min
@@ -3523,69 +3499,31 @@ def _cell_gaps(df: pd.DataFrame, name: str, group_attrs, tolerance, max_shift):
     thing that always tells two cells apart: sampling group and
     structural def keys partition without being shown. Rows stating the
     dimension in several kinds report each kind alone, as a spool of that
-    kind would, in order of the kinds' first rows. The cells of a kind are
-    judged at once, in one call for each way `_integer_ticks` counts them.
-    """
-    carried = _gap_carried_columns(df, name, group_attrs)
-    shown = list(dict.fromkeys([*_dim_columns(df, name), *carried]))
-    parts = [_normalize_chunk_units(x, name) for x in _kind_parts(df)] or [df]
-    group_id = 0
-    for part in parts:
-        part, codes = _ordered_cells(part, name, group_attrs, carried)
-        count = codes.max(initial=-1) + 1
-        gaps, ticks = {}, _tick_cells(part, name, codes, count)
-        for convert in np.unique(ticks):
-            batch = np.flatnonzero(ticks == convert)
-            judged = (codes, batch, group_id, carried, tolerance, max_shift)
-            gaps |= _judged_gaps(part, name, *judged, convert)
-        order, part = np.argsort(codes, kind="stable"), part[shown]
-        ends = np.searchsorted(codes[order], np.arange(count + 1))
-        for num, (start, stop) in enumerate(pairwise(ends)):
-            yield group_id + num, part.iloc[order[start:stop]], gaps[num]
-        group_id += count
-
-
-def _judged_gaps(
-    df, name, codes, cells, first_id, carried, tolerance, max_shift, ticks
-):
-    """
-    The gaps in each of ``cells``, judged in one call, by cell number.
-
-    ``codes`` numbers each row's cell of ``df`` (-1 for none). A gap's
-    ``group_id`` is ``first_id`` plus its cell's number, and ``ticks``
-    says whether the cells count their labels in ticks.
+    kind would, in order of the kinds' first rows.
     """
     min_name, max_name, step_name = _dim_columns(df, name)
-    local = np.full(codes.max() + 2, -1)
-    local[cells] = np.arange(len(cells))
-    local = local[codes]  # each row's cell among these, -1 for none
-    rows = np.flatnonzero(local >= 0)
-    sub, local = (df, local) if len(rows) == len(df) else (df.take(rows), local[rows])
-    sub = _as_ticks(sub, name) if ticks else sub
-    _, heads = np.unique(local, return_index=True)
-    heads = rows[heads]  # each cell's first row
-    if tolerance is not None:  # each cell's own, in its own units
-        tolerance = [_cell_tolerance(tolerance, df.iloc[[x]], name) for x in heads]
-    seams = _cell_seams(sub, name, tolerance, max_shift, local)
-    found = (seams["_joined"] == "gap").to_numpy() & seams["_keep"].to_numpy()
-    low, high = seams["_gap_min"].to_numpy(), seams["_gap_max"].to_numpy()
-    opened = np.flatnonzero(found)
-    opened = opened[np.lexsort((low[opened], local[opened]))]  # cell, then place
-    cell, low, high = local[opened], low[opened], high[opened]
-    # the row opening each gap states the step, signed as the coordinate is
-    gaps = pd.DataFrame(
-        {
-            min_name: low.astype(df[min_name].dtype),
-            max_name: high.astype(df[max_name].dtype),
-            step_name: df[step_name].iloc[rows[opened]].to_numpy(),
-            "gap_size": high - low,
-            "missing": seams["_missing"].to_numpy()[opened],
-            "group_id": (first_id + cells[cell]).astype(np.int64),
-        }
-        | {x: df[x].iloc[heads].to_numpy()[cell] for x in carried}
-    )
-    ends = np.searchsorted(cell, np.arange(len(cells) + 1))
-    return {x: gaps.iloc[a:b] for x, (a, b) in zip(cells, pairwise(ends), strict=True)}
+    carried = _gap_carried_columns(df, name, group_attrs)
+    parts = [_normalize_chunk_units(x, name) for x in _kind_parts(df)] or [df]
+    cells = (y for x in parts for y in _ordered_cells(x, name, group_attrs, carried))
+    for group_id, sub in enumerate(cells):
+        tol = _cell_tolerance(tolerance, sub, name)
+        seams = _cell_seams(_integer_ticks(sub, name), name, tol, max_shift)
+        found = (seams["_joined"] == "gap").to_numpy() & seams["_keep"].to_numpy()
+        opened = seams[found].sort_values("_gap_min")
+        low, high = opened["_gap_min"].to_numpy(), opened["_gap_max"].to_numpy()
+        # the row opening each gap states the step, signed as the coordinate is
+        gaps = pd.DataFrame(
+            {
+                min_name: low.astype(sub[min_name].dtype),
+                max_name: high.astype(sub[max_name].dtype),
+                step_name: sub.loc[opened.index, step_name].to_numpy(),
+                "gap_size": high - low,
+                "missing": opened["_missing"].to_numpy(),
+                "group_id": np.full(len(opened), group_id, dtype=np.int64),
+            }
+            | {x: sub[x].iloc[:1].repeat(len(opened)).to_numpy() for x in carried}
+        )
+        yield group_id, sub, gaps
 
 
 def _empty_report(columns: dict) -> pd.DataFrame:
@@ -4090,8 +4028,7 @@ def build_chunk_plan(
             if not whole.all():
                 lo, hi = _member_samples(lo, hi, *windows, [x[rows] for x in lattice])
             if labels is not None:
-                ends = s1[rel_src], s2[rel_src]
-                lo, hi, none = _labelled(lo, hi, *ends, *windows, labels[rows])
+                lo, hi, none = _labelled(lo, hi, s1[rel_src], *windows, labels[rows])
         # A member whose window holds none of its samples drops (#1008).
         overlap_ok = (lo <= hi) & ~none
         if not overlap_ok.all():
@@ -4190,7 +4127,21 @@ def build_chunk_plan(
     # partitions are exempt, and a conflict in a partition processed
     # before a deferred error outranks that error, exactly as the
     # per-partition loop raised them.
-    carried = _carried_columns(sorted_df, codes, seg_starts, name, conflict, active)
+    nothing = np.empty(0, dtype=np.intp)  # concatenates with no outputs too
+    member_ids = np.concatenate([nothing, *m_out_ids])
+    src_rows = np.concatenate([nothing, *m_src])
+    repeats = np.repeat(np.arange(n_parts), fed_counts)
+    begins = np.diff(member_ids, prepend=-1) != 0
+    opens, owner = np.flatnonzero(begins), np.cumsum(begins) - 1
+    steps = _published(ksteps, kadopted)
+    # a descending output loads its members from the top down
+    down = np.logical_and.reduceat(to_float(steps[src_rows]) < 0, opens)
+    heads = np.where(down, np.r_[opens[1:], len(src_rows)] - 1, opens)
+    held = np.flatnonzero(keep_row)[src_rows]
+    feeds = (repeats, held[heads], held, owner)
+    carried = _carried_columns(
+        sorted_df, codes, seg_starts, name, conflict, active, feeds
+    )
     if deferred is not None:
         raise deferred
     if size_diagnostics:
@@ -4245,28 +4196,28 @@ def build_chunk_plan(
             )
         raise _NoOutputError(msg)
     # Assemble the outputs table: envelopes and step, then the carried
-    # columns (each partition's single value repeated over its outputs),
-    # then the ids.
-    repeats = np.repeat(np.arange(n_parts), fed_counts)
+    # columns, then the ids.
     data: dict[str, Any] = {
         min_name: np.concatenate(out_starts),
         max_name: np.concatenate(out_stops),
         f"{name}_step": part_steps[repeats],
         **({f"_{name}_coord_dtype": min(stored)} if stated else {}),  # as loaded
     }
-    for col, values in carried.items():
-        data[col] = values.take(repeats).reset_index(drop=True)
+    data |= carried
     data["output_id"] = np.concatenate(out_ids)
     if has_dtype:
         data["_dtype"] = np.concatenate(dtype_parts)
+        if conflict != "raise" and "data_units" in carried:
+            # Only the looser policies convert, and those never plan a window
+            # of fill alone (`_PendingFill.windows`), whose dtype is another's.
+            args = (carried["data_units"], sorted_df, held, owner, down)
+            data["_dtype"] = _unit_converted_dtypes(data["_dtype"], *args)
     outputs = pd.DataFrame(data)
-    src_rows = np.concatenate(m_src)
     unchanged = (
         (np.concatenate(m_lo) == korig_min[src_rows])
         & (np.concatenate(m_hi) == korig_max[src_rows])
         & ~kmod[src_rows]
     )
-    member_ids = np.concatenate(m_out_ids)
     if kadopted.any():
         # an output only of adopted samples states no step, as they don't
         alone = pd.Series(kadopted[src_rows]).groupby(member_ids).all()
@@ -4279,7 +4230,7 @@ def build_chunk_plan(
             "_patch_row": kpids[src_rows],
             min_name: np.concatenate(m_lo),
             max_name: np.concatenate(m_hi),
-            f"{name}_step": _published(ksteps, kadopted)[src_rows],
+            f"{name}_step": steps[src_rows],
             "_modified": ~unchanged,
         }
     )
@@ -4298,17 +4249,10 @@ def build_chunk_plan(
     outputs, members = _describe_pieces(
         outputs, members, pieces, kept_df, src_rows, name, label_dtype
     )
-    if stepless := outputs[f"{name}_step"].isna().any():
-        whole = (korig_min[src_rows], korig_max[src_rows])
-        ways = _output_directions(outputs, members, kept_df, src_rows, whole, name)
     if labels is not None:  # kept labels state the step selecting them infers
         ends = (members[x].to_numpy() for x in (min_name, max_name))
         held = (members["output_id"], labels[src_rows], *ends)
-        outputs[f"{name}_step"], inferred = _inferred_steps(outputs, name, *held)
-        if stepless:  # and which way they run
-            ways = np.where(np.isnan(inferred), ways, inferred)
-    if stepless:
-        outputs[f"_{name}_direction"] = ways
+        outputs[f"{name}_step"] = _inferred_steps(outputs, name, *held)
     members["shift"] = shift_all[src_rows]
     outputs = _carry_grids(outputs, members, sorted_df, name)
     # integers counted in ticks go back to the frame's floats
@@ -4510,17 +4454,7 @@ def build_concat_plan(
                 blanked[col] = sorted_df[col].where(structural)
     policed_df = sorted_df.assign(**blanked)
     carried = _carried_columns(policed_df, codes, seg_starts, name, conflict, active)
-    data: dict[str, Any] = {k: v.reset_index(drop=True) for k, v in carried.items()}
-    if "data_units" in sorted_df.columns:
-        # Data units scale the data, so assembly converts every member to
-        # the first units any member states rather than letting a loosened
-        # policy splice differently scaled samples (`concatenate_planned`).
-        # The row has to say the same, or it would describe kilometre-scaled
-        # samples by a first member's silence -- or, under `drop`, not at all.
-        first_stated = known_only(sorted_df[["data_units"]])["data_units"]
-        first_stated = first_stated.groupby(codes, sort=True).first()
-        if first_stated.notna().any():
-            data["data_units"] = first_stated.reset_index(drop=True)
+    data: dict[str, Any] = dict(carried)
     if has_envelope and not along.all():
         # rows gaining the dimension have no values along it; what their
         # column holds belongs to a coordinate the new dimension replaces
@@ -4549,9 +4483,6 @@ def build_concat_plan(
             data[unit_col] = known.groupby(codes, sort=True).first().to_numpy()
         if step_name in sorted_df.columns:
             data[step_name] = _concatenated_steps(sorted_df, codes, name)
-            if pd.isnull(data[step_name]).any():  # which way those with no step run
-                ways = _concatenated_directions(sorted_df, codes, name)
-                data[f"_{name}_direction"] = ways
     if "dims" in sorted_df.columns:
         dims = sorted_df["dims"].to_numpy()[seg_starts].astype(str)
         new_dim = np.array([name not in d.split(",") for d in dims])
@@ -4797,29 +4728,6 @@ def _concatenated_steps(sorted_df: pd.DataFrame, codes: np.ndarray, name: str):
     return first.where(one_step & contiguous).to_numpy()
 
 
-def _concatenated_directions(sorted_df: pd.DataFrame, codes, name: str) -> np.ndarray:
-    """
-    Which way each output's joined labels run (±1.0, 0.0 for neither).
-
-    They run one way where each member does and each seam continues it.
-    NaN where the output holds one label, or a member states no direction.
-    """
-    ends = pd.concat([sorted_df[f"{name}_{x}"] for x in ("min", "max")])
-    low, high = np.split(_order_key(ends), 2)  # ranked together
-    stated = sorted_df.get(f"_{name}_direction", pd.Series(np.nan, sorted_df.index))
-    steps = _directions(sorted_df[f"{name}_step"])
-    ways = np.where(np.isnan(steps), pd.to_numeric(stated).to_numpy(float), steps)
-    # one label fits any way (two equal ones run none); 2.0 marks no direction
-    ways = np.where((low == high) & (ways != 0), np.nan, np.nan_to_num(ways, nan=2.0))
-    head = np.r_[True, codes[1:] != codes[:-1]]
-    up, down = low > np.roll(high, 1), high < np.roll(low, 1)
-    seams = np.where(head, np.nan, np.where(up, 1.0, np.where(down, -1.0, 0.0)))
-    runs = pd.Series(np.r_[ways, seams]).groupby(np.r_[codes, codes])
-    least, most = runs.min().to_numpy(), runs.max().to_numpy()
-    out = np.where(least == most, least, 0.0)
-    return np.where(np.isnan(least) | (most == 2), np.nan, out)
-
-
 def _sample_lattices(rows: pd.DataFrame, name: str):
     """
     Each row's source sample grid: (base, stride, den, phase, width, min, max).
@@ -4938,21 +4846,19 @@ def _member_samples(firsts, lasts, starts, ends, lattice):
     return lo, hi
 
 
-def _labelled(lo, hi, firsts, lasts, starts, ends, labels):
+def _labelled(lo, hi, firsts, starts, ends, labels):
     """
     Place each member whose row holds its labels by those labels.
 
-    Such a member spans its labels from its ``first`` to its ``last``, which
-    leave out any an earlier row overlapped, in its window ``[start, end)``;
-    the mask returned marks those holding none. Other members keep ``lo``
-    and ``hi``.
+    Such a member spans its labels from its ``first`` (past any an earlier
+    row overlapped) in its window ``[start, end)``; the mask returned marks
+    those holding none. Other members keep ``lo`` and ``hi``.
     """
     lo, hi, none = lo.copy(), hi.copy(), np.zeros(len(lo), dtype=bool)
     for num in np.flatnonzero([x is not None for x in labels]):
         held = labels[num][0]
         first = np.searchsorted(held, max(firsts[num], starts[num]))
         stop = np.searchsorted(held, ends[num])
-        stop = min(stop, np.searchsorted(held, lasts[num], side="right"))
         if first < stop:
             lo[num], hi[num] = held[first], held[stop - 1]
         else:
@@ -4968,44 +4874,12 @@ def _sorted_labels(values, dtype):
     return values[order].astype(dtype), order, values
 
 
-def _output_directions(outputs, members, kept, src_rows, whole, name) -> np.ndarray:
-    """
-    Which way each output's labels run (±1.0, 0.0 for neither), as loaded.
-
-    An output runs as its stretch's seams were judged where each member
-    of several labels runs that way, and neither way where one runs
-    otherwise (as repeating one label does). It is NaN where it holds one
-    label, where a member's row states no direction, and where a member
-    holds part of a row in no order, which may run one way. ``src_rows``
-    places the members in ``kept``, whose envelopes are ``whole``.
-    """
-    lo, hi = (members[f"{name}_{x}"].to_numpy() for x in ("min", "max"))
-    stated = pd.to_numeric(kept.get(f"_{name}_direction", np.nan))
-    steps = _directions(kept[f"{name}_step"])
-    ways = np.where(np.isnan(steps), stated, steps)[src_rows]
-    forward = kept["_forward"].to_numpy()[src_rows]
-    trimmed = (lo != whole[0]) | (hi != whole[1])
-    # 0: one label, 1: runs forward, 2: runs otherwise, 3: not known
-    code = np.where(ways == forward, 1, 2)
-    code = np.where(np.isnan(ways) | ((ways == 0) & trimmed), 3, code)
-    code = np.where((lo == hi) & (ways != 0), 0, code)
-    code = pd.Series(code).groupby(members["output_id"].values).max()
-    code = code.reindex(outputs["output_id"]).to_numpy()
-    first = pd.Series(forward).groupby(members["output_id"].values).first()
-    first = first.reindex(outputs["output_id"]).to_numpy(dtype=float)
-    out = np.select([code <= 1, code == 2], [first, 0.0], np.nan)
-    one = outputs[f"{name}_min"].to_numpy() == outputs[f"{name}_max"].to_numpy()
-    return np.where(one & (code <= 1), np.nan, out)
-
-
 def _inferred_steps(outputs, name, ids, labels, lows, highs):
     """
-    Each output's step with no grid, and which way it runs, as its members'
-    labels infer them.
+    Each output's step with no grid, as its members' labels infer it.
 
     ``ids`` names the output of each member, which holds ``labels`` (see
     `_sorted_labels`, None where not read) from ``lows`` to ``highs``.
-    Directions are NaN where the labels were not read.
     """
     held: dict = {}
     for out, label, low, high in zip(ids, labels, lows, highs, strict=True):
@@ -5016,22 +4890,16 @@ def _inferred_steps(outputs, name, ids, labels, lows, highs):
             label = stored[np.sort(order[first:stop])]
         held.setdefault(out, []).append(label)
     steps = outputs[f"{name}_step"].astype(object).to_numpy(copy=True)
-    ways = np.full(len(steps), np.nan)
     specs = zip(outputs["output_id"], outputs[f"_{name}_stretch"], strict=True)
     for num, (out, spec) in enumerate(specs):
         if spec == "labels" and all(x is not None for x in held[out]):
-            # as the index states the step of the patch that loads, whose
-            # members go last first where any descends
-            parts = held[out]
-            down = any(len(x) > 1 and (x[1:] < x[:-1]).all() for x in parts)
-            coord = get_coord(data=np.concatenate(parts[::-1] if down else parts))
-            summary = coord.to_summary()
-            steps[num] = summary.step
-            ways[num] = np.nan if summary.direction is None else summary.direction
+            # as the index states the step of the patch that loads
+            coord = get_coord(data=np.concatenate(held[out]))
+            steps[num] = coord.to_summary().step
     steps = pd.Series(steps, index=outputs.index)
     if lows.dtype.kind in "mM":
-        return pd.to_timedelta(steps), ways
-    return steps.astype(outputs[f"{name}_step"].dtype), ways
+        return pd.to_timedelta(steps)
+    return steps.astype(outputs[f"{name}_step"].dtype)
 
 
 def _snapped_cuts(cuts, start, step) -> list:
@@ -5440,26 +5308,19 @@ def _sample_bounds(coord, lows, highs, unit):
     return ends[0], ends[1], held
 
 
-def _owned(df, same, name, req, pos, join, spans, ways):
-    """
-    Pairs' parts no earlier row in their window holds (rule 6; ``same``: 1
-    unit), each running the way ``ways`` says.
-    """
+def _owned(df, same, name, req, pos, join, spans):
+    """Pairs' parts no earlier row in their window holds (rule 6; ``same``: 1 unit)."""
     lo, hi = (df[f"{name}_{x}"].to_numpy()[pos] for x in ("min", "max"))
     keep, sets, unit = np.ones(len(pos), dtype=bool), {}, f"_{name}_units"
-    # a pair as one number: its row, and its way (-1, 0 for neither, 1)
-    pairs = pos * 3 + np.nan_to_num(ways).astype(np.int64) + 1
-    for window, got in pd.Series(pairs).groupby(req).agg(tuple).items():
-        if len(got) > 1:  # windows reaching the same pieces share their judgement
-            sets.setdefault((got, spans[window]), []).append(window)
+    for window, rows in pd.Series(pos).groupby(req).agg(tuple).items():
+        if len(rows) > 1:  # windows reaching the same rows share their judgement
+            sets.setdefault((rows, spans[window]), []).append(window)
     # rows overlap only where alike on every other dim, as in chunk's cells
     alike = [f"{x}_{y}" for x in join["others"] for y in ("min", "max")]
     group = [*_resolve_group_attrs(None, df.columns), *alike]
-    for (got, spanned), windows in sets.items():  # max_shift if bounding `name`
+    for (rows, spanned), windows in sets.items():  # max_shift if bounding `name`
         shift = None if spanned else join["max_shift"]
-        rows, way = np.divmod(np.array(got), 3)
-        sub = same.iloc[rows].assign(**{f"_{name}_direction": way - 1})
-        sub, rows = sub.sort_values(f"{name}_min"), rows.tolist()
+        sub = same.iloc[list(rows)].sort_values(f"{name}_min")
         if not (sub[f"{name}_min"] <= sub[f"{name}_max"].cummax().shift()).any():
             continue  # no row overlaps another
         seams = _seams(sub, name, group, None, resolve_max_shift(shift))
@@ -5476,74 +5337,6 @@ def _owned(df, same, name, req, pos, join, spans, ways):
         lo[at], hi[at] = (seams[x].to_numpy()[index] for x in ("_lo", "_hi"))
         keep[at] &= seams["_keep"].to_numpy(dtype=bool)[index]
     return lo, hi, keep
-
-
-def _clipped_pieces(df, dim, req, pos, edge, found, ends=None):
-    """
-    Each window's piece of its row at ``pos`` along ``dim``, from ``ends``
-    (else the row's envelope): its first and last labels in the window, and
-    whether it holds any. ``found`` holds, by patch row, the coordinates
-    of the rows the windows trim.
-    """
-    has, mins, maxs, spans, bounds = edge
-    lo, hi = (mins[pos], maxs[pos]) if ends is None else ends
-    held = np.ones(len(pos), dtype=bool)
-    trim = np.flatnonzero(has[pos] & ~spans[req])
-    low, high = bounds(req[trim], pos[trim])
-    low, high = np.maximum(low, lo[trim]), np.minimum(high, hi[trim])
-    units = df.get(f"_{dim}_units", pd.Series(None, index=df.index))
-    order = np.argsort(pos[trim], kind="stable")
-    for at in np.split(order, np.flatnonzero(np.diff(pos[trim][order])) + 1):
-        if not len(at):
-            continue
-        row = df.iloc[pos[trim][at[0]]]
-        if (coord := found.get(row["_patch_row"])) is None:
-            msg = f"No {dim!r} labels in {row.get('source_path')!r}: "
-            raise MissingPatchError(msg + "coordinate metadata is unavailable.")
-        unit = stated_units(units.iloc[pos[trim][at[0]]])
-        lo[trim[at]], hi[trim[at]], held[trim[at]] = _sample_bounds(
-            coord, low[at], high[at], unit
-        )
-    return lo, hi, held
-
-
-def _window_ways(df, name, req, pos, edge, found) -> np.ndarray:
-    """
-    Which way each window's piece of its row runs, to order the pieces: as
-    the row states, or, of a row in no order, as its labels in the window
-    run. ``found`` holds, by patch row, the coordinates of the rows the
-    windows trim.
-    """
-    ways = _stated_ways(df, name)[pos]
-    has, _, _, spans, bounds = edge
-    redo = np.flatnonzero(has[pos] & ~spans[req] & (ways == 0))
-    if not redo.size:
-        return ways
-    rows = df["_patch_row"].to_numpy()[pos]
-    for x, low, high in zip(redo, *bounds(req[redo], pos[redo]), strict=True):
-        if (coord := found.get(rows[x])) is not None:
-            values = np.asarray(coord.values)
-            ways[x] = _run_way(values[(values >= low) & (values <= high)])
-    return ways
-
-
-def _piece_ways(df, dim, pos, lo, hi, found) -> np.ndarray:
-    """
-    Which way each piece of its row at ``pos``, from ``lo`` to ``hi``, runs
-    as it loads (±1.0, 0.0 for neither, NaN for one label or unknown).
-
-    A piece of the whole row runs as the row states; a trimmed one of a
-    row with no step runs as its labels in ``found`` do.
-    """
-    ways = _stated_ways(df, dim)[pos]
-    rows = df["_patch_row"].to_numpy()[pos]
-    mins, maxs = (df[f"{dim}_{x}"].to_numpy()[pos] for x in ("min", "max"))
-    trimmed = ((lo != mins) | (hi != maxs)) & df[f"{dim}_step"].isna().to_numpy()[pos]
-    for num in np.flatnonzero(trimmed):
-        if (coord := found.get(rows[num])) is not None:
-            values = np.asarray(coord.values)
-            ways[num] = _run_way(values[(values >= lo[num]) & (values <= hi[num])])
-    return ways
 
 
 def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> ChunkPlan:
@@ -5585,35 +5378,42 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
             )
         found.append((req[keep], pos[keep]))
     req, pos = (np.concatenate(x) for x in zip(*found))
-    keep, clipped, narrowed, turned = np.ones(len(req), dtype=bool), {}, {name}, {}
-    known = {}  # each dim's coordinates of the rows its windows trim
-    for dim, (has, _, _, spans, _) in edges.items():
-        rows = df["_patch_row"].iloc[np.unique(pos[has[pos] & ~spans[req]])]
-        held = sources[sources["_patch_row"].isin(rows)]
-        known[dim] = known_coordinates(catalog, held, dim)
-    owned = None
+    keep, clipped, narrowed = np.ones(len(req), dtype=bool), {}, {name}
     if join is not None:  # a window's pieces in their sources' order, so an
         # overlap's earlier source comes first, and keeps what it holds (rule 6)
         same = _normalize_numeric_units(df, name)  # one unit per dimensionality
         ends = _order_key(pd.concat([same[f"{name}_min"], same[f"{name}_max"]]))
-        ways = _window_ways(df, name, req, pos, edges[name], known[name])
-        down = (_directions(df[f"{name}_step"]) < 0)[pos] | (ways < 0)
-        first = np.where(down, -ends[len(df) :][pos], ends[: len(df)][pos])
-        order = np.lexsort((df["_patch_row"].to_numpy()[pos], first, req))
-        req, pos, ways = req[order], pos[order], ways[order]
-        owned = _owned(df, same, name, req, pos, join, edges[name][3], ways)
-        keep &= owned[2]
+        down = _directions(df[f"{name}_step"]) < 0
+        first = np.where(down, -ends[len(df) :], ends[: len(df)])
+        order = np.lexsort((df["_patch_row"].to_numpy()[pos], first[pos], req))
+        req, pos = req[order], pos[order]
+        owned_lo, owned_hi, owned = _owned(
+            df, same, name, req, pos, join, edges[name][3]
+        )
+        keep &= owned
     modified = df.get("_modified", pd.Series(False, index=df.index))
     modified = modified.fillna(False).to_numpy(dtype=bool)[pos]
-    for dim, edge in edges.items():
-        has, mins, maxs, _, _ = edge
-        ends = None
-        if dim == name and owned is not None:
-            ends = (owned[0].astype(mins.dtype), owned[1].astype(maxs.dtype))
-        lo, hi, held = _clipped_pieces(df, dim, req, pos, edge, known[dim], ends)
-        keep &= held
-        if f"_{dim}_direction" in df:  # which way each piece runs as it loads
-            turned[dim] = _piece_ways(df, dim, pos, lo, hi, known[dim])
+    for dim, (has, mins, maxs, spans, bounds) in edges.items():
+        lo, hi = mins[pos], maxs[pos]
+        if dim == name and join is not None:
+            lo, hi = owned_lo.astype(lo.dtype), owned_hi.astype(hi.dtype)
+        trim = np.flatnonzero(has[pos] & ~spans[req])
+        low, high = bounds(req[trim], pos[trim])
+        low, high = np.maximum(low, lo[trim]), np.minimum(high, hi[trim])
+        held = sources["_patch_row"].isin(df["_patch_row"].iloc[np.unique(pos[trim])])
+        coords = known_coordinates(catalog, sources[held], dim)
+        units = df.get(f"_{dim}_units", pd.Series(None, index=df.index))
+        order = np.argsort(pos[trim], kind="stable")
+        for at in np.split(order, np.flatnonzero(np.diff(pos[trim][order])) + 1):
+            row = df.iloc[pos[trim][at[0]]] if len(at) else None
+            if row is not None and (coord := coords.get(row["_patch_row"])) is None:
+                msg = f"No {dim!r} labels in {row.get('source_path')!r}: "
+                raise MissingPatchError(msg + "coordinate metadata is unavailable.")
+            if row is not None:
+                unit = stated_units(units.iloc[pos[trim][at[0]]])
+                out = _sample_bounds(coord, low[at], high[at], unit)
+                lo[trim[at]], hi[trim[at]], held = out
+                keep[trim[at]] &= held
         changed = (lo != mins[pos]) | (hi != maxs[pos])
         modified |= changed
         holes = own.get(f"{dim}_min", df[f"{dim}_min"]) != df[f"{dim}_min"]
@@ -5627,8 +5427,6 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
     spans = {f"{name}_min": f"_{name}_src_low", f"{name}_max": f"_{name}_src_high"}
     whole = df.assign(**{x: df[y].fillna(df[x]) for x, y in spans.items() if y in df})
     outputs = _carry_grids(plan.outputs, plan.members, whole, name)
-    turned = {f"_{x}_direction": y[keep] for x, y in turned.items()}
-    outputs = outputs.assign(**turned)
     return replace(plan, outputs=outputs.assign(_request_row=req[keep]))
 
 

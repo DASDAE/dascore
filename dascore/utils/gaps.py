@@ -12,9 +12,8 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
-from itertools import zip_longest
 from typing import Any
 
 import numpy as np
@@ -272,20 +271,13 @@ class RunRecord:
     A coordinate states its segments as these, and a spool index stores
     them as rows, so the gap questions below get one answer whichever is
     asked. ``count`` samples span the labels ``min`` to ``max``; ``step``
-    is a grid segment's own, None for labels, whose ``direction`` says
-    which way they run as a coordinate's does.
+    is a grid segment's own, None for labels.
     """
 
     count: int
     min: Any
     max: Any
     step: Any = None
-    direction: int | None = None
-
-    def __setstate__(self, state):
-        """Unpickle, a record pickled before ``direction`` stating none."""
-        for field, value in zip_longest(fields(self), state):
-            object.__setattr__(self, field.name, value)
 
 
 # --- mesh edges for plotting

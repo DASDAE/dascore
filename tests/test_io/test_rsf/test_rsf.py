@@ -387,8 +387,6 @@ def attrs_patch(fractional_patch):
         "n1": 7,
         "dascore_note": "prefixed",
         "time_min": 0.0,
-        # named for no field of the coordinate the index states
-        "time_direction": "towards wellhead",
         "history": HISTORY,
     }
     return fractional_patch.update(attrs=attrs)

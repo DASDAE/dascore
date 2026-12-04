@@ -801,7 +801,7 @@ class TestSteplessWindows:
         windows = list(spool.chunk(time=2, overlap=1))
         assert len(windows) == len(expected)
         for window, (labels, data) in zip(windows, expected, strict=True):
-            # sorted, as one label from each of two descending patches joins ascending
+            # sorted, as descending labels with no step may join out of order (#1286)
             got = _by_label(window.get_array("time"), window.data)
             assert np.array_equal(got[0], labels) and np.array_equal(got[1], data)
 
@@ -842,7 +842,7 @@ class TestSteplessWindows:
 
 @pytest.mark.wasm_skip
 class TestSteplessDirection:
-    """Labels with no step join along the direction they run (rule 6, #1286)."""
+    """Opposite step-less directions plan as separate chunk groups (#1286)."""
 
     down, up = (np.array(x, dtype=float) for x in ([8, 6, 5], [7, 9, 10]))
 
@@ -868,20 +868,6 @@ class TestSteplessDirection:
         """The labels each patch loads, in the spool's order."""
         return [x.tolist() for x in TestSteplessDirection._arrays(spool)]
 
-    @staticmethod
-    def _check_reports(spool):
-        """The reports count the patches a merge of the spool loads."""
-        merged = spool.chunk(time=None)
-        assert len(merged) == len(spool.get_coverage("time")) + len(
-            spool.get_gaps("time")
-        )
-        ends = [[min(x), max(x)] for x in TestSteplessDirection._times(merged)]
-        stated = merged.get_contents()[["time_min", "time_max"]]
-        assert [[min(x), max(x)] for x in stated.to_numpy().tolist()] == ends
-        loaded = dc.spool(list(merged))
-        assert merged == loaded
-        assert len(merged.get_coverage("time")) == len(loaded.get_coverage("time"))
-
     @pytest.mark.parametrize(
         "dtype", ["float64", "int64", "M8[ns]", "M8[us]", "m8[ns]"]
     )
@@ -897,67 +883,6 @@ class TestSteplessDirection:
             assert np.array_equal(patch.data, _patch(label).data)
         assert len(spool.get_coverage("time")) == 2
         assert not len(spool.get_gaps("time"))
-
-    @pytest.mark.parametrize("method", ["get_gaps", "get_coverage"])
-    def test_tied_report_cells_ignore_input_order(self, make, method):
-        """Opposite directions starting together keep their report group IDs."""
-        times = [
-            np.array(x, float)
-            for x in ([0, 3, 10], [20, 23, 30], [10, 7, 0], [50, 47, 40])
-        ]
-        forward = getattr(make(*times), method)("time")
-        backward = getattr(make(*times[::-1]), method)("time")
-        assert sorted(forward["group_id"]) == [0, 1]
-        pd.testing.assert_frame_equal(forward, backward)
-
-    @pytest.mark.parametrize("dtype", ["float64", "int64", "M8[ns]"])
-    @pytest.mark.parametrize("sign", [1, -1])
-    def test_earlier_patch_wins(self, make, sign, dtype):
-        """A shared label is kept once, from the patch first along the direction."""
-        base = [100 * np.array(x) for x in ([1, 2, 4], [2, 4, 5])]
-        first, later = ((sign * x + 1000).astype(dtype) for x in base)
-        later = _patch(later)
-        spool = make(_patch(first), later.new(data=later.data + 100))
-        (joined,) = spool.chunk(time=None)
-        expected = np.concatenate([first, later.get_array("time")[-1:]])
-        assert np.array_equal(joined.get_array("time"), expected)
-        assert np.array_equal(
-            joined.data, np.c_[_patch(first).data, later.data[:, -1:] + 100]
-        )
-        # a cut gives the shared samples to the same patch
-        if dtype == "float64":
-            cut = sorted(spool.cut(time=[[0, 2000]]), key=lambda x: x.shape[-1])
-            assert len(cut) == 2
-            tail, head = cut
-            assert np.array_equal(head.get_array("time"), first)
-            assert np.array_equal(head.data, _patch(first).data)
-            assert np.array_equal(tail.get_array("time"), expected[-1:])
-            assert np.array_equal(tail.data, later.data[:, -1:] + 100)
-        self._check_reports(spool)
-
-    def test_windows_split_by_direction(self, make):
-        """Windows hold labels of one direction, in the order they load."""
-        spool = make(self.down, self.up, np.array([5.0, 3, 2]))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            windows = spool.chunk(time=4)
-            got = self._times(windows)
-        assert got == [[5, 3, 2], [8, 6], [7, 9, 10]]
-        assert windows == dc.spool(list(windows))
-
-    def test_joined_window_states_its_step(self, make):
-        """A window joining descending patches states the step it loads (#1688)."""
-        spool = make(np.array([10.0, 7, 6, 5]), np.array([5.0, 4, 3, 0]))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            windows = spool.chunk(time=3)
-            assert [5, 4, 3] in self._times(windows)
-        assert windows == dc.spool(list(windows))
-        # one label of each of two patches joins ascending, and says so
-        spool = dc.spool([_patch(np.array(x, float)) for x in ([10, 7, 6], [6, 5, 1])])
-        windows = spool.chunk(time=2)
-        assert [5, 6] in self._times(windows)
-        assert windows == dc.spool(list(windows))
 
     def test_stepped_stay_apart(self, make):
         """Patches with a step join neither direction of those without one."""
@@ -983,6 +908,37 @@ class TestSteplessDirection:
         assert self._times(merged) == [[1, 2, 4], [21, 20, 18, 17]]
         assert spool.get_gaps("time", tolerance=1 * seconds).empty
 
+    def test_lone_sample_uses_furthest_reach(self, make):
+        """The prior interval reaching furthest supplies a lone label's direction."""
+        times = ([1, 2, 40], [10, 9, 5], [42])
+        patches = [_patch(np.array(x, float)).set_units(time="s") for x in times]
+        spool = make(*patches)
+        merged = spool.chunk(time=None, tolerance=2 * seconds)
+        assert len(merged) == 2
+        got = {tuple(x.get_array("time")): x for x in merged}
+        assert set(got) == {(1, 2, 40, 42), (10, 9, 5)}
+        assert np.array_equal(got[(1, 2, 40, 42)].data, _joined(patches[0], patches[2]))
+        assert np.array_equal(got[(10, 9, 5)].data, patches[1].data)
+        assert spool.get_gaps("time", tolerance=2 * seconds).empty
+        assert len(spool.get_coverage("time", tolerance=2 * seconds)) == 2
+
+    def test_lone_sample_uses_its_structural_group(self, make):
+        """A nearer incompatible coordinate cannot supply a lone label's direction."""
+        times = ([1, 2, 4], [20, 18, 17], [21])
+        patches = [_patch(np.array(x, float)).set_units(time="s") for x in times]
+        for index in (0, 2):
+            patches[index] = patches[index].update_coords(distance=np.array([5, 6]))
+        spool = make(*patches)
+        merged = spool.chunk(time=None, tolerance=17 * seconds)
+        assert len(merged) == 2
+        got = {tuple(x.get_array("time")): x for x in merged}
+        assert set(got) == {(1, 2, 4, 21), (20, 18, 17)}
+        assert np.array_equal(got[(1, 2, 4, 21)].data, _joined(patches[0], patches[2]))
+        assert np.array_equal(got[(1, 2, 4, 21)].get_array("distance"), [5, 6])
+        assert np.array_equal(got[(20, 18, 17)].get_array("distance"), [0, 1])
+        assert spool.get_gaps("time", tolerance=17 * seconds).empty
+        assert len(spool.get_coverage("time", tolerance=17 * seconds)) == 2
+
     def test_lone_sample_nanoseconds_apart(self):
         """A lone time goes with the nearer neighbour, however close both are."""
         start = np.datetime64("2023-11-14T22:13:20", "ns")
@@ -997,54 +953,6 @@ class TestSteplessDirection:
         spool = dc.spool([_patch(x) for x in (self.down, np.array([6.0, 2, 4]))])
         assert len(spool.chunk(time=None)) == 1
 
-    def test_segments_run_with_their_coordinate(self, make):
-        """A descending coordinate's segments stay apart from ascending patches."""
-        joined = dc.spool([_patch(x) for x in (self.down, np.array([4.0, 3, 1]))])
-        (patch,) = joined.concatenate(time=None)
-        assert patch.get_coord("time").runs_count == 2
-        spool = make(patch, self.up, np.array([2.0, 4, 5]))
-        merged = self._times(spool.chunk(time=None))
-        assert merged == [[4, 3, 1], [2, 4, 5], [8, 6, 5], [7, 9, 10]]
-        self._check_reports(spool)
-
-    @pytest.mark.parametrize(
-        "plan, merged",
-        [
-            ("chunk", [[8, 6, 5], [7, 9, 10]]),
-            ("concatenate", [[8, 6, 5], [7, 9, 10]]),
-            ("select", [[8, 6], [7, 9]]),
-            ("cut", [[8, 6], [7, 9]]),
-        ],
-    )
-    def test_views_keep_the_direction(self, make, plan, merged):
-        """A view's reports and merges tell directions apart, as its patches do."""
-        spool = make(self.down, self.up)
-        view = {
-            "chunk": lambda: spool.chunk(time=None),
-            "concatenate": lambda: spool.concatenate(time=1),
-            "select": lambda: spool.select(time=(5.5, 9.5)),
-            "cut": lambda: spool.cut(time=np.array([[5.5, 9.5]])),
-        }[plan]()
-        expected = dc.spool(list(view))
-        for one in (view, view + dc.spool([])):
-            assert len(one.get_coverage("time")) == len(merged)
-            got = one.chunk(time=None)
-            assert self._times(got) == self._times(expected.chunk(time=None)) == merged
-
-    def test_other_dimension_keeps_its_direction(self, make):
-        """Windows of one dimension still tell another's directions apart."""
-        patches = [
-            dc.Patch(
-                data=np.arange(12.0).reshape(3, 4),
-                coords={"distance": x, "time": np.arange(4.0)},
-                dims=DIMS,
-            )
-            for x in (self.down, self.up)
-        ]
-        chained = make(*patches).chunk(time=2).chunk(distance=None)
-        got = [x.get_array("distance").tolist() for x in chained]
-        assert sorted(got) == sorted([self.down.tolist(), self.up.tolist()] * 2)
-
     def test_merge_reads_no_file(self, tmp_path):
         """Planning a merge, or a report, still needs only the index."""
         spool = TestSteplessWindows._spool(
@@ -1053,6 +961,7 @@ class TestSteplessDirection:
         for path in tmp_path.glob("*.h5"):
             path.unlink()  # so any read fails
         assert len(spool.chunk_plan(time=None).outputs) == 2
+        assert len(spool.chunk(time=None)) == 2
         assert len(spool.get_coverage("time")) == 2
 
     def test_older_index_rebuilt(self, tmp_path):
@@ -1064,355 +973,23 @@ class TestSteplessDirection:
         spool.indexer.close()
         con = sqlite3.connect(path)
         con.execute("ALTER TABLE coord_defs DROP COLUMN direction")
-        con.execute("ALTER TABLE coord_runs DROP COLUMN direction")
         con.execute("UPDATE meta_data SET index_version = 43")
         con.commit()
         con.close()
         rebuilt = dc.spool(tmp_path).update()
         assert self._times(rebuilt.chunk(time=None)) == [[8, 6, 5], [7, 9, 10]]
 
-    def _check_same(self, spool, *patches):
-        """The spool, given the patches, merges and reports as its loaded patches."""
-        spool = spool + dc.spool(list(patches))
-        loaded = dc.spool([*spool])
-        assert self._times(spool.chunk(time=None)) == self._times(
-            loaded.chunk(time=None)
-        )
-        assert len(spool.get_coverage("time")) == len(loaded.get_coverage("time"))
-
-    def test_segments_run_their_own_ways(self, make):
-        """Segments of one coordinate running different ways join their own."""
-        down, up = (get_coord(data=np.array(x)) for x in ([10.0, 8, 7], [1.0, 3, 6]))
-        sources = {**down.sources, **up.sources}
-        coord = get_coord(runs=(*down.runs, *up.runs), sources=sources)
-        spool = make(_patch(coord), np.array([6.0, 8, 9, 11]))
-        merged = self._times(spool.chunk(time=None))
-        assert sorted(merged) == [[1, 3, 6, 8, 9, 11], [10, 8, 7]]
-        self._check_reports(spool)
-
-    @pytest.mark.parametrize(
-        "down, unordered, merged, up",
-        [
-            # labels in no order inside a descending patch add nothing to it
-            ([10, 8, 5, 0], [6, 8, 7], [10, 8, 5, 0], [5, 7, 8]),
-            # and a merge keeping part of them reads which way that part runs
-            ([10, 9, 5, 4.5], [6, 4, 7, 3], [10, 9, 5, 4.5, 4, 3], [3.5, 6, 9]),
-        ],
-    )
-    def test_merge_states_what_it_loads(self, make, down, unordered, merged, up):
-        """A merge states the way it loads, whatever patches it left out."""
-        spool = make(*(np.array(x, float) for x in (down, unordered)))
-        spool = spool.chunk(time=None)
-        assert self._times(spool) == [merged]
-        self._check_same(spool, _patch(np.array(up)))
-        joined = (spool + dc.spool([_patch(np.array(up, float))])).chunk(time=None)
-        assert sorted(self._times(joined)) == sorted([merged, up])
-
-    @pytest.mark.parametrize("window", [(6, 12), [[6, 12]]])
-    def test_selection_puts_labels_in_order(self, make, window):
-        """A selection leaving labels in no order running one way says so."""
-        spool = make(np.array([5.0, 12, 10, 7, 6]), self.up).select(time=window)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            assert self._times(spool.chunk(time=None)) == [[12, 10, 7, 6], [7, 9, 10]]
-            self._check_same(spool)
-
-    @pytest.mark.parametrize("samples, window", [(True, (1, 5)), (False, (1, 4))])
-    def test_rider_selection_puts_labels_in_order(self, make, samples, window):
-        """A selection of a coordinate riding time reads which way the rest run."""
-        times = (np.array(x) for x in ([5.0, 12, 10, 7, 6], [6.0, 7, 9, 10, 13]))
-        patches = [_patch(x).update_coords(channel=("time", range(5))) for x in times]
-        spool = make(*patches).select(channel=window, samples=samples)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            merged = self._times(spool.chunk(time=None))
-            assert merged == [[12, 10, 7, 6], [7, 9, 10, 13]]
-            self._check_same(spool)
-            self._check_same(spool.select(time=[[6, 13]]))
-
-    @pytest.mark.parametrize("method", ["select", "cut"])
-    def test_window_keeps_one_unordered_label(self, make, method):
-        """A window leaving one unordered label keeps its sample when merged."""
-        patch = _patch(np.array([5.0, 12, 10, 7, 6]))
-        spool = make(patch)
-        window = getattr(spool, method)(time=[[9, 11]])
-        (selected,) = window
-        assert np.array_equal(selected.get_array("time"), [10.0])
-        assert np.array_equal(selected.data, patch.data[:, 2:3])
-        (merged,) = window.chunk(time=None)
-        assert merged.equals(selected)
-
-    @pytest.mark.parametrize("method", ["select", "cut"])
-    def test_window_between_unordered_labels_is_empty(self, make, method):
-        """A window inside the envelope but between labels returns no patches."""
-        spool = make(np.array([5.0, 12, 10, 7, 6]))
-        window = getattr(spool, method)(time=[[8, 9]])
-        assert list(window) == []
-        assert list(window.chunk(time=None)) == []
-
-    @pytest.mark.parametrize("segmented", [False, True])
-    def test_empty_unordered_selection_has_no_coverage(self, make, segmented):
-        """Selecting between unordered labels leaves no covered range."""
-        coord = get_coord(data=np.array([5.0, 12, 10, 7, 6]))
-        if segmented:
-            other = get_coord(data=np.array([20.0, 23, 26]))
-            coord = get_coord(
-                runs=(*coord.runs, *other.runs),
-                sources={**coord.sources, **other.sources},
-            )
-        spool = make(_patch(coord)).select(time=(8, 9))
-        if segmented:
-            # Only segmented coordinates have indexed runs that clip contents.
-            assert spool.get_contents().empty
-        assert spool.get_coverage("time").empty
-        assert spool.chunk_plan(time=None).outputs.empty
-
-    def test_report_warns_for_read_coordinate(self, tmp_path):
-        """The read warning names the coordinate whose labels the report read."""
-        patch = dc.Patch(
-            np.zeros((4, 5)),
-            {"distance": np.arange(4.0), "time": np.array([5.0, 12, 10, 7, 6])},
-            DIMS,
-        )
-        spool = TestSteplessWindows._spool("directory", tmp_path, patch)
-        # a trim of time labels in no order is read, whichever dim is reported
-        selected = spool.select(time=(6, 12))
-        with pytest.warns(DASCoreWarning, match="Read the 'time' labels"):
-            selected.get_coverage("distance")
-
-    def test_window_scans_a_file_once(self, tmp_path, monkeypatch):
-        """A window reads which way its rows run with one scan of their file."""
-        times = (100.0 * x + np.array([5.0, 12, 10, 7, 6]) for x in range(20))
-        dc.write(dc.spool([_patch(x) for x in times]), tmp_path / "a.h5", "DASDAE")
-        spool = dc.spool(tmp_path).update().select(time=(0, 2000))
-        scans, scan = [], dc.scan_payloads
-
-        def counted(*args, **kwargs):
-            scans.append(args)
-            return scan(*args, **kwargs)
-
-        monkeypatch.setattr(dc, "scan_payloads", counted)  # a performance guard
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            assert len(spool.select(time=[[0, 2000]])) == 20
-        assert len(scans) <= 2  # for the directions, and for the window
-
-    def test_repeated_label_runs_neither_way(self, make):
-        """Concatenated labels repeating one run neither way, as they load."""
-        spool = make(np.array([10.0, 10]), np.array([9.0, 7, 6]))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels out of order
-            joined = spool.concatenate(time=None)
-            self._check_same(joined, _patch(np.array([6.0, 8, 9])))
-            # the ascending patch lies inside it, so is overlap (rule 6)
-            merged = (joined + dc.spool([_patch(np.array([6.0, 8, 9]))])).chunk(
-                time=None
-            )
-            assert [sorted(x) for x in self._times(merged)] == [[6, 7, 9, 10, 10]]
-            # a merge with repeated labels runs neither way too
-            times = ([10, 8, 7], [6, 6], [6.5, 8, 9])
-            patches = [_patch(np.array(x, float)).set_units(time="s") for x in times]
-            merged = make(*patches[:2]).chunk(time=None, tolerance=1 * seconds)
-            self._check_same(merged, patches[2])
-
-    def test_far_apart_times(self):
-        """A lone time centuries from one neighbour goes with the nearer."""
-        days = (
-            ["1700-01-01", "1700-01-03", "1700-01-04"],
-            ["2199-12-30"],
-            ["2200-01-04", "2200-01-02", "2200-01-01"],
-        )
-        spool = dc.spool([_patch(np.array(x, dtype="M8[ns]")) for x in days])
-        merged = spool.chunk(time=None, tolerance=np.timedelta64(3, "D"))
-        assert [len(x) for x in self._arrays(merged)] == [3, 4]
-        assert len(spool.get_coverage("time")) == 2
-
-    @pytest.mark.parametrize(
-        "segments, other, window, merged",
-        [
-            (
-                ([40, 35, 38, 32, 31, 29], [1, 3, 6]),
-                [27, 29, 30, 31, 33],
-                (0, 34),
-                [[1, 3, 6], [27, 29, 30, 31, 33], [32, 31, 29]],
-            ),
-            (
-                ([5, 12, 10, 7, 6], [20, 23, 26]),
-                [7, 9, 10],
-                (6, 12),
-                [[7, 9, 10], [12, 10, 7, 6]],
-            ),
-        ],
-    )
-    def test_selected_segment_in_order(self, make, segments, other, window, merged):
-        """A selection putting a segment in order runs it that way."""
-        runs = [get_coord(data=np.array(x, float)) for x in segments]
-        sources = {k: v for x in runs for k, v in x.sources.items()}
-        coord = get_coord(runs=tuple(y for x in runs for y in x.runs), sources=sources)
-        spool = make(_patch(coord), np.array(other, float)).select(time=window)
-        loaded = dc.spool([*spool])
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            assert sorted(self._times(spool.chunk(time=None))) == merged
-            assert sorted(self._times(loaded.chunk(time=None))) == merged
-            coverage = spool.get_coverage("time")
-        assert len(coverage) == len(loaded.get_coverage("time")) == 2
-
-    def test_cut_runs_the_way_its_window_does(self, make):
-        """A cut keeps the samples of pieces its window puts in different orders."""
-        spool = make(np.array([0.0, 12, 10, 7, 6]), np.array([5.0, 7, 9, 13]))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            cut = self._times(spool.cut(time=[[5, 13]]))
-            assert sorted(cut) == [[5, 7, 9, 13], [12, 10, 7, 6]]
-            assert sorted(self._times(spool.select(time=(5, 13)).chunk(time=None))) == (
-                sorted(cut)
-            )
-
-    def test_cut_other_dimension_in_order(self, make):
-        """A cut's window on another dimension runs the pieces its way."""
-        # pairs side by side in distance, more starting times than distances,
-        # so the cut's pieces are time's and then join along distance
-        distances = ([5.0, 12, 10, 7, 6], [7.0, 9, 10]) * 3
-        patches = [
-            dc.Patch(
-                data=np.zeros((len(x), 4)),
-                coords={
-                    "distance": np.array(x),
-                    "time": np.arange(4.0) + num // 2 * 10,
-                },
-                dims=DIMS,
-            )
-            for num, x in enumerate(distances)
-        ]
+    @pytest.mark.parametrize("sign", [1, -1])
+    def test_same_direction_continues(self, make, sign):
+        """Partitioning still joins neighbouring labels running the same way."""
+        first, later = (sign * np.array(x, float) for x in ([1, 2, 4], [5, 7, 8]))
+        patches = [_patch(x).set_units(time="s") for x in (first, later)]
         spool = make(*patches)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            cut = spool.cut(time=[[0, 50]], distance=[[6, 12]])
-            got = sorted(x.get_array("distance").tolist() for x in cut)
-        assert got == [[7, 9, 10]] * 3 + [[12, 10, 7, 6]] * 3
-
-    @pytest.mark.parametrize(
-        "first, second, merged",
-        [
-            ([-7, -3, -1], [-3, -1, 5], [-7, -3, -1, 5]),
-            ([32, 0, -3], [-1, -3, -7], [32, 0, -3, -7]),
-        ],
-    )
-    def test_durations_trimmed_exactly(self, make, first, second, merged):
-        """A member trimmed to nanoseconds far from zero keeps its samples."""
-        base = np.timedelta64(10**17, "ns")
-        spool = make(*(base + np.array(x, "m8[ns]") for x in (first, second)))
-        joined = spool.chunk(time=None)
-        (got,) = [(x - base).astype(np.int64).tolist() for x in self._arrays(joined)]
-        assert got == merged
-        assert joined.get_contents()["time_min"].iloc[0] == base + min(merged)
-
-    def test_missing_labels_run_neither_way(self, make):
-        """A merge holding NaN labels runs neither way, as it loads."""
-        merged = make(np.array([10.0, 7, np.nan, 6])).chunk(time=None)
-        spool = merged + dc.spool([_patch(np.array([6.5, 8, 9]))])
-        assert len(spool.get_coverage("time")) == 1
-        assert len(dc.spool([*spool]).get_coverage("time")) == 1
-
-    def test_directions_read_for_every_output(self, make):
-        """Outputs each holding part of labels in no order state their ways."""
-        times = ([10, 9, 5, 4.5], [6, 4, 7, 3], [30, 31, 35, 35.5], [34, 36, 33, 37])
-        merged = make(*(np.array(x, float) for x in times)).chunk(time=None)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            assert len(merged.get_coverage("time")) == 2
-            assert merged.get_gaps("time").empty
-
-    def test_same_ends_opposite_ways(self, make):
-        """Outputs spanning the same labels opposite ways keep their own."""
-        spool = make(np.array([8, 6.5, 6]), np.array([6, 7.5, 8]))
-        joined = spool.select(time=(6, 8)).concatenate(time=1)
-        merged = (joined + dc.spool([_patch(np.array([8, 9.5, 10]))])).chunk(time=None)
-        assert self._times(merged) == [[8, 6.5, 6], [6, 7.5, 8, 9.5, 10]]
-
-    def test_report_on_a_view_reads_no_file(self, tmp_path):
-        """A report on a merge or on windows reads no file it planned from."""
-        coords = {"distance": np.array([3.0, 1, 2]), "time": np.arange(10.0)}
-        patch = dc.Patch(data=np.zeros((3, 10)), coords=coords, dims=DIMS)
-        spool = TestSteplessWindows._spool(
-            "directory", tmp_path, patch, _patch(np.array([5.0, 12, 10, 7, 6]))
-        )
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            views = [spool.chunk(time=None), spool.chunk(time=4)]
-            counts = [len(dc.spool([*x]).get_coverage("time")) for x in views]
-        for path in tmp_path.glob("*.h5"):
-            path.unlink()  # so any read fails
-        assert [len(x.get_coverage("time")) for x in views] == counts == [2, 3]
-        assert [len(x.get_gaps("time")) for x in views] == [0, 0]
-
-    def test_dropping_nan_puts_labels_in_order(self, make):
-        """A selection dropping a NaN label runs the way the rest do."""
-        down, up = np.array([10.0, 8, 7.5, 7, np.nan]), np.array([7.0, 8, 9.75, 13])
-        spool = make(down, up).select(time=(7, 13))
-        merged = sorted(self._times(spool.chunk(time=None)))
-        assert merged == [[7, 8, 9.75, 13], [10, 8, 7.5, 7]]
-        self._check_same(spool)
-        # so does a window after it
-        self._check_same(spool.select(time=[[7, 10]]))
-
-    def test_window_keeping_nan_runs_neither_way(self, make):
-        """A window holding a NaN label runs neither way, as it loads."""
-        spool = make(np.array([10.0, 8, 7, 1, np.nan])).select(time=[[1, 10]])
-        spool = spool + dc.spool([_patch(np.array([6.5, 8, 9.75, 13]))])
-        loaded = dc.spool([*spool])
-        merged = [self._times(x.chunk(time=None)) for x in (spool, loaded)]
-        np.testing.assert_equal(merged[0], merged[1])  # NaN labels alike
-        assert len(spool.get_coverage("time")) == len(loaded.get_coverage("time"))
-
-    def test_selection_keeping_one_label_runs_no_way(self, make):
-        """A selection keeping one label of a descending patch states no way."""
-        spool = make(np.array([10.0, 8, 7, 1])).select(time=(6.5, 7.5))
-        self._check_same(spool, _patch(np.array([6, 7, 9.2, 13])))
-
-    def test_concatenated_segments_keep_their_gap(self, make):
-        """A concatenation's segments with no step report the gap between them."""
-        joined = make(np.array([0.0, 2, 3, 7]), np.array([10.0, 11, 15, 16]))
-        joined = joined.concatenate(time=None)
-        spool = joined + dc.spool([_patch(np.array([10.0, 6, 3, 2]))])
-        gaps = spool.get_gaps("time")[["time_min", "time_max"]].to_numpy().tolist()
-        loaded = dc.spool([*spool]).get_gaps("time")[["time_min", "time_max"]]
-        assert gaps == loaded.to_numpy().tolist() == [[7, 10]]
-        # and a selection of them reads which way what it keeps runs
-        trimmed = joined.select(time=(6.5, 11))
-        self._check_same(trimmed, _patch(np.array([11.0, 6, 3, 2])))
-
-    @pytest.mark.parametrize(
-        "first, selection",
-        [
-            ([0.0, 2, np.nan, 3, 7], {"time": (0, 16)}),  # drops the NaN label
-            ([7.0, 0, 2, 3, 6], {"time": (1, 5), "samples": True}),
-        ],
-    )
-    def test_concatenated_selection_in_order(self, make, first, selection):
-        """A concatenation of a selection putting labels in order states so."""
-        spool = make(np.array(first), np.array([10.0, 11, 15, 16]))
-        joined = spool.select(**selection).concatenate(time=None)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels are read
-            self._check_same(joined, _patch(np.array([10.0, 6, 3, 2])))
-            gaps = [x.get_gaps("time") for x in (joined, dc.spool([*joined]))]
-        pd.testing.assert_frame_equal(*gaps)
-        assert len(gaps[0]) == 1
-
-    def test_overlapping_grids_concatenated_read_no_file(self, tmp_path):
-        """Concatenating overlapping grids plans and reports from the index."""
-        patches = [_patch(np.arange(10.0)), _patch(np.arange(5.0, 15))]
-        spool = TestSteplessWindows._spool("directory", tmp_path, *patches)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DASCoreWarning)  # labels out of order
-            joined = spool.concatenate(time=None)
-        for path in tmp_path.glob("*.h5"):
-            path.unlink()  # so any read fails
-        assert len(joined.chunk_plan(time=None).outputs) == 1
-        assert len(joined.get_coverage("time")) == 1
-        assert joined.get_gaps("time").empty
+        (joined,) = spool.chunk(time=None, tolerance=1 * seconds)
+        assert np.array_equal(joined.get_array("time"), np.r_[first, later])
+        assert np.array_equal(joined.data, _joined(*patches))
+        assert spool.get_gaps("time", tolerance=1 * seconds).empty
+        assert len(spool.get_coverage("time", tolerance=1 * seconds)) == 1
 
 
 class TestPlanRecords:

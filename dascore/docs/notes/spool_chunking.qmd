@@ -49,7 +49,9 @@ Patches merge only when they agree on all four of these.
 
 **2. Structure.** The dimensions, the coordinate of every dimension not being chunked, and the chunked dimension's units. A metre patch never merges with a seconds patch, nor a patch with units with one without. Compatible units such as metres and feet are normalized to one unit per dimensionality before planning, so they merge, and assembly converts each member to the first member's units. Patches stating the dimension in different kinds (datetimes, timedeltas, numbers) are each planned and reported as a spool of their kind alone would be.
 
-**3. Sampling.** Step sizes must be within `config.sampling_group_tolerance` (default 5%) of the group's smallest absolute step, and in the same direction. Ascending never merges with descending, though contiguous descending patches merge with each other. Patches of several labels with no step are kept apart from those with one, and from each other by the direction the index states for them. A patch with no step running neither way (one sample, or labels in no order) goes with the nearest patch running one way. A selection (of the coordinate, or of one riding along it), a cut or a chunk window may change which way the part of such a patch it keeps runs: one label runs no way, and dropping a NaN label or trimming labels in no order may leave them running one way. Planning and reports read the labels of a patch with no step a trim reached to tell (warning how many files they read); untrimmed patches, and merges and concatenations of them, are planned and reported from the index alone.
+**3. Sampling.** Step sizes must be within `config.sampling_group_tolerance` (default 5%) of the group's smallest absolute step, and in the same direction. Ascending never merges with descending, though contiguous descending patches merge with each other.
+
+Coordinates without a step are also separated by direction: `[8, 6, 5]` and `[7, 9, 10]` produce two chunks. The index records that direction when scanning, so planning the merge needs no file reads. Gap and coverage reports use the same partitions.
 
 **4. Continuity.** Within each group, so unrelated patches can't bridge a gap, rows are taken in coordinate order and each seam is judged against the furthest label reached so far, the earlier patch's end, on that patch's step (`_cell_seams`). The later patch joins when its first label lies one step past that end, give or take `max_shift` (a fraction of a step, `dascore.config.max_shift` by default) and the precision labels are stored in: a tick for integers and times on a step of 100 ticks or more, float exactness for floats. A wider seam is a gap and starts a new stretch. A patch with holes is one row, which the planner cuts at its holes (the pieces [`Patch.split_gaps`](`dascore.Patch.split_gaps`) returns) using the runs the index stores. A hole inside a patch is therefore judged like a gap between patches, and pieces landing in one output are read from their patch once.
 
@@ -60,8 +62,6 @@ A later patch which starts sooner than that overlaps: each sample is kept once a
 ### Gap and coverage reports
 
 [`Spool.get_gaps`](`dascore.core.spool.Spool.get_gaps`) and [`Spool.get_coverage`](`dascore.core.spool.Spool.get_coverage`) use the same grouping. A `get_coverage` row is one group under rules 1–3. A `get_gaps` row is a seam rule 4 starts a new stretch at, under the same `tolerance` and `max_shift`, with the samples it is missing; a seam 1.3 steps wide is listed, missing none, unless `tolerance` spans it. On a spool of unplanned patches, merging gives one patch per coverage row plus one per gap. The reports describe the rows a spool currently shows, not a plan's members, so a chunked spool reports on its chunked patches, and re-chunking it need not reproduce those counts.
-
-A selection that keeps no labels contributes no coverage. Within each kind of label (datetimes, timedeltas, numbers), report groups are ordered by their minimum and displayed grouping values, with structural and sampling differences (including direction) breaking ties. Reordering the same patches does not change their order within a kind; the kinds themselves appear in the order they first occur.
 
 ```{python}
 import numpy as np
@@ -86,9 +86,11 @@ assert len(merged) == len(spool.get_gaps()) + len(spool.get_coverage())
 
 All other attributes (not grouping attributes, not dimensions) must be equal within a group. `conflict` decides what happens when they aren't:
 
-- `"raise"` (default) raises an error;
-- `"drop"` leaves the attribute out;
-- `"keep_first"` uses the first member's value, set or not.
+- `"raise"` (default) raises an error, even where no single output would hold two values;
+- `"drop"` leaves the attribute out of each output whose own members disagree;
+- `"keep_first"` gives each output its own first member's value, set or not. The first member is the one loaded first: the lowest along the dimension, or the highest for descending data.
+
+An output's row therefore states what its patch carries. Data units are the exception: under `"raise"` differing units are a conflict like any other, while under `"drop"` and `"keep_first"` each output's members convert to the units of the lowest member along the dimension which states any, descending data included, as `Spool.concatenate` converts them. A member with no data units is taken to be in those units already. The row states the units and the dtype the output loads in, so integer data converted to other units is stated, and loads, as floats.
 
 A missing value (null or `""`) counts as a value, so an attribute one member set and another didn't is a conflict; the output can only state one thing. History, the SEG-Y text header (`segy_text_header`) and ids are never checked: the output carries the first member's history and text header, and derives its ids from all its members and how they were laid out (see [Keys, IDs and Rows](identity.qmd#weak-and-strong-data_id)). Merging members whose histories differ, such as processed with unprocessed data, warns.
 
@@ -165,7 +167,7 @@ A chunk length splits each stretch into half-open windows `[start, start + lengt
 - **With overlap:** windows stop at the first one holding the group's last sample, so the last window always holds a sample the previous one doesn't.
 - **Partial windows:** a window is complete when it ends no more than one sample past the group's last sample. Only complete windows are kept unless `keep_partial=True`. A stretch with no step keeps every window, having no step to judge one by.
 
-An output's coordinate range runs from its first sample to its last when its sources are evenly sampled with known positions. The index holds only the ends and direction of a coordinate with no step, so planning reads such a source's labels (warning how many files it read); its windows then state their first and last labels and the step those labels infer (rule 2), as selecting them does, and a window holding none is no output. Otherwise (a view trimmed by a relative selection) an output states the window's own bounds. A coordinate riding the chunked dimension states the samples each window keeps of it, and its step where the output holds one patch's window, unless that step rounds an exact fractional one (1024 Hz times, say); riders joined from several patches state none. A rider with no step states an unknown range where a window cuts it (see [Riders](spool_selection.qmd#riders)).
+An output's coordinate range runs from its first sample to its last when its sources are evenly sampled with known positions. The index holds only the ends of a coordinate with no step, so planning reads such a source's labels (warning how many files it read); its windows then state their first and last labels and the step those labels infer (rule 2), as selecting them does, and a window holding none is no output. Otherwise (a view trimmed by a relative selection) an output states the window's own bounds. A coordinate riding the chunked dimension states the samples each window keeps of it, and its step where the output holds one patch's window, unless that step rounds an exact fractional one (1024 Hz times, say); riders joined from several patches state none. A rider with no step states an unknown range where a window cuts it (see [Riders](spool_selection.qmd#riders)).
 
 ## Chunking by size
 

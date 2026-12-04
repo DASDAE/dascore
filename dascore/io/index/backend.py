@@ -691,10 +691,7 @@ class SQLiteIndexBackend:
             c = defs_needed[key]
             values = (getattr(c, name) for name in columns)
             def_rows.append((next_id, key, *values))
-            # a run pickled before a column was added lacks it
-            for num, run in enumerate(c.runs):
-                pad = (None,) * (len(CoordRunRow._fields) - len(run) - 2)
-                run_rows.append((next_id, num, *run, *pad))
+            run_rows.extend((next_id, num, *run) for num, run in enumerate(c.runs))
             mapping[key] = next_id
             next_id += 1
         self._bulk_insert("coord_defs", CoordDefRow._fields, def_rows)
@@ -1481,7 +1478,6 @@ class SQLiteIndexBackend:
             # concatenates a coordinate riding the merged dimension
             dims = dict(zip(pids, group["coord_dims"]))
             out[f"_{name}_dims"] = out["patch_row"].map(dims)
-            # which way the coordinate runs where no step's sign says it
             if (ways := group["direction"]).notna().any():
                 ways = dict(zip(pids, ways.to_numpy(float, na_value=np.nan)))
                 out[f"_{name}_direction"] = out["patch_row"].map(ways)
@@ -1700,19 +1696,6 @@ class SQLiteIndexBackend:
             stored = [x[3:] for x in group if x[3] is not None]
             out[patch_row] = index_runs(stored, kind, not relative) if stored else None
         return out
-
-    def coord_lengths(self, name: str, patch_rows) -> dict[int, int]:
-        """The sample count of coordinate ``name``, by patch row, where known."""
-        sql = (
-            "SELECT pc.patch_row, cd.length FROM patch_coords pc "
-            "JOIN coord_defs cd ON cd.coord_row = pc.coord_row "
-            "WHERE pc.coord_name = ? AND cd.length IS NOT NULL "
-            "AND pc.patch_row IN (SELECT value FROM json_each(?))"
-        )
-        ids = json.dumps([int(x) for x in patch_rows])
-        with self._lock:
-            rows = self._con.execute(sql, [name, ids]).fetchall()
-        return {int(row): int(length) for row, length in rows}
 
     def patch_runs(self, patch_rows) -> dict[int, dict[str, CoordRecord]]:
         """

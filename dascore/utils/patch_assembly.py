@@ -233,14 +233,11 @@ def _as_plan_units(patch, kwargs, row) -> dict:
         numeric = is_range(ranged) and all(
             v is None
             or v is Ellipsis
-            or (
-                isinstance(v, int | float | np.integer | np.floating)
-                and not isinstance(v, np.timedelta64)
-            )  # numpy counts it an integer
+            or isinstance(v, int | float | np.integer | np.floating)
             for v in ranged
         )
         # only numeric magnitudes carry the plan's unit; time trims are
-        # absolute datetimes or durations and pass through untouched
+        # absolute datetimes and pass through untouched
         if name not in coord_map or no_units or not numeric:
             out[name] = value
             continue
@@ -997,8 +994,11 @@ class PatchAssembler:
         cannot be named without reading it, when a source is no longer
         what the index recorded, or when a file did not deliver the array
         its row predicted, so the caller can start over on the patch path.
+        Members in other units, the same quantity spelled otherwise (1 m
+        and 100 cm) included, load as patches, which converts them.
         """
-        if len({meta.attrs.data_units for meta in metas}) > 1:
+        units = metas[0].attrs.data_units
+        if not all(units_match(x.attrs.data_units, units) for x in metas[1:]):
             return None
         dims = metas[0].dims
         axis = dims.index(merge_dim)

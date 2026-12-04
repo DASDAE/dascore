@@ -16,7 +16,6 @@ from pydantic import ValidationError
 import dascore as dc
 from dascore.core.coords import (
     BaseNumericCoord,
-    CoordSummary,
     Grid,
     Labels,
     NumericCoord,
@@ -27,7 +26,7 @@ from dascore.exceptions import CoordError, ParameterError
 from dascore.io.dasdae import DASDAEV2
 from dascore.io.dasdae.utils import _read_stored_coord
 from dascore.units import get_quantity
-from dascore.utils.gaps import GapTolerance, RunRecord, get_gap_edges
+from dascore.utils.gaps import GapTolerance, get_gap_edges
 from dascore.warnings import DASCoreWarning
 from tests.conftest import segment_layout
 
@@ -1123,16 +1122,6 @@ class TestRefactorParity:
         assert coord.get_discontinuities("gaps", tolerance=tolerance).empty
 
 
-class _Older:
-    """Pickles as ``cls`` with ``state``, as a DASCore before a field was added."""
-
-    def __init__(self, cls, state):
-        self.cls, self.state = cls, state
-
-    def __reduce__(self):
-        return object.__new__, (self.cls,), self.state
-
-
 class TestRunRecords:
     """A coordinate's segments, as an index stores them."""
 
@@ -1167,34 +1156,6 @@ class TestRunRecords:
             get_coord(start=3.0, step=1.5, shape=(3,)),
         )
         assert [x.step for x in coord._run_records()] == [1.0, 1.5]
-
-    @pytest.fixture(scope="class")
-    def both_ways(self):
-        """A coordinate of a descending segment, then an ascending one."""
-        down, up = (get_coord(data=np.array(x)) for x in ([10.0, 8, 7], [1.0, 3, 6]))
-        sources = {**down.sources, **up.sources}
-        return get_coord(runs=(*down.runs, *up.runs), sources=sources)
-
-    def test_summary_keeps_directions(self, both_ways):
-        """A summary's segments say which way they run, as a dict and as JSON."""
-        summary = both_ways.to_summary()
-        dumped = summary.model_dump_json()
-        for out in (summary, CoordSummary.model_validate(summary.model_dump())):
-            assert [x.direction for x in out.runs] == [-1, 1]
-        out = CoordSummary.model_validate_json(dumped)
-        assert [x.direction for x in out.runs] == [-1, 1]
-
-    def test_older_pickle_loads(self, both_ways):
-        """A summary pickled before directions were stored states none."""
-        summary = both_ways.to_summary()
-        state = summary.__getstate__()
-        held = {x: y for x, y in state["__dict__"].items() if x != "direction"}
-        old = [_Older(RunRecord, (x.count, x.min, x.max, x.step)) for x in summary.runs]
-        state = state | {"__dict__": held | {"runs": tuple(old)}}
-        out = pickle.loads(pickle.dumps(_Older(CoordSummary, state)))
-        assert out.direction is None
-        assert [x.direction for x in out.runs] == [None, None]
-        assert CoordSummary.model_validate_json(out.model_dump_json()) == out
 
     def test_one_record(self):
         """Irregular, blank and N-dimensional coordinates are one record."""

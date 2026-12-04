@@ -255,9 +255,7 @@ def _conformed_run(run, dtype) -> RunRecord:
         name: ensure_consistent_dtype(fields.get(name), name, dtype)
         for name in ("min", "max", "step")
     }
-    way = fields.get("direction")  # a dump as text holds "None"
-    way = None if way is None or str(way) == "None" else int(way)
-    return RunRecord(int(fields["count"]), **values, direction=way)
+    return RunRecord(int(fields["count"]), **values)
 
 
 class CoordSummary(DascoreBaseModel):
@@ -292,19 +290,11 @@ class CoordSummary(DascoreBaseModel):
     grid_stride: int | None = None
     # How many segments the coordinate is; None when unknown.
     run_count: int | None = None
-    # 1 where a coordinate with no step ascends, -1 where it descends, 0
-    # where its labels run neither way; None for one sample, for unknown
-    # or text labels, and where the step's sign says it.
+    # Direction of numeric/time labels without a step: ascending (1),
+    # descending (-1), unordered (0), or unknown/singleton (None).
     direction: int | None = None
     # Left out of the repr, which a long list would swamp.
     runs: tuple[RunRecord, ...] | None = Field(default=None, repr=False)
-
-    def __setstate__(self, state):
-        """Unpickle, a summary pickled before a field was added taking its default."""
-        held = state["__dict__"]
-        for name, field in type(self).model_fields.items():
-            held.setdefault(name, field.get_default(call_default_factory=True))
-        super().__setstate__(state)
 
     @property
     def is_range_like(self) -> bool:
@@ -3605,8 +3595,7 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             except TypeError:
                 bounds = None
             low, high = (_get_nullish(self.dtype),) * 2 if bounds is None else bounds
-            way = None if grid or bounds is None else self._labels_direction(run)
-            out.append(RunRecord(len(run), low, high, step, way))
+            out.append(RunRecord(len(run), low, high, step))
         return tuple(out)
 
     # --- identity, summary and display
@@ -3657,18 +3646,14 @@ get_coord(start=0.0, stop=20.0, step=1.0)
                 update.update(zip(_EXACT_GRID_FIELDS, terms, strict=True))
         elif grid is not None and (terms := _float_grid_terms(grid, self.dtype)):
             update.update(zip(_FLOAT_GRID_FIELDS, terms, strict=True))
-        if grid is None or "step" in update:
-            update["direction"] = self._labels_direction()
+        if (grid is None or "step" in update) and (
+            not self._partial
+            and self.ndim == 1
+            and np.dtype(self.dtype).kind in "iufmM"
+            and len(self) > 1
+        ):
+            update["direction"] = self._direction()
         return update
-
-    def _labels_direction(self, run=None) -> int | None:
-        """Which way labels with no step run, of one ``run`` if given."""
-        ordered = np.dtype(self.dtype).kind in "iufmM"  # objects may not compare
-        if self._partial or self.ndim != 1 or not ordered:
-            return None
-        if (len(self) if run is None else len(run)) < 2:
-            return None
-        return self._direction() if run is None else self._run_direction(run)
 
     def _repr_fields(self) -> tuple[tuple[str, Text, bool], ...]:
         fields = super()._repr_fields()

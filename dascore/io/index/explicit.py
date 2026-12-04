@@ -7,13 +7,8 @@ from typing import Any
 
 from dascore.io.index.catalog import PatchCatalog
 from dascore.io.index.planned import derived_catalog
-from dascore.utils.chunk_plan import (
-    _ensure_patch_row,
-    _selected,
-    window_plan,
-    with_directions,
-)
-from dascore.utils.explicit_ranges import ExplicitRanges, known_coordinates
+from dascore.utils.chunk_plan import _ensure_patch_row, window_plan
+from dascore.utils.explicit_ranges import ExplicitRanges
 
 
 class _SchemaBackend:
@@ -66,7 +61,6 @@ class ExplicitSelectCatalog:
                 return self._cached
             source = _ensure_patch_row(self.parent.to_df().reset_index(drop=True))
             assert source["_patch_row"].is_unique, "catalog rows must be unique"
-            source = self._with_directions(source)
             plan = window_plan(source, self.ranges, self.parent)
             catalog = derived_catalog(
                 source_rows=source,
@@ -82,24 +76,6 @@ class ExplicitSelectCatalog:
             # Realizing the backend may invalidate the parent under this lock.
             self._source_revision = self.parent._revision.value
             return self._cached
-
-    def _with_directions(self, source):
-        """The rows stating which way the labels a parent's trim kept run."""
-        residuals = getattr(self.parent, "residuals", ())
-        # each file is scanned once, however many of its rows are read
-        files, rows = {}, source.set_index("_patch_row", drop=False)
-        for name in self.ranges:
-            if not (picked := _selected(residuals, name, source)):
-                continue
-
-            def read(row, name=name):
-                held = rows.loc[[row["_patch_row"]]]
-                found = known_coordinates(self.parent, held, name, files)
-                return found.get(row["_patch_row"])
-
-            paths = source.get("source_path")
-            source = with_directions(source, name, read, picked, paths)
-        return source
 
     def __len__(self):
         return len(self._materialized())

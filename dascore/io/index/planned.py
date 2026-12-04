@@ -73,7 +73,6 @@ from dascore.utils.chunk_plan import (
     _forget,
     _own_dtypes,
     _SampleTracker,
-    _selected,
     grid_fits,
     patch_local_adjusted_envelopes,
     stretch_coordinate,
@@ -286,8 +285,6 @@ def _coord_record_from_row(
         exact = dict(zip(_EXACT_GRID_FIELDS, terms))
     elif isinstance(grid, Grid) and (terms := _float_grid_terms(grid, dtype)):
         exact, length = dict(zip(_FLOAT_GRID_FIELDS, terms)), grid.count
-    # a step's sign says which way its labels run
-    way = row.get(f"_{name}_direction") if step is None else None
     summary = CoordSummary(
         dtype=dtype,
         min=lo,
@@ -297,7 +294,6 @@ def _coord_record_from_row(
         dims=dims,
         len=length,
         data_id=data_id,
-        direction=None if way is None or pd.isnull(way) else int(way),
         **exact,
     )
     record = _coord_record(name, summary)
@@ -677,7 +673,7 @@ def _cell_key(value):
 def _record_cells(name: str) -> tuple[str, ...]:
     """The row cells `_coord_record_from_row` reads for coordinate ``name``."""
     ends = tuple(f"{name}_{x}" for x in ("min", "max", "step"))
-    private = ("units", "coord_dtype", "def_key", "grid", "direction")
+    private = ("units", "coord_dtype", "def_key", "grid")
     return ends + tuple(f"_{name}_{x}" for x in private)
 
 
@@ -1644,9 +1640,8 @@ def derived_catalog(
     )
     if parent is not None and "_index_row" in sources.columns:
         concat = mode == "concat"
-        picked = _selected(residuals, name, sources) if concat else 0
         records = _with_parent_runs(
-            records, parent.backend, trims, sources, name, concat, picked
+            records, parent.backend, trims, sources, name, concat
         )
     if snapped:
         records = _with_snapped(records, snapped)
@@ -1674,7 +1669,7 @@ def _with_snapped(records, snapped) -> list:
 
 
 def _with_parent_runs(
-    records, parent_backend, trims, sources, name: str, concat=False, picked=0
+    records, parent_backend, trims, sources, name: str, concat: bool = False
 ) -> list:
     """
     The records with the runs their members' coordinates hold in the parent.
@@ -1685,9 +1680,7 @@ def _with_parent_runs(
     kept its identity, and so equals each member's. None takes runs along
     the planned dimension, which the plan cut at its holes (or filled),
     except a concatenation's, which keeps each member's runs as segments.
-    Members find their runs through the parent's patch rows (``_index_row``),
-    and ``picked`` says how the parent's selections reach ``name`` (see
-    `_selected`).
+    Members find their runs through the parent's patch rows (``_index_row``).
     """
     # whole columns as lists, which box as iterating them does, only faster
     index_rows = dict(
@@ -1701,11 +1694,6 @@ def _with_parent_runs(
     runs = parent_backend.patch_runs(known)
     if not runs and not concat:
         return records
-    # a concatenated member with no step is a segment its sample count
-    # spans, running its own way
-    lengths = parent_backend.coord_lengths(name, known) if concat else {}
-    stated = sources.get(f"_{name}_direction", pd.Series(dtype=float))
-    ways = dict(zip(sources["_patch_row"].tolist(), stated.tolist())) if concat else {}
     rows = trims.groupby("output_id", sort=False)
     out = []
     for source in records:
@@ -1720,8 +1708,7 @@ def _with_parent_runs(
                 several = len(ids) > 1 and not coord.data_id
                 if concat and coord.coord_name == name:
                     group = rows.get_group(int(patch.source_patch_key))
-                    held_runs = (runs, lengths, ways, picked)
-                    coord = _segment_runs(coord, group, held_runs, index_rows, name)
+                    coord = _segment_runs(coord, group, runs, index_rows, name)
                 if parent is None or planned or several:
                     coords.append(coord)
                     continue
@@ -1734,48 +1721,26 @@ def _with_parent_runs(
     return out
 
 
-def _segment_runs(record, members, parent, index_rows, name: str):
-    """
-    A concatenated coordinate's runs: each member's, or the member as one.
-
-    ``parent`` holds the parent's runs and coordinate lengths by patch row,
-    the members' directions by their own, and how its selections reach
-    ``name``. Labels with no step running one way keep each member as a
-    segment; where a selection may have dropped some of such a member's
-    labels, or its length is unknown, only loading tells its segments, so
-    the record states several and no runs, which a report reads.
-    """
-    kind, absolute = record.value_kind, not record.is_relative
+def _segment_runs(coord, members, runs, index_rows, name: str):
+    """A concatenated coordinate's runs: each member's, or the member as one."""
+    kind, absolute = coord.value_kind, not coord.is_relative
     if f"{name}_step" not in members:  # a dimension the concatenation made
-        return record
-    runs, lengths, ways, picked = parent
+        return coord
     records = []
     for row in members.to_dict("records"):
-        held = runs.get(index_rows.get(row["_patch_row"]), {}).get(record.coord_name)
+        held = runs.get(index_rows.get(row["_patch_row"]), {}).get(coord.coord_name)
         if held is not None and held.runs:
             # a member in another spelling of the unit states its runs in it
-            to = partial(convert_units, to_units=record.units, from_units=held.units)
+            to = partial(convert_units, to_units=coord.units, from_units=held.units)
             for run in index_runs(held.runs, kind, absolute):
-                if kind == "num" and held.units != record.units:
+                if kind == "num" and held.units != coord.units:
                     step = run.step and to(run.min + run.step) - to(run.min)
                     run = replace(run, min=to(run.min), max=to(run.max), step=step)
                 records.append(run)
             continue
         low, high, step = (row[f"{name}_{x}"] for x in ("min", "max", "step"))
-        if pd.isnull(step) and record.direction not in (1, -1):
-            return record  # labels not running one way are one list
-        if pd.isnull(step):
-            count = lengths.get(index_rows.get(row["_patch_row"]))
-            way = ways.get(row["_patch_row"])
-            way = None if way is None or pd.isnull(way) else int(way)
-            trimmed = row.get("_modified")
-            # a selection keeping the envelope may still drop labels (NaN
-            # ones), unless they run one way, as `_unsure_ways` says
-            unsure = picked == 2 or (picked == 1 and way not in (1, -1))
-            if count is None or unsure or (pd.notna(trimmed) and bool(trimmed)):
-                return replace(record, **_NO_GRID, run_count=len(members), runs=())
-            records.append(RunRecord(count, low, high, None, way))
-            continue
+        if pd.isnull(step):  # its count is unknown, so its runs are too
+            return coord
         count = round(to_float(high - low) / abs(to_float(step))) + 1
         if records and (prev := records[-1]).step == step:
             # it continues the grid before it exactly, above or below it
@@ -1784,15 +1749,10 @@ def _segment_runs(record, members, parent, index_rows, name: str):
                 low, high = min(low, prev.min), max(high, prev.max)
         records.append(RunRecord(count, low, high, step))
     if len(records) < 2:
-        return record
+        return coord
+    grid = dict.fromkeys(("step_float", "step_int", *_EXACT_GRID_FIELDS))
     runs = stored_runs(records, kind, absolute)
-    return replace(record, **_NO_GRID, run_count=len(records), runs=runs)
-
-
-# What a coordinate of several segments states of no grid.
-_NO_GRID = dict.fromkeys(("step_float", "step_int", *_EXACT_GRID_FIELDS)) | {
-    "is_exact": False
-}
+    return replace(coord, **grid, is_exact=False, run_count=len(records), runs=runs)
 
 
 # What a coordinate's runs say of it, beyond its envelope.
