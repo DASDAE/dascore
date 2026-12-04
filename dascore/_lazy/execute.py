@@ -244,6 +244,25 @@ class Step:
         The shape of the step's whole output, as its metadata stated.
     dtype
         The dtype its metadata stated.
+
+    Attributes
+    ----------
+    arrays
+        In a fixed order, the plan's arrays (in its values, and in plain
+        tuples, lists, dicts and named tuples inside them, not subclasses)
+        and the entries the processor names in `plan_arrays`, arrays or
+        not; a compiled chain is handed them as arguments.
+    static
+        The plan with each of `arrays` replaced by a slot, which a compiled
+        chain holds fixed.
+    key
+        What a chain compiled with this step is specialized to: the kernel
+        and how many kernels had been registered when `key` was first read
+        (it is cached), the operation's class and id, `static`, the shape
+        and dtype of each array in `arrays` (the type of an entry which is
+        not one, and the structure of a container), the contract and what
+        it makes of the boxes, and the shape and dtype the metadata stated.
+        None when the chain is not to be reused.
     """
 
     processor: Any
