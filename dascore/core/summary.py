@@ -77,8 +77,8 @@ def _get_null_step_value(summary: CoordSummary):
     return None
 
 
-# A coordinate's segments, which the flat fields leave to the index.
-_UNFLATTENED_FIELDS = frozenset({"run_count", "runs"})
+# A coordinate's segments and direction, which the flat fields leave to the index.
+_UNFLATTENED_FIELDS = frozenset({"run_count", "runs", "direction"})
 
 
 def _flatten_coord_summary(

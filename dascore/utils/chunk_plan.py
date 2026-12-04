@@ -2114,12 +2114,82 @@ def _cell_labels(df, name, group_attrs, sampling_tolerance) -> pd.Series:
         lone &= stated.transform("nunique") == 1
         lone &= ~_inside_stated(start, stop, step, base, lone)
         samp = samp.mask(lone, stated.transform("first")).astype(np.int64)
+    samp = _split_directions(df, name, samp, base, step.isna() & ~lone)
     # spelled once per distinct pair: there are few, and rows many
     # both are labels counted from zero, so one integer names the pair
     width = int(samp.max()) + 1 if len(samp) else 1
     codes, distinct = pd.factorize(base.to_numpy(np.int64) * width + samp.to_numpy())
     spelled = np.array([f"{x // width}_{x % width}" for x in distinct.tolist()])
     return pd.Series(spelled[codes], index=df.index, dtype="str")
+
+
+def _label_directions(df: pd.DataFrame, name: str) -> np.ndarray:
+    """
+    Which way each row's labels with no step run (±1.0, 0.0 for neither).
+
+    NaN where the row has a step, holds one label, or states no direction.
+    """
+    if (stated := df.get(f"_{name}_direction")) is None:
+        return np.full(len(df), np.nan)
+    several = df[f"{name}_min"] != df[f"{name}_max"]
+    ways = pd.to_numeric(stated).where(df[f"{name}_step"].isna() & several)
+    return ways.to_numpy(dtype=float, copy=True)
+
+
+def _split_directions(df, name, samp, base, rows) -> pd.Series:
+    """
+    The sampling labels with the step-less ``rows`` split by direction.
+
+    Descending rows take a label of their own. A row running neither way
+    (one sample, labels in no order) goes with the nearest row of its
+    ``base`` group which does.
+    """
+    ways = _label_directions(df, name)
+    if not (ways < 0).any():
+        return samp
+    out, at = samp.to_numpy(copy=True), np.flatnonzero(rows)
+    ways = np.where(ways == 0, np.nan, ways)[at]
+    if np.isnan(ways).any():
+        ways = _nearest_directions(df, name, base, at, ways)
+    out[at[ways < 0]] = out.max() + 1
+    return pd.Series(out, index=samp.index)
+
+
+def _nearest_directions(df, name, base, at, ways) -> np.ndarray:
+    """Directions of the rows ``at``, a missing one its nearest neighbour's."""
+    low, high = (_numbers(df[f"{name}_{x}"].to_numpy()[at]) for x in ("min", "max"))
+    group = base.to_numpy()[at]
+    order = np.lexsort((df["_patch_row"].to_numpy()[at], high, low, group))
+    low, high, group, way = low[order], high[order], group[order], ways[order]
+    count, places = len(order), np.arange(len(order))
+    _, group = np.unique(group, return_inverse=True)
+    stated = ~np.isnan(way)
+    # the first row stating a direction from each on, in its group
+    after = np.minimum.accumulate(np.where(stated, places, count)[::-1])[::-1]
+    held = after < count
+    after = np.where(held, after, 0)
+    held &= group[after] == group
+    # of the rows before, the one reaching furthest (the last of equals):
+    # rows ranked by group, then reach, so a later group outranks this one
+    pair = np.lexsort((high, group))
+    rank = np.empty(count, dtype=np.int64)
+    new = (np.diff(group[pair]) != 0) | (np.diff(high[pair]) != 0)
+    rank[pair] = np.cumsum(np.r_[False, new])
+    before = np.maximum.accumulate(np.where(stated, rank * count + places, -1))
+    behind = before >= 0
+    before = np.where(behind, before % count, 0)
+    behind &= group[before] == group
+    # the gaps to both, where they differ, exactly: nanoseconds far apart
+    # overflow int64
+    both = held & behind & (way[after] != way[before])
+    ends = [x[both] for x in (low[after], high, low, high[before])]
+    ends = [x.astype(object) for x in ends] if high.dtype.kind == "i" else ends
+    nearer = np.zeros(count, dtype=bool)
+    nearer[both] = ends[0] - ends[1] < ends[2] - ends[3]
+    beside = np.where(held & (nearer | ~behind), way[after], way[before])
+    out = np.empty(count)
+    out[order] = np.where(stated, way, np.where(held | behind, beside, np.nan))
+    return out
 
 
 def _inside_stated(start, stop, step, base, rows) -> pd.Series:
