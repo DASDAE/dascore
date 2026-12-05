@@ -19,7 +19,7 @@ Another package's classes can stand in for some of DASCore's objects. For each s
 
 The baseline records interface members and inheritance, the Patch contract below, and the other exports' names and signatures. It lives at `scripts/_baselines/extensions.tsv`; regenerate it with `python scripts/extensions_api.py`. A change to this contract needs the baseline updated and a release-note line in the PR's `Changelog` section.
 
-For identity, the tier promises the callables and their signatures, not id values: what an id hashes may change in a minor release, with a release-note line. `resolve_tagged_model(tag, default)` returns the model class a tag names, the same tag stored on disk, so a reader can build the `PatchAttrs` subclass DASCore's own reader would; an unregistered tag falls back to `default`.
+For identity, the tier promises the callables and their signatures, not id values: what an id hashes may change in a minor release, with a release-note line. `resolve_tagged_model(tag, default)` returns the model class a tag names, the same tag stored on disk, so a reader can build the `PatchAttrs` subclass DASCore's own reader would. Given a `default`, an unregistered tag falls back to it with a warning; without one, it raises.
 
 | Other extension names | Import from |
 |---|---|
