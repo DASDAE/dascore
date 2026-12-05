@@ -1,0 +1,163 @@
+dascore.Patch._backend	attribute
+dascore.Patch._data	attribute
+dascore.Patch._instance_id	attribute
+dascore.Patch._kernel_key	property
+dascore.Patch._provider	attribute
+dascore.Patch._source	attribute
+dascore.Patch._with_backend	function(self, backend)
+dascore.PatchMeta._backend	attribute
+dascore.PatchMeta._instance_id	attribute
+dascore.PatchMeta._kernel_key	attribute
+dascore.PatchMeta._patch_type	attribute
+dascore.PatchMeta._provider	attribute
+dascore.PatchMeta._source	attribute
+dascore.extensions.ArrayBackend	class()
+dascore.extensions.ArraySource	class(path='', format='', version='', key='', windows=(), shape=(), dtype=None, origin_id='', extent=(), filled=False, value=None, offsets=(), chunk_rows=0, mtime_ns=None, size_bytes=None)
+dascore.extensions.BaseCoord	class() bases=ABC abstract=__eq__,__getitem__,__len__,_gap_tolerance,_get_compatible_value,_get_index,_get_index_values,_get_slice_tuple,_identity,_repr_fields,_samples_in,align_to,approx_equal,change_length,convert_units,coord_range,data_id,degenerate,evenly_sampled,get_next_index,get_sample_count,index,max,min,model_dump,ndim,new,order,reduce_coord,reverse_sorted,select,set_units,simplify_units,size,snap,sort,sorted,step_exact,to_summary,update,update_limits
+dascore.extensions.BaseCoord.__eq__	abstract function(self, other)
+dascore.extensions.BaseCoord.__getitem__	abstract function(self, item)
+dascore.extensions.BaseCoord.__len__	abstract function(self)
+dascore.extensions.BaseCoord._gap_tolerance	abstract function(self, tolerance)
+dascore.extensions.BaseCoord._get_compatible_value	abstract function(self, value, relative=False, from_end=True)
+dascore.extensions.BaseCoord._get_index	abstract function(self, value, forward=True)
+dascore.extensions.BaseCoord._get_index_values	abstract function(self, indices)
+dascore.extensions.BaseCoord._get_slice_tuple	abstract function(self, select, relative=False)
+dascore.extensions.BaseCoord._grid	attribute
+dascore.extensions.BaseCoord._identity	abstract function(self)
+dascore.extensions.BaseCoord._partial	attribute
+dascore.extensions.BaseCoord._repr_fields	abstract function(self)
+dascore.extensions.BaseCoord._rich_style	attribute
+dascore.extensions.BaseCoord._samples_in	abstract function(self, duration)
+dascore.extensions.BaseCoord.align_to	abstract function(self, other)
+dascore.extensions.BaseCoord.approx_equal	abstract function(self, other)
+dascore.extensions.BaseCoord.change_length	abstract function(self, length)
+dascore.extensions.BaseCoord.convert_units	abstract function(self, units)
+dascore.extensions.BaseCoord.coord_range	abstract function(self, extend=True)
+dascore.extensions.BaseCoord.data_id	abstract property
+dascore.extensions.BaseCoord.degenerate	abstract property
+dascore.extensions.BaseCoord.dtype	attribute
+dascore.extensions.BaseCoord.evenly_sampled	abstract property
+dascore.extensions.BaseCoord.get_next_index	abstract function(self, value, samples=False, allow_out_of_bounds=False, relative=False)
+dascore.extensions.BaseCoord.get_sample_count	abstract function(self, value, samples=False, enforce_lt_coord=False)
+dascore.extensions.BaseCoord.index	abstract function(self, indexer, axis=None)
+dascore.extensions.BaseCoord.max	abstract function(self)
+dascore.extensions.BaseCoord.min	abstract function(self)
+dascore.extensions.BaseCoord.model_dump	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseCoord.ndim	abstract property
+dascore.extensions.BaseCoord.new	abstract function(self, **kwargs)
+dascore.extensions.BaseCoord.order	abstract function(self, array, relative=False, samples=False)
+dascore.extensions.BaseCoord.reduce_coord	abstract function(self, dim_reduce='empty')
+dascore.extensions.BaseCoord.reverse_sorted	abstract property
+dascore.extensions.BaseCoord.select	abstract function(self, args, relative=False, samples=False)
+dascore.extensions.BaseCoord.set_units	abstract function(self, units)
+dascore.extensions.BaseCoord.shape	attribute
+dascore.extensions.BaseCoord.simplify_units	abstract function(self)
+dascore.extensions.BaseCoord.size	abstract property
+dascore.extensions.BaseCoord.snap	abstract function(self, step=None, max_shift=None, warn=False)
+dascore.extensions.BaseCoord.sort	abstract function(self, reverse=False)
+dascore.extensions.BaseCoord.sorted	abstract property
+dascore.extensions.BaseCoord.step	attribute
+dascore.extensions.BaseCoord.step_exact	abstract property
+dascore.extensions.BaseCoord.to_summary	abstract function(self, dims=())
+dascore.extensions.BaseCoord.units	attribute
+dascore.extensions.BaseCoord.update	abstract function(self, **kwargs)
+dascore.extensions.BaseCoord.update_limits	abstract function(self, min=None, max=None, step=None, **kwargs)
+dascore.extensions.BaseCoord.values	attribute
+dascore.extensions.BaseCoordManager	class() bases=ABC abstract=__contains__,__eq__,__getitem__,__iter__,_get_coord_dims_tuple,_get_dim_summary,_repr_section,_select,_update_grid,convert_units,coord_range,coord_shapes,coord_size,decimate,dim_to_coord_map,disassociate_coord,drop_associated,drop_coords,drop_private_coords,flip,get_array,get_axis,get_coord,get_coord_tuple_map,isel,make_broadcastable_to,max,min,rename_coord,select,select_indexers,set_dims,set_units,shape,simplify_units,size,snap,sort,squeeze,step,to_summary_dict,transpose,update,validate_data
+dascore.extensions.BaseCoordManager.__contains__	abstract function(self, key)
+dascore.extensions.BaseCoordManager.__eq__	abstract function(self, other)
+dascore.extensions.BaseCoordManager.__getitem__	abstract function(self, item)
+dascore.extensions.BaseCoordManager.__iter__	abstract function(self)
+dascore.extensions.BaseCoordManager._get_coord_dims_tuple	abstract function(self)
+dascore.extensions.BaseCoordManager._get_dim_summary	abstract function(self)
+dascore.extensions.BaseCoordManager._repr_section	abstract function(self, depth=0)
+dascore.extensions.BaseCoordManager._select	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseCoordManager._update_grid	abstract function(self, *dims, **kwargs)
+dascore.extensions.BaseCoordManager.convert_units	abstract function(self, **kwargs)
+dascore.extensions.BaseCoordManager.coord_map	attribute
+dascore.extensions.BaseCoordManager.coord_range	abstract function(self, coord_name)
+dascore.extensions.BaseCoordManager.coord_shapes	abstract property
+dascore.extensions.BaseCoordManager.coord_size	abstract function(self, coord_name)
+dascore.extensions.BaseCoordManager.decimate	abstract function(self, **kwargs)
+dascore.extensions.BaseCoordManager.dim_map	attribute
+dascore.extensions.BaseCoordManager.dim_to_coord_map	abstract property
+dascore.extensions.BaseCoordManager.dims	attribute
+dascore.extensions.BaseCoordManager.disassociate_coord	abstract function(self, *coord)
+dascore.extensions.BaseCoordManager.drop_associated	abstract function(self, dim, action)
+dascore.extensions.BaseCoordManager.drop_coords	abstract function(self, *coords, array=None)
+dascore.extensions.BaseCoordManager.drop_private_coords	abstract function(self, array=None)
+dascore.extensions.BaseCoordManager.flip	abstract function(self, *dims)
+dascore.extensions.BaseCoordManager.get_array	abstract function(self, coord_name)
+dascore.extensions.BaseCoordManager.get_axis	abstract function(self, dim)
+dascore.extensions.BaseCoordManager.get_coord	abstract function(self, coord_name)
+dascore.extensions.BaseCoordManager.get_coord_tuple_map	abstract function(self)
+dascore.extensions.BaseCoordManager.isel	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseCoordManager.make_broadcastable_to	abstract function(self, shape, *, drop_coords=False)
+dascore.extensions.BaseCoordManager.max	abstract function(self, coord_name)
+dascore.extensions.BaseCoordManager.min	abstract function(self, coord_name)
+dascore.extensions.BaseCoordManager.rename_coord	abstract function(self, /, **kwargs)
+dascore.extensions.BaseCoordManager.scalar	attribute
+dascore.extensions.BaseCoordManager.select	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseCoordManager.select_indexers	abstract function(self, **kwargs)
+dascore.extensions.BaseCoordManager.set_dims	abstract function(self, **kwargs)
+dascore.extensions.BaseCoordManager.set_units	abstract function(self, **kwargs)
+dascore.extensions.BaseCoordManager.shape	abstract property
+dascore.extensions.BaseCoordManager.simplify_units	abstract function(self)
+dascore.extensions.BaseCoordManager.size	abstract property
+dascore.extensions.BaseCoordManager.snap	abstract function(self, *coords, **kwargs)
+dascore.extensions.BaseCoordManager.sort	abstract function(self, *coords, array=None, reverse=False)
+dascore.extensions.BaseCoordManager.squeeze	abstract function(self, dim=None)
+dascore.extensions.BaseCoordManager.step	abstract function(self, coord_name)
+dascore.extensions.BaseCoordManager.to_summary_dict	abstract function(self)
+dascore.extensions.BaseCoordManager.transpose	abstract function(self, *dims)
+dascore.extensions.BaseCoordManager.update	abstract function(self, /, **kwargs)
+dascore.extensions.BaseCoordManager.validate_data	abstract function(self, data)
+dascore.extensions.BaseLazyArray	class() bases=ABC abstract=__array__,dtype,ndim,shape
+dascore.extensions.BaseLazyArray.__array__	abstract function(self, dtype=None, copy=None)
+dascore.extensions.BaseLazyArray.dtype	abstract property
+dascore.extensions.BaseLazyArray.ndim	abstract property
+dascore.extensions.BaseLazyArray.shape	abstract property
+dascore.extensions.BaseNumericCoord	class() bases=BaseCoord abstract=__eq__,__getitem__,__len__,_direction,_gap_tolerance,_get_compatible_value,_get_index,_get_index_values,_get_slice_tuple,_identity,_repr_fields,_run_labels,_run_offsets,_run_records,_samples_in,_slice_runs,_with_runs,align_to,approx_equal,change_length,convert_units,coord_range,data_id,degenerate,evenly_sampled,get_next_index,get_sample_count,index,max,min,model_dump,ndim,new,order,reduce_coord,reverse_sorted,runs_count,segments,select,set_units,simplify_units,size,snap,sort,sorted,step_exact,to_summary,update,update_limits
+dascore.extensions.BaseNumericCoord._direction	abstract function(self)
+dascore.extensions.BaseNumericCoord._run_labels	abstract function(self, run, indices=None)
+dascore.extensions.BaseNumericCoord._run_offsets	abstract function(self)
+dascore.extensions.BaseNumericCoord._run_records	abstract function(self)
+dascore.extensions.BaseNumericCoord._slice_runs	abstract function(self, indices)
+dascore.extensions.BaseNumericCoord._with_runs	abstract function(self, runs, dtype=None)
+dascore.extensions.BaseNumericCoord.runs	attribute
+dascore.extensions.BaseNumericCoord.runs_count	abstract property
+dascore.extensions.BaseNumericCoord.segments	abstract property
+dascore.extensions.BaseNumericCoord.sources	attribute
+dascore.extensions.BaseSpool	class() bases=ABC abstract=__add__,__getitem__,__iter__,__len__,backend,chunk,concatenate,get_contents,get_coverage,get_gaps,get_patch_names,map,select,set_backend,split,spool_path,update
+dascore.extensions.BaseSpool.__add__	abstract function(self, other)
+dascore.extensions.BaseSpool.__getitem__	abstract function(self, item)
+dascore.extensions.BaseSpool.__iter__	abstract function(self)
+dascore.extensions.BaseSpool.__len__	abstract function(self)
+dascore.extensions.BaseSpool.backend	abstract property
+dascore.extensions.BaseSpool.chunk	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseSpool.concatenate	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseSpool.get_contents	abstract function(self)
+dascore.extensions.BaseSpool.get_coverage	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseSpool.get_gaps	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseSpool.get_patch_names	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseSpool.map	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseSpool.select	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseSpool.set_backend	abstract function(self, backend)
+dascore.extensions.BaseSpool.split	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseSpool.spool_path	abstract property
+dascore.extensions.BaseSpool.update	abstract function(self, *args, **kwargs)
+dascore.extensions.BaseStringCoord	class() bases=BaseCoord abstract=__eq__,__getitem__,__len__,_gap_tolerance,_get_compatible_value,_get_index,_get_index_values,_get_slice_tuple,_identity,_repr_fields,_samples_in,align_to,approx_equal,change_length,convert_units,coord_range,data_id,degenerate,evenly_sampled,get_next_index,get_sample_count,index,max,min,model_dump,ndim,new,order,reduce_coord,reverse_sorted,select,set_units,simplify_units,size,snap,sort,sorted,step_exact,to_summary,update,update_limits
+dascore.extensions.Blank	class(shape, start=None, stop=None)
+dascore.extensions.ChunkPlan	class(outputs, members, dim, value, params=<_HAS_DEFAULT_FACTORY_CLASS>, trim_dims=())
+dascore.extensions.Grid	class(origin, step_num, step_den, count, k0=0, phase=0, parent_count=None, stride=1)
+dascore.extensions.Labels	class(id, count, offset=0, stride=1)
+dascore.extensions.Provider	class(get_coord, get_coord_manager, lazy_array)
+dascore.extensions.Readers	class(get_format, prepare_read, reads)
+dascore.extensions.get_backend	function(backend)
+dascore.extensions.reading_with	function(readers)
+dascore.extensions.register_kernel	function(cls, backend)
+dascore.testing.BaseCoordManagerTests	class()
+dascore.testing.BaseLazyArrayTests	class()
+dascore.testing.BaseNumericCoordTests	class()
+dascore.testing.BaseSpoolTests	class()
+dascore.testing.BaseStringCoordTests	class()

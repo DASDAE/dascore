@@ -1,0 +1,42 @@
+"""Guard the provisional extension API, including its implementer-only seams."""
+
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+# scripts/ is not a package, so load the renderer by path.
+_PATH = Path(__file__).absolute().parents[1] / "scripts" / "extensions_api.py"
+_SPEC = importlib.util.spec_from_file_location("extensions_api", _PATH)
+_SCRIPT = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_SCRIPT)
+BASELINE, render = _SCRIPT.BASELINE, _SCRIPT.render
+
+
+class TestExtensions:
+    """Guard engine interfaces, including their intentional private seams."""
+
+    def test_baseline(self):
+        """Changing a contract requires an explicit baseline and release-note update."""
+        assert render() == BASELINE.read_text(encoding="utf-8"), (
+            "Run python scripts/extensions_api.py and add a release-note entry."
+        )
+
+    @pytest.mark.concurrency
+    def test_import(self):
+        """The re-exports add no optional imports or work beyond loading this module."""
+        code = """
+import importlib
+import sys
+import dascore
+before = set(sys.modules)
+from dascore import extensions
+assert set(sys.modules) - before == {"dascore.extensions"}
+assert "pytest" not in sys.modules
+for name in extensions.__all__:
+    obj = getattr(extensions, name)
+    assert obj is getattr(importlib.import_module(obj.__module__), name)
+"""
+        subprocess.run([sys.executable, "-c", code], check=True)

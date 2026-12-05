@@ -32,6 +32,8 @@ After the colon, write a complete sentence with a subject, verb, and period. `no
 
 # Code conventions
 
+Private modules and members are implementation details unless covered by the [provisional extension tier](../notes/interfaces.qmd#stability), whose changes require a baseline update and release-note line.
+
 - Prefer `pathlib.Path`; strings may be faster for very large file indexes.
 - Use snake-case dataframe columns and `df["column"]`, not attribute access.
 - Return new dataframes and series unless an explicit `inplace` option is necessary.
