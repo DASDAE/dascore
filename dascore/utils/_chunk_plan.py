@@ -2069,12 +2069,82 @@ def _cell_labels(df, name, group_attrs, sampling_tolerance) -> pd.Series:
         lone &= stated.transform("nunique") == 1
         lone &= ~_inside_stated(start, stop, step, base, lone)
         samp = samp.mask(lone, stated.transform("first")).astype(np.int64)
+    samp = _split_directions(df, name, samp, base, step.isna() & ~lone)
     # spelled once per distinct pair: there are few, and rows many
     # both are labels counted from zero, so one integer names the pair
     width = int(samp.max()) + 1 if len(samp) else 1
     codes, distinct = pd.factorize(base.to_numpy(np.int64) * width + samp.to_numpy())
     spelled = np.array([f"{x // width}_{x % width}" for x in distinct.tolist()])
     return pd.Series(spelled[codes], index=df.index, dtype="str")
+
+
+def _label_directions(df: pd.DataFrame, name: str) -> np.ndarray:
+    """
+    Which way each row's labels with no step run (±1.0, 0.0 for neither).
+
+    NaN where the row has a step, holds one label, or states no direction.
+    """
+    if (stated := df.get(f"_{name}_direction")) is None:
+        return np.full(len(df), np.nan)
+    several = df[f"{name}_min"] != df[f"{name}_max"]
+    ways = pd.to_numeric(stated).where(df[f"{name}_step"].isna() & several)
+    return ways.to_numpy(dtype=float, copy=True)
+
+
+def _split_directions(df, name, samp, base, rows) -> pd.Series:
+    """
+    The sampling labels with the step-less ``rows`` split by direction.
+
+    Descending rows take a label of their own. A row running neither way
+    (one sample, labels in no order) goes with the nearest row of its
+    ``base`` group which does.
+    """
+    ways = _label_directions(df, name)
+    if not (ways < 0).any():
+        return samp
+    out, at = samp.to_numpy(copy=True), np.flatnonzero(rows)
+    ways = np.where(ways == 0, np.nan, ways)[at]
+    if np.isnan(ways).any():
+        ways = _nearest_directions(df, name, base, at, ways)
+    out[at[ways < 0]] = out.max() + 1
+    return pd.Series(out, index=samp.index)
+
+
+def _nearest_directions(df, name, base, at, ways) -> np.ndarray:
+    """Directions of the rows ``at``, a missing one its nearest neighbour's."""
+    low, high = (_numbers(df[f"{name}_{x}"].to_numpy()[at]) for x in ("min", "max"))
+    group = base.to_numpy()[at]
+    order = np.lexsort((df["_patch_row"].to_numpy()[at], high, low, group))
+    low, high, group, way = low[order], high[order], group[order], ways[order]
+    count, places = len(order), np.arange(len(order))
+    _, group = np.unique(group, return_inverse=True)
+    stated = ~np.isnan(way)
+    # the first row stating a direction from each on, in its group
+    after = np.minimum.accumulate(np.where(stated, places, count)[::-1])[::-1]
+    held = after < count
+    after = np.where(held, after, 0)
+    held &= group[after] == group
+    # of the rows before, the one reaching furthest (the last of equals):
+    # rows ranked by group, then reach, so a later group outranks this one
+    pair = np.lexsort((high, group))
+    rank = np.empty(count, dtype=np.int64)
+    new = (np.diff(group[pair]) != 0) | (np.diff(high[pair]) != 0)
+    rank[pair] = np.cumsum(np.r_[False, new])
+    before = np.maximum.accumulate(np.where(stated, rank * count + places, -1))
+    behind = before >= 0
+    before = np.where(behind, before % count, 0)
+    behind &= group[before] == group
+    # the gaps to both, where they differ, exactly: nanoseconds far apart
+    # overflow int64
+    both = held & behind & (way[after] != way[before])
+    ends = [x[both] for x in (low[after], high, low, high[before])]
+    ends = [x.astype(object) for x in ends] if high.dtype.kind == "i" else ends
+    nearer = np.zeros(count, dtype=bool)
+    nearer[both] = ends[0] - ends[1] < ends[2] - ends[3]
+    beside = np.where(held & (nearer | ~behind), way[after], way[before])
+    out = np.empty(count)
+    out[order] = np.where(stated, way, np.where(held | behind, beside, np.nan))
+    return out
 
 
 def _inside_stated(start, stop, step, base, rows) -> pd.Series:
@@ -3019,6 +3089,18 @@ def _mark_riders(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, set[str]]:
     return df.assign(**marked), set(marked)
 
 
+def _member_codes(values: pd.Series, rows: int, members: np.ndarray) -> np.ndarray:
+    """
+    Code each member by its value, alike where the values are; -1 where missing.
+
+    `values` holds the rows' values labelled by their positions among
+    `rows` rows, and `members` names the member rows.
+    """
+    codes = np.full(rows, -1, dtype=np.intp)
+    codes[values.index.to_numpy()] = pd.factorize(values)[0]
+    return codes[members]
+
+
 def _carried_columns(
     sorted_df: pd.DataFrame,
     codes: np.ndarray,
@@ -3026,23 +3108,36 @@ def _carried_columns(
     name: str,
     conflict: str,
     active: np.ndarray,
+    outputs: tuple[np.ndarray, ...] | None = None,
 ) -> dict[str, pd.Series]:
     """
-    Resolve every partition's carried columns at once (spec 2.5/6.4).
+    Resolve every output's carried columns at once (spec 2.5/6.4).
 
     Dims and def keys are single-valued by construction. Public attrs
     must hold equal values per partition, policed by `conflict`: a
     missing value (null or "") is a value like any other, equal to
     another missing one and nothing else, so a member which never
     recorded an attr conflicts with one which did. Returns a mapping of
-    column -> one carried value per partition (null where a partition
-    does not carry the column), in the order columns ride onto outputs.
+    column -> one carried value per output (null where an output does
+    not carry the column), in the order columns ride onto outputs.
     A conflict raises for the first active partition (in output order)
     and its first conflicting column, exactly as per-partition policing
     did; partitions which produced no outputs (`active` False) are never
     policed. Coordinates riding `name` are policed only for being held
     (`_mark_riders`) and carry no envelope.
+
+    `outputs` is four arrays, of rows given as positions in `sorted_df`:
+    each output's partition, the row it loads first, every output's member
+    rows end to end, and the output each of those belongs to. None means
+    each partition is one output of all its rows. The looser policies
+    settle an attr as loading the output does, by its own members:
+    "keep_first" takes the first one's, "drop" leaves out what they do not
+    share, and the data units are the first any states.
     """
+    if outputs is None:
+        every = np.arange(len(sorted_df))
+        outputs = np.arange(len(seg_starts)), seg_starts, every, codes
+    parts, heads, member_rows, owner = outputs
     sorted_df, riders = _mark_riders(sorted_df, name)
     n_parts = len(seg_starts)
     first = sorted_df.iloc[seg_starts].reset_index(drop=True)
@@ -3083,16 +3178,7 @@ def _carried_columns(
         # outside the relation's contract, so the eager error is fine.
         # dropna=False: a member which recorded nothing is a distinct value.
         nunique[part_index] = grouped.nunique(dropna=False).to_numpy()
-        # no conflict: exactly one distinct value
-        single = nunique <= 1
-        conflicted = ~single & active[:, None]
-        # The first *row* of each partition, not `grouped.first()`, which
-        # skips nulls and would resurrect the old first-known rule. Only
-        # active partitions: `known_only` on the rest could meet an
-        # unhashable value, as the comment above says.
-        firsts = pd.DataFrame(index=range(n_parts), columns=policed, dtype=object)
-        stated = known_only(first.loc[part_index, policed])
-        firsts.loc[part_index] = stated.to_numpy()
+        conflicted = (nunique > 1) & active[:, None]
         # Dims are a partition key and group attrs never conflict within
         # one, so neither reaches the conflict policy here.
         raising = conflicted & (owned | (conflict == "raise"))
@@ -3105,19 +3191,39 @@ def _carried_columns(
                 "this restriction."
             )
             raise CoordMergeError(msg)
-        keep_first = conflict == "keep_first"
-        for index, col in enumerate(policed):
-            # keep_first carries the first member's value; drop omits the
-            # column for that partition (null after assembly).
-            keeps = single[:, index] | (conflicted[:, index] & keep_first)
-            if not (keeps & active).any():
-                continue  # dropped by every active partition: omit entirely
-            values = firsts[col]
+        # Only active partitions have outputs, and `known` holds their rows,
+        # labelled by their positions. Disputed attrs settle over each
+        # output's own members: the data units are the first any states, as
+        # loading converts members to them, and "drop" keeps what they share.
+        # A coordinate's equal envelopes need not be one coordinate, so it
+        # keeps the partition's verdict.
+        coords = _identified_coords(sorted_df)
+        opens = np.flatnonzero(np.diff(owner, prepend=-1))
+        for index, (col, disputed) in enumerate(zip(policed, conflicted.any(axis=0))):
+            values = known[col].astype(object)
+            keeps = None
+            if disputed and col == "data_units":
+                each = _member_codes(values, len(sorted_df), member_rows)
+                stated = np.flatnonzero(each >= 0)
+                firsts = stated[np.diff(owner[stated], prepend=-1) != 0]
+                units = pd.Series(None, index=range(len(parts)), dtype=object)
+                units.iloc[owner[firsts]] = values.loc[member_rows[firsts]].to_numpy()
+                carried[col] = units
+                continue
+            if disputed and conflict == "drop":
+                if _coord_owner(col, coords) is None:
+                    each = _member_codes(values, len(sorted_df), member_rows)
+                    ends = (x.reduceat(each, opens) for x in (np.minimum, np.maximum))
+                    keeps = np.equal(*ends)
+                else:
+                    keeps = ~conflicted[parts, index]
+                if not keeps.any():
+                    continue  # dropped by every output: omit entirely
             if col in riders:
                 # the derived catalog describes riders from the members
-                marker = values.map(lambda x: str(x).startswith(_RIDES))
-                keeps = keeps & ~marker.to_numpy(dtype=bool)
-            carried[col] = values if keeps.all() else values.where(keeps)
+                values = values.mask(values.astype(str).str.startswith(_RIDES))
+            out = values.loc[heads].reset_index(drop=True)
+            carried[col] = out if keeps is None else out.where(keeps)
     # Structural (dimension) def keys carry — single-valued by
     # partitioning — and canonical units carry for every dimension, the
     # chunked one included (partition-constant: units are a
@@ -3151,9 +3257,83 @@ def _carried_columns(
     for col, mask in extras.items():
         if not (mask & active).any():
             continue
-        values = first[col]
-        carried[col] = values if mask.all() else values.where(mask)
+        values = first[col] if mask.all() else first[col].where(mask)
+        carried[col] = values.take(parts).reset_index(drop=True)
     return carried
+
+
+def _unit_converted_dtypes(dtypes, units, rows, members, owner, down):
+    """
+    Each output's dtype as loading builds it, converting members to its units.
+
+    `dtypes`, `units` and `down` (whether it descends) hold each output's;
+    `rows` is the frame of the members' rows, which `members` names, and
+    `owner` each member's output, output by output. Loading converts a
+    member stating other units, which floats integer data, then promotes
+    the members one at a time in the order it loads them, the top one first
+    when descending (`_cast_chain`). Only an output with a member to convert
+    changes, and not one with a member stating no dtype or units it cannot
+    convert: loading settles those.
+    """
+    # patch_assembly imports this module
+    from dascore.utils.patch_assembly import (  # noqa: PLC0415
+        _cast_chain,
+        _converted_dtype,
+    )
+
+    out = dtypes.copy()
+    # coded once per row and output rather than per member; -1 is no units
+    stated = rows["data_units"].to_numpy(dtype=object)
+    codes, names = pd.factorize(np.concatenate([stated, units.to_numpy(dtype=object)]))
+    codes[np.r_[np.asarray(names == ""), False][codes]] = -1
+    mine, theirs = codes[: len(stated)][members], codes[len(stated) :][owner]
+    moves = np.flatnonzero((mine >= 0) & (theirs >= 0) & (mine != theirs))
+    if not len(moves):
+        return out
+    # each member's dtype as loaded, converted once per kind of member
+    loaded, kinds = pd.factorize(rows["_dtype"].to_numpy(), use_na_sentinel=False)
+    loaded = loaded[members]
+    alike, firsts = _alike([loaded[moves], mine[moves], theirs[moves]])
+    kinds = list(kinds)
+    for row in moves[firsts]:
+        dtype, args = kinds[loaded[row]], (names[mine[row]], names[theirs[row]])
+        try:  # np.dtype reads None as float64
+            kinds.append(str(_converted_dtype(dtype, *args)) if dtype else None)
+        except (TypeError, UnitError):  # no dtype, or units it cannot convert
+            kinds.append(None)
+    loaded[moves] = len(kinds) - len(firsts) + alike
+    # every member of those outputs, in the order it loads: the top one
+    # first when descending
+    hit = np.zeros(len(out), dtype=bool)
+    hit[owner[moves]] = True
+    held = np.flatnonzero(hit[owner])
+    which = owner[held]
+    opens = np.flatnonzero(np.diff(owner, prepend=-1))
+    ends = opens + np.r_[opens[1:], len(owner)] - 1
+    order = loaded[np.where(down[which], ends[which] - held, held)]
+    # A dtype loaded already changes nothing when it comes again, so the
+    # first of each dtype an output loads decides its promotion.
+    fresh = ~pd.Series(which * len(kinds) + order).duplicated().to_numpy()
+    which, order = which[fresh], order[fresh]
+    begin = np.flatnonzero(np.diff(which, prepend=-1))
+    outputs, count = which[begin], np.diff(np.r_[begin, len(which)])
+    table = np.full((len(outputs), count.max()), -1, dtype=np.intp)
+    rank = np.arange(len(which)) - np.repeat(begin, count)
+    table[np.repeat(np.arange(len(outputs)), count), rank] = order
+    alike, firsts = _alike(list(table.T))
+    found = []
+    for line in table[firsts]:
+        chain, dtype = [kinds[x] for x in line[line >= 0]], None
+        if all(isinstance(x, str) for x in chain):  # np.dtype reads None as float64
+            try:
+                dtype = str(_cast_chain(chain)[0][-1])
+            except TypeError:  # "" or another dtype numpy cannot read
+                pass
+        found.append(dtype)
+    settled = np.array([x is not None for x in found])[alike]
+    found = pd.Series(found, dtype=object).to_numpy()[alike]
+    out[outputs[settled]] = found[settled]
+    return out
 
 
 def _uniform_dtype_str(value, cache: dict[str, str]) -> str:
@@ -3902,7 +4082,21 @@ def build_chunk_plan(
     # partitions are exempt, and a conflict in a partition processed
     # before a deferred error outranks that error, exactly as the
     # per-partition loop raised them.
-    carried = _carried_columns(sorted_df, codes, seg_starts, name, conflict, active)
+    nothing = np.empty(0, dtype=np.intp)  # concatenates with no outputs too
+    member_ids = np.concatenate([nothing, *m_out_ids])
+    src_rows = np.concatenate([nothing, *m_src])
+    repeats = np.repeat(np.arange(n_parts), fed_counts)
+    begins = np.diff(member_ids, prepend=-1) != 0
+    opens, owner = np.flatnonzero(begins), np.cumsum(begins) - 1
+    steps = _published(ksteps, kadopted)
+    # a descending output loads its members from the top down
+    down = np.logical_and.reduceat(to_float(steps[src_rows]) < 0, opens)
+    heads = np.where(down, np.r_[opens[1:], len(src_rows)] - 1, opens)
+    held = np.flatnonzero(keep_row)[src_rows]
+    feeds = (repeats, held[heads], held, owner)
+    carried = _carried_columns(
+        sorted_df, codes, seg_starts, name, conflict, active, feeds
+    )
     if deferred is not None:
         raise deferred
     if size_diagnostics:
@@ -3957,28 +4151,28 @@ def build_chunk_plan(
             )
         raise _NoOutputError(msg)
     # Assemble the outputs table: envelopes and step, then the carried
-    # columns (each partition's single value repeated over its outputs),
-    # then the ids.
-    repeats = np.repeat(np.arange(n_parts), fed_counts)
+    # columns, then the ids.
     data: dict[str, Any] = {
         min_name: np.concatenate(out_starts),
         max_name: np.concatenate(out_stops),
         f"{name}_step": part_steps[repeats],
         **({f"_{name}_coord_dtype": min(stored)} if stated else {}),  # as loaded
     }
-    for col, values in carried.items():
-        data[col] = values.take(repeats).reset_index(drop=True)
+    data |= carried
     data["output_id"] = np.concatenate(out_ids)
     if has_dtype:
         data["_dtype"] = np.concatenate(dtype_parts)
+        if conflict != "raise" and "data_units" in carried:
+            # Only the looser policies convert, and those never plan a window
+            # of fill alone (`_PendingFill.windows`), whose dtype is another's.
+            args = (carried["data_units"], sorted_df, held, owner, down)
+            data["_dtype"] = _unit_converted_dtypes(data["_dtype"], *args)
     outputs = pd.DataFrame(data)
-    src_rows = np.concatenate(m_src)
     unchanged = (
         (np.concatenate(m_lo) == korig_min[src_rows])
         & (np.concatenate(m_hi) == korig_max[src_rows])
         & ~kmod[src_rows]
     )
-    member_ids = np.concatenate(m_out_ids)
     if kadopted.any():
         # an output only of adopted samples states no step, as they don't
         alone = pd.Series(kadopted[src_rows]).groupby(member_ids).all()
@@ -3991,7 +4185,7 @@ def build_chunk_plan(
             "_patch_row": kpids[src_rows],
             min_name: np.concatenate(m_lo),
             max_name: np.concatenate(m_hi),
-            f"{name}_step": _published(ksteps, kadopted)[src_rows],
+            f"{name}_step": steps[src_rows],
             "_modified": ~unchanged,
         }
     )
@@ -4215,17 +4409,7 @@ def build_concat_plan(
                 blanked[col] = sorted_df[col].where(structural)
     policed_df = sorted_df.assign(**blanked)
     carried = _carried_columns(policed_df, codes, seg_starts, name, conflict, active)
-    data: dict[str, Any] = {k: v.reset_index(drop=True) for k, v in carried.items()}
-    if "data_units" in sorted_df.columns:
-        # Data units scale the data, so assembly converts every member to
-        # the first units any member states rather than letting a loosened
-        # policy splice differently scaled samples (`concatenate_planned`).
-        # The row has to say the same, or it would describe kilometre-scaled
-        # samples by a first member's silence -- or, under `drop`, not at all.
-        first_stated = known_only(sorted_df[["data_units"]])["data_units"]
-        first_stated = first_stated.groupby(codes, sort=True).first()
-        if first_stated.notna().any():
-            data["data_units"] = first_stated.reset_index(drop=True)
+    data: dict[str, Any] = dict(carried)
     if has_envelope and not along.all():
         # rows gaining the dimension have no values along it; what their
         # column holds belongs to a coordinate the new dimension replaces

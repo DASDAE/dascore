@@ -4097,6 +4097,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 # a plan's outputs state a placeholder coordinate dtype
                 # for the same reason they state no def key
                 *[c for c in df.columns if _private(c, "_coord_dtype")],
+                # Direction is planning metadata; the loaded coordinates
+                # are compared by `_same_loads` below.
+                *[c for c in df.columns if _private(c, "_direction")],
                 # what a coordinate spanned before this view trimmed it
                 # says how the view reached its envelopes, not what the
                 # row describes; the trimmed envelopes are compared

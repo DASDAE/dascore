@@ -34,6 +34,7 @@ from typing import NamedTuple, get_args, get_type_hints
 # when an index written by an older dascore would be read wrongly rather
 # than merely incompletely -- including when what a *stored value* means
 # changes, not only when a column does.
+# Version 44 stores the direction of coordinates without a step.
 # Version 43 reads Aragon HDAS netCDF-4 exports as ARAGON_NETCDF, not
 # NETCDF_CF.
 # Version 42 keeps a float grid's own terms, so a patch cut from a longer
@@ -85,7 +86,7 @@ from typing import NamedTuple, get_args, get_type_hints
 # version 15 stored source coordinate and numeric attribute dtypes.
 # Earlier indexes lack the metadata required for reconstruction and are
 # rebuilt when opened.
-INDEX_VERSION = 43
+INDEX_VERSION = 44
 # Identity string so any tool can sanity-check what it opened.
 WHAT_IS_THIS = "dascore_spool_index"
 
@@ -271,6 +272,9 @@ class CoordDefRow(NamedTuple):
     # them when there are several and no more than max_index_runs. NULL
     # where the summary said nothing of them.
     run_count: int | None
+    # Ascending (1), descending (-1), unordered (0); NULL when unknown,
+    # for singletons, or where the step already states the direction.
+    direction: int | None
 
 
 class CoordRunRow(NamedTuple):

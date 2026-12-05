@@ -79,6 +79,7 @@ class _CommonCoordFields(TypedDict):
     length: int | None
     units: str | None
     data_id: str | None
+    direction: int | None
 
 
 class _ExactFields(TypedDict):
@@ -173,6 +174,7 @@ class CoordRecord:
     grid_first: int | None = None
     grid_stride: int | None = None
     run_count: int | None = None
+    direction: int | None = None
     data_id: str | None = None
     # the coord_runs rows of the definition, past its id and run number
     runs: tuple[tuple, ...] = ()
@@ -532,6 +534,7 @@ def _coord_record(name: str, summary) -> CoordRecord | None:
         length=summary.len,
         units=units_str,
         data_id=data_id,
+        direction=getattr(summary, "direction", None),
     )
     dtype = np.dtype(summary.dtype) if summary.dtype else None
     if dtype is None:
