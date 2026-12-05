@@ -1,11 +1,18 @@
 """Guard the provisional extension API, including its implementer-only seams."""
 
+import importlib.util
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from scripts.extensions_api import BASELINE, render
+# scripts/ is not a package, so load the renderer by path.
+_PATH = Path(__file__).absolute().parents[1] / "scripts" / "extensions_api.py"
+_SPEC = importlib.util.spec_from_file_location("extensions_api", _PATH)
+_SCRIPT = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_SCRIPT)
+BASELINE, render = _SCRIPT.BASELINE, _SCRIPT.render
 
 
 class TestExtensions:
