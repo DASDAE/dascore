@@ -2,16 +2,28 @@
 title: Interfaces
 ---
 
-Another package's classes can stand in for some of DASCore's objects. For each such object, [`dascore.core.interfaces`](`dascore.core.interfaces`) holds an interface: an abstract base class stating the members DASCore uses on an object it did not build.
+Another package's classes can stand in for some of DASCore's objects. For each such object, `dascore.extensions` exports an interface: an abstract base class stating the members DASCore uses on an object it did not build.
 
-| Interface | DASCore's class | Also imported from |
+| Interface | DASCore's class | Import from |
 |---|---|---|
-| [`BaseCoord`](`dascore.core.interfaces.BaseCoord`) | either kind below | `dascore.core.coords` |
-| [`BaseNumericCoord`](`dascore.core.interfaces.BaseNumericCoord`) | [`NumericCoord`](`dascore.core.coords.NumericCoord`) | `dascore.core.coords` |
-| [`BaseStringCoord`](`dascore.core.interfaces.BaseStringCoord`) | [`CoordString`](`dascore.core.coords.CoordString`) | `dascore.core.coords` |
-| [`BaseCoordManager`](`dascore.core.interfaces.BaseCoordManager`) | [`CoordManager`](`dascore.core.coordmanager.CoordManager`) | `dascore.core.coordmanager` |
-| [`BaseLazyArray`](`dascore.core.interfaces.BaseLazyArray`) | [`LazyArray`](`dascore.lazy.array.LazyArray`) | `dascore.lazy.array` |
-| [`BaseSpool`](`dascore.core.interfaces.BaseSpool`) | [`Spool`](`dascore.Spool`) | `dascore`, `dascore.core.spool` |
+| [`BaseCoord`](`dascore.core.interfaces.BaseCoord`) | either kind below | `dascore.extensions` |
+| [`BaseNumericCoord`](`dascore.core.interfaces.BaseNumericCoord`) | [`NumericCoord`](`dascore.core.coords.NumericCoord`) | `dascore.extensions` |
+| [`BaseStringCoord`](`dascore.core.interfaces.BaseStringCoord`) | [`CoordString`](`dascore.core.coords.CoordString`) | `dascore.extensions` |
+| [`BaseCoordManager`](`dascore.core.interfaces.BaseCoordManager`) | [`CoordManager`](`dascore.core.coordmanager.CoordManager`) | `dascore.extensions` |
+| [`BaseLazyArray`](`dascore.core.interfaces.BaseLazyArray`) | [`LazyArray`](`dascore.lazy.array.LazyArray`) | `dascore.extensions` |
+| [`BaseSpool`](`dascore.core.interfaces.BaseSpool`) | [`Spool`](`dascore.Spool`) | `dascore.extensions` |
+
+## Stability
+
+`dascore.extensions` and the interface test classes in `dascore.testing` form the provisional extension tier: it may change in a minor release; each change is listed in the release notes. The tier covers what DASCore calls on another package's objects or hands to it, including the implementer members below. Existing import paths still work. Import `dascore.testing` separately when testing; it requires pytest, while `dascore.extensions` does not.
+
+The baseline records interface members and inheritance, the Patch contract below, and the other exports' names and signatures. It lives at `scripts/_baselines/extensions.tsv`; regenerate it with `python scripts/extensions_api.py`. A change to this contract needs the baseline updated and a release-note line in the PR's `Changelog` section.
+
+| Other extension names | Import from |
+|---|---|
+| `Provider`, `Readers`, `reading_with` | `dascore.extensions` |
+| `ArrayBackend`, `get_backend`, `register_kernel` | `dascore.extensions` |
+| `ArraySource`, `Grid`, `Labels`, `Blank`, `ChunkPlan` | `dascore.extensions` |
 
 ## Checks and annotations
 
@@ -32,6 +44,21 @@ A `Patch` subclass whose patches hold another package's objects sets `_provider`
 While an operation runs on one of the class's patches, the provider is active ([`providing`](`dascore.core.provider.providing`) makes one active for a block): [`get_coord`](`dascore.core.coords.get_coord`) and [`get_coord_manager`](`dascore.core.coordmanager.get_coord_manager`) hand their arguments to it, DASCore's own coordinate and manager methods included, so the operation makes the package's objects rather than DASCore's. The provider runs with none active, so one that falls back to DASCore's functions gets DASCore's objects. A class stating no provider, DASCore's `Patch` among them, builds DASCore's objects, even inside another class's operation.
 
 Where DASCore computes a result without an operation, as NumPy's functions on a patch do, the result's constructor hands DASCore's manager to the provider, so a provider builds its own from one of DASCore's too.
+
+### Patch subclass contract
+
+A subclass calls the base constructor to initialize its state and accepts the `data`, `coords`, `attrs` and optional `dtype` keywords DASCore uses to reconstruct it. It may rely on these private members under the extension tier's promise; other private members remain implementation details. Set `_provider` on the class; use patch operations to change the stored state.
+
+| Member | Meaning |
+|---|---|
+| `Patch._data` | The array exposed by `data`; processors read it directly. |
+| `_backend` | The `ArrayBackend` owning the patch's arrays, or `None`; metadata retains it for reconstruction and kernel execution. |
+| `_source` | An `ArraySource` describing provenance, or `None`; it may be detached when it no longer loads the current data. |
+| `_provider` | A class-level `Provider`, or `None` for DASCore's builders. Metadata also consults its `_patch_type`'s provider. |
+| `_instance_id` | The opaque identity used for an in-memory spool entry, distinct from `attrs.data_id`; construction mints it, while copying and pickling preserve it. |
+| `Patch._with_backend(backend)` | Return the patch as one of the given `ArrayBackend`, or of no backend for `None`, keeping source provenance; spool and processor code call it directly. |
+| `PatchMeta._patch_type` | The class `to_patch` constructs, or `None` for `Patch`; `drop_data` records the originating subclass here. It does not choose a `Patch` instance's class. |
+| `_kernel_key` | The array kind used to resolve kernels; on `Patch` it comes from the data, and `drop_data` copies it to metadata. |
 
 ## Reading with another package's readers
 
