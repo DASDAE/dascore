@@ -13,6 +13,7 @@ from pydantic import ConfigDict, field_validator
 from scipy.interpolate import interp1d
 
 import dascore as dc
+from dascore._lazy.contract import Unchanged, Window
 from dascore.constants import PatchType, select_values_description
 from dascore.core.coords import BaseCoord, BaseNumericCoord, _fill_layout
 from dascore.core.interfaces import BaseLazyArray
@@ -24,7 +25,6 @@ from dascore.exceptions import (
     PatchError,
     UnknownCoordinateError,
 )
-from dascore.lazy.contract import Unchanged, Window
 from dascore.utils.array_api import array_namespace
 from dascore.utils.docs import compose_docstring
 from dascore.utils.indexing import get_indexers, label_indexer

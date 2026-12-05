@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 
 import dascore as dc
+from dascore._lazy.contract import Pointwise
+from dascore._lazy.recipe import Recipe
 from dascore.core.source import ArraySource
 from dascore.exceptions import LazyOperationError
-from dascore.lazy.contract import Pointwise
-from dascore.lazy.recipe import Recipe
 from dascore.utils.array_api import backend_name
 from dascore.utils.identity import operation_context
 from dascore.utils.patch import stack_patches

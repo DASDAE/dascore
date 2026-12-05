@@ -54,7 +54,7 @@ PARAMETERS = {"coord": "coord", "coords": "manager", "cm": "manager", "spool": "
 HOMES = {
     "coord": ("core/coords.py", "BaseNumericCoord"),
     "manager": ("core/coordmanager.py", "BaseCoordManager"),
-    "lazy": ("lazy/array.py", "BaseLazyArray"),
+    "lazy": ("_lazy/array.py", "BaseLazyArray"),
     "spool": ("core/spool.py", "BaseSpool"),
 }
 # Reads, by module, the guard sets aside: on what the pass mistakes for one
@@ -66,18 +66,18 @@ SET_ASIDE = {
     # A parameter named `coord` holding a netCDF variable, an index's
     # coordinate record or an xarray coordinate.
     ("coord", "io/netcdf/utils.py"): {"attrs", "name"},
-    ("coord", "io/index/planned.py"): {"coord_name", "is_relative", "value_kind"},
+    ("coord", "io/_index/planned.py"): {"coord_name", "is_relative", "value_kind"},
     ("coord", "xarray/patch.py"): {"attrs", "dims"},
     # The `.coords` of a summary, a query, a plan or an xarray object, a mapping.
     **{
         ("manager", path): {"items"}
         for path in (
             "core/summary.py",
-            "io/index/catalog.py",
-            "io/index/ingest.py",
-            "io/index/query.py",
+            "io/_index/catalog.py",
+            "io/_index/ingest.py",
+            "io/_index/query.py",
             "io/netcdf/utils.py",
-            "utils/chunk_plan.py",
+            "utils/_chunk_plan.py",
             "xarray/patch.py",
         )
     },

@@ -22,9 +22,9 @@ from typing import Any
 import numpy as np
 from pydantic import ConfigDict
 
+from dascore._lazy.contract import Halo
 from dascore.core.processor import PatchProcessor, captured_operation, running_name
 from dascore.exceptions import ParameterError, PatchDataError
-from dascore.lazy.contract import Halo
 from dascore.utils.array_api import _as_numpy_dtype, array_namespace, backend_name
 from dascore.utils.misc import optional_import
 from dascore.utils.patch import _call_str

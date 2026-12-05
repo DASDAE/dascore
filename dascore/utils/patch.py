@@ -693,7 +693,7 @@ def _force_patch_merge(patch_dict_list, merge_kwargs, **kwargs):
     attrs = [x.attrs for x in patches]
     # Imported here: the lazy array reads files through modules built
     # on the patch utilities.
-    from dascore.lazy.array import join  # noqa: PLC0415
+    from dascore._lazy.array import join  # noqa: PLC0415
 
     new_data = join(data, axis=axis)
     new_coord = _get_merged_coord(merge_dim, coords, **coord_kwargs)
@@ -1567,7 +1567,7 @@ def _concatenate_group(
     # another library's are joined by that library.
     # Imported here: the lazy array reads files through modules built
     # on the patch utilities.
-    from dascore.lazy.array import join  # noqa: PLC0415
+    from dascore._lazy.array import join  # noqa: PLC0415
 
     data = join([x.data for x in patches], axis=axis, new_axis=new_dim)
     if new_dim:
@@ -1704,7 +1704,7 @@ def concatenate_planned(
     """
     Concatenate the members of one planned output, as the plan decided.
 
-    A concat plan (`dascore.utils.chunk_plan.build_concat_plan`) has
+    A concat plan (`dascore.utils._chunk_plan.build_concat_plan`) has
     already decided kind, dimensions, and the dimensions' identities, so
     none of that is asked again. The attrs fold as a merge folds them
     (`combine_patch_attrs`, differing values policed by `conflict`).

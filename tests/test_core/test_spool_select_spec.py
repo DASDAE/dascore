@@ -22,8 +22,8 @@ from dascore.exceptions import (
     ParameterError,
     UnitError,
 )
-from dascore.io.index.catalog import PatchCatalog
-from dascore.io.index.planned import PlanResolver
+from dascore.io._index.catalog import PatchCatalog
+from dascore.io._index.planned import PlanResolver
 from dascore.units import get_quantity, get_unit, m, percent, s
 from dascore.utils.downloader import fetch
 from dascore.utils.misc import suppress_warnings

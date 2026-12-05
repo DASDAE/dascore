@@ -20,6 +20,7 @@ from pandas.errors import PerformanceWarning
 
 import dascore as dc
 import dascore.core.spool as spool_module
+from dascore._lazy.recipe import Recipe
 from dascore.config import config_context
 from dascore.core.coords import get_coord
 from dascore.core.spool import BaseSpool, Spool, _bytes_to_load
@@ -37,8 +38,7 @@ from dascore.exceptions import (
     UnknownExampleError,
     UnknownFiberFormatError,
 )
-from dascore.io.index.catalog import PatchCatalog
-from dascore.lazy.recipe import Recipe
+from dascore.io._index.catalog import PatchCatalog
 from dascore.proc.basic import Abs
 from dascore.utils.downloader import fetch
 from dascore.utils.misc import suppress_warnings

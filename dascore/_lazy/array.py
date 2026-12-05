@@ -1,23 +1,23 @@
 """
 A lazy array: a recipe and the operations pending on it.
 
-A [`LazyArray`](`dascore.lazy.array.LazyArray`) is what a patch holds when
-its data are not read yet. The [`Recipe`](`dascore.lazy.recipe.Recipe`)
+A `dascore._lazy.array.LazyArray` is what a patch holds when
+its data are not read yet. The `dascore._lazy.recipe.Recipe`
 says which stored samples fill which box of the array, and the
-[`Chain`](`dascore.lazy.chain.Chain`) holds the operations run on it since,
+`dascore._lazy.chain.Chain` holds the operations run on it since,
 none of which has computed anything. Its shape, dtype and `data_id` are the
 last step's, or the recipe's when nothing is pending, so they are known
-without reading. [`load`](`dascore.lazy.array.LazyArray.load`) reads the
+without reading. `dascore._lazy.array.LazyArray.load` reads the
 recipe and runs each step's kernel for the array's backend in order, a
 chunk at a time when the whole would be large; see
-[`dascore.lazy.execute`](`dascore.lazy.execute`).
+`dascore._lazy.execute`.
 
 Examples
 --------
 >>> import numpy as np
 >>> from dascore.core.source import ArraySource
->>> from dascore.lazy.array import LazyArray
->>> from dascore.lazy.recipe import Recipe
+>>> from dascore._lazy.array import LazyArray
+>>> from dascore._lazy.recipe import Recipe
 >>>
 >>> recipe = Recipe.from_source(ArraySource.full((4, 3), -2.0))
 >>> array = LazyArray(recipe)
@@ -34,13 +34,13 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from dascore._lazy import execute
+from dascore._lazy.chain import Chain, Node
+from dascore._lazy.recipe import Recipe, concat
 from dascore.backends import ArrayBackend, NumpyBackend, _refuse_mixed
 from dascore.core.interfaces import BaseLazyArray
 from dascore.core.provider import provided
 from dascore.exceptions import ParameterError
-from dascore.lazy import execute
-from dascore.lazy.chain import Chain, Node
-from dascore.lazy.recipe import Recipe, concat
 from dascore.utils.array_api import (
     LAZY_BACKEND,
     NUMPY_BACKEND,
@@ -230,8 +230,8 @@ def lazy_array(recipe: Recipe) -> BaseLazyArray:
     Examples
     --------
     >>> from dascore.core.source import ArraySource
-    >>> from dascore.lazy.array import LazyArray, lazy_array
-    >>> from dascore.lazy.recipe import Recipe
+    >>> from dascore._lazy.array import LazyArray, lazy_array
+    >>> from dascore._lazy.recipe import Recipe
     >>>
     >>> recipe = Recipe.from_source(ArraySource.full((2, 3), 1.0))
     >>> assert isinstance(lazy_array(recipe), LazyArray)
@@ -271,8 +271,8 @@ def join(arrays: Sequence, axis: int, new_axis: bool = False):
     --------
     >>> import numpy as np
     >>> from dascore.core.source import ArraySource
-    >>> from dascore.lazy.array import LazyArray, join
-    >>> from dascore.lazy.recipe import Recipe
+    >>> from dascore._lazy.array import LazyArray, join
+    >>> from dascore._lazy.recipe import Recipe
     >>>
     >>> full = (ArraySource.full((2, 3), x) for x in (1, 2))
     >>> parts = [LazyArray(Recipe.from_source(x)) for x in full]

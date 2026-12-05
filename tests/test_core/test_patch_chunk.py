@@ -28,6 +28,7 @@ import pytest
 import dascore as dc
 import dascore.examples as ex
 import dascore.utils.patch_assembly as assembly_module
+from dascore._lazy.recipe import Recipe
 from dascore.config import config_context
 from dascore.core.coords import concat_coords, get_coord
 from dascore.core.source import ArraySource
@@ -39,13 +40,12 @@ from dascore.exceptions import (
     ParameterError,
     UnitError,
 )
+from dascore.io._index import catalog, planned
+from dascore.io._index.schema import SOURCE_STAT_COLUMNS
 from dascore.io.febus.core import FebusPatchAttrs
-from dascore.io.index import catalog, planned
-from dascore.io.index.schema import SOURCE_STAT_COLUMNS
 from dascore.io.neubrex.core import NeubrexDASPatchAttrs
-from dascore.lazy.recipe import Recipe
 from dascore.units import get_quantity
-from dascore.utils.chunk_plan import _adopt_lone_steps
+from dascore.utils._chunk_plan import _adopt_lone_steps
 from dascore.utils.gaps import GapTolerance
 from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch_assembly import (

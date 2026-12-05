@@ -11,10 +11,10 @@ import numpy as np
 import pytest
 
 import dascore as dc
+from dascore._lazy.contract import Pointwise
+from dascore._lazy.execute import compute
 from dascore.core.processor import PatchProcessor, _subclasses
 from dascore.exceptions import LazyOperationError
-from dascore.lazy.contract import Pointwise
-from dascore.lazy.execute import compute
 from dascore.utils.array_api import backend_name
 
 from .conftest import grid, lazy_patch, stored_patch, unreadable

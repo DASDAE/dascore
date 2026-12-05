@@ -20,7 +20,7 @@ from dascore.core.coords import get_coord
 from dascore.exceptions import ChunkError, CoordError, ParameterError, UnitError
 from dascore.units import get_quantity
 from dascore.units import s as seconds
-from dascore.utils.chunk_plan import build_chunk_plan, stretch_coordinate
+from dascore.utils._chunk_plan import build_chunk_plan, stretch_coordinate
 from dascore.utils.gaps import GapTolerance
 from dascore.warnings import DASCoreWarning
 

@@ -16,6 +16,7 @@ import pytest
 from scipy.signal import detrend
 
 import dascore as dc
+from dascore._lazy.recipe import Recipe
 from dascore.core import processor as processor_module
 from dascore.core.processor import (
     PatchProcessor,
@@ -31,7 +32,6 @@ from dascore.exceptions import (
     PatchCoordinateError,
     PatchError,
 )
-from dascore.lazy.recipe import Recipe
 from dascore.proc import window as window_module
 from dascore.proc.basic import PowCoord
 from dascore.proc.filter import SlopeFilter

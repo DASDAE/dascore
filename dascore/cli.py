@@ -22,14 +22,14 @@ from dascore.core.inventory import (
 )
 from dascore.core.inventory_loader import load_directory
 from dascore.exceptions import InvalidInventoryError
-from dascore.utils.doc_cache import documentation_cache, read_document
-from dascore.utils.doc_corpus import DocumentationError
-from dascore.utils.doc_skills import (
+from dascore.utils._doc_corpus import DocumentationError
+from dascore.utils._doc_skills import (
     get_skills,
     install_skills,
     read_bootstrap,
     read_skill,
 )
+from dascore.utils.doc_cache import documentation_cache, read_document
 from dascore.utils.documents import write_document
 
 # Stands in for every descriptive value the user should replace.

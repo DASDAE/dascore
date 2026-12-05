@@ -18,6 +18,11 @@ from pydantic import ConfigDict, Field, ValidationError
 from scipy import ndimage
 
 import dascore as dc
+from dascore._lazy.array import LazyArray
+from dascore._lazy.chain import Node
+from dascore._lazy.contract import ChunkContract, Pointwise, Unchanged
+from dascore._lazy.kernels import lazy_kernel
+from dascore._lazy.recipe import Recipe
 from dascore.backends import ArrayAPIBackend
 from dascore.config import config_context
 from dascore.constants import PatchMetaType, PatchType
@@ -36,11 +41,6 @@ from dascore.exceptions import (
     PatchDataError,
     PatchError,
 )
-from dascore.lazy.array import LazyArray
-from dascore.lazy.chain import Node
-from dascore.lazy.contract import ChunkContract, Pointwise, Unchanged
-from dascore.lazy.kernels import lazy_kernel
-from dascore.lazy.recipe import Recipe
 from dascore.proc.basic import Abs, Normalize, Real, _known_real
 from dascore.utils import plugins as plugins_module
 from dascore.utils.array_api import backend_name

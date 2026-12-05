@@ -19,7 +19,7 @@ from dascore.core.interfaces import (
 from dascore.core.processor import register_kernel
 from dascore.core.provider import Provider, Readers, reading_with
 from dascore.core.source import ArraySource
-from dascore.utils.chunk_plan import ChunkPlan
+from dascore.utils.chunk import ChunkPlan
 
 __all__ = [
     "ArrayBackend",
