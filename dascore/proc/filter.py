@@ -21,10 +21,10 @@ from scipy.ndimage import median_filter as nd_median_filter
 from scipy.ndimage import sobel as nd_sobel
 
 import dascore as dc
+from dascore._lazy.contract import Halo, WholeAxis
 from dascore.constants import samples_arg_description
 from dascore.core.processor import PatchProcessor, _position_free_off_frequencies
 from dascore.exceptions import FilterValueError, ParameterError, UnitError
-from dascore.lazy.contract import Halo, WholeAxis
 from dascore.proc.basic import Real
 from dascore.transform.fourier import Dft, Idft, _dft_kernel, _idft_kernel
 from dascore.units import (

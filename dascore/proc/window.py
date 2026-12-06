@@ -22,6 +22,14 @@ from typing import Any
 import numpy as np
 from pydantic import ConfigDict
 
+from dascore._lazy.contract import (
+    Halo,
+    Pointwise,
+    Tiles,
+    Unchanged,
+    WholeAxis,
+    _margin,
+)
 from dascore.core.coordmanager import _cell_edge_names
 from dascore.core.coords import Grid, get_coord
 from dascore.core.processor import (
@@ -31,14 +39,6 @@ from dascore.core.processor import (
     running_name,
 )
 from dascore.exceptions import ParameterError, PatchError
-from dascore.lazy.contract import (
-    Halo,
-    Pointwise,
-    Tiles,
-    Unchanged,
-    WholeAxis,
-    _margin,
-)
 from dascore.proc.basic import _pad_array
 from dascore.proc.rolling import _pandas_agrees, _rolling_pandas
 from dascore.proc.tile_apply import TileApply, _blended_window, _windowed, _windows
@@ -807,9 +807,9 @@ class Windowed(PatchProcessor):
 
     def chunk_contract(self, dtype, plan):
         """Return the tiles a chunk needs, and what the operation reads besides."""
-        # Imported here: dascore.lazy.kernels imports the lazy array, which
+        # Imported here: dascore._lazy.kernels imports the lazy array, which
         # reads files through modules which import the processors.
-        from dascore.lazy.kernels import _contract  # noqa: PLC0415
+        from dascore._lazy.kernels import _contract  # noqa: PLC0415
 
         if type(self.operation).kernel_for("numpy") is None:
             return Unchanged()

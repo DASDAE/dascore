@@ -69,7 +69,7 @@ import sys
 
 import matplotlib
 
-from dascore.utils.display import NodeRepr
+from dascore.utils._display import NodeRepr
 
 
 @contextmanager

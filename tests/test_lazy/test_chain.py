@@ -7,8 +7,8 @@ import dataclasses
 import numpy as np
 import pytest
 
+from dascore._lazy.chain import Chain, Node
 from dascore.exceptions import PatchError
-from dascore.lazy.chain import Chain, Node
 from dascore.proc.basic import Abs, Imag
 
 

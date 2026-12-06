@@ -19,7 +19,7 @@ from dascore.exceptions import (
     InvalidSpoolError,
     ParameterError,
 )
-from dascore.io.index.schema import INDEX_VERSION
+from dascore.io._index.schema import INDEX_VERSION
 from dascore.utils.misc import suppress_warnings
 from dascore.utils.remote_io import clear_remote_file_cache
 from tests.test_io.conftest import _RangeHTTPRequestHandler, _serve_das_tree

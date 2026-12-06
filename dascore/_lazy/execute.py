@@ -2,11 +2,11 @@
 Running a lazy array: which chunks, what each one reads, and computing it.
 
 A chunk is a box of the final array, and the work is three separate steps:
-[`chunk_boxes`](`dascore.lazy.execute.chunk_boxes`) cuts the array into
-boxes, [`read_schedule`](`dascore.lazy.execute.read_schedule`) says which
+`dascore._lazy.execute.chunk_boxes` cuts the array into
+boxes, `dascore._lazy.execute.read_schedule` says which
 box of the stored array each one needs, and
-[`compute`](`dascore.lazy.execute.compute`) reads that box and runs each
-step on it. [`load`](`dascore.lazy.execute.load`) cuts and computes, and
+`dascore._lazy.execute.compute` reads that box and runs each
+step on it. `dascore._lazy.execute.load` cuts and computes, and
 puts the boxes together in memory.
 
 Examples
@@ -14,8 +14,8 @@ Examples
 >>> import numpy as np
 >>> import dascore as dc
 >>> from dascore.core.source import ArraySource
->>> from dascore.lazy.execute import chunk_boxes, compute, read_schedule
->>> from dascore.lazy.recipe import Recipe
+>>> from dascore._lazy.execute import chunk_boxes, compute, read_schedule
+>>> from dascore._lazy.recipe import Recipe
 >>>
 >>> recipe = Recipe.from_source(ArraySource.full((100, 8), 1.0))
 >>> coords = {"time": np.arange(100), "distance": np.arange(8)}
@@ -41,11 +41,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from dascore.compat import is_array_like
-from dascore.config import get_config
-from dascore.core.processor import _REGISTERED, running_under
-from dascore.exceptions import PatchError
-from dascore.lazy.contract import (
+from dascore._lazy.contract import (
     Box,
     ChunkContract,
     Halo,
@@ -56,6 +52,10 @@ from dascore.lazy.contract import (
     Window,
     _sizes,
 )
+from dascore.compat import is_array_like
+from dascore.config import get_config
+from dascore.core.processor import _REGISTERED, running_under
+from dascore.exceptions import PatchError
 from dascore.utils.array_api import (
     NUMPY_BACKEND,
     _as_numpy_dtype,
@@ -65,8 +65,8 @@ from dascore.utils.array_api import (
 )
 
 if TYPE_CHECKING:
+    from dascore._lazy.array import LazyArray
     from dascore.backends import ArrayBackend
-    from dascore.lazy.array import LazyArray
 
 
 def _converted(processor, backend: ArrayBackend) -> str | None:
@@ -220,7 +220,7 @@ class Step:
 
     [`ArrayBackend.run_chain`](`dascore.backends.ArrayBackend.run_chain`)
     is handed the steps, so a backend which compiles a chain needs nothing
-    else of DASCore: [`run`](`dascore.lazy.execute.Step.run`) runs one,
+    else of DASCore: `dascore._lazy.execute.Step.run` runs one,
     and `arrays` and `key` say what a compiled chain is given and what it
     may be reused for.
 

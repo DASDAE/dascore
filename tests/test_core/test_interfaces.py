@@ -11,6 +11,8 @@ import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 import dascore as dc
+from dascore._lazy.array import BaseLazyArray, LazyArray
+from dascore._lazy.recipe import Recipe
 from dascore.backends import LazyBackend, NumpyBackend
 from dascore.core import interfaces
 from dascore.core.coordmanager import (
@@ -31,8 +33,6 @@ from dascore.core.source import ArraySource
 from dascore.core.spool import BaseSpool, Spool
 from dascore.exceptions import LazyOperationError
 from dascore.io.dasdae.utils import _save_coord
-from dascore.lazy.array import BaseLazyArray, LazyArray
-from dascore.lazy.recipe import Recipe
 from dascore.utils.gaps import GapTolerance, get_gap_edges
 from dascore.utils.identity import H
 from tests._stand_ins import (

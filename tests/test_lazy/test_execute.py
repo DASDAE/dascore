@@ -13,14 +13,9 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.backends import ArrayAPIBackend
-from dascore.config import config_context
-from dascore.core.processor import register_kernel
-from dascore.core.source import ArraySource
-from dascore.exceptions import LazyOperationError, ParameterError, PatchError
-from dascore.lazy.array import LazyArray
-from dascore.lazy.chain import Chain, Node
-from dascore.lazy.contract import (
+from dascore._lazy.array import LazyArray
+from dascore._lazy.chain import Chain, Node
+from dascore._lazy.contract import (
     ChunkContract,
     Halo,
     Pointwise,
@@ -28,8 +23,13 @@ from dascore.lazy.contract import (
     WholeAxis,
     Window,
 )
-from dascore.lazy.execute import chunk_boxes, compute, read_schedule
-from dascore.lazy.recipe import Recipe, concat
+from dascore._lazy.execute import chunk_boxes, compute, read_schedule
+from dascore._lazy.recipe import Recipe, concat
+from dascore.backends import ArrayAPIBackend
+from dascore.config import config_context
+from dascore.core.processor import register_kernel
+from dascore.core.source import ArraySource
+from dascore.exceptions import LazyOperationError, ParameterError, PatchError
 from dascore.proc.basic import Abs
 from dascore.proc.coords import Select
 from dascore.proc.window import Windowed

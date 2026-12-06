@@ -49,9 +49,9 @@ from dascore.utils.imports import lazy_import
 from dascore.utils.plugins import load_backend_plugins
 
 if TYPE_CHECKING:
+    from dascore._lazy.execute import Step
+    from dascore._lazy.recipe import Recipe
     from dascore.core.source import ArraySource
-    from dascore.lazy.execute import Step
-    from dascore.lazy.recipe import Recipe
 
 __all__ = [
     "ArrayAPIBackend",
@@ -162,7 +162,7 @@ class ArrayBackend(BaseModel, ABC):
         Parameters
         ----------
         recipe
-            A [`Recipe`](`dascore.lazy.recipe.Recipe`): which stored samples
+            A `dascore._lazy.recipe.Recipe`: which stored samples
             fill which box of the array. Its `load` reads them into a NumPy
             array, and the array returned must have its `shape` and `dtype`.
         """
@@ -172,7 +172,7 @@ class ArrayBackend(BaseModel, ABC):
         """
         Return the array one stored window describes, which a read hands a patch.
 
-        The source is made a [`Recipe`](`dascore.lazy.recipe.Recipe`) and
+        The source is made a `dascore._lazy.recipe.Recipe` and
         handed to `from_recipe`. A backend which makes its arrays from a
         source as it is, with no recipe, overrides this. Only a read comes
         here: a merge and a lazy array's computation hand `from_recipe`
@@ -202,7 +202,7 @@ class ArrayBackend(BaseModel, ABC):
         Parameters
         ----------
         steps
-            The [`Step`](`dascore.lazy.execute.Step`)s, in order. The
+            The `dascore._lazy.execute.Step`s, in order. The
             kernels are run with the backend in force, so one which runs
             another, as a window does, runs that one's kernel for it too.
         data
@@ -214,7 +214,7 @@ class ArrayBackend(BaseModel, ABC):
         >>> import dascore as dc
         >>> from dascore.backends import ArrayAPIBackend
         >>> from dascore.core.source import ArraySource
-        >>> from dascore.lazy.recipe import Recipe
+        >>> from dascore._lazy.recipe import Recipe
         >>>
         >>> class Strict(ArrayAPIBackend):
         ...     '''A backend of array_api_strict which says what it runs.'''
@@ -484,8 +484,8 @@ class LazyBackend(ArrayBackend):
 _BACKENDS["lazyarray"] = LazyBackend
 # Imported when first used, as both modules import this one: a lazy array
 # holds the backend it computes on, and the recipe's module imports dascore.
-_LAZY_ARRAY = lazy_import("dascore.lazy.array", "LazyArray")
-_RECIPE = lazy_import("dascore.lazy.recipe", "Recipe")
+_LAZY_ARRAY = lazy_import("dascore._lazy.array", "LazyArray")
+_RECIPE = lazy_import("dascore._lazy.recipe", "Recipe")
 
 
 def _settled(backend: ArrayBackend | None, array: Any) -> tuple[Any, Any]:

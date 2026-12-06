@@ -10,11 +10,11 @@ operation cannot run on a lazy array.
 
 A chunk is a box: one slice for each axis, with a start and a stop and a
 step of one. A contract answers two questions about one.
-[`needs`](`dascore.lazy.contract.ChunkContract.needs`) says which box of
+`dascore._lazy.contract.ChunkContract.needs` says which box of
 the input an output box is computed from, and
-[`apply`](`dascore.lazy.contract.ChunkContract.apply`) computes the output
+`dascore._lazy.contract.ChunkContract.apply` computes the output
 box from that input. Neither chooses a chunk size or loops over chunks:
-[`dascore.lazy.execute`](`dascore.lazy.execute`) does both.
+`dascore._lazy.execute` does both.
 
 This module imports nothing from the rest of DASCore, because the
 processors in `dascore.proc` and `dascore.transform` import it.
@@ -23,7 +23,7 @@ Examples
 --------
 >>> import numpy as np
 >>> import dascore as dc
->>> from dascore.lazy.contract import Pointwise, Unchanged
+>>> from dascore._lazy.contract import Pointwise, Unchanged
 >>>
 >>> class Double(dc.PatchProcessor):
 ...     '''Double every sample.'''
@@ -91,7 +91,7 @@ class ChunkContract:
         box
             The box of the output wanted.
         needed
-            What [`needs`](`dascore.lazy.contract.ChunkContract.needs`)
+            What `dascore._lazy.contract.ChunkContract.needs`
             returned for `box`.
         """
         out = run(data)
@@ -160,7 +160,7 @@ class Halo(ChunkContract):
 
     Examples
     --------
-    >>> from dascore.lazy.contract import Halo
+    >>> from dascore._lazy.contract import Halo
     >>> halo = Halo({0: (2, 3)})
     >>> box = (slice(10, 20), slice(0, 5))
     >>> assert halo.needs(box, (100, 5)) == (slice(8, 23), slice(0, 5))
@@ -193,7 +193,7 @@ class WholeAxis(ChunkContract):
 
     Examples
     --------
-    >>> from dascore.lazy.contract import WholeAxis
+    >>> from dascore._lazy.contract import WholeAxis
     >>> box = (slice(10, 20), slice(2, 3))
     >>> assert WholeAxis((0,)).needs(box, (100, 5)) == (slice(0, 100), slice(2, 3))
     """
@@ -247,7 +247,7 @@ class Tiles(ChunkContract):
     widths
         For an axis which is not tiled, how many samples before and after
         an output sample are read, as for
-        [`Halo`](`dascore.lazy.contract.Halo`).
+        `dascore._lazy.contract.Halo`.
     whole
         The axes which are not tiled and are needed whole.
     factors
@@ -261,7 +261,7 @@ class Tiles(ChunkContract):
 
     Examples
     --------
-    >>> from dascore.lazy.contract import Tiles
+    >>> from dascore._lazy.contract import Tiles
     >>> # Tiles of 8 samples every 4, so one starts 4 before the array.
     >>> tiles = Tiles({0: (8, 4, 100)})
     >>> box = (slice(10, 20), slice(0, 5))
@@ -360,7 +360,7 @@ class Window(ChunkContract):
 
     Examples
     --------
-    >>> from dascore.lazy.contract import Window
+    >>> from dascore._lazy.contract import Window
     >>> window = Window((slice(5, None), slice(None)))
     >>> box = (slice(0, 10), slice(0, 3))
     >>> assert window.needs(box, (100, 3)) == (slice(5, 15), slice(0, 3))

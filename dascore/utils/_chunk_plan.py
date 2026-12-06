@@ -4,7 +4,7 @@ Chunk planning over the flat patch relation.
 Implements the "Chunking formalities" spec: the planner consumes the
 catalog's flat relation (one row per patch: `{dim}_min/max/step` envelopes,
 `_{dim}_def_key` structural identity, attr columns) and produces a
-[`ChunkPlan`](`dascore.utils.chunk_plan.ChunkPlan`) — an outputs table (one row
+`dascore.utils._chunk_plan.ChunkPlan` — an outputs table (one row
 per output patch) plus a members table binding each output to trimmed
 slices of source patches. No patch data is touched; assembly happens later.
 
@@ -59,14 +59,14 @@ from dascore.units import (
     is_data_size,
     is_percent,
 )
-from dascore.utils.attrs import known_only, validate_conflict
-from dascore.utils.chunk import _GRID_SNAP_RTOL, _READ_PAD, get_intervals
-from dascore.utils.docs import compose_docstring
-from dascore.utils.explicit_ranges import (
+from dascore.utils._explicit_ranges import (
     ExplicitRanges,
     explicit_ranges,
     known_coordinates,
 )
+from dascore.utils.attrs import known_only, validate_conflict
+from dascore.utils.chunk import _GRID_SNAP_RTOL, _READ_PAD, get_intervals
+from dascore.utils.docs import compose_docstring
 from dascore.utils.gaps import (
     DEFAULT_TOLERANCE,
     GapTolerance,
@@ -3551,7 +3551,7 @@ def build_gap_frame(
     Report every discontinuity along ``name`` in a flat patch relation.
 
     One row per gap, over the same cells and the same continuity rule
-    [`build_chunk_plan`](`dascore.utils.chunk_plan.build_chunk_plan`)
+    `dascore.utils._chunk_plan.build_chunk_plan`
     uses, so a gap here is exactly a boundary chunk refuses to merge.
     `{name}_min` is the last sample before the gap and `{name}_max` the
     first sample after it, so `gap_size` is their difference.
@@ -3601,7 +3601,7 @@ def build_coverage_frame(
     Summarize how much of each cell's span along ``name`` holds data.
 
     One row per cell, over the same cells
-    [`build_gap_frame`](`dascore.utils.chunk_plan.build_gap_frame`)
+    `dascore.utils._chunk_plan.build_gap_frame`
     reports in and sharing its `group_id`: `span` is the cell's full
     extent, `gap_total` the sum of its gaps, `covered` the rest, and
     `coverage` their ratio.

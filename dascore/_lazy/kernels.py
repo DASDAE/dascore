@@ -2,14 +2,14 @@
 The kernel every operation runs on a lazy array, unless it registers its own.
 
 It computes nothing. It asks the processor for its
-[chunk contract](`dascore.lazy.contract`) for the input's dtype and the
+chunk contract (`dascore._lazy.contract`) for the input's dtype and the
 plan -- a contract written above the class which owns the kernel describes
 some other kernel, so it does not count -- then:
 
 - no contract, or a `reconcile` of the processor's own, which would be
   handed the lazy array: refuses, before anything is read, unless the
   `numpy_fallback` setting allows the data to be read into memory for it;
-- [`Unchanged`](`dascore.lazy.contract.Unchanged`): hands the data back, so
+- `dascore._lazy.contract.Unchanged`: hands the data back, so
   the operation is the same no-op it is on data in memory;
 - any other contract: appends the operation to the chain, pending until
   the operation settles it with the shape, dtype and `data_id` of what it
@@ -22,8 +22,8 @@ Examples
 --------
 >>> import dascore as dc
 >>> from dascore.core.source import ArraySource
->>> from dascore.lazy.contract import Pointwise
->>> from dascore.lazy.recipe import Recipe
+>>> from dascore._lazy.contract import Pointwise
+>>> from dascore._lazy.recipe import Recipe
 >>>
 >>> class Negate(dc.PatchProcessor):
 ...     '''Negate every sample.'''
@@ -49,11 +49,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from dascore._lazy.array import LazyArray
+from dascore._lazy.chain import Node
+from dascore._lazy.contract import ChunkContract, Unchanged
+from dascore._lazy.execute import _converted
 from dascore.core.processor import PatchProcessor, _computes, running_under
-from dascore.lazy.array import LazyArray
-from dascore.lazy.chain import Node
-from dascore.lazy.contract import ChunkContract, Unchanged
-from dascore.lazy.execute import _converted
 from dascore.utils.array_api import decide_fallback, lazy_refusal
 
 

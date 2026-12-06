@@ -28,7 +28,7 @@ from dascore.core.processor import register_kernel
 from dascore.core.provider import Provider, Readers, reading_with
 from dascore.core.source import ArraySource
 from dascore.models.registry import resolve_tagged_model
-from dascore.utils.chunk_plan import ChunkPlan
+from dascore.utils._chunk_plan import ChunkPlan
 from dascore.utils.identity import (
     derive,
     merge_operation,

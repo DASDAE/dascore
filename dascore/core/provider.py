@@ -36,7 +36,7 @@ class Provider:
     Each takes the arguments of dascore's function of the same name:
     [`get_coord`](`dascore.core.coords.get_coord`),
     [`get_coord_manager`](`dascore.core.coordmanager.get_coord_manager`)
-    and [`lazy_array`](`dascore.lazy.array.lazy_array`), which builds the
+    and `dascore._lazy.array.lazy_array`, which builds the
     array a patch holds for a recipe. Each runs with no provider active, so
     one that falls back to dascore's function gets dascore's object.
 
@@ -44,7 +44,7 @@ class Provider:
     --------
     >>> import dascore as dc
     >>> from dascore.core.provider import Provider
-    >>> from dascore.lazy.array import lazy_array
+    >>> from dascore._lazy.array import lazy_array
     >>>
     >>> built = []
     >>> def my_coord(**kwargs):

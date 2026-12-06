@@ -15,6 +15,8 @@ import dascore.proc.basic
 import dascore.proc.coords
 import dascore.utils.io
 from dascore import transform
+from dascore._lazy.array import BaseLazyArray, LazyArray, lazy_array
+from dascore._lazy.recipe import Recipe
 from dascore.backends import ArrayBackend, LazyBackend, _settled, get_backend
 from dascore.compat import DataArray, array
 from dascore.core.attrs import PatchAttrs
@@ -23,8 +25,6 @@ from dascore.core.patch_meta import PatchMeta, _as_dtype
 from dascore.core.processor import check_patch_listings
 from dascore.core.provider import providing
 from dascore.core.source import ArraySource
-from dascore.lazy.array import BaseLazyArray, LazyArray, lazy_array
-from dascore.lazy.recipe import Recipe
 from dascore.models import ArrayLike
 from dascore.proc.adaptive_spectral_filter import AdaptiveSpectralFilter
 from dascore.proc.impulse import PatchImpulseWindow
@@ -34,6 +34,13 @@ from dascore.transform.spectral_descriptors import (
     SpectralFormat,
 )
 from dascore.units import Quantity
+from dascore.utils._display import (
+    Repr,
+    array_to_text,
+    attrs_to_text,
+    get_header_text,
+    split_block,
+)
 from dascore.utils.array import (
     PatchUFunc,
     apply_ufunc,
@@ -41,13 +48,6 @@ from dascore.utils.array import (
     patch_array_ufunc,
 )
 from dascore.utils.array_api import backend_name, to_numpy
-from dascore.utils.display import (
-    Repr,
-    array_to_text,
-    attrs_to_text,
-    get_header_text,
-    split_block,
-)
 from dascore.utils.identity import (
     _ID_FIELDS,
     ids_enabled,
@@ -488,7 +488,7 @@ class Patch(NamespaceOwner, PatchMeta):
         >>> import numpy as np
         >>> import dascore as dc
         >>> from dascore.core.source import ArraySource
-        >>> from dascore.lazy.recipe import Recipe
+        >>> from dascore._lazy.recipe import Recipe
         >>>
         >>> recipe = Recipe.from_source(ArraySource.full((3, 2), 1.0))
         >>> lazy = dc.Patch(data=recipe, coords={"x": range(3), "y": range(2)},

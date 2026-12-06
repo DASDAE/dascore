@@ -13,9 +13,9 @@ import pandas as pd
 import pytest
 
 import dascore as dc
-import dascore.utils.chunk_plan as chunk_plan
+import dascore.utils._chunk_plan as chunk_plan
 from dascore.exceptions import CoordMergeError, ParameterError
-from dascore.io.index.planned import PlanResolver
+from dascore.io._index.planned import PlanResolver
 from dascore.units import m
 from dascore.warnings import DASCoreWarning
 
