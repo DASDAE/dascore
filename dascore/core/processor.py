@@ -98,9 +98,9 @@ from dascore.utils.patch_registry import (
 from dascore.utils.plugins import load_backend_plugins
 
 if TYPE_CHECKING:
+    from dascore._lazy.contract import ChunkContract
     from dascore.backends import ArrayBackend
     from dascore.core.attrs import PatchAttrs
-    from dascore.lazy.contract import ChunkContract
 
 # Whether the next operation to run writes its call into history and ids.
 # A bypass (`patch_function.raw_function`) clears it for the one call it
@@ -237,7 +237,7 @@ class PatchProcessor(DascoreBaseModel):
     linear: ClassVar[bool] = False
     # Names of plan entries to hand a backend which compiles a chain as
     # arrays though they are not, such as a float whose new values should
-    # not mean compiling again; see `dascore.lazy.execute.Step`.
+    # not mean compiling again; see `dascore._lazy.execute.Step`.
     plan_arrays: ClassVar[tuple[str, ...]] = ()
     # How a call is written into history: "full", "method_name" or None.
     history: ClassVar[str | None] = "full"
@@ -434,7 +434,7 @@ class PatchProcessor(DascoreBaseModel):
 
         The lazy backend never falls back unasked: the first class which
         computes anything is answered by its own registered lazy kernel, or
-        else by [`lazy_kernel`](`dascore.lazy.kernels.lazy_kernel`), which
+        else by `dascore._lazy.kernels.lazy_kernel`, which
         runs the operation by its chunk contract, or refuses it unless the
         `numpy_fallback` setting lets the data be read into memory.
         """
@@ -503,7 +503,7 @@ class PatchProcessor(DascoreBaseModel):
 
         Asked when the operation runs on a lazy array, with the input's
         dtype and the plan `get_metadata` returned, before anything is read.
-        A contract from [`dascore.lazy.contract`](`dascore.lazy.contract`)
+        A contract from `dascore._lazy.contract`
         lets it run there; None, the default, says it cannot, and the
         operation is refused rather than the data loaded for it, unless
         the `numpy_fallback` setting allows that.
@@ -629,9 +629,9 @@ class PatchProcessor(DascoreBaseModel):
 
     def _settled(self, result, out: dc.PatchMeta):
         """Give a step pending on lazy data the shape, dtype and id it made."""
-        # Imported here: dascore.lazy reads files through dascore.core.source,
+        # Imported here: dascore._lazy reads files through dascore.core.source,
         # which imports the processors.
-        from dascore.lazy.array import LazyArray  # noqa: PLC0415
+        from dascore._lazy.array import LazyArray  # noqa: PLC0415
 
         last = result.chain.last if isinstance(result, LazyArray) else None
         if last is None or not last.pending:
@@ -1238,10 +1238,10 @@ def _is_plain(value) -> bool:
 
 
 def _lazy_kernel():
-    """Return the kernel the lazy backend runs; see `dascore.lazy.kernels`."""
-    # Imported here: dascore.lazy reads files through dascore.core.source,
+    """Return the kernel the lazy backend runs; see `dascore._lazy.kernels`."""
+    # Imported here: dascore._lazy reads files through dascore.core.source,
     # which imports the processors.
-    from dascore.lazy.kernels import lazy_kernel  # noqa: PLC0415
+    from dascore._lazy.kernels import lazy_kernel  # noqa: PLC0415
 
     return lazy_kernel
 

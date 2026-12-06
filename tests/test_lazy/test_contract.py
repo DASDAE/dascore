@@ -10,15 +10,15 @@ import numpy as np
 import pytest
 
 import dascore as dc
-import dascore.lazy
-from dascore.exceptions import IncompatiblePatchError, LazyOperationError
-from dascore.lazy.contract import (
+import dascore._lazy
+from dascore._lazy.contract import (
     Halo,
     Pointwise,
     Tiles,
     Unchanged,
     Window,
 )
+from dascore.exceptions import IncompatiblePatchError, LazyOperationError
 from dascore.utils.tiles import get_tile_plan
 
 
@@ -219,7 +219,7 @@ class TestLeaf:
     @staticmethod
     def _tree(name):
         """The parsed source of a file of the package."""
-        path = Path(dascore.lazy.__file__).parent / name
+        path = Path(dascore._lazy.__file__).parent / name
         return ast.parse(path.read_text())
 
     def test_contract_imports_nothing_from_dascore(self):

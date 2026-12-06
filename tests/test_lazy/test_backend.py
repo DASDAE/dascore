@@ -15,6 +15,9 @@ import pytest
 
 import dascore as dc
 from dascore import backends as backends_module
+from dascore._lazy import execute
+from dascore._lazy.execute import chunk_boxes
+from dascore._lazy.recipe import Recipe
 from dascore.backends import (
     ArrayAPIBackend,
     ArrayBackend,
@@ -37,9 +40,6 @@ from dascore.exceptions import (
     PatchError,
 )
 from dascore.io import core as io_core
-from dascore.lazy import execute
-from dascore.lazy.execute import chunk_boxes
-from dascore.lazy.recipe import Recipe
 from dascore.proc.filter import PassFilter
 from dascore.proc.window import Windowed
 from dascore.utils import array_api as array_api_module
@@ -238,7 +238,7 @@ class _Doubles(dc.PatchProcessor):
 
     def chunk_contract(self, dtype, plan):
         """Return that each sample is made from its own."""
-        from dascore.lazy.contract import Pointwise  # noqa: PLC0415
+        from dascore._lazy.contract import Pointwise  # noqa: PLC0415
 
         return Pointwise()
 
@@ -2024,7 +2024,7 @@ class TestSpoolSetBackend:
 
     def test_library_which_narrows_in_a_join(self, monkeypatch):
         """A library which would cast to fewer bits than asked is refused."""
-        from dascore.lazy import array as lazy_array  # noqa: PLC0415
+        from dascore._lazy import array as lazy_array  # noqa: PLC0415
 
         strict = pytest.importorskip("array_api_strict")
         parts = [
@@ -2042,7 +2042,7 @@ class TestSpoolSetBackend:
 
     def test_wrapper_numpy_takes_through_its_array_method(self):
         """Something NumPy takes only through `__array__` is converted, said."""
-        from dascore.lazy.array import join  # noqa: PLC0415
+        from dascore._lazy.array import join  # noqa: PLC0415
 
         class Wrapper:
             """An array-like which NumPy reads through `__array__`."""

@@ -14,6 +14,7 @@ from scipy.fft import next_fast_len
 from scipy.ndimage import correlate1d
 
 import dascore as dc
+from dascore._lazy.contract import Pointwise, Unchanged
 from dascore.compat import array
 from dascore.constants import PatchType, samples_arg_description
 from dascore.core.attrs import PatchAttrs
@@ -30,7 +31,6 @@ from dascore.core.processor import (
 )
 from dascore.core.source import ArraySource
 from dascore.exceptions import ParameterError
-from dascore.lazy.contract import Pointwise, Unchanged
 from dascore.models import ArrayLike
 from dascore.models.base import values_equal
 from dascore.units import _quantities_equal, get_quantity

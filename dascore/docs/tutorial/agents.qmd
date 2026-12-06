@@ -30,7 +30,7 @@ Or just ask your agent:
 ```{python}
 #| echo: false
 #| output: asis
-from dascore.utils.doc_skills import get_skills
+from dascore.utils._doc_skills import get_skills
 
 DEVELOPMENT = "DASCore development. "
 SKILL_FILES = "https://github.com/DASDAE/dascore/blob/dev/dascore/.agents/skills"

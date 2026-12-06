@@ -38,9 +38,8 @@ from dascore.core.coords import (
 )
 from dascore.core.source import ArraySource, _text_offsets
 from dascore.exceptions import InvalidIndexError, UnknownFiberFormatError
-from dascore.io.core import FiberIO
-from dascore.io.index.backend import get_backend
-from dascore.io.index.catalog import (
+from dascore.io._index.backend import get_backend
+from dascore.io._index.catalog import (
     CompositeResolver,
     FileResolver,
     PatchCatalog,
@@ -50,8 +49,8 @@ from dascore.io.index.catalog import (
     directory_decodes,
     resolve_texts_against_root,
 )
-from dascore.io.index.indexer import scan_unit_stats
-from dascore.io.index.ingest import (
+from dascore.io._index.indexer import scan_unit_stats
+from dascore.io._index.ingest import (
     CoordRecord,
     PatchRecord,
     SourceRecord,
@@ -62,10 +61,10 @@ from dascore.io.index.ingest import (
     stored_runs,
     typed_value,
 )
-from dascore.io.index.schema import SOURCE_STAT_COLUMNS
+from dascore.io._index.schema import SOURCE_STAT_COLUMNS
+from dascore.io.core import FiberIO
 from dascore.units import convert_units, get_quantity
-from dascore.utils.attrs import _is_missing
-from dascore.utils.chunk_plan import (
+from dascore.utils._chunk_plan import (
     _SOURCE_COLUMNS,
     PIECE_COLUMNS,
     _concatenated_steps,
@@ -78,6 +77,7 @@ from dascore.utils.chunk_plan import (
     stretch_coordinate,
     unknown_riders,
 )
+from dascore.utils.attrs import _is_missing
 from dascore.utils.gaps import RunRecord
 from dascore.utils.misc import is_range
 from dascore.utils.misc import stated_units as _stated_units

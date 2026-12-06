@@ -1,19 +1,19 @@
 """
 The operations pending on a lazy array, as a linear chain.
 
-A [`Node`](`dascore.lazy.chain.Node`) is one step: the processor, the plan
+A `dascore._lazy.chain.Node` is one step: the processor, the plan
 its `get_metadata` worked out, the chunk contract it was chained under, and
 what the step made -- the shape and dtype
 of its output and the `data_id` of the patch which holds it. A node is
 pending from the moment a kernel appends it until the operation settles
 it with those three facts, before the resulting patch is built. A
-[`Chain`](`dascore.lazy.chain.Chain`) is the steps in the order they run.
+`dascore._lazy.chain.Chain` is the steps in the order they run.
 Both are immutable: appending makes a new chain.
 
 Examples
 --------
 >>> import numpy as np
->>> from dascore.lazy.chain import Chain, Node
+>>> from dascore._lazy.chain import Chain, Node
 >>> from dascore.proc.basic import Abs
 >>>
 >>> pending = Node(Abs(), {})
@@ -32,8 +32,8 @@ from typing import Any
 
 import numpy as np
 
+from dascore._lazy.contract import ChunkContract
 from dascore.exceptions import PatchError
-from dascore.lazy.contract import ChunkContract
 
 
 # Not compared by value: a plan may hold arrays, and two steps are the same

@@ -21,6 +21,7 @@ from upath import UPath
 from upath.implementations.memory import MemoryPath
 
 import dascore as dc
+from dascore._lazy.array import lazy_array
 from dascore.core.coordmanager import get_coord_manager
 from dascore.core.coords import get_coord
 from dascore.core.provider import Provider
@@ -31,13 +32,12 @@ from dascore.exceptions import (
     PatchAttributeError,
 )
 from dascore.io import core as io_core
+from dascore.io._index.catalog import PatchCatalog
+from dascore.io._index.indexer import scan_unit_stats
 from dascore.io.core import source_identity
-from dascore.io.index.catalog import PatchCatalog
-from dascore.io.index.indexer import scan_unit_stats
 from dascore.io.netcdf.utils import COORD_PREFIX, STEP_ATTR
 from dascore.io.zarr import SPANS_ATTR, ZarrV3, coord_attrs
 from dascore.io.zarr import core as zarr_core
-from dascore.lazy.array import lazy_array
 from dascore.utils.misc import suppress_warnings
 from tests.conftest import segment_layout
 

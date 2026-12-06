@@ -14,6 +14,8 @@ import numpy as np
 import pytest
 
 import dascore as dc
+from dascore._lazy.array import LazyArray, lazy_array
+from dascore._lazy.recipe import Recipe
 from dascore.core.coordmanager import CoordManager, get_coord_manager
 from dascore.core.coords import BaseNumericCoord, NumericCoord, get_coord
 from dascore.core.provider import (
@@ -26,8 +28,6 @@ from dascore.core.provider import (
 from dascore.core.source import ArraySource
 from dascore.exceptions import PatchCoordinateError
 from dascore.io import FiberIO
-from dascore.lazy.array import LazyArray, lazy_array
-from dascore.lazy.recipe import Recipe
 
 
 class _Recorder:

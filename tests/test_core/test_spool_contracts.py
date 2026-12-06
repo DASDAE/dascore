@@ -15,8 +15,8 @@ import pytest
 import dascore as dc
 from dascore.compat import UPath
 from dascore.exceptions import InvalidSpoolError
-from dascore.io.index.catalog import FileResolver
-from dascore.io.index.planned import PlanResolver
+from dascore.io._index.catalog import FileResolver
+from dascore.io._index.planned import PlanResolver
 from dascore.utils.identity import window_data_id
 from dascore.utils.patch_assembly import stored_window_id
 

@@ -9,8 +9,8 @@ import pytest
 
 import dascore as dc
 from dascore.examples import spool_to_directory
-from dascore.io.index.backend import get_backend
-from dascore.io.index.ingest import summaries_to_records
+from dascore.io._index.backend import get_backend
+from dascore.io._index.ingest import summaries_to_records
 
 
 def _records(name, patch=None, **attrs):

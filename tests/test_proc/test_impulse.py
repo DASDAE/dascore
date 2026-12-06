@@ -10,10 +10,10 @@ import pytest
 from pydantic import Field
 
 import dascore as dc
+from dascore._lazy.contract import Halo
+from dascore._lazy.execute import chunk_boxes
 from dascore.config import config_context
 from dascore.exceptions import ParameterError, PatchDataError
-from dascore.lazy.contract import Halo
-from dascore.lazy.execute import chunk_boxes
 from dascore.proc import impulse as impulse_module
 from dascore.proc.impulse import Impulsed, PatchImpulseWindow
 from dascore.utils.array_api import backend_name, to_numpy

@@ -30,6 +30,12 @@ DASCore has no changelog file. Release notes are assembled from each pull reques
 
 After the colon, write a complete sentence with a subject, verb, and period. `none` may be bare or the only bullet (`- none`).
 
+# Public API
+
+The public API is what `scripts/_baselines/public_api.tsv` lists: `dascore.__all__`, the public names of a few user-facing modules such as `dascore.io`, `dascore.units` and `dascore.utils.time`, and the public members of `Patch` and `Spool`, their namespaces included. Modules whose names start with an underscore, and anything else the snapshot does not list, are internal and get no stability promise; the provisional extension tier below keeps its own baseline.
+
+`tests/test_public_api.py` compares the live API, signatures included, with the snapshot. When a change is intended, run `python scripts/public_api.py freeze` and add a changelog line for it.
+
 # Code conventions
 
 Private modules and members are implementation details unless covered by the [provisional extension tier](../notes/interfaces.qmd#stability), whose changes require a baseline update and release-note line.

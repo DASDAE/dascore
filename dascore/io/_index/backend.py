@@ -33,7 +33,7 @@ from dascore.exceptions import (
     InvalidIndexVersionError,
     UnitError,
 )
-from dascore.io.index.ingest import (
+from dascore.io._index.ingest import (
     _COORD_DEF_FIELDS,
     CoordRecord,
     SourceRecord,
@@ -47,7 +47,7 @@ from dascore.io.index.ingest import (
     hive_typed_attrs,
     index_runs,
 )
-from dascore.io.index.query import (
+from dascore.io._index.query import (
     MetaRows,
     Query,
     _as_query_list,
@@ -55,7 +55,7 @@ from dascore.io.index.query import (
     apply_residuals,
     build_sql,
 )
-from dascore.io.index.schema import (
+from dascore.io._index.schema import (
     COUNT_VARIANTS_ADDED,
     GRID_NEEDED,
     INDEX_VERSION,
