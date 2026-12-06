@@ -111,7 +111,6 @@ from dascore.exceptions import (
 from dascore.units import Quantity
 from dascore.utils._chunk_plan import (
     _SOURCE_COLUMNS,
-    ChunkPlan,
     _drop_emptied,
     _drop_patch_local_empty,
     _ensure_patch_row,
@@ -152,6 +151,7 @@ from dascore.utils._explicit_ranges import (
     explicit_windows,
     looks_explicit,
 )
+from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
 from dascore.utils.downloader import resolve_example_uri
@@ -2881,7 +2881,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         """
         Return the plan `chunk` would execute, without touching any data.
 
-        The returned `dascore.utils._chunk_plan.ChunkPlan` is a
+        The returned [`ChunkPlan`](`dascore.utils.chunk.ChunkPlan`) is a
         read-only diagnostic: its `outputs` table describes each patch the
         chunked spool would contain (envelopes, step, carried attributes),
         its `members` table shows exactly which slice of which source patch

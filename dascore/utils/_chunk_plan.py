@@ -4,7 +4,7 @@ Chunk planning over the flat patch relation.
 Implements the "Chunking formalities" spec: the planner consumes the
 catalog's flat relation (one row per patch: `{dim}_min/max/step` envelopes,
 `_{dim}_def_key` structural identity, attr columns) and produces a
-`dascore.utils._chunk_plan.ChunkPlan` — an outputs table (one row
+[`ChunkPlan`](`dascore.utils.chunk.ChunkPlan`) — an outputs table (one row
 per output patch) plus a members table binding each output to trimmed
 slices of source patches. No patch data is touched; assembly happens later.
 
@@ -21,7 +21,7 @@ import math
 import numbers
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from datetime import timedelta
 from fractions import Fraction
 from itertools import pairwise
@@ -65,7 +65,7 @@ from dascore.utils._explicit_ranges import (
     known_coordinates,
 )
 from dascore.utils.attrs import known_only, validate_conflict
-from dascore.utils.chunk import _GRID_SNAP_RTOL, _READ_PAD, get_intervals
+from dascore.utils.chunk import _GRID_SNAP_RTOL, _READ_PAD, ChunkPlan, get_intervals
 from dascore.utils.docs import compose_docstring
 from dascore.utils.gaps import (
     DEFAULT_TOLERANCE,
@@ -116,51 +116,6 @@ _PATCH_LOCAL_EMPTY = "_patch_local_empty"
 
 class _NoOutputError(ChunkError):
     """No stretch is long enough to give one output."""
-
-
-@dataclass(frozen=True)
-class ChunkPlan:
-    """
-    A materialization-free description of a chunk operation.
-
-    Attributes
-    ----------
-    outputs
-        One row per output patch: `{dim}_min/max/step` for the chunked
-        dimension, an `output_id`, and all carried columns (group attrs,
-        dims, structural def keys, conflict-policed attrs).
-    members
-        Instruction rows binding outputs to sources: `output_id`,
-        `_patch_row`, the exact `{dim}_min/max` trim for that member, and
-        `_modified` (False when the member loads whole). A chunk plan's
-        members also say why each starts where it does
-        (`reason`), how far its stretch's grid moved its labels (`shift`,
-        in steps) and how many samples an earlier patch's overlap dropped
-        from it (`dropped`); a member of a stretch whose grid relabels it
-        carries its output's slice of that grid (`_{dim}_stretch`).
-    dim
-        The chunked dimension.
-    value
-        The requested chunk length (None for merge mode).
-    params
-        Resolved parameters (group attrs, tolerances, max_shift, overlap,
-        keep_partial, conflict, on_missing_dim) — recorded, not referencing
-        config.
-    trim_dims
-        Dimensions besides `dim` a window plan trims (in `{dim}_min/max`).
-    """
-
-    outputs: pd.DataFrame
-    members: pd.DataFrame
-    dim: str
-    value: Any
-    params: dict = field(default_factory=dict)
-    trim_dims: tuple[str, ...] = ()
-
-    @property
-    def merge_mode(self) -> bool:
-        """Return True when this plan merges (no segmenting length)."""
-        return self.value is None
 
 
 def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
