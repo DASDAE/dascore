@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from dascore.extensions import LazyArray
+
 # scripts/ is not a package, so load the renderer by path.
 _PATH = Path(__file__).absolute().parents[1] / "scripts" / "extensions_api.py"
 _SPEC = importlib.util.spec_from_file_location("extensions_api", _PATH)
@@ -23,6 +25,12 @@ class TestExtensions:
         assert render() == BASELINE.read_text(encoding="utf-8"), (
             "Run python scripts/extensions_api.py and add a release-note entry."
         )
+
+    def test_missing_member(self, monkeypatch):
+        """A promised member which goes missing fails the render."""
+        monkeypatch.delattr(LazyArray, "chain")
+        with pytest.raises(AttributeError, match="chain"):
+            render()
 
     @pytest.mark.concurrency
     def test_import(self):
