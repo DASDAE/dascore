@@ -164,8 +164,12 @@ dascore.extensions.ChunkPlan.outputs[{dim}_step]	column
 dascore.extensions.CoordString	class(*, units=None, step=None, shape=(), dtype=None, values)
 dascore.extensions.CoordSummary	class(*, dtype='', min, max, step=None, units=None, dims=(), len=None, data_id=None, step_numerator=None, step_denominator=None, origin_offset=None, grid_origin=None, grid_step=None, grid_count=None, grid_first=None, grid_stride=None, run_count=None, direction=None, runs=None)
 dascore.extensions.GapTolerance	class(count=None, excess=None, seam=False, nearest=False)
+dascore.extensions.GapTolerance.count	attribute
+dascore.extensions.GapTolerance.excess	attribute
 dascore.extensions.GapTolerance.from_user	function(cls, tolerance, name='tolerance', seam=False)
+dascore.extensions.GapTolerance.nearest	attribute
 dascore.extensions.GapTolerance.resolve	function(self, dtype, units, name='tolerance')
+dascore.extensions.GapTolerance.seam	attribute
 dascore.extensions.Grid	class(origin, step_num, step_den, count, k0=0, phase=0, parent_count=None, stride=1)
 dascore.extensions.Labels	class(id, count, offset=0, stride=1)
 dascore.extensions.LazyArray	class(recipe, chain=None, backend=None)

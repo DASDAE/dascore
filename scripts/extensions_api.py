@@ -19,7 +19,7 @@ META_MEMBERS = (
 # Members promised on exports which are not interfaces; a missing one fails.
 MEMBERS = {
     "ArrayBackend": "_check _native",
-    "GapTolerance": "from_user resolve",
+    "GapTolerance": "from_user resolve count excess seam nearest",
     "LazyArray": "recipe chain",
     "Recipe": "from_source from_sources shape ndim dtype to_frame load",
 }
