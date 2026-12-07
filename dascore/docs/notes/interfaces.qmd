@@ -10,16 +10,18 @@ Another package's classes can stand in for some of DASCore's objects. For each s
 | [`BaseNumericCoord`](`dascore.core.interfaces.BaseNumericCoord`) | [`NumericCoord`](`dascore.core.coords.NumericCoord`) | `dascore.extensions` |
 | [`BaseStringCoord`](`dascore.core.interfaces.BaseStringCoord`) | [`CoordString`](`dascore.core.coords.CoordString`) | `dascore.extensions` |
 | [`BaseCoordManager`](`dascore.core.interfaces.BaseCoordManager`) | [`CoordManager`](`dascore.core.coordmanager.CoordManager`) | `dascore.extensions` |
-| [`BaseLazyArray`](`dascore.core.interfaces.BaseLazyArray`) | `dascore._lazy.array.LazyArray` | `dascore.extensions` |
+| [`BaseLazyArray`](`dascore.core.interfaces.BaseLazyArray`) | `LazyArray` | `dascore.extensions` |
 | [`BaseSpool`](`dascore.core.interfaces.BaseSpool`) | [`Spool`](`dascore.Spool`) | `dascore.extensions` |
 
 ## Stability
 
 `dascore.extensions` and the interface test classes in `dascore.testing` form the provisional extension tier: it may change in a minor release; each change is listed in the release notes. The tier covers what DASCore calls on another package's objects or hands to it, including the implementer members below. The re-exports refer to the same objects as their implementation modules. Import `dascore.testing` separately when testing; it requires pytest, while `dascore.extensions` does not.
 
-The baseline records interface members and inheritance, the Patch contract below, and the other exports' names and signatures. It lives at `scripts/_baselines/extensions.tsv`; regenerate it with `python scripts/extensions_api.py`. A change to this contract needs the baseline updated and a release-note line in the PR's `Changelog` section.
+The baseline records interface members and inheritance, the Patch contract below, the other exports' names and signatures, the members promised for some of them, and two frame schemas. It lives at `scripts/_baselines/extensions.tsv`; regenerate it with `python scripts/extensions_api.py`. A change to this contract needs the baseline updated and a release-note line in the PR's `Changelog` section.
 
 For identity, the tier promises the callables and their signatures, not id values: what an id hashes may change in a minor release, with a release-note line. `resolve_tagged_model(tag, default)` returns the model class a tag names, the same tag stored on disk, so a reader can build the `PatchAttrs` subclass DASCore's own reader would. Given a `default`, an unregistered tag falls back to it with a warning; without one, it raises.
+
+An export which is not an interface promises its signature and the members the baseline lists, no others. A `Recipe` is built only through `from_source`, `from_sources` or what DASCore hands over, so its constructor is not promised, while the columns and dtypes `to_frame` returns are. A `LazyArray`'s `chain` is promised only as a sized sequence of the operations pending. A `ChunkPlan` promises the `members` and `outputs` columns the baseline lists, where `{dim}` stands for the chunked dimension. `GapTolerance` reads the `tolerance` that `get_gaps` and `get_coverage` take, and the four selector functions the names `select` takes, bare or in `_attrs` and `_coords`: a spool which calls them reads its arguments as DASCore's does.
 
 | Other extension names | Import from |
 |---|---|
@@ -29,6 +31,9 @@ For identity, the tier promises the callables and their signatures, not id value
 | `derive`, `operation_id`, `merge_operation`, `window_data_id`, `stamp`, `operation_context` | `dascore.extensions` |
 | `resolve_tagged_model` | `dascore.extensions` |
 | `ArraySource`, `Grid`, `Labels`, `Blank`, `ChunkPlan` | `dascore.extensions` |
+| `LazyArray`, `lazy_array`, `Recipe` | `dascore.extensions` |
+| `NumericCoord`, `CoordString`, `CoordSummary`, `RunRecord` | `dascore.extensions` |
+| `GapTolerance`, `resolve_selector_namespaces`, `selector_spec_names`, `requested_selector_names`, `drop_selector_names` | `dascore.extensions` |
 
 ## Checks and annotations
 
@@ -44,7 +49,7 @@ Where DASCore builds an object, it builds its own unless a provider is active (b
 
 ## Building another package's objects
 
-A `Patch` subclass whose patches hold another package's objects sets `_provider` to a [`Provider`](`dascore.core.provider.Provider`) of the functions that build them, `get_coord`, `get_coord_manager` and `dascore._lazy.array.lazy_array`, each taking the arguments of DASCore's function of that name. The class's constructor and `update` build its manager with the provider, and a recipe given to the constructor becomes the provider's lazy array. A `PatchMeta` subclass states one likewise, and the metadata `drop_data` returns builds with its patch class's.
+A `Patch` subclass whose patches hold another package's objects sets `_provider` to a [`Provider`](`dascore.core.provider.Provider`) of the functions that build them, `get_coord`, `get_coord_manager` and `lazy_array`, each taking the arguments of DASCore's function of that name. The class's constructor and `update` build its manager with the provider, and a recipe given to the constructor becomes the provider's lazy array. A `PatchMeta` subclass states one likewise, and the metadata `drop_data` returns builds with its patch class's.
 
 While an operation runs on one of the class's patches, the provider is active ([`providing`](`dascore.core.provider.providing`) makes one active for a block): [`get_coord`](`dascore.core.coords.get_coord`) and [`get_coord_manager`](`dascore.core.coordmanager.get_coord_manager`) hand their arguments to it, DASCore's own coordinate and manager methods included, so the operation makes the package's objects rather than DASCore's. The provider runs with none active, so one that falls back to DASCore's functions gets DASCore's objects. A class stating no provider, DASCore's `Patch` among them, builds DASCore's objects, even inside another class's operation.
 
@@ -64,6 +69,7 @@ A subclass calls the base constructor to initialize its state and accepts the `d
 | `Patch._with_backend(backend)` | Return the patch as one of the given `ArrayBackend`, or of no backend for `None`, keeping source provenance; spool and processor code call it directly. |
 | `PatchMeta._patch_type` | The class `to_patch` constructs, or `None` for `Patch`; `drop_data` records the originating subclass here. It does not choose a `Patch` instance's class. |
 | `_kernel_key` | The array kind used to resolve kernels; on `Patch` it comes from the data, and `drop_data` copies it to metadata. |
+| `_reattach(out, attrs)` | Return `out`, the metadata an operation which computed nothing made, under `attrs`, with the patch's own data put back; processors call it directly. |
 
 ## Reading with another package's readers
 

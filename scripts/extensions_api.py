@@ -11,9 +11,25 @@ from dascore import extensions, testing
 
 BASELINE = Path(__file__).parent / "_baselines" / "extensions.tsv"
 PATCH_MEMBERS = (
-    "_data _backend _source _provider _instance_id _with_backend _kernel_key"
+    "_data _backend _source _provider _instance_id _with_backend _kernel_key _reattach"
 )
-META_MEMBERS = "_backend _source _provider _patch_type _instance_id _kernel_key"
+META_MEMBERS = (
+    "_backend _source _provider _patch_type _instance_id _kernel_key _reattach"
+)
+# Members promised on exports which are not interfaces; a missing one fails.
+MEMBERS = {
+    "ArrayBackend": "_check _native",
+    "GapTolerance": "from_user resolve",
+    "LazyArray": "recipe chain",
+    "Recipe": "from_source from_sources shape ndim dtype to_frame load",
+}
+# Built only through their members, so no constructor is promised.
+OPAQUE = {"Recipe"}
+# The chunk plan columns promised, by frame; {dim} is the chunked dimension.
+PLAN_COLUMNS = {
+    "members": "output_id _patch_row {dim}_min {dim}_max _modified",
+    "outputs": "{dim}_min {dim}_max {dim}_step",
+}
 
 
 class _Default:
@@ -37,6 +53,7 @@ class _Default:
 
 def _describe(obj):
     """Describe a callable or property without evaluating a descriptor."""
+    obj = getattr(obj, "__func__", obj)  # a classmethod by its function
     abstract = "abstract " if getattr(obj, "__isabstractmethod__", False) else ""
     if isinstance(obj, property):
         return abstract + "property"
@@ -74,13 +91,16 @@ def _declarations(nodes):
 
 
 def render() -> str:
-    """Render own interface members and bases; other exports by name/signature."""
+    """Render interfaces, other exports, promised members and probed schemas."""
     entries = {}
     for module in (extensions, testing):
         for name in module.__all__:
             obj = getattr(module, name)
             key = f"{module.__name__}.{name}"
-            entries[key] = _describe(obj)
+            entries[key] = "class (opaque)" if name in OPAQUE else _describe(obj)
+            for member in MEMBERS.get(name, "").split():
+                value = inspect.getattr_static(obj, member)  # Missing must fail.
+                entries[f"{key}.{member}"] = _describe(value)
             if inspect.isclass(obj) and obj.__module__ == "dascore.core.interfaces":
                 entries[key] += " bases=" + ",".join(b.__name__ for b in obj.__bases__)
                 entries[key] += " abstract=" + ",".join(sorted(obj.__abstractmethods__))
@@ -94,6 +114,16 @@ def render() -> str:
             inspect.getattr_static(obj, member)  # Missing seams must fail.
             value = inspect.getattr_static(type(obj), member, None)
             entries[f"dascore.{type(obj).__name__}.{member}"] = _describe(value)
+    # Schemas another package's code reads, from probes; a missing column fails.
+    source = extensions.ArraySource.full((2, 3), 0.0)
+    frame = extensions.Recipe.from_source(source).to_frame()
+    dtypes = " ".join(f"{k}:{v}" for k, v in frame.dtypes.items())
+    entries["dascore.extensions.Recipe.to_frame()"] = f"columns {dtypes}"
+    plan = dc.get_example_spool("random_das").chunk_plan(time=4)
+    for part, columns in PLAN_COLUMNS.items():
+        for column in columns.split():
+            getattr(plan, part).columns.get_loc(column.format(dim=plan.dim))
+            entries[f"dascore.extensions.ChunkPlan.{part}[{column}]"] = "column"
     return "".join(f"{key}\t{value}\n" for key, value in sorted(entries.items()))
 
 

@@ -3,6 +3,7 @@ dascore.Patch._data	attribute
 dascore.Patch._instance_id	attribute
 dascore.Patch._kernel_key	property
 dascore.Patch._provider	attribute
+dascore.Patch._reattach	function(self, out, attrs)
 dascore.Patch._source	attribute
 dascore.Patch._with_backend	function(self, backend)
 dascore.PatchMeta._backend	attribute
@@ -10,8 +11,11 @@ dascore.PatchMeta._instance_id	attribute
 dascore.PatchMeta._kernel_key	attribute
 dascore.PatchMeta._patch_type	attribute
 dascore.PatchMeta._provider	attribute
+dascore.PatchMeta._reattach	function(self, out, attrs)
 dascore.PatchMeta._source	attribute
 dascore.extensions.ArrayBackend	class()
+dascore.extensions.ArrayBackend._check	function(self)
+dascore.extensions.ArrayBackend._native	property
 dascore.extensions.ArraySource	class(path='', format='', version='', key='', windows=(), shape=(), dtype=None, origin_id='', extent=(), filled=False, value=None, offsets=(), chunk_rows=0, mtime_ns=None, size_bytes=None)
 dascore.extensions.BaseCoord	class() bases=ABC abstract=__eq__,__getitem__,__len__,_gap_tolerance,_get_compatible_value,_get_index,_get_index_values,_get_slice_tuple,_identity,_repr_fields,_samples_in,align_to,approx_equal,change_length,convert_units,coord_range,data_id,degenerate,evenly_sampled,get_next_index,get_sample_count,index,max,min,model_dump,ndim,new,order,reduce_coord,reverse_sorted,select,set_units,simplify_units,size,snap,sort,sorted,step_exact,to_summary,update,update_limits
 dascore.extensions.BaseCoord.__eq__	abstract function(self, other)
@@ -149,14 +153,43 @@ dascore.extensions.BaseSpool.update	abstract function(self, *args, **kwargs)
 dascore.extensions.BaseStringCoord	class() bases=BaseCoord abstract=__eq__,__getitem__,__len__,_gap_tolerance,_get_compatible_value,_get_index,_get_index_values,_get_slice_tuple,_identity,_repr_fields,_samples_in,align_to,approx_equal,change_length,convert_units,coord_range,data_id,degenerate,evenly_sampled,get_next_index,get_sample_count,index,max,min,model_dump,ndim,new,order,reduce_coord,reverse_sorted,select,set_units,simplify_units,size,snap,sort,sorted,step_exact,to_summary,update,update_limits
 dascore.extensions.Blank	class(shape, start=None, stop=None)
 dascore.extensions.ChunkPlan	class(outputs, members, dim, value, params=<_HAS_DEFAULT_FACTORY_CLASS>, trim_dims=())
+dascore.extensions.ChunkPlan.members[_modified]	column
+dascore.extensions.ChunkPlan.members[_patch_row]	column
+dascore.extensions.ChunkPlan.members[output_id]	column
+dascore.extensions.ChunkPlan.members[{dim}_max]	column
+dascore.extensions.ChunkPlan.members[{dim}_min]	column
+dascore.extensions.ChunkPlan.outputs[{dim}_max]	column
+dascore.extensions.ChunkPlan.outputs[{dim}_min]	column
+dascore.extensions.ChunkPlan.outputs[{dim}_step]	column
+dascore.extensions.CoordString	class(*, units=None, step=None, shape=(), dtype=None, values)
+dascore.extensions.CoordSummary	class(*, dtype='', min, max, step=None, units=None, dims=(), len=None, data_id=None, step_numerator=None, step_denominator=None, origin_offset=None, grid_origin=None, grid_step=None, grid_count=None, grid_first=None, grid_stride=None, run_count=None, direction=None, runs=None)
+dascore.extensions.GapTolerance	class(count=None, excess=None, seam=False, nearest=False)
+dascore.extensions.GapTolerance.from_user	function(cls, tolerance, name='tolerance', seam=False)
+dascore.extensions.GapTolerance.resolve	function(self, dtype, units, name='tolerance')
 dascore.extensions.Grid	class(origin, step_num, step_den, count, k0=0, phase=0, parent_count=None, stride=1)
 dascore.extensions.Labels	class(id, count, offset=0, stride=1)
+dascore.extensions.LazyArray	class(recipe, chain=None, backend=None)
+dascore.extensions.LazyArray.chain	property
+dascore.extensions.LazyArray.recipe	property
 dascore.extensions.LazyBackend	class(*, compute=<NumpyBackend>)
+dascore.extensions.NumericCoord	class(*, units=None, step=None, shape=(), dtype='', runs, sources=<FrozenDict>)
 dascore.extensions.NumpyBackend	class()
 dascore.extensions.Provider	class(get_coord, get_coord_manager, lazy_array)
 dascore.extensions.Readers	class(get_format, prepare_read, reads)
+dascore.extensions.Recipe	class (opaque)
+dascore.extensions.Recipe.dtype	property
+dascore.extensions.Recipe.from_source	function(cls, source, base_uri='')
+dascore.extensions.Recipe.from_sources	function(cls, sources, starts=None, axis=0, shape=None, base_uri='', dtype=None, cast_via=None)
+dascore.extensions.Recipe.load	function(self)
+dascore.extensions.Recipe.ndim	property
+dascore.extensions.Recipe.shape	property
+dascore.extensions.Recipe.to_frame	function(self)
+dascore.extensions.Recipe.to_frame()	columns ordinal:int64 out_axis:int64 out_start:int64 out_stop:int64 src_axis:int64 src_start:int64 src_extent:int64 base_uri:str path:str format:str version:str key:str origin_id:str dtype:str offsets:str chunk_rows:Int64 mtime_ns:Int64 size_bytes:Int64 cast:str filled:bool value:object
+dascore.extensions.RunRecord	class(count, min, max, step=None)
 dascore.extensions.derive	function(inputs, operation, output=None)
+dascore.extensions.drop_selector_names	function(spec, names)
 dascore.extensions.get_backend	function(backend)
+dascore.extensions.lazy_array	function(recipe)
 dascore.extensions.merge_operation	function(params=None)
 dascore.extensions.operation_context	class()
 dascore.extensions.operation_id	function(name, params, version='1.0')
@@ -164,7 +197,10 @@ dascore.extensions.read_backend	function()
 dascore.extensions.reading_onto	function(backend)
 dascore.extensions.reading_with	function(readers)
 dascore.extensions.register_kernel	function(cls, backend)
+dascore.extensions.requested_selector_names	function(_attrs, _coords, kwargs)
+dascore.extensions.resolve_selector_namespaces	function(known_attrs, known_coords, _attrs=None, _coords=None, kwargs=None)
 dascore.extensions.resolve_tagged_model	function(tag, default=None, source=None)
+dascore.extensions.selector_spec_names	function(spec)
 dascore.extensions.spool_backend	function()
 dascore.extensions.stamp	function(attrs, members, operation, output=None)
 dascore.extensions.window_data_id	function(base, windows, extent)
