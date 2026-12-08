@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any, ClassVar
 
 import numpy as np
@@ -21,7 +22,7 @@ from dascore.utils.array_api import (
     warn_numpy_fallback,
 )
 from dascore.utils.docs import compose_docstring
-from dascore.utils.misc import _get_nullish, iterate
+from dascore.utils.misc import _get_nullish, iterate, suppress_warnings
 from dascore.utils.patch import get_dim_axis_value
 from dascore.utils.time import dtype_time_like
 
@@ -71,6 +72,13 @@ def _reduce_meta(meta, dim, dim_reduce):
     return meta, tuple(steps)
 
 
+@lru_cache
+def _reduced_dtype(func: Callable, dtype: np.dtype) -> np.dtype:
+    """Return the dtype `func` reduces one zero sample of `dtype` to."""
+    with suppress_warnings():
+        return np.asarray(func(np.zeros(1, dtype), axis=0)).dtype
+
+
 class _Reduction(PatchProcessor):
     """Reduce the data along dimensions with one aggregator."""
 
@@ -90,8 +98,12 @@ class _Reduction(PatchProcessor):
 
     def get_dtype(self, dtype):
         """Return the dtype the aggregator makes of one sample of `dtype`."""
-        probe = self._reducer()(np.zeros(1, _as_numpy_dtype(dtype)), axis=0)
-        return _result_dtype(np.asarray(probe).dtype, like=dtype)
+        try:
+            made = _reduced_dtype(self._reducer(), _as_numpy_dtype(dtype))
+        except Exception:
+            # One the probe cannot run is left for the run to refuse.
+            return dtype
+        return _result_dtype(made, like=dtype)
 
     def kernel(self, data, *, steps):
         """Return the data reduced along each axis in turn."""
@@ -166,11 +178,6 @@ class Aggregate(_Reduction):
     def _reducer(self) -> Callable:
         """Return the aggregator a method names, or the method itself."""
         return _AGG_FUNCS.get(self.method, self.method)
-
-    def get_dtype(self, dtype):
-        """Return the dtype a named aggregator makes; a function's is not known."""
-        # A function given as the method need not take a single sample.
-        return super().get_dtype(dtype) if isinstance(self.method, str) else dtype
 
 
 class _Shortcut(_Reduction):

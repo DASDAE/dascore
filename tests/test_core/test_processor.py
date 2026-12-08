@@ -1969,8 +1969,10 @@ class TestLazyRefusal:
             lambda x: x.normalize("time"),
             lambda x: x.detrend("time"),
             lambda x: x.sobel_filter("time"),
+            # The method is never checked, so the lazy refusal comes first.
+            lambda x: x.aggregate("time", method="bogus"),
         ),
-        ids=("seam", "array_api_kernel", "numpy_kernel", "filter"),
+        ids=("seam", "array_api_kernel", "numpy_kernel", "filter", "aggregate"),
     )
     def test_refused(self, unwritten, run):
         """The error is the lazy one, and names a way out."""
@@ -2331,6 +2333,7 @@ _DTYPES = "int32 uint8 bool float16 float32 float64 complex64 complex128".split(
 # The operations MATRIX_CALLS does not reach, called on a longer patch.
 _MORE_CALLS = (
     lambda p: p.adaptive_spectral_filter(time=32, distance=4, samples=True),
+    lambda p: p.aggregate("time", method=np.nanmean),
     lambda p: p.append_dims(new=2),
     lambda p: p.update_attrs(data_units="m").convert_units("ft"),
     lambda p: p.decimate(time=2),
@@ -2339,6 +2342,8 @@ _MORE_CALLS = (
     lambda p: p.envelope("time"),
     lambda p: p.fbe(time=(10, 20), window=0.1),
     lambda p: p.hilbert("time"),
+    # Along datetimes, whose spacing is a float64 scalar.
+    lambda p: p.integrate("time", definite=True),
     lambda p: p.isel(time=slice(0, 10)),
     lambda p: p.kurtosis(time=10, samples=True),
     lambda p: p.mean("distance").make_broadcastable_to((3, p.shape[1])),
@@ -2382,7 +2387,7 @@ def swept():
         out = run(self, patch)
         if isinstance(out, dc.Patch):
             stated = self._resolved(patch.drop_data())[0].dtype
-            found.append((type(self), patch.dtype, stated, out.dtype))
+            found.append((self, patch.dtype, stated, out.dtype))
         return out
 
     square = differential_check.make_arrays()["float64"]
@@ -2409,8 +2414,8 @@ class TestStatedDtype:
     def test_stated_is_made(self, swept):
         """The dtype the metadata states is the one the kernel computes."""
         wrong = {
-            (cls.__name__, str(given), str(stated), str(made))
-            for cls, given, stated, made in swept
+            (type(op).__name__, str(given), str(stated), str(made))
+            for op, given, stated, made in swept
             if stated != made
         }
         assert not wrong
@@ -2421,3 +2426,9 @@ class TestStatedDtype:
         owners = {getattr(x, "__processor__", None) for x in methods}
         computing = {x.name for x in owners - {None} if x.kernel_for("numpy")}
         assert computing <= {x.name for x, *_ in swept}
+
+    def test_get_dtype_answers_every_dtype(self, swept):
+        """A `get_dtype` which raised would drop that dtype from the sweep."""
+        for op, *_ in swept:
+            for dtype in _DTYPES:
+                op.get_dtype(np.dtype(dtype))

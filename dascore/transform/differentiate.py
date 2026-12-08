@@ -10,7 +10,7 @@ import numpy as np
 from dascore.compat import is_array
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
-from dascore.utils.array_api import _float_dtype
+from dascore.utils.array_api import _makes_floats
 from dascore.utils.misc import broadcast_for_index, iterate, optional_import
 from dascore.utils.patch import (
     _get_data_type_from_dims,
@@ -85,9 +85,7 @@ class _Derivative(PatchProcessor):
 
     name = None
 
-    def get_dtype(self, dtype):
-        """Return the dtype of the data made floats."""
-        return _float_dtype(dtype)
+    get_dtype = _makes_floats
 
     def numpy_kernel(self, data, *, axes, spacing, step):
         """Return the derivative of the data along the axes."""

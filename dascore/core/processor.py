@@ -155,8 +155,8 @@ class PatchProcessor(DascoreBaseModel):
     - `get_metadata(meta)`: the result's metadata and the arguments `kernel`
       needs, worked out together from metadata alone. Deriving the one
       usually computes the other.
-    - `get_dtype(dtype)`: the result's dtype, given the data's, for an
-      operation whose `get_metadata` does not state it.
+    - `get_dtype(dtype)`: the result's dtype, given the data's, used when
+      `get_metadata` leaves the dtype as the data's.
     - `kernel(data, **plan)`: the array computation. None of it may see a
       patch, so a chain of kernels can be compiled.
     - `numpy_kernel(data, **plan)`: a numpy, scipy or numba computation.
@@ -500,8 +500,9 @@ class PatchProcessor(DascoreBaseModel):
         Return the dtype of the result, given the dtype of the data.
 
         Asked whenever the metadata is worked out, so it reads only the
-        dtype and the operation's own fields. A dtype `get_metadata` states
-        wins over it. The default keeps the dtype.
+        dtype and the operation's own fields. It applies whenever
+        `get_metadata` leaves the dtype as the data's, even by stating it.
+        The default keeps the dtype.
 
         Examples
         --------

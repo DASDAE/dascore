@@ -455,3 +455,10 @@ class TestIdxMaxMin:
         assert np.array_equal(np.asarray(out.data), values[data.argmax(axis=1)])
         # The fallback converts back, so the caller keeps its backend.
         assert not isinstance(out.data, np.ndarray)
+
+    def test_backend_without_the_coord_dtype_raises(self, random_patch):
+        """A backend which cannot hold datetimes says so."""
+        xps = pytest.importorskip("array_api_strict")
+        patch = random_patch.new(data=xps.asarray(np.asarray(random_patch.data)))
+        with pytest.raises(TypeError, match="does not support the dtype"):
+            patch.idxmax("time")

@@ -38,6 +38,7 @@ from dascore.utils.array import _apply_binary_ufunc
 from dascore.utils.array_api import (
     _as_numpy_dtype,
     _float_dtype,
+    _makes_floats,
     _result_dtype,
     array_namespace,
     asarray_like,
@@ -1075,9 +1076,7 @@ class Standardize(PatchProcessor):
         """Return the metadata as it is, and the axis to standardize along."""
         return meta, {"axis": meta.get_axis(self.dim)}
 
-    def get_dtype(self, dtype):
-        """Return the dtype of the data made floats."""
-        return _float_dtype(dtype)
+    get_dtype = _makes_floats
 
     def kernel(self, data, *, axis):
         """Return the data centred and scaled along its dimension."""
@@ -1711,9 +1710,7 @@ class Demedian(PatchProcessor):
         """Return the axis to remove the median along."""
         return meta, {"axis": meta.get_axis(self.dim)}
 
-    def get_dtype(self, dtype):
-        """Return the dtype of the data made floats."""
-        return _float_dtype(dtype)
+    get_dtype = _makes_floats
 
     def numpy_kernel(self, data, *, axis):
         """Return the data with the NaN-ignoring median of each slice removed."""
@@ -1780,9 +1777,7 @@ class Demean(PatchProcessor):
         """Return the metadata as it is, and the axis to demean along."""
         return meta, {"axis": meta.get_axis(self.dim)}
 
-    def get_dtype(self, dtype):
-        """Return the dtype of the data made floats."""
-        return _float_dtype(dtype)
+    get_dtype = _makes_floats
 
     def kernel(self, data, *, axis):
         """Return the data with the mean of each slice taken out."""

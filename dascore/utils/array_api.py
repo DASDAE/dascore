@@ -518,7 +518,11 @@ def _result_dtype(dtype, *promote, real: bool = False, like=None):
     if isinstance(like, np.dtype):
         return out
     # Another backend's dtypes are named as numpy's are, in its own package.
-    return getattr(import_module(type(like).__module__.split(".")[0]), out.name)
+    module = import_module(type(like).__module__.split(".")[0])
+    if (found := getattr(module, out.name, None)) is None:
+        msg = f"The {module.__name__} namespace does not support the dtype '{out}'"
+        raise TypeError(msg)
+    return found
 
 
 def _float64_unless(dtype, kept: str):
@@ -539,3 +543,8 @@ def _float_dtype(dtype, *promote):
     """
     floats = _float64_unless(dtype, np.typecodes["AllFloat"])
     return _result_dtype(floats, *promote, like=dtype)
+
+
+def _makes_floats(self, dtype):
+    """Return the dtype of the data made floats: a `get_dtype` to assign."""
+    return _float_dtype(dtype)

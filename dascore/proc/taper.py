@@ -14,7 +14,7 @@ from dascore.core.processor import PatchProcessor, _position_free_if_relative
 from dascore.exceptions import ParameterError
 from dascore.proc.basic import _as_float, _scale_by
 from dascore.units import Quantity
-from dascore.utils.array_api import _float_dtype, array_namespace
+from dascore.utils.array_api import _makes_floats, array_namespace
 from dascore.utils.docs import compose_docstring
 from dascore.utils.misc import broadcast_for_index
 from dascore.utils.patch import _refuse_segments, get_dim_axis_value
@@ -70,9 +70,7 @@ class _Envelope(PatchProcessor):
 
     name = None
 
-    def get_dtype(self, dtype):
-        """Return the dtype of the data made floats."""
-        return _float_dtype(dtype)
+    get_dtype = _makes_floats
 
     def kernel(self, data, *, env):
         """Return the data times the envelope, keeping float data's dtype."""
@@ -167,9 +165,7 @@ class Taper(PatchProcessor):
             plan["tail"] = ramp[indexer]
         return meta, plan
 
-    def get_dtype(self, dtype):
-        """Return the dtype of the data made floats."""
-        return _float_dtype(dtype)
+    get_dtype = _makes_floats
 
     def kernel(self, data, *, axis, start, stop, head, tail):
         """Return the data with its ends scaled by the ramps, as floats."""
