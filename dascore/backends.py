@@ -190,10 +190,12 @@ class ArrayBackend(BaseModel, ABC):
         """
         Return one box of a lazy array, computed by a run of its steps.
 
-        Each step is run in turn, and what it makes is held as one of the
-        backend's arrays before the next. A backend which compiles a chain
-        overrides this: the steps say what to run and what the compiled
-        chain is specialized to, and the backend caches what it compiled.
+        A [`Pipeline`](`dascore.Pipeline`) hands its runs of steps here too,
+        each given the whole of a patch's array. Each step is run in turn,
+        and what it makes is held as one of the backend's arrays before the
+        next. A backend which compiles a chain overrides this: the steps say
+        what to run and what the compiled chain is specialized to, and the
+        backend caches what it compiled.
         An override keeps the check of shapes and dtypes by running each
         step with `Step.run`, or checking it with `Step.check`. A step with
         no kernel for the library goes through NumPy and is never handed

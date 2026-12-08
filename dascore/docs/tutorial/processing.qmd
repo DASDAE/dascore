@@ -160,7 +160,7 @@ See the [whitening recipe](../recipes/whiten.qmd) for [`Patch.whiten`](`dascore.
 
 # Pipelines
 
-A [`Pipeline`](`dascore.Pipeline`) records patch operations to run later. Most methods above, though not `window`, have a pipeline method of the same name, which returns a new pipeline with that step added. Calling the pipeline on a patch runs the steps in turn, which gives what chaining the methods gives, history included.
+A [`Pipeline`](`dascore.Pipeline`) records patch operations to run later. Most methods above, though not `window`, have a pipeline method of the same name, which returns a new pipeline with that step added. Calling the pipeline on a patch gives what chaining the methods gives, history included. It checks each run of steps against the patch's metadata before computing any of it, so a mistake late in the pipeline raises before the early steps spend time on the data.
 
 ```{python}
 pipe = dc.Pipeline().detrend("time").taper(time=0.05)
@@ -177,7 +177,11 @@ meta = bandpass_pipe(patch.drop_data())
 assert meta.shape == filtered.shape
 ```
 
-A step whose metadata depend on the data, such as `dropna`, cannot run on metadata alone. A pipeline is a function of a patch, so [`Spool.map`](`dascore.core.spool.Spool.map`) runs one on every patch of a spool:
+A step whose metadata depend on the data, such as `dropna`, cannot run on metadata alone; on a patch it runs by itself, and the steps after it are checked against its result.
+
+Each run of steps is handed to the patch's [array backend](`dascore.backends.ArrayBackend.run_chain`) as one chain. A backend which compiles chains compiles a pipeline's runs, and reuses what it compiled for patches of the same shapes and dtypes, as the patches of a spool usually are.
+
+A pipeline is a function of a patch, so [`Spool.map`](`dascore.core.spool.Spool.map`) runs one on every patch of a spool:
 
 ```{python}
 spool = dc.get_example_spool()

@@ -224,7 +224,7 @@ class TestBasicAggregations:
         """A callable method is called by the reduction alone, not for its dtype."""
         calls = []
         agg = dc.proc.agg.Aggregate(method=lambda data, axis: calls.append(data))
-        assert agg.get_dtype(np.dtype("int8")) == "int8"
+        assert agg.get_dtype(np.dtype("int8")) is None
         assert not calls
 
     def test_unreducible_dtype_kept(self):

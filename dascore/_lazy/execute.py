@@ -219,6 +219,9 @@ class Step:
     """
     One step of a lazy array's chain, for one box, as a backend runs it.
 
+    A [`Pipeline`](`dascore.Pipeline`) builds them for the whole of a
+    patch's array, with no contract.
+
     [`ArrayBackend.run_chain`](`dascore.backends.ArrayBackend.run_chain`)
     is handed the steps, so a backend which compiles a chain needs nothing
     else of DASCore: `dascore._lazy.execute.Step.run` runs one,
@@ -564,10 +567,18 @@ def compute(array: LazyArray, box: Box) -> np.ndarray:
             array.chain, needed[:-1], needed[1:], strict=True
         )
     ]
-    # A step with no kernel for the library is run by itself, with the
-    # backend's chain run up to it and on from it: a backend never sees a
-    # step which goes through NumPy. It was let through, or refused, when
-    # it was chained, so it is not asked again for each box.
+    return run_steps(backend, steps, data)
+
+
+def run_steps(backend: ArrayBackend, steps: Sequence[Step], data):
+    """
+    Run steps on one of a backend's arrays, each run of them by `run_chain`.
+
+    A step with no kernel for the library is run by itself, with the
+    backend's chain run up to it and on from it: a backend never sees a
+    step which goes through NumPy. Its conversion was let through, or
+    refused, when the step was planned, so it is not asked about again.
+    """
     names = [_converted(x.processor, backend) for x in steps]
     for name, group in groupby(zip(names, steps, strict=True), key=lambda x: x[0]):
         section = [x for _, x in group]
