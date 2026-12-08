@@ -503,6 +503,12 @@ def _as_numpy_dtype(dtype) -> np.dtype:
     return np.dtype(str(dtype).rsplit(".", 1)[-1])
 
 
+def _same_dtype(first, second) -> bool:
+    """Return whether two dtypes, of any backend, are one but for byte order."""
+    first, second = (_as_numpy_dtype(x).newbyteorder("=") for x in (first, second))
+    return first == second
+
+
 def _result_dtype(dtype, *promote, real: bool = False, like=None):
     """
     Return the dtype a kernel gives `dtype` data, in their backend.
@@ -536,8 +542,12 @@ def _float_dtype(dtype, *promote):
 
 
 def _single_or_double(dtype):
-    """Return the dtype scipy.signal filters and fits give: float16 becomes float64."""
-    return np.dtype(np.float64) if dtype == np.float16 else _float_dtype(dtype)
+    """Return the dtype scipy.signal's filters and fits give data of `dtype`."""
+    # scipy keeps single and double precision, real or complex, in either
+    # byte order, and makes double of anything else, long double included.
+    if _as_numpy_dtype(dtype).char in "fdFD":
+        return _float_dtype(dtype)
+    return np.dtype(np.float64)
 
 
 def _scaled_dtype(dtype, *factors):

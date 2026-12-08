@@ -35,7 +35,12 @@ from dascore.units import (
     percent,
     quant_sequence_to_quant_array,
 )
-from dascore.utils.array_api import _result_dtype, array_namespace, asarray_like
+from dascore.utils.array_api import (
+    _as_numpy_dtype,
+    _result_dtype,
+    array_namespace,
+    asarray_like,
+)
 from dascore.utils.docs import compose_docstring
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import (
@@ -190,7 +195,7 @@ class PassFilter(PatchProcessor):
         sr = get_dim_sampling_rate(meta, dim)
         # get nyquist and low/high in terms of nyquist
         sos = _get_sos(sr, filt_min, filt_max, self.corners)
-        if meta.dtype == np.float32:
+        if _as_numpy_dtype(meta.dtype) == np.float32:
             sos = sos.astype(np.float32, copy=False)
         return meta, {"axis": axis, "sos": sos}
 
@@ -518,8 +523,8 @@ class SavgolFilter(_WindowFilter):
         return _reach(mode, widths, dtype)
 
     def get_dtype(self, dtype):
-        """Return the dtype scipy's filter gives."""
-        return dtype if dtype.char in "fd" else np.dtype(np.float64)
+        """Return the dtype scipy's filter gives, which widens big-endian float32."""
+        return dtype if dtype in (np.float32, np.float64) else np.dtype(np.float64)
 
     def numpy_kernel(self, data, *, size, axes):
         """Return the data filtered along each axis in turn."""

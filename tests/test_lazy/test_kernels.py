@@ -118,6 +118,14 @@ class TestEachOperation:
         assert out.attrs.data_id == eager.attrs.data_id
         assert_same(out, eager)
 
+    @pytest.mark.parametrize("name", DECLARED)
+    def test_big_endian(self, tmp_path, name):
+        """Byte order is no part of a dtype: big-endian data compute as stated."""
+        values = _values(dc.get_example_patch().shape, ">c8")
+        lazy = lazy_patch(stored_patch(tmp_path, values))
+        eager = getattr(lazy.load(), name)()
+        _assert_close(getattr(lazy, name)().load().data, eager.data)
+
     @pytest.mark.parametrize("dtype", ("int16", "float32", "bool"))
     @pytest.mark.parametrize("name", ("real", "conj"))
     def test_no_op_on_real(self, stored, gone, name, dtype):

@@ -230,6 +230,13 @@ class TestPassFilter:
         assert out.data.dtype == np.float32
         assert not np.any(pd.isnull(out.data))
 
+    def test_float32_on_another_backend(self, random_patch):
+        """Float32 data stay float32 on another backend too, as stated."""
+        xp = pytest.importorskip("array_api_strict")
+        data = xp.asarray(np.asarray(random_patch.data, dtype=np.float32))
+        out = random_patch.new(data=data).pass_filter(time=(None, 20))
+        assert out.dtype == xp.float32
+
 
 class TestPassFilterPeriodBand:
     """Period bounds keep the same band whether one- or two-sided (s07-F1)."""

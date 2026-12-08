@@ -194,6 +194,14 @@ class TestPointwiseMetadataDtype:
         stated, _ = processor.get_metadata(patch.drop_data())
         assert stated.dtype == getattr(patch, name)().dtype
 
+    @pytest.mark.parametrize("dtype", ("int16", "uint16", "bool"))
+    def test_angle_on_another_backend(self, random_patch, dtype):
+        """An array library's angle is in NumPy's dtype, which metadata states."""
+        xp = pytest.importorskip("array_api_strict")
+        patch = self._of_dtype(random_patch, dtype)
+        out = patch.new(data=xp.asarray(patch.data)).angle()
+        assert out.dtype == getattr(xp, str(patch.angle().dtype))
+
     @pytest.mark.parametrize("dtype", ("int16", "float32", "bool"))
     def test_real_of_real_is_a_no_op(self, random_patch, dtype):
         """Stating the dtype keeps real data a no-op, and its id with it."""

@@ -644,14 +644,8 @@ class Angle(PatchProcessor):
     position_free = True
 
     def get_metadata(self, meta):
-        """
-        The angle is real, and floating point for integer and bool data.
-
-        Numpy's own promotion, worked out on an empty array of the dtype:
-        it is not one rule, since bool goes to float64 and int8 to float16.
-        """
-        empty = np.empty(0, _as_numpy_dtype(meta.dtype))
-        return _with_dtype(meta, _result_dtype(np.angle(empty).dtype, like=meta.dtype))
+        """The angle is real, and floating point for integer and bool data."""
+        return _with_dtype(meta, _angle_dtype(meta.dtype))
 
     def chunk_contract(self, dtype, plan):
         """Each sample's angle needs only that sample."""
@@ -666,8 +660,20 @@ class Angle(PatchProcessor):
         xp = array_namespace(data)
         if xp.isdtype(data.dtype, "complex floating"):
             return xp.atan2(xp.imag(data), xp.real(data))
-        real = _as_float(data)
+        # In the dtype numpy's angle gives, which another library may not.
+        real = xp.astype(data, _angle_dtype(data.dtype), copy=False)
         return xp.atan2(xp.zeros_like(real), real)
+
+
+def _angle_dtype(dtype):
+    """
+    Return the dtype numpy's angle gives data of a dtype, in their backend.
+
+    Numpy's own promotion, worked out on an empty array of the dtype:
+    it is not one rule, since bool goes to float64 and int8 to float16.
+    """
+    empty = np.empty(0, _as_numpy_dtype(dtype))
+    return _result_dtype(np.angle(empty).dtype, like=dtype)
 
 
 @compose_docstring(sample_explanation=samples_arg_description)

@@ -31,6 +31,7 @@ from dascore.units import Quantity, _quantities_equal, invert_quantity, percent
 from dascore.utils.array_api import (
     _as_numpy_dtype,
     _result_dtype,
+    _single_or_double,
     array_namespace,
     asarray_like,
 )
@@ -903,9 +904,7 @@ class Stft(PatchProcessor):
         cycles = [values * step for values, step in zip(freqs, steps)]
         plan |= {"nffts": nffts, "steps": steps, "cycles": cycles, "real": real}
         # scipy's detrend computes in double unless the data are single or double.
-        tiles = meta.dtype
-        if self.detrend and _as_numpy_dtype(tiles).char not in "fdFD":
-            tiles = np.dtype(np.float64)
+        tiles = _single_or_double(meta.dtype) if self.detrend else meta.dtype
         dtype = _result_dtype(tiles, np.complex64, like=meta.dtype)
         return meta.new(coords=cm, attrs=attrs, dtype=dtype), plan
 
