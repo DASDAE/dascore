@@ -61,6 +61,8 @@ from dascore.exceptions import LazyOperationError, ParameterError
 from dascore.models.base import DascoreBaseModel, model_values
 from dascore.utils.array_api import (
     LAZY_BACKEND,
+    _as_numpy_dtype,
+    _result_dtype,
     asarray_like,
     backend_name,
     to_numpy,
@@ -499,10 +501,11 @@ class PatchProcessor(DascoreBaseModel):
         """
         Return the dtype of the result, given the dtype of the data.
 
-        Asked whenever the metadata is worked out, so it reads only the
-        dtype and the operation's own fields. It applies whenever
-        `get_metadata` leaves the dtype as the data's, even by stating it.
-        The default keeps the dtype.
+        Both are NumPy dtypes. Asked only where the dtype is needed before the
+        data are read, as on a lazy patch, so it reads only the dtype and the
+        operation's own fields. It applies when `get_metadata` leaves the
+        dtype as the data's, even if it states that dtype outright, and not to
+        a dtype NumPy cannot name. The default keeps it.
 
         Examples
         --------
@@ -525,11 +528,14 @@ class PatchProcessor(DascoreBaseModel):
         return dtype
 
     def _resolved(self, meta: dc.PatchMeta) -> tuple[dc.PatchMeta, dict[str, Any]]:
-        """Return `get_metadata`'s result, in `get_dtype`'s dtype unless it set one."""
+        """Return `get_metadata`'s result, with `get_dtype` for a dtype it kept."""
         out, plan = self.get_metadata(meta)
-        if out.dtype == meta.dtype:
-            dtype = self.get_dtype(meta.dtype)
-            out = out if dtype == out.dtype else out.new(dtype=dtype)
+        try:
+            given, stated = _as_numpy_dtype(meta.dtype), _as_numpy_dtype(out.dtype)
+        except TypeError:  # a dtype NumPy has no name for, as torch's bfloat16
+            return out, plan
+        if stated == given and (dtype := self.get_dtype(given)) != given:
+            out = out.new(dtype=_result_dtype(dtype, like=meta.dtype))
         return out, plan
 
     def reconcile(self, data, out: dc.PatchMeta, meta: dc.PatchMeta) -> dc.PatchMeta:
@@ -617,7 +623,9 @@ class PatchProcessor(DascoreBaseModel):
         name = None if meta._backend is None else meta._backend.name
         _load_plugins(meta._kernel_key, name)
         self.check(patch)
-        out, plan = self._resolved(meta)
+        # An eager result takes its kernel's dtype; only a lazy one needs it stated.
+        lazy = meta._kernel_key == LAZY_BACKEND
+        out, plan = self._resolved(meta) if lazy else self.get_metadata(meta)
         plan = _checked_plan(self, plan)
         # Resolved from the metadata, so an operation with no kernel is
         # settled before anything asks the patch for its data.

@@ -220,6 +220,18 @@ class TestBasicAggregations:
         assert len(coord) == 1
         assert coord.values[0] == _AGG_FUNCS[name](values)
 
+    def test_a_callable_runs_once(self, random_patch):
+        """A callable method is called by the reduction alone."""
+        shapes = []
+
+        def total(data, axis):
+            shapes.append(data.shape)
+            return np.sum(data, axis=axis)
+
+        random_patch.aggregate("time", method=total)
+        assert dc.proc.agg.Aggregate(method=total).get_dtype(np.dtype("int8")) == "int8"
+        assert shapes == [random_patch.shape]
+
     def test_dim_reduce_distance(self, random_patch):
         """Ensure non-time dims also work."""
         out = random_patch.aggregate(dim="distance", method="mean", dim_reduce=np.var)
@@ -460,5 +472,5 @@ class TestIdxMaxMin:
         """A backend which cannot hold datetimes says so."""
         xps = pytest.importorskip("array_api_strict")
         patch = random_patch.new(data=xps.asarray(np.asarray(random_patch.data)))
-        with pytest.raises(TypeError, match="does not support the dtype"):
+        with pytest.raises(TypeError, match="no counterpart in array_api_strict"):
             patch.idxmax("time")

@@ -760,10 +760,7 @@ class Normalize(PatchProcessor):
         )
         return meta, {"axis": axis, "window": int(window.size[0])}
 
-    def get_dtype(self, dtype):
-        """Return floats; a window's scipy filters widen float16 too."""
-        widened = () if self.window is None else (np.float32,)
-        return _float_dtype(dtype, *widened)
+    get_dtype = _makes_floats
 
     def kernel(self, data, *, axis, window=None):
         """Return the data with each slice, or window, divided by its norm."""
@@ -1635,8 +1632,8 @@ class Full(PatchProcessor):
     data_type = ""
 
     def get_dtype(self, dtype):
-        """Return the fill value's dtype."""
-        return _result_dtype(np.asarray(self.fill_value).dtype, like=dtype)
+        """Return the fill value's dtype, which the data are written in."""
+        return np.asarray(self.fill_value).dtype
 
     def kernel(self, data):
         """Return an array of the data's shape holding only the fill value."""

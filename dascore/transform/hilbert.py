@@ -12,11 +12,23 @@ from dascore.constants import DIM_REDUCE_DOCS
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
 from dascore.proc.basic import _as_float
-from dascore.utils.array_api import _float_dtype, array_namespace, asarray_like
+from dascore.utils.array_api import array_namespace, asarray_like
 from dascore.utils.docs import compose_docstring
 from dascore.utils.imports import lazy_import
 
 scipy_hilbert = lazy_import("scipy.signal", "hilbert")
+
+
+def _analytic_dtype(dtype, xp=np):
+    """Return the dtype of the analytic signal of real `dtype` data, as scipy's."""
+    # scipy's FFT computes float16 in single precision too.
+    single = xp.isdtype(dtype, "real floating") and xp.finfo(dtype).bits <= 32
+    return xp.complex64 if single else xp.complex128
+
+
+def _amplitude_dtype(self, dtype):
+    """Return the real dtype of the analytic signal: a `get_dtype` to assign."""
+    return np.finfo(_analytic_dtype(dtype)).dtype
 
 
 def analytic_signal(data, axis: int):
@@ -33,7 +45,7 @@ def analytic_signal(data, axis: int):
     # A chunked (dask) array transforms along one chunk only.
     if hasattr(data, "rechunk"):
         data = data.rechunk({axis: -1})
-    single = data.dtype == xp.float32
+    single = _analytic_dtype(data.dtype, xp) == xp.complex64
     size = data.shape[axis]
     weights = np.zeros(size, dtype=np.float32 if single else np.float64)
     weights[0] = 1
@@ -95,8 +107,8 @@ class Hilbert(PatchProcessor):
         return meta, {"axis": meta.get_axis(self.dim)}
 
     def get_dtype(self, dtype):
-        """Return the complex dtype of the FFT of the data."""
-        return _float_dtype(dtype, np.float32, 1j)
+        """Return the complex dtype of the analytic signal."""
+        return np.dtype(_analytic_dtype(dtype))
 
     def numpy_kernel(self, data, *, axis):
         """Return the analytic signal along the axis."""
@@ -139,9 +151,7 @@ class Envelope(Hilbert):
 
     data_type = "envelope"
 
-    def get_dtype(self, dtype):
-        """Return the real dtype of the FFT of the data."""
-        return _float_dtype(dtype, np.float32)
+    get_dtype = _amplitude_dtype
 
     def numpy_kernel(self, data, *, axis):
         """Return the magnitude of the analytic signal along the axis."""
@@ -277,9 +287,7 @@ class PhaseWeightedStack(PatchProcessor):
         cm = cm.update(**{stack_dim: new_coord})
         return meta.new(coords=cm), plan
 
-    def get_dtype(self, dtype):
-        """Return the real dtype of the FFT of the data, which weights the stack."""
-        return _float_dtype(dtype, np.float32)
+    get_dtype = _amplitude_dtype
 
     def numpy_kernel(self, data, *, transform_axis, stack_axis, squeeze):
         """Return the phase weighted stack, through scipy's Hilbert transform."""

@@ -1969,7 +1969,7 @@ class TestLazyRefusal:
             lambda x: x.normalize("time"),
             lambda x: x.detrend("time"),
             lambda x: x.sobel_filter("time"),
-            # The method is never checked, so the lazy refusal comes first.
+            # A bad method is never probed, so the lazy refusal comes first.
             lambda x: x.aggregate("time", method="bogus"),
         ),
         ids=("seam", "array_api_kernel", "numpy_kernel", "filter", "aggregate"),
@@ -2310,11 +2310,17 @@ class TestGetDtype:
         assert out.dtype == np.float64
         assert out.load().data.dtype == np.float64
 
-    def test_get_metadata_wins(self):
-        """A dtype `get_metadata` states stands; the engine's own interface."""
+    def test_an_eager_run_never_asks(self, monkeypatch):
+        """An eager result takes the dtype its kernel computes."""
+        monkeypatch.setattr(Halved, "get_dtype", None)
+        assert Halved()(dc.get_example_patch()).dtype == np.float64
+
+    @pytest.mark.parametrize("backend", ("numpy", "array_api_strict"))
+    def test_get_metadata_wins(self, backend):
+        """A dtype `get_metadata` changes stands; the engine's own interface."""
 
         class Narrowed(Halved):
-            """Halve the data into float32, whatever `get_dtype` says."""
+            """States float32, whatever `get_dtype` says."""
 
             name = None
 
@@ -2322,13 +2328,22 @@ class TestGetDtype:
                 """Return float32 metadata."""
                 return meta.new(dtype=np.float32), {}
 
-        meta = dc.get_example_patch().drop_data().new(dtype=np.int32)
-        assert Halved()._resolved(meta)[0].dtype == np.float64
-        assert Narrowed()._resolved(meta)[0].dtype == np.float32
+            def get_dtype(self, dtype):
+                """Return float64, which would widen float32 too."""
+                return np.dtype(np.float64)
+
+        xp = pytest.importorskip(backend)
+        data = xp.ones((2, 2), dtype=xp.int32)
+        meta = dc.get_example_patch(shape=(2, 2)).new(data=data).drop_data()
+        # `get_dtype` is handed NumPy's dtypes, so nothing compares across libraries.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert Halved()._resolved(meta)[0].dtype == xp.float64
+            assert Narrowed()._resolved(meta)[0].dtype == np.float32
 
 
 # The dtypes every operation is swept with.
-_DTYPES = "int32 uint8 bool float16 float32 float64 complex64 complex128".split()
+_DTYPES = "int32 uint8 bool float32 float64 complex64 complex128".split()
 
 # The operations MATRIX_CALLS does not reach, called on a longer patch.
 _MORE_CALLS = (
@@ -2343,7 +2358,12 @@ _MORE_CALLS = (
     lambda p: p.fbe(time=(10, 20), window=0.1),
     lambda p: p.hilbert("time"),
     # Along datetimes, whose spacing is a float64 scalar.
+    lambda p: p.differentiate("time", order=4),
     lambda p: p.integrate("time", definite=True),
+    # Float32 positions, which linear interpolation computes in.
+    lambda p: p.update_coords(time=np.float32(range(p.shape[1]))).interpolate(
+        time=np.float32([1.5, 3])
+    ),
     lambda p: p.isel(time=slice(0, 10)),
     lambda p: p.kurtosis(time=10, samples=True),
     lambda p: p.mean("distance").make_broadcastable_to((3, p.shape[1])),

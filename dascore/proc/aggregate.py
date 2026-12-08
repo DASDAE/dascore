@@ -13,7 +13,6 @@ from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
 from dascore.utils.array import _apply_reduction, is_numpy
 from dascore.utils.array_api import (
-    _as_numpy_dtype,
     _result_dtype,
     array_namespace,
     asarray_like,
@@ -74,7 +73,7 @@ def _reduce_meta(meta, dim, dim_reduce):
 
 @lru_cache
 def _reduced_dtype(func: Callable, dtype: np.dtype) -> np.dtype:
-    """Return the dtype `func` reduces one zero sample of `dtype` to."""
+    """Return the dtype `func`, DASCore's or NumPy's own, reduces `dtype` to."""
     with suppress_warnings():
         return np.asarray(func(np.zeros(1, dtype), axis=0)).dtype
 
@@ -97,13 +96,16 @@ class _Reduction(PatchProcessor):
         return out, {"steps": steps}
 
     def get_dtype(self, dtype):
-        """Return the dtype the aggregator makes of one sample of `dtype`."""
-        try:
-            made = _reduced_dtype(self._reducer(), _as_numpy_dtype(dtype))
-        except Exception:
-            # One the probe cannot run is left for the run to refuse.
+        """Return the dtype the aggregator makes of `dtype`; a user's keeps it."""
+        func = self._reducer()
+        # A user's aggregator is called by the kernel alone, and not kept.
+        own = getattr(func, "__module__", "") == "numpy" or func in _AGG_FUNCS.values()
+        if not own:
             return dtype
-        return _result_dtype(made, like=dtype)
+        try:
+            return _reduced_dtype(func, dtype)
+        except Exception:  # the kernel refuses what the probe fails on
+            return dtype
 
     def kernel(self, data, *, steps):
         """Return the data reduced along each axis in turn."""

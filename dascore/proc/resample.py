@@ -13,12 +13,7 @@ import dascore.compat as compat
 from dascore.core.processor import PatchProcessor, _via_numpy
 from dascore.exceptions import FilterValueError, ParameterError
 from dascore.units import get_filter_units
-from dascore.utils.array_api import (
-    _float64_unless,
-    _float_dtype,
-    _result_dtype,
-    array_namespace,
-)
+from dascore.utils.array_api import _float_dtype, array_namespace
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch import (
@@ -129,7 +124,7 @@ class Decimate(_DecimateFields):
 
     def get_dtype(self, dtype):
         """Return the dtype scipy's decimate gives, when it filters."""
-        return _float64_unless(dtype, "fdgFDG") if self.filter_type else dtype
+        return _float_dtype(dtype) if self.filter_type else dtype
 
     def numpy_kernel(self, data, *, axis, factor, slices):
         """Return the data filtered and decimated by scipy, or sliced."""
@@ -263,13 +258,14 @@ class Interpolate(PatchProcessor):
         updates = {dim: (cm.dim_map[dim], coord_new)}
         updates |= _interpolate_associated(cm, dim, coord_num, samples_num, self.kind)
         plan = {"axis": axis, "coord": coord_num, "samples": samples_num}
-        return meta.new(coords=cm._update_grid(dim, **updates)), plan
-
-    def get_dtype(self, dtype):
-        """Return float64 or wider; the kinds which pick a sample keep floats."""
-        if self.kind in ("nearest", "nearest-up", "previous", "next"):
-            return _float_dtype(dtype)
-        return _result_dtype(dtype, np.float64)
+        # scipy's linear kind computes in the data's and positions' precision.
+        if self.kind == "linear":
+            promote = [_float_dtype(x.dtype) for x in (coord_num, samples_num)]
+        else:
+            picks = self.kind in ("nearest", "nearest-up", "previous", "next")
+            promote = [] if picks else [np.float64]
+        dtype = _float_dtype(meta.dtype, *promote)
+        return meta.new(coords=cm._update_grid(dim, **updates), dtype=dtype), plan
 
     def numpy_kernel(self, data, *, axis, coord, samples):
         """Return the data interpolated by scipy at the new positions."""
@@ -380,8 +376,8 @@ class Resample(PatchProcessor):
         start = coord[0]
         new_coord = start + (coord[1] - start) * (len(coord) / num) * np.arange(num)
         cm = meta.coords.drop_associated(dim, "Resampling")
-        # In the dtype scipy's FFT computes in.
-        dtype = _float_dtype(meta.dtype, np.float32)
+        # The dtype scipy's FFT computes in.
+        dtype = _float_dtype(meta.dtype)
         out = meta.new(coords=cm._update_grid(dim, **{dim: new_coord}), dtype=dtype)
         plan = {"axis": axis, "num": num, "coord": None, "samples": None}
         # Interpolate if new sampling rate is not very close to desired sampling rate.

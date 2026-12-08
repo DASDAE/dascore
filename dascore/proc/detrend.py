@@ -8,7 +8,7 @@ import numpy as np
 
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
-from dascore.utils.array_api import _float64_unless, _float_dtype
+from dascore.utils.array_api import _makes_floats
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import broadcast_for_index, suppress_warnings
 
@@ -81,12 +81,7 @@ class Detrend(PatchProcessor):
             raise ParameterError(msg)
         return meta, {"axis": meta.get_axis(self.dim)}
 
-    def get_dtype(self, dtype):
-        """Return the dtype scipy's detrend gives."""
-        if self.type == "constant":
-            return _float_dtype(dtype)
-        # Float16 data holding NaN keep their dtype, which no rule can see.
-        return _float64_unless(dtype, "fdFD")
+    get_dtype = _makes_floats
 
     def numpy_kernel(self, data, *, axis):
         """Return the data with the trend along the axis removed."""

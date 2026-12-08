@@ -24,7 +24,6 @@ from scipy import fft as sp_fft
 from dascore.constants import PatchType
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import MissingOptionalDependencyError, ParameterError
-from dascore.utils.array_api import _as_numpy_dtype, _result_dtype
 from dascore.utils.signal import get_taper
 from dascore.utils.tiles import TilePlan, get_tile_plan
 from dascore.utils.window import Window, resolve_window
@@ -334,9 +333,7 @@ class AdaptiveSpectralFilter(PatchProcessor):
         plan = {"axes": window.axes, "size": window.size, "overlap": window.overlap}
         return meta, plan
 
-    def get_dtype(self, dtype):
-        """Return the float dtype the filter hands back; see `_restored_dtype`."""
-        return _result_dtype(_restored_dtype(_as_numpy_dtype(dtype)), like=dtype)
+    get_dtype = staticmethod(_restored_dtype)
 
     # A NumPy and numba computation, and named as one: on another array
     # backend the data are converted for it, and the patch is told.

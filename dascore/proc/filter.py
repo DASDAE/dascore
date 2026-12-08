@@ -71,8 +71,7 @@ _NDIMAGE_MODES = frozenset(
 )
 
 
-# The dtypes these filters hand back as they were given, which are the
-# only ones their contracts are stated for.
+# The dtypes these filters hand back as they were given.
 _KEPT_DTYPES = frozenset({np.dtype("float32"), np.dtype("float64")})
 # The boundary modes which read the far end of the array.
 _WRAPPING = frozenset({"wrap", "grid-wrap"})
@@ -201,7 +200,7 @@ class PassFilter(PatchProcessor):
         return meta, {"axis": axis, "sos": sos}
 
     def get_dtype(self, dtype):
-        """Return the dtype filtering by the sections, float32 for float32, gives."""
+        """Return the dtype filtering gives; float32 data get float32 sections."""
         return dtype if dtype == np.float32 else _result_dtype(dtype, np.float64)
 
     def chunk_contract(self, dtype, plan):
@@ -454,8 +453,8 @@ class NotchFilter(PatchProcessor):
         return meta, {"filters": filters}
 
     def get_dtype(self, dtype):
-        """Return the dtype filtering by float64 coefficients gives."""
-        return _result_dtype(dtype, np.float64)
+        """Return the dtype promoting with float64 coefficients gives."""
+        return np.result_type(dtype, np.float64)
 
     def numpy_kernel(self, data, *, filters):
         """Return the data with each notch applied in turn."""

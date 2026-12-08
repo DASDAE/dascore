@@ -520,7 +520,7 @@ def _result_dtype(dtype, *promote, real: bool = False, like=None):
     # Another backend's dtypes are named as numpy's are, in its own package.
     module = import_module(type(like).__module__.split(".")[0])
     if (found := getattr(module, out.name, None)) is None:
-        msg = f"The {module.__name__} namespace does not support the dtype '{out}'"
+        msg = f"The result's dtype, {out}, has no counterpart in {module.__name__}."
         raise TypeError(msg)
     return found
 
@@ -534,13 +534,7 @@ def _float64_unless(dtype, kept: str):
 
 
 def _float_dtype(dtype, *promote):
-    """
-    Return the dtype of `dtype` data made floats, then promoted with `promote`.
-
-    Integers and booleans become float64 and floats stay as they are, as
-    `_as_float` makes them; promoting with float32 widens float16 too, as
-    scipy's FFT and filters do.
-    """
+    """Return `dtype` made floats, as `_as_float` does, then promoted with `promote`."""
     floats = _float64_unless(dtype, np.typecodes["AllFloat"])
     return _result_dtype(floats, *promote, like=dtype)
 

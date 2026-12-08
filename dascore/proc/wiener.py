@@ -6,11 +6,8 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
-import numpy as np
-
 from dascore.exceptions import ParameterError
-from dascore.proc.filter import _WindowFilter
-from dascore.utils.array_api import _result_dtype
+from dascore.proc.filter import NotchFilter, _WindowFilter
 from dascore.utils.imports import lazy_import
 
 wiener = lazy_import("scipy.signal", "wiener")
@@ -88,9 +85,7 @@ class WienerFilter(_WindowFilter):
             raise ParameterError(msg)
         return super().get_metadata(meta)
 
-    def get_dtype(self, dtype):
-        """Return the dtype correlating with float64 windows gives."""
-        return _result_dtype(dtype, np.float64)
+    get_dtype = NotchFilter.get_dtype
 
     def numpy_kernel(self, data, *, size, axes):
         """Return the Wiener-filtered data."""
