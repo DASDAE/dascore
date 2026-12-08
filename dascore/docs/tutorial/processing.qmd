@@ -157,3 +157,29 @@ The coordinate count begins at one rather than zero, so the first sample retains
 # Whiten
 
 See the [whitening recipe](../recipes/whiten.qmd) for [`Patch.whiten`](`dascore.Patch.whiten`), which balances a patch's amplitude spectrum.
+
+# Pipelines
+
+A [`Pipeline`](`dascore.Pipeline`) records patch operations to run later. It has a method for each processing method above, which adds that step and returns a new pipeline, so nothing runs until the pipeline is called on a patch. The result is the same as chaining the methods, history included.
+
+```{python}
+pipe = dc.Pipeline().detrend("time").taper(time=0.05)
+lowpass_pipe = pipe.pass_filter(time=(None, 500))
+bandpass_pipe = pipe.pass_filter(time=(10, 500))
+
+filtered = bandpass_pipe(patch)
+```
+
+`lowpass_pipe` and `bandpass_pipe` share their first two steps, and `pipe` is unchanged. A pipeline checks every step against the patch's metadata before computing anything, so a misspelled dimension in the last step fails before the first step runs. Called on metadata alone, it gives the metadata the steps would produce:
+
+```{python}
+meta = bandpass_pipe(patch.drop_data())
+assert meta.shape == filtered.shape
+```
+
+A step whose metadata depend on the data, such as `dropna`, cannot run on metadata alone. A pipeline is a function of a patch, so [`Spool.map`](`dascore.core.spool.Spool.map`) runs one on every patch of a spool:
+
+```{python}
+spool = dc.get_example_spool()
+results = spool.map(pipe)
+```
