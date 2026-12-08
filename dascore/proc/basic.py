@@ -760,7 +760,11 @@ class Normalize(PatchProcessor):
         )
         return meta, {"axis": axis, "window": int(window.size[0])}
 
-    get_dtype = _makes_floats
+    def get_dtype(self, dtype):
+        """Return the data made floats; scipy's windows widen half floats."""
+        if self.window is None:
+            return _float_dtype(dtype)
+        return _float_dtype(dtype, np.float32)
 
     def kernel(self, data, *, axis, window=None):
         """Return the data with each slice, or window, divided by its norm."""
@@ -803,10 +807,8 @@ def _windowed_normalize_kernel(data, axis: int, norm: str, window: int):
         # The moving windows come from scipy, which numpy alone can feed.
         warn_numpy_fallback("normalize", backend_name(data))
         data = to_numpy(data)
-    data = _as_float(data)
-    if data.dtype == np.float16:
-        # The moving windows are scipy filters, which have no float16.
-        data = data.astype(np.float32)
+    # The moving windows are scipy filters, which have no float16.
+    data = data.astype(_float_dtype(data.dtype, np.float32), copy=False)
     # Anything not finite is read as zero so the window sums skip it, and
     # counted separately so it does not drag the mean toward zero either.
     # Infinities are excluded along with the nulls because these windows

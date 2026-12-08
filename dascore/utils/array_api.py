@@ -535,6 +535,11 @@ def _float_dtype(dtype, *promote):
     return _result_dtype(floats, *promote, like=dtype)
 
 
+def _single_or_double(dtype):
+    """Return the dtype scipy.signal filters and fits give: float16 becomes float64."""
+    return np.dtype(np.float64) if dtype == np.float16 else _float_dtype(dtype)
+
+
 def _scaled_dtype(dtype, *factors):
     """Return the dtype of data scaled by factors; a timedelta stays one."""
     try:

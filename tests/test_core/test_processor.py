@@ -2335,7 +2335,7 @@ class TestGetDtype:
 
 
 # The dtypes every operation is swept with.
-_DTYPES = "int32 uint8 bool float32 float64 complex64 complex128".split()
+_DTYPES = "int32 uint8 bool float16 float32 float64 complex64 complex128".split()
 
 # The operations MATRIX_CALLS does not reach, called on a longer patch.
 _MORE_CALLS = (

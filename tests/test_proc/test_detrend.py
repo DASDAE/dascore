@@ -66,11 +66,12 @@ class TestDetrendNaN:
         coords = {"x": np.arange(2), "time": np.arange(1000)}
         patch = dc.Patch(data=data, coords=coords, dims=("x", "time"))
         out = patch.detrend("time", type=type).data
-        assert out.dtype == np.float16
+        # The dtype scipy gives data without NaN: its linear fit widens.
+        assert out.dtype == (np.float64 if type == "linear" else np.float16)
         np.testing.assert_allclose(out[1], 0, atol=0.1)
 
     def test_narrow_float_residuals(self):
-        """The trend is subtracted before the result is narrowed to float16."""
+        """The trend is fit in float64, not in the data's float16."""
         data = np.array([[1000, 1000.5, np.nan, 1001]], dtype=np.float16)
         coords = {"x": np.arange(1), "time": np.arange(4)}
         patch = dc.Patch(data=data, coords=coords, dims=("x", "time"))
