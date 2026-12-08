@@ -125,6 +125,18 @@ class TestRun:
         meta, ran = pipe(ints.drop_data()), pipe(ints).drop_data()
         assert meta == ran and meta.attrs == ran.attrs
 
+    def test_meta_runs_own_check(self, patch):
+        """A metadata-only step's own check runs on metadata too."""
+
+        class Unready(dc.PatchProcessor):
+            name = None
+
+            def check(self, patch):
+                raise ParameterError("not ready")
+
+        with pytest.raises(ParameterError, match="not ready"):
+            dc.Pipeline(Unready())(patch.drop_data())
+
     def test_meta_refuses_data_dependent(self, patch):
         """On metadata, the step whose metadata depend on the data is named."""
         with pytest.raises(PatchDataError, match="Dropna"):

@@ -101,11 +101,11 @@ class Pipeline:
         Examples
         --------
         >>> import dascore as dc
-        >>> class Double(dc.PatchProcessor):
+        >>> class Twice(dc.PatchProcessor):
         ...     name = None
         ...     def kernel(self, data):
         ...         return data * 2
-        >>> pipe = dc.Pipeline().detrend("time").pipe(Double())
+        >>> pipe = dc.Pipeline().detrend("time").pipe(Twice())
         >>> out = pipe(dc.get_example_patch())
         """
         return Pipeline(*self.steps, processor)
@@ -141,8 +141,13 @@ def _planned(steps: tuple[PatchProcessor, ...], meta: PatchMeta) -> PatchMeta:
                 "so a pipeline holding it cannot run on metadata alone."
             )
             raise PatchDataError(msg)
-        check_patch_coords(meta, dims=step.required_dims, coords=step.required_coords)
-        check_patch_attrs(meta, step.required_attrs)
+        if _has_kernel(type(step)):  # whose `check` asks for data
+            check_patch_coords(
+                meta, dims=step.required_dims, coords=step.required_coords
+            )
+            check_patch_attrs(meta, step.required_attrs)
+        else:
+            step.check(meta)
         with operation_context(), providing(meta._builds_with()):
             new, plan = step._resolved(meta)
             if new is meta and not _has_kernel(type(step)):
