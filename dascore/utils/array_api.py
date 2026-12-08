@@ -525,18 +525,23 @@ def _result_dtype(dtype, *promote, real: bool = False, like=None):
     return found
 
 
-def _float64_unless(dtype, kept: str):
-    """Return `dtype` if its character code is in `kept`, else float64."""
-    # How scipy chooses what to compute in.
-    if _as_numpy_dtype(dtype).char in kept:
-        return dtype
-    return _result_dtype(np.dtype(np.float64), like=dtype)
-
-
 def _float_dtype(dtype, *promote):
     """Return `dtype` made floats, as `_as_float` does, then promoted with `promote`."""
-    floats = _float64_unless(dtype, np.typecodes["AllFloat"])
+    try:
+        floats = _as_numpy_dtype(dtype)
+    except TypeError:  # one NumPy cannot name, as torch's bfloat16, is kept
+        return dtype
+    floats = floats if floats.kind in "fc" else np.dtype(np.float64)
     return _result_dtype(floats, *promote, like=dtype)
+
+
+def _scaled_dtype(dtype, *factors):
+    """Return the dtype of data scaled by factors; a timedelta stays one."""
+    try:
+        numbers = _as_numpy_dtype(dtype).kind in "biufc"
+    except TypeError:  # kept, as `_float_dtype` keeps it
+        return dtype
+    return _result_dtype(dtype, *factors) if numbers else dtype
 
 
 def _makes_floats(self, dtype):

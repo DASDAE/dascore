@@ -11,13 +11,7 @@ import dascore as dc
 from dascore.core.processor import PatchProcessor
 from dascore.models.base import DascoreBaseModel
 from dascore.units import conversion_factors, get_factor_and_unit, units_match
-from dascore.utils.array_api import _as_numpy_dtype, _result_dtype
-
-
-def _scaled_dtype(dtype, *factors):
-    """Return the dtype of data scaled by factors; a timedelta stays one."""
-    numbers = _as_numpy_dtype(dtype).kind in "biufc"
-    return _result_dtype(dtype, *factors) if numbers else dtype
+from dascore.utils.array_api import _scaled_dtype
 
 
 def _replace_data_units(

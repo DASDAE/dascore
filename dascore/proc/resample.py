@@ -258,9 +258,10 @@ class Interpolate(PatchProcessor):
         updates = {dim: (cm.dim_map[dim], coord_new)}
         updates |= _interpolate_associated(cm, dim, coord_num, samples_num, self.kind)
         plan = {"axis": axis, "coord": coord_num, "samples": samples_num}
-        # scipy's linear kind computes in the data's and positions' precision.
+        # scipy's linear kind computes in the data's and positions' precision,
+        # with the coordinate's as it is and integer samples made floats.
         if self.kind == "linear":
-            promote = [_float_dtype(x.dtype) for x in (coord_num, samples_num)]
+            promote = [coord_num.dtype, _float_dtype(samples_num.dtype)]
         else:
             picks = self.kind in ("nearest", "nearest-up", "previous", "next")
             promote = [] if picks else [np.float64]

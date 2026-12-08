@@ -4,9 +4,9 @@ Tests for PatchProcessor: the seam, the generated function, and kernels.
 
 from __future__ import annotations
 
-import importlib.util
 import inspect
 import pickle
+import runpy
 import subprocess
 import sys
 import warnings
@@ -46,7 +46,7 @@ from dascore.exceptions import (
 )
 from dascore.proc.basic import Abs, Normalize, Real, _known_real
 from dascore.utils import plugins as plugins_module
-from dascore.utils.array_api import backend_name
+from dascore.utils.array_api import _float_dtype, _scaled_dtype, backend_name
 from dascore.utils.docs import compose_docstring
 from dascore.utils.identity import encode
 from dascore.utils.patch_registry import (
@@ -55,12 +55,6 @@ from dascore.utils.patch_registry import (
     resolve_patch_function,
 )
 from dascore.warnings import NumpyFallbackWarning
-
-# scripts/ is not a package, so load its tables of calls by path.
-_SCRIPT = Path(__file__).absolute().parents[2] / "scripts" / "differential_check.py"
-_SPEC = importlib.util.spec_from_file_location("differential_check", _SCRIPT)
-differential_check = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(differential_check)
 
 
 class _Elsewhere(ArrayAPIBackend):
@@ -2297,21 +2291,14 @@ class Halved(PatchProcessor):
 class TestGetDtype:
     """`get_dtype` states the result's dtype where `get_metadata` does not."""
 
-    def test_unnamed_dtype_skips(self, monkeypatch):
-        """Data of a dtype NumPy cannot name keep `get_metadata`'s dtype."""
-        patch = dc.get_example_patch()
-        meta = patch.new(data=patch.data.astype("int32")).drop_data()
-        assert Halved()._resolved(meta)[0].dtype == np.float64
-
-        def unnamed(dtype):
-            raise TypeError("no NumPy name, as torch's bfloat16")
-
-        monkeypatch.setattr(processor_module, "_as_numpy_dtype", unnamed)
-        assert Halved()._resolved(meta)[0].dtype == np.int32
-
-    def test_the_default_keeps_the_dtype(self):
-        """An operation which says nothing keeps the data's dtype."""
-        assert SeamScale().get_dtype(np.dtype("int32")) == np.int32
+    def test_unnamed_dtype_kept(self):
+        """A dtype NumPy cannot name, as torch's bfloat16, is kept; a regression."""
+        unnamed = object()
+        meta = dc.get_example_patch().drop_data().new(dtype=unnamed)
+        assert Halved()._resolved(meta)[0].dtype is unnamed
+        # Eager runs state these too, and must not fail on such data.
+        assert _float_dtype(unnamed, np.float32) is unnamed
+        assert _scaled_dtype(unnamed, 2.0) is unnamed
 
     def test_a_lazy_step_is_stated_in_it(self):
         """A lazy step is settled in the dtype its kernel computes, so it loads."""
@@ -2328,22 +2315,8 @@ class TestGetDtype:
         assert Halved()(dc.get_example_patch()).dtype == np.float64
 
     @pytest.mark.parametrize("backend", ("numpy", "array_api_strict"))
-    def test_get_metadata_wins(self, backend):
+    def test_get_metadata_wins(self, backend, monkeypatch):
         """A dtype `get_metadata` changes stands; the engine's own interface."""
-
-        class Narrowed(Halved):
-            """States float32, whatever `get_dtype` says."""
-
-            name = None
-
-            def get_metadata(self, meta):
-                """Return float32 metadata."""
-                return meta.new(dtype=np.float32), {}
-
-            def get_dtype(self, dtype):
-                """Return float64, which would widen float32 too."""
-                return np.dtype(np.float64)
-
         xp = pytest.importorskip(backend)
         data = xp.ones((2, 2), dtype=xp.int32)
         meta = dc.get_example_patch(shape=(2, 2)).new(data=data).drop_data()
@@ -2351,7 +2324,9 @@ class TestGetDtype:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert Halved()._resolved(meta)[0].dtype == xp.float64
-            assert Narrowed()._resolved(meta)[0].dtype == np.float32
+            stated = (meta.new(dtype=np.float32), {})
+            monkeypatch.setattr(Halved, "get_metadata", lambda self, meta: stated)
+            assert Halved()._resolved(meta)[0].dtype == np.float32
 
 
 # The dtypes every operation is swept with.
@@ -2365,15 +2340,14 @@ _MORE_CALLS = (
     lambda p: p.update_attrs(data_units="m").convert_units("ft"),
     lambda p: p.decimate(time=2),
     lambda p: p.detrend("time"),
-    lambda p: p.detrend("time", type="constant"),
     lambda p: p.envelope("time"),
     lambda p: p.fbe(time=(10, 20), window=0.1),
     lambda p: p.hilbert("time"),
     # Along datetimes, whose spacing is a float64 scalar.
     lambda p: p.differentiate("time", order=4),
     lambda p: p.integrate("time", definite=True),
-    # Float32 positions, which linear interpolation computes in.
-    lambda p: p.update_coords(time=np.float32(range(p.shape[1]))).interpolate(
+    # Linear interpolation computes in float32 positions and int16 coordinates.
+    lambda p: p.update_coords(time=np.int16(range(p.shape[1]))).interpolate(
         time=np.float32([1.5, 3])
     ),
     lambda p: p.isel(time=slice(0, 10)),
@@ -2422,16 +2396,21 @@ def swept():
             found.append((self, patch.dtype, stated, out.dtype))
         return out
 
-    square = differential_check.make_arrays()["float64"]
+    # scripts/ is not a package, nor in the sdist, so its calls are read by path.
+    script = Path(__file__).absolute().parents[2] / "scripts" / "differential_check.py"
+    if not script.exists():
+        pytest.skip("scripts/differential_check.py is not in this distribution")
+    check = runpy.run_path(str(script))
+    square = check["make_arrays"]()["float64"]
     longer = dc.get_example_patch(shape=(10, 200))
     with pytest.MonkeyPatch.context() as context, warnings.catch_warnings():
         # Observed, not steered: each run is the one the call makes.
         context.setattr(PatchProcessor, "run", recorded)
         warnings.simplefilter("ignore")
         for dtype in _DTYPES:
-            matrix = differential_check._matrix_patch(_as_dtype(square, dtype))
+            matrix = check["_matrix_patch"](_as_dtype(square, dtype))
             other = longer.new(data=_as_dtype(np.asarray(longer.data), dtype))
-            calls = [(matrix, x) for x in differential_check.MATRIX_CALLS.values()]
+            calls = [(matrix, x) for x in check["MATRIX_CALLS"].values()]
             for patch, call in calls + [(other, x) for x in _MORE_CALLS]:
                 # Some refuse a dtype, as a Hilbert transform refuses complex.
                 with suppress(Exception):

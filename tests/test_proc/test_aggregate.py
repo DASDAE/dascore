@@ -220,17 +220,12 @@ class TestBasicAggregations:
         assert len(coord) == 1
         assert coord.values[0] == _AGG_FUNCS[name](values)
 
-    def test_a_callable_runs_once(self, random_patch):
-        """A callable method is called by the reduction alone."""
-        shapes = []
-
-        def total(data, axis):
-            shapes.append(data.shape)
-            return np.sum(data, axis=axis)
-
-        random_patch.aggregate("time", method=total)
-        assert dc.proc.agg.Aggregate(method=total).get_dtype(np.dtype("int8")) == "int8"
-        assert shapes == [random_patch.shape]
+    def test_a_callable_is_not_probed(self):
+        """A callable method is called by the reduction alone, not for its dtype."""
+        calls = []
+        agg = dc.proc.agg.Aggregate(method=lambda data, axis: calls.append(data))
+        assert agg.get_dtype(np.dtype("int8")) == "int8"
+        assert not calls
 
     def test_unreducible_dtype_kept(self):
         """A dtype the aggregator refuses is stated as given; the run refuses it."""

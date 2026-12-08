@@ -15,7 +15,7 @@ from dascore.core.processor import PatchProcessor
 from dascore.exceptions import CoordError, ParameterError, UnitError
 from dascore.transform.differentiate import _Derivative, _derivative_metadata
 from dascore.units import convert_units, get_factor_and_unit, get_unit
-from dascore.utils.array_api import _float_dtype, _result_dtype
+from dascore.utils.array_api import _float_dtype, _scaled_dtype
 from dascore.utils.misc import broadcast_for_index
 from dascore.utils.patch import _refuse_segments
 
@@ -375,7 +375,7 @@ class RadiansToStrain(PatchProcessor):
         new_attrs = meta.attrs.update(
             data_units=new_units, data_type=_get_strain_data_type(new_units)
         )
-        dtype = _result_dtype(meta.dtype, const, d_factor)
+        dtype = _scaled_dtype(meta.dtype, const, d_factor)
         plan = {"const": const, "factor": d_factor}
         return meta.new(attrs=new_attrs, dtype=dtype), plan
 

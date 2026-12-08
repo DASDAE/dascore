@@ -35,12 +35,7 @@ from dascore.units import (
     percent,
     quant_sequence_to_quant_array,
 )
-from dascore.utils.array_api import (
-    _float64_unless,
-    _result_dtype,
-    array_namespace,
-    asarray_like,
-)
+from dascore.utils.array_api import _result_dtype, array_namespace, asarray_like
 from dascore.utils.docs import compose_docstring
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import (
@@ -524,7 +519,7 @@ class SavgolFilter(_WindowFilter):
 
     def get_dtype(self, dtype):
         """Return the dtype scipy's filter gives."""
-        return _float64_unless(dtype, "fd")
+        return dtype if dtype.char in "fd" else np.dtype(np.float64)
 
     def numpy_kernel(self, data, *, size, axes):
         """Return the data filtered along each axis in turn."""
