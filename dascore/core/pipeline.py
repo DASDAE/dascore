@@ -19,11 +19,10 @@ from dascore.core.processor import PatchProcessor, _has_kernel, captured_operati
 from dascore.core.provider import providing
 from dascore.exceptions import ParameterError, PatchDataError
 from dascore.utils.identity import operation_context
-from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch import check_patch_attrs, check_patch_coords
 
 
-@dataclass(frozen=True, slots=True, init=False, repr=False)
+@dataclass(frozen=True, slots=True, init=False, repr=False, eq=False)
 class Pipeline:
     """
     Patch operations recorded in order, to run on a patch as one.
@@ -32,14 +31,13 @@ class Pipeline:
     has a pipeline method of the same name and parameters, which records
     the operation and returns a new pipeline with it appended. The pipeline
     it was called on is unchanged, so pipelines branch. Calling a pipeline
-    on a patch gives what chaining the methods gives: data, attrs, history
-    and ids. The steps are first checked against the patch's metadata, up
-    to any whose metadata depend on the data, such as `dropna`, so a step
-    which cannot run fails before any data are computed. Called on a
-    [`PatchMeta`](`dascore.PatchMeta`), it returns the metadata the steps
-    give, and refuses a step whose metadata depend on the data. Its history
-    and ids are those of the run, except where a step with a kernel turns
-    out to change nothing, which only the data can show.
+    on a patch runs the steps in turn, so it gives what chaining the methods
+    gives: data, attrs, history and ids. Called on a
+    [`PatchMeta`](`dascore.PatchMeta`), it predicts the result's metadata
+    from what each step states, and refuses a step whose metadata depend on
+    the data, such as `dropna`. An operation which states no change of dtype
+    is taken to keep the dtype, and a step with a kernel is recorded in the
+    history and ids even where the data would show it changes nothing.
 
     Parameters
     ----------
@@ -97,8 +95,8 @@ class Pipeline:
         """
         Return a new pipeline with a processor, or a pipeline's steps, appended.
 
-        For an operation no patch method runs, such as one from another
-        package.
+        Use it for an operation with no patch method, such as one from
+        another package.
 
         Examples
         --------
@@ -120,47 +118,38 @@ class Pipeline:
 
     def __call__(self, patch):
         """Run the steps on a patch, or work out the metadata they give."""
-        is_patch = isinstance(patch, Patch)
-        planned = _dry_run(self.steps, patch.drop_data() if is_patch else patch)
-        if not is_patch:
-            if len(planned) < len(self.steps):
-                name = type(self.steps[len(planned)]).__name__
-                msg = (
-                    f"{name} works out its metadata from the data, so a "
-                    "pipeline holding it cannot run on metadata alone."
-                )
-                raise PatchDataError(msg)
-            return planned[-1][0] if planned else patch
+        if not isinstance(patch, Patch):
+            return _planned(self.steps, patch)
         for step in self.steps:
             patch = step.run(patch)
         return patch
 
 
-def _dry_run(
-    steps: tuple[PatchProcessor, ...], meta: PatchMeta
-) -> tuple[tuple[PatchMeta, dict[str, Any]], ...]:
+def _planned(steps: tuple[PatchProcessor, ...], meta: PatchMeta) -> PatchMeta:
     """
-    Return each step's result metadata and kernel plan, from metadata alone.
+    Return the metadata the steps give, from what each states.
 
-    Stops before the first step whose `reconcile` reads the data. A step
-    with a kernel is taken to change the data, so it is recorded even where
-    its metadata stand. Warnings are left to the run, so each shows once.
+    A step's dtype is the one its `get_metadata` or `get_dtype` states. A
+    step with a kernel is taken to change the data, so it is recorded even
+    where its metadata are unchanged. A step which overrides `reconcile`,
+    the hook which may read the data, is refused.
     """
-    out = []
     for step in steps:
         if type(step).reconcile is not PatchProcessor.reconcile:
-            break
+            msg = (
+                f"{type(step).__name__} works out its metadata from the data, "
+                "so a pipeline holding it cannot run on metadata alone."
+            )
+            raise PatchDataError(msg)
         check_patch_coords(meta, dims=step.required_dims, coords=step.required_coords)
         check_patch_attrs(meta, step.required_attrs)
-        with operation_context(), providing(meta._builds_with()), suppress_warnings():
+        with operation_context(), providing(meta._builds_with()):
             new, plan = step._resolved(meta)
             if new is meta and not _has_kernel(type(step)):
-                new = step._unchanged(meta, record=True)
+                meta = step._unchanged(meta, record=True)
             else:
-                new = meta._reattach(new, step._record(meta, new, plan))
-        out.append((new, plan))
-        meta = new
-    return tuple(out)
+                meta = meta._reattach(new, step._record(meta, new, plan))
+    return meta
 
 
 def _recorder(method) -> Callable[..., Pipeline]:
@@ -168,11 +157,10 @@ def _recorder(method) -> Callable[..., Pipeline]:
 
     def record(self: Pipeline, /, *args, **kwargs) -> Pipeline:
         # No patch: a method body only hands its patch to `run`.
-        step = captured_operation(method, None, *args, **kwargs)
-        return Pipeline(*self.steps, step)
+        return self.pipe(captured_operation(method, None, *args, **kwargs))
 
-    # The patch method's module and `__wrapped__`, so the doctests and API
-    # docs, which document it there, do not again here.
+    # The patch method's `__module__` and `__wrapped__` make doctest and the
+    # API docs, which cover it on the patch, skip it here.
     assigned = ("__module__", "__name__", "__doc__")
     out: Any = functools.update_wrapper(record, method, assigned, ())
     out.__qualname__ = f"Pipeline.{method.__name__}"
@@ -182,14 +170,10 @@ def _recorder(method) -> Callable[..., Pipeline]:
 
 def _add_recorders(*hosts: type) -> None:
     """Give Pipeline a recording method for each operation the hosts write."""
-    methods = {
-        name: func
-        for host in hosts
-        for name, func in vars(host).items()
-        if getattr(func, "__processor__", None) is not None
-    }
-    for name, func in methods.items():
-        setattr(Pipeline, name, _recorder(func))
+    for host in hosts:
+        for name, func in vars(host).items():
+            if getattr(func, "__processor__", None) is not None:
+                setattr(Pipeline, name, _recorder(func))
 
 
 _add_recorders(PatchMeta, Patch)

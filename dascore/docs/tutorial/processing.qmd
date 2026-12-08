@@ -160,7 +160,7 @@ See the [whitening recipe](../recipes/whiten.qmd) for [`Patch.whiten`](`dascore.
 
 # Pipelines
 
-A [`Pipeline`](`dascore.Pipeline`) records patch operations to run later. It has a method for each processing method above, which adds that step and returns a new pipeline, so nothing runs until the pipeline is called on a patch. The result is the same as chaining the methods, history included.
+A [`Pipeline`](`dascore.Pipeline`) records patch operations to run later. Most methods above, though not `window`, have a pipeline method of the same name, which returns a new pipeline with that step added. Calling the pipeline on a patch runs the steps in turn, which gives what chaining the methods gives, history included.
 
 ```{python}
 pipe = dc.Pipeline().detrend("time").taper(time=0.05)
@@ -170,7 +170,7 @@ bandpass_pipe = pipe.pass_filter(time=(10, 500))
 filtered = bandpass_pipe(patch)
 ```
 
-`lowpass_pipe` and `bandpass_pipe` share their first two steps, and `pipe` is unchanged. A pipeline checks every step against the patch's metadata before computing anything, so a misspelled dimension in the last step fails before the first step runs. Called on metadata alone, it gives the metadata the steps would produce:
+`lowpass_pipe` and `bandpass_pipe` share their first two steps, and `pipe` is unchanged. Called on metadata alone, a pipeline predicts the metadata the steps would produce, without computing any data:
 
 ```{python}
 meta = bandpass_pipe(patch.drop_data())

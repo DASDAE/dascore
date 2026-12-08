@@ -10,21 +10,36 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import ParameterError, PatchAttributeError, PatchDataError
+from dascore.exceptions import (
+    ParameterError,
+    PatchAttributeError,
+    PatchCoordinateError,
+    PatchDataError,
+)
 
-# Each call of `Counted.kernel`, so a test can tell whether any kernel ran.
-_CALLS: list[int] = []
 
-
-class Counted(dc.PatchProcessor):
-    """Double the data, counting each call."""
+class Double(dc.PatchProcessor):
+    """Double the data."""
 
     name = None
 
     def kernel(self, data):
-        """Count the call and double the data."""
-        _CALLS.append(1)
+        """Double the data."""
         return data * 2
+
+
+class NeedsX(dc.PatchProcessor):
+    """Need an x dimension, which the example patch lacks."""
+
+    name = None
+    required_dims = ("x",)
+
+
+class NeedsColor(dc.PatchProcessor):
+    """Need a color attr, which the example patch lacks."""
+
+    name = None
+    required_attrs = ("color",)
 
 
 @pytest.fixture(scope="module")
@@ -45,22 +60,23 @@ class TestRecord:
         assert low.steps[0] == fewer.steps[0] == base.steps[0]
         assert low.steps[1] != fewer.steps[1]
 
-    def test_equal_hashable_picklable(self):
-        """Pipelines with the same steps are equal, hash alike and round-trip."""
-        one, two = dc.Pipeline().abs(), dc.Pipeline().abs()
-        assert one == two and len({one, two}) == 1
-        assert one != dc.Pipeline().detrend("time")
-        assert pickle.loads(pickle.dumps(one)) == one
+    def test_identity_equal_picklable(self):
+        """Pipelines compare by identity, and pickling round-trips their steps."""
+        one = dc.Pipeline().abs()
+        assert one != dc.Pipeline().abs()
+        assert pickle.loads(pickle.dumps(one)).steps == one.steps
         assert "Abs()" in repr(one) and repr(dc.Pipeline()) == "Pipeline()"
 
     def test_flattens(self):
-        """Pipelines given to the constructor or to pipe are spliced in."""
+        """Pipelines given to the constructor or to pipe are spliced in, in order."""
         base = dc.Pipeline().detrend("time").abs()
-        both = dc.Pipeline(base, Counted(), base)
-        assert both.steps == (*base.steps, Counted(), *base.steps)
-        assert base.pipe(Counted()) == base.pipe(dc.Pipeline(Counted()))
+        detrend, absolute = base.steps
+        both = dc.Pipeline(base, Double(), base)
+        assert both.steps == (detrend, absolute, Double(), detrend, absolute)
+        piped = base.pipe(Double()).pipe(dc.Pipeline().abs())
+        assert piped.steps == (detrend, absolute, Double(), absolute)
 
-    @pytest.mark.parametrize("bad", [np.abs, Counted, "detrend"])
+    @pytest.mark.parametrize("bad", [np.abs, Double, "detrend"])
     def test_refuses_non_processor(self, bad):
         """A function, a class or a name is refused, pointing at PatchProcessor."""
         with pytest.raises(ParameterError, match="PatchProcessor"):
@@ -76,6 +92,7 @@ class TestRecord:
         """A generated method carries the patch method's name, doc and signature."""
         method, original = dc.Pipeline.detrend, dc.Patch.detrend
         assert method.__name__ == "detrend" and method.__doc__ == original.__doc__
+        assert method.__module__ == original.__module__
         signature = inspect.signature(method)
         assert signature.parameters == inspect.signature(original).parameters
         assert signature.return_annotation is dc.Pipeline
@@ -90,6 +107,7 @@ class TestRun:
             lambda x: x.detrend("time").pass_filter(time=(None, 10)),
             lambda x: x.set_units("m/s").rename_coords(time="t").decimate(t=2),
             lambda x: x.select(distance=(10, 50)).taper(time=0.1).abs(),
+            lambda x: x.dropna("time").detrend("time"),
         ],
     )
     def test_matches_chain(self, patch, build):
@@ -99,50 +117,31 @@ class TestRun:
         assert out.attrs == expected.attrs
 
     def test_meta_matches_patch(self, patch):
-        """On metadata the result is the metadata of the run, history and ids too."""
-        # Detrend keeps the metadata, and set_units() is a no-op.
+        """On metadata the result is the run's metadata: dtype, history and ids."""
+        # Detrend makes floats of the integers, and set_units() is a no-op.
+        ints = patch.new(data=(patch.data * 1000).astype(np.int32))
         pipe = dc.Pipeline().detrend("time").set_units().isel(time=slice(None, 100))
-        pipe = pipe.pipe(Counted()).rename_coords(time="t")
-        meta, ran = pipe(patch.drop_data()), pipe(patch).drop_data()
+        pipe = pipe.pipe(Double()).rename_coords(time="t")
+        meta, ran = pipe(ints.drop_data()), pipe(ints).drop_data()
         assert meta == ran and meta.attrs == ran.attrs
 
-    def test_planned_with_result_dtypes(self, patch):
-        """Later steps are checked against the dtype earlier ones make."""
-        # Hilbert makes complex data, so stft keeps negative frequencies.
-        pipe = dc.Pipeline().hilbert("time").stft(time=0.5)
-        pipe = pipe.spectral_centroid(fmin=-50, fmax=-10, negative_frequencies="keep")
-        assert pipe(patch) == pipe.steps[-1](pipe.steps[1](pipe.steps[0](patch)))
-        ints = patch.new(data=(patch.data * 1000).astype(np.int32))
-        pipe = dc.Pipeline().detrend("time").taper(time=0.05)
-        assert pipe(ints.drop_data()).dtype == pipe(ints).dtype == np.float64
-
     def test_meta_refuses_data_dependent(self, patch):
-        """A step whose metadata depend on the data cannot run on metadata."""
+        """On metadata, the step whose metadata depend on the data is named."""
         with pytest.raises(PatchDataError, match="Dropna"):
-            dc.Pipeline().detrend("time").dropna("time")(patch.drop_data())
+            dc.Pipeline().dropna("time").detrend("time")(patch.drop_data())
 
     @pytest.mark.parametrize(
-        ("pipe", "error"),
-        [
-            (dc.Pipeline(Counted()).detrend("money"), ParameterError),
-            (dc.Pipeline(Counted()).velocity_to_strain_rate(), PatchAttributeError),
-        ],
+        ("step", "error"),
+        [(NeedsX(), PatchCoordinateError), (NeedsColor(), PatchAttributeError)],
     )
-    def test_checked_before_kernels(self, patch, pipe, error):
-        """A step which cannot run fails before any kernel runs."""
-        before = len(_CALLS)
+    def test_meta_checks_requirements(self, patch, step, error):
+        """On metadata, a step's required dims and attrs are checked."""
         with pytest.raises(error):
-            pipe(patch)
-        assert len(_CALLS) == before
+            dc.Pipeline(step)(patch.drop_data())
 
-    def test_runs_after_data_dependent(self, patch):
-        """Steps after a data-dependent one still run, as a chain does."""
-        pipe = dc.Pipeline().dropna("time").detrend("time")
-        assert pipe(patch).attrs == patch.dropna("time").detrend("time").attrs
-
-    def test_warns_once(self, patch):
-        """A warning from a step's metadata shows once, not again for the check."""
+    def test_meta_warns_once(self, patch):
+        """On metadata, which is the only run, a step's warning shows once."""
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            dc.Pipeline().radians_to_strain()(patch)
+            dc.Pipeline().radians_to_strain()(patch.drop_data())
         assert len(caught) == 1
