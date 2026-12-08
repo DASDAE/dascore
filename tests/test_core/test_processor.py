@@ -2297,6 +2297,18 @@ class Halved(PatchProcessor):
 class TestGetDtype:
     """`get_dtype` states the result's dtype where `get_metadata` does not."""
 
+    def test_unnamed_dtype_skips(self, monkeypatch):
+        """Data of a dtype NumPy cannot name keep `get_metadata`'s dtype."""
+        patch = dc.get_example_patch()
+        meta = patch.new(data=patch.data.astype("int32")).drop_data()
+        assert Halved()._resolved(meta)[0].dtype == np.float64
+
+        def unnamed(dtype):
+            raise TypeError("no NumPy name, as torch's bfloat16")
+
+        monkeypatch.setattr(processor_module, "_as_numpy_dtype", unnamed)
+        assert Halved()._resolved(meta)[0].dtype == np.int32
+
     def test_the_default_keeps_the_dtype(self):
         """An operation which says nothing keeps the data's dtype."""
         assert SeamScale().get_dtype(np.dtype("int32")) == np.int32

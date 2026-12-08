@@ -232,6 +232,11 @@ class TestBasicAggregations:
         assert dc.proc.agg.Aggregate(method=total).get_dtype(np.dtype("int8")) == "int8"
         assert shapes == [random_patch.shape]
 
+    def test_unreducible_dtype_kept(self):
+        """A dtype the aggregator refuses is stated as given; the run refuses it."""
+        dtype = np.dtype("datetime64[ns]")
+        assert dc.proc.agg.Aggregate(method="mean").get_dtype(dtype) == dtype
+
     def test_dim_reduce_distance(self, random_patch):
         """Ensure non-time dims also work."""
         out = random_patch.aggregate(dim="distance", method="mean", dim_reduce=np.var)
