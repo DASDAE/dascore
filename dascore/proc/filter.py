@@ -35,7 +35,12 @@ from dascore.units import (
     percent,
     quant_sequence_to_quant_array,
 )
-from dascore.utils.array_api import _result_dtype, array_namespace, asarray_like
+from dascore.utils.array_api import (
+    _float64_unless,
+    _result_dtype,
+    array_namespace,
+    asarray_like,
+)
 from dascore.utils.docs import compose_docstring
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import (
@@ -66,8 +71,8 @@ _NDIMAGE_MODES = frozenset(
 )
 
 
-# The dtypes these filters hand back as they were given, so the metadata,
-# which keeps the input's dtype, states what the kernel returns.
+# The dtypes these filters hand back as they were given, which are the
+# only ones their contracts are stated for.
 _KEPT_DTYPES = frozenset({np.dtype("float32"), np.dtype("float64")})
 # The boundary modes which read the far end of the array.
 _WRAPPING = frozenset({"wrap", "grid-wrap"})
@@ -194,6 +199,10 @@ class PassFilter(PatchProcessor):
         if meta.dtype == np.float32:
             sos = sos.astype(np.float32, copy=False)
         return meta, {"axis": axis, "sos": sos}
+
+    def get_dtype(self, dtype):
+        """Return the dtype filtering by the sections, float32 for float32, gives."""
+        return dtype if dtype == np.float32 else _result_dtype(dtype, np.float64)
 
     def chunk_contract(self, dtype, plan):
         """Return the filtered axis as needed whole: the filter is recursive."""
@@ -444,6 +453,10 @@ class NotchFilter(PatchProcessor):
             filters.append((axis, *iirnotch(w0, Q=self.q, fs=sr)))
         return meta, {"filters": filters}
 
+    def get_dtype(self, dtype):
+        """Return the dtype filtering by float64 coefficients gives."""
+        return _result_dtype(dtype, np.float64)
+
     def numpy_kernel(self, data, *, filters):
         """Return the data with each notch applied in turn."""
         for axis, b, a in filters:
@@ -509,6 +522,10 @@ class SavgolFilter(_WindowFilter):
         # handed: it needs the axis whole, as a wrapping mode does.
         mode = "wrap" if self.mode == "interp" else self.mode
         return _reach(mode, widths, dtype)
+
+    def get_dtype(self, dtype):
+        """Return the dtype scipy's filter gives."""
+        return _float64_unless(dtype, "fd")
 
     def numpy_kernel(self, data, *, size, axes):
         """Return the data filtered along each axis in turn."""

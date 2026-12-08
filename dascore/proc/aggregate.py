@@ -12,6 +12,8 @@ from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
 from dascore.utils.array import _apply_reduction, is_numpy
 from dascore.utils.array_api import (
+    _as_numpy_dtype,
+    _result_dtype,
     array_namespace,
     asarray_like,
     backend_name,
@@ -86,6 +88,11 @@ class _Reduction(PatchProcessor):
         out, steps = _reduce_meta(meta, values["dim"], values["dim_reduce"])
         return out, {"steps": steps}
 
+    def get_dtype(self, dtype):
+        """Return the dtype the aggregator makes of one sample of `dtype`."""
+        probe = self._reducer()(np.zeros(1, _as_numpy_dtype(dtype)), axis=0)
+        return _result_dtype(np.asarray(probe).dtype, like=dtype)
+
     def kernel(self, data, *, steps):
         """Return the data reduced along each axis in turn."""
         func, original = self._reducer(), data
@@ -159,6 +166,11 @@ class Aggregate(_Reduction):
     def _reducer(self) -> Callable:
         """Return the aggregator a method names, or the method itself."""
         return _AGG_FUNCS.get(self.method, self.method)
+
+    def get_dtype(self, dtype):
+        """Return the dtype a named aggregator makes; a function's is not known."""
+        # A function given as the method need not take a single sample.
+        return super().get_dtype(dtype) if isinstance(self.method, str) else dtype
 
 
 class _Shortcut(_Reduction):
@@ -475,7 +487,10 @@ class Idxmax(PatchProcessor):
         # A time coord's units describe its step, not its magnitude, so
         # labelling nanoseconds "s" would scale any unit maths by a billion.
         units = None if dtype_time_like(coord.dtype) else coord.units
-        return out.update_attrs(data_units=units), {"axis": axis, "keep": keep}
+        out = out.update_attrs(data_units=units)
+        # The data become the coordinate's values.
+        out = out.new(dtype=_result_dtype(coord.dtype, like=meta.dtype))
+        return out, {"axis": axis, "keep": keep}
 
     # The kernel finds indices; `reconcile` swaps in the coordinate values.
     def numpy_kernel(self, data, *, axis, keep):

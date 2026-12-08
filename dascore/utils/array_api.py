@@ -519,3 +519,23 @@ def _result_dtype(dtype, *promote, real: bool = False, like=None):
         return out
     # Another backend's dtypes are named as numpy's are, in its own package.
     return getattr(import_module(type(like).__module__.split(".")[0]), out.name)
+
+
+def _float64_unless(dtype, kept: str):
+    """Return `dtype` if its character code is in `kept`, else float64."""
+    # How scipy chooses what to compute in.
+    if _as_numpy_dtype(dtype).char in kept:
+        return dtype
+    return _result_dtype(np.dtype(np.float64), like=dtype)
+
+
+def _float_dtype(dtype, *promote):
+    """
+    Return the dtype of `dtype` data made floats, then promoted with `promote`.
+
+    Integers and booleans become float64 and floats stay as they are, as
+    `_as_float` makes them; promoting with float32 widens float16 too, as
+    scipy's FFT and filters do.
+    """
+    floats = _float64_unless(dtype, np.typecodes["AllFloat"])
+    return _result_dtype(floats, *promote, like=dtype)

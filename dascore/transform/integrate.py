@@ -10,6 +10,7 @@ import numpy as np
 from dascore.compat import is_array
 from dascore.core.coords import get_coord
 from dascore.core.processor import PatchProcessor
+from dascore.utils.array_api import _float_dtype
 from dascore.utils.misc import broadcast_for_index, iterate
 from dascore.utils.patch import (
     _get_data_type_from_dims,
@@ -171,6 +172,10 @@ class Integrate(PatchProcessor):
         attrs = meta.attrs.update(data_units=new_units, data_type=data_type)
         out = meta.new(attrs=attrs, coords=coords)
         return out, {"axes": axes, "spacing": dxs_or_vals}
+
+    def get_dtype(self, dtype):
+        """Return the dtype of the data made floats."""
+        return _float_dtype(dtype)
 
     def numpy_kernel(self, data, *, axes, spacing):
         """Return the integral of the data along the axes."""

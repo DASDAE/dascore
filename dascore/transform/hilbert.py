@@ -12,7 +12,7 @@ from dascore.constants import DIM_REDUCE_DOCS
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
 from dascore.proc.basic import _as_float
-from dascore.utils.array_api import array_namespace, asarray_like
+from dascore.utils.array_api import _float_dtype, array_namespace, asarray_like
 from dascore.utils.docs import compose_docstring
 from dascore.utils.imports import lazy_import
 
@@ -94,6 +94,10 @@ class Hilbert(PatchProcessor):
         meta.get_coord(self.dim, require_evenly_sampled=True)
         return meta, {"axis": meta.get_axis(self.dim)}
 
+    def get_dtype(self, dtype):
+        """Return the complex dtype of the FFT of the data."""
+        return _float_dtype(dtype, np.float32, 1j)
+
     def numpy_kernel(self, data, *, axis):
         """Return the analytic signal along the axis."""
         return scipy_hilbert(data, axis=axis)
@@ -134,6 +138,10 @@ class Envelope(Hilbert):
     """
 
     data_type = "envelope"
+
+    def get_dtype(self, dtype):
+        """Return the real dtype of the FFT of the data."""
+        return _float_dtype(dtype, np.float32)
 
     def numpy_kernel(self, data, *, axis):
         """Return the magnitude of the analytic signal along the axis."""
@@ -268,6 +276,10 @@ class PhaseWeightedStack(PatchProcessor):
             cm = cm.drop_associated(stack_dim, "Stacking")
         cm = cm.update(**{stack_dim: new_coord})
         return meta.new(coords=cm), plan
+
+    def get_dtype(self, dtype):
+        """Return the real dtype of the FFT of the data, which weights the stack."""
+        return _float_dtype(dtype, np.float32)
 
     def numpy_kernel(self, data, *, transform_axis, stack_axis, squeeze):
         """Return the phase weighted stack, through scipy's Hilbert transform."""

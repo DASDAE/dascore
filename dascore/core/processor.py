@@ -155,6 +155,8 @@ class PatchProcessor(DascoreBaseModel):
     - `get_metadata(meta)`: the result's metadata and the arguments `kernel`
       needs, worked out together from metadata alone. Deriving the one
       usually computes the other.
+    - `get_dtype(dtype)`: the result's dtype, given the data's, for an
+      operation whose `get_metadata` does not state it.
     - `kernel(data, **plan)`: the array computation. None of it may see a
       patch, so a chain of kernels can be compiled.
     - `numpy_kernel(data, **plan)`: a numpy, scipy or numba computation.
@@ -493,6 +495,42 @@ class PatchProcessor(DascoreBaseModel):
         """
         return meta, {}
 
+    def get_dtype(self, dtype: np.dtype) -> np.dtype:
+        """
+        Return the dtype of the result, given the dtype of the data.
+
+        Asked whenever the metadata is worked out, so it reads only the
+        dtype and the operation's own fields. A dtype `get_metadata` states
+        wins over it. The default keeps the dtype.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> import dascore as dc
+        >>>
+        >>> class Halve(dc.PatchProcessor):
+        ...     '''Halve the data, which makes floats of integers.'''
+        ...
+        ...     name = None  # so this example claims no name of its own
+        ...
+        ...     def get_dtype(self, dtype):
+        ...         return np.result_type(dtype, 1.0)
+        ...
+        ...     def kernel(self, data):
+        ...         return data / 2
+        >>>
+        >>> assert Halve().get_dtype(np.dtype("int32")) == np.float64
+        """
+        return dtype
+
+    def _resolved(self, meta: dc.PatchMeta) -> tuple[dc.PatchMeta, dict[str, Any]]:
+        """Return `get_metadata`'s result, in `get_dtype`'s dtype unless it set one."""
+        out, plan = self.get_metadata(meta)
+        if out.dtype == meta.dtype:
+            dtype = self.get_dtype(meta.dtype)
+            out = out if dtype == out.dtype else out.new(dtype=dtype)
+        return out, plan
+
     def reconcile(self, data, out: dc.PatchMeta, meta: dc.PatchMeta) -> dc.PatchMeta:
         """Return metadata or a patch holding the final data; default as is."""
         return out
@@ -578,7 +616,7 @@ class PatchProcessor(DascoreBaseModel):
         name = None if meta._backend is None else meta._backend.name
         _load_plugins(meta._kernel_key, name)
         self.check(patch)
-        out, plan = self.get_metadata(meta)
+        out, plan = self._resolved(meta)
         plan = _checked_plan(self, plan)
         # Resolved from the metadata, so an operation with no kernel is
         # settled before anything asks the patch for its data.

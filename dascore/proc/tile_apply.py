@@ -34,6 +34,7 @@ from dascore.exceptions import (
     ParameterError,
     PatchError,
 )
+from dascore.utils.array_api import _as_numpy_dtype, _result_dtype
 from dascore.utils.misc import iterate
 from dascore.utils.patch import _call_str
 from dascore.utils.signal import (
@@ -515,6 +516,11 @@ class Reassemble(PatchProcessor):
             "starts": starts,
             "weights": weights,
         }
+
+    def get_dtype(self, dtype):
+        """Return the dtype tiles of `dtype` are blended in, with their taper."""
+        taper = _taper_like(np.empty(0), np.empty(0, _as_numpy_dtype(dtype)))
+        return _result_dtype(dtype, taper.dtype)
 
     def numpy_kernel(
         self,

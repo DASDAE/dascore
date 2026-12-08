@@ -10,6 +10,7 @@ from pydantic import ConfigDict
 from dascore.constants import samples_arg_description
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
+from dascore.utils.array_api import _float64_unless
 from dascore.utils.docs import compose_docstring
 from dascore.utils.patch import get_dim_axis_value
 from dascore.utils.time import to_float
@@ -91,6 +92,10 @@ class Kurtosis(PatchProcessor):
         nwin = _get_window_samples(coord, dim, winlen, self.samples)
         out = meta.new(attrs=meta.attrs.update(data_units=""))
         return out, {"axis": axis, "step": step, "nwin": nwin}
+
+    def get_dtype(self, dtype):
+        """Return float64, which the kernel computes in whatever it is given."""
+        return _float64_unless(dtype, "")
 
     def numpy_kernel(self, data, *, axis, step, nwin):
         """Return the kurtosis of every window along the axis."""

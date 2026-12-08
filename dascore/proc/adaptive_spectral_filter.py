@@ -24,6 +24,7 @@ from scipy import fft as sp_fft
 from dascore.constants import PatchType
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import MissingOptionalDependencyError, ParameterError
+from dascore.utils.array_api import _as_numpy_dtype, _result_dtype
 from dascore.utils.signal import get_taper
 from dascore.utils.tiles import TilePlan, get_tile_plan
 from dascore.utils.window import Window, resolve_window
@@ -97,17 +98,22 @@ def _validate_window_and_overlap(
         raise ParameterError(str(exc)) from exc
 
 
-def _restore_dtype(out: np.ndarray, dtype: np.dtype) -> np.ndarray:
+def _restored_dtype(dtype: np.dtype) -> np.dtype:
     """
-    Return float32 output in the input's dtype, if that is a wide enough float.
+    Return the input's dtype, if that is a wide enough float, or float32.
 
     The output grows as the input to the power of one plus the exponent,
     which overflows float16 at the default exponent for inputs of a few
     hundred; those, and integers, come back as float32.
     """
     if np.issubdtype(dtype, np.floating) and np.dtype(dtype).itemsize >= 4:
-        return out.astype(dtype, copy=False)
-    return out
+        return np.dtype(dtype)
+    return np.dtype(np.float32)
+
+
+def _restore_dtype(out: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    """Return float32 output in the dtype `_restored_dtype` gives."""
+    return out.astype(_restored_dtype(dtype), copy=False)
 
 
 def _plan_and_taper(
@@ -327,6 +333,10 @@ class AdaptiveSpectralFilter(PatchProcessor):
         window = self.geometry(meta)
         plan = {"axes": window.axes, "size": window.size, "overlap": window.overlap}
         return meta, plan
+
+    def get_dtype(self, dtype):
+        """Return the float dtype the filter hands back; see `_restored_dtype`."""
+        return _result_dtype(_restored_dtype(_as_numpy_dtype(dtype)), like=dtype)
 
     # A NumPy and numba computation, and named as one: on another array
     # backend the data are converted for it, and the patch is told.

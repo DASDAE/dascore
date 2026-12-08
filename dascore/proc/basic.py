@@ -37,6 +37,7 @@ from dascore.units import _quantities_equal, get_quantity
 from dascore.utils.array import _apply_binary_ufunc
 from dascore.utils.array_api import (
     _as_numpy_dtype,
+    _float_dtype,
     _result_dtype,
     array_namespace,
     asarray_like,
@@ -758,6 +759,11 @@ class Normalize(PatchProcessor):
         )
         return meta, {"axis": axis, "window": int(window.size[0])}
 
+    def get_dtype(self, dtype):
+        """Return floats; a window's scipy filters widen float16 too."""
+        widened = () if self.window is None else (np.float32,)
+        return _float_dtype(dtype, *widened)
+
     def kernel(self, data, *, axis, window=None):
         """Return the data with each slice, or window, divided by its norm."""
         if window is None:
@@ -944,6 +950,8 @@ class PowCoord(PatchProcessor):
             # The units moved, so whatever the data was called -- velocity,
             # strain rate -- it is not that any more.
             out = meta.update_attrs(data_units=data_units, data_type="")
+        if curves:
+            out = _with_dtype(out, _float_dtype(meta.dtype, gain_dtype))[0]
         return out, {"curves": curves}
 
     def kernel(self, data, *, curves):
@@ -1066,6 +1074,10 @@ class Standardize(PatchProcessor):
     def get_metadata(self, meta):
         """Return the metadata as it is, and the axis to standardize along."""
         return meta, {"axis": meta.get_axis(self.dim)}
+
+    def get_dtype(self, dtype):
+        """Return the dtype of the data made floats."""
+        return _float_dtype(dtype)
 
     def kernel(self, data, *, axis):
         """Return the data centred and scaled along its dimension."""
@@ -1623,6 +1635,10 @@ class Full(PatchProcessor):
 
     data_type = ""
 
+    def get_dtype(self, dtype):
+        """Return the fill value's dtype."""
+        return _result_dtype(np.asarray(self.fill_value).dtype, like=dtype)
+
     def kernel(self, data):
         """Return an array of the data's shape holding only the fill value."""
         # A numpy scalar keeps its dtype, as numpy's own full would.
@@ -1695,6 +1711,10 @@ class Demedian(PatchProcessor):
         """Return the axis to remove the median along."""
         return meta, {"axis": meta.get_axis(self.dim)}
 
+    def get_dtype(self, dtype):
+        """Return the dtype of the data made floats."""
+        return _float_dtype(dtype)
+
     def numpy_kernel(self, data, *, axis):
         """Return the data with the NaN-ignoring median of each slice removed."""
         return data - np.nanmedian(data, axis=axis, keepdims=True)
@@ -1759,6 +1779,10 @@ class Demean(PatchProcessor):
     def get_metadata(self, meta):
         """Return the metadata as it is, and the axis to demean along."""
         return meta, {"axis": meta.get_axis(self.dim)}
+
+    def get_dtype(self, dtype):
+        """Return the dtype of the data made floats."""
+        return _float_dtype(dtype)
 
     def kernel(self, data, *, axis):
         """Return the data with the mean of each slice taken out."""

@@ -14,6 +14,7 @@ from dascore.compat import ndarray
 from dascore.core.coords import get_compatible_values
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
+from dascore.utils.array_api import _result_dtype
 from dascore.utils.misc import iterate
 from dascore.utils.time import dtype_time_like
 
@@ -359,6 +360,10 @@ class AlignToCoord(PatchProcessor):
             "coord_axes": coord_axes,
         }
         return meta.new(coords=_get_aligned_coords(meta, dim_name, info)), plan
+
+    def get_dtype(self, dtype):
+        """Return the fill value's dtype, which the traces are written into."""
+        return _result_dtype(np.asarray(self.fill_value).dtype, like=dtype)
 
     def numpy_kernel(self, data, *, shape, source, dest, dim_axis, coord_axes):
         """Return the traces shifted into a new array of the fill value."""

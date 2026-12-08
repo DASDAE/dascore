@@ -15,6 +15,7 @@ from dascore.core.processor import PatchProcessor
 from dascore.exceptions import CoordError, ParameterError, UnitError
 from dascore.transform.differentiate import _Derivative, _derivative_metadata
 from dascore.units import convert_units, get_factor_and_unit, get_unit
+from dascore.utils.array_api import _float_dtype, _result_dtype
 from dascore.utils.misc import broadcast_for_index
 from dascore.utils.patch import _refuse_segments
 
@@ -228,7 +229,9 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
             gauge_length=distance_step * step_multiple,
             data_units=new_data_units,
         )
-        out = meta.new(coords=new_coords, attrs=new_attrs)
+        # A difference divided by the gauge length, promoted with it.
+        dtype = _float_dtype(meta.dtype, gauge_length)
+        out = meta.new(coords=new_coords, attrs=new_attrs, dtype=dtype)
         axis = meta.get_axis("distance")
         ahead, behind = (
             broadcast_for_index(meta.ndim, axis, x["distance"]) for x in keys
@@ -372,7 +375,9 @@ class RadiansToStrain(PatchProcessor):
         new_attrs = meta.attrs.update(
             data_units=new_units, data_type=_get_strain_data_type(new_units)
         )
-        return meta.new(attrs=new_attrs), {"const": const, "factor": d_factor}
+        dtype = _result_dtype(meta.dtype, const, d_factor)
+        plan = {"const": const, "factor": d_factor}
+        return meta.new(attrs=new_attrs, dtype=dtype), plan
 
     def kernel(self, data, *, const=None, factor=None):
         """Return scaled strain data, or unchanged non-phase data."""

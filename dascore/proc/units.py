@@ -11,6 +11,7 @@ import dascore as dc
 from dascore.core.processor import PatchProcessor
 from dascore.models.base import DascoreBaseModel
 from dascore.units import conversion_factors, get_factor_and_unit, units_match
+from dascore.utils.array_api import _result_dtype
 
 
 def _replace_data_units(
@@ -168,8 +169,12 @@ class ConvertUnits(PatchProcessor):
             if data_units is None
             else conversion_factors(meta.attrs.data_units, data_units)
         )
-        plan = {} if factors is None else dict(zip(("mult1", "add", "mult2"), factors))
-        return meta.new(coords=coords, attrs=attrs), plan
+        if factors is None:
+            return meta.new(coords=coords, attrs=attrs), {}
+        # The data are promoted with the factors which scale them.
+        dtype = _result_dtype(meta.dtype, *factors)
+        plan = dict(zip(("mult1", "add", "mult2"), factors))
+        return meta.new(coords=coords, attrs=attrs, dtype=dtype), plan
 
     def kernel(self, data, *, mult1=None, add=None, mult2=None):
         """Return the data converted; the data if their units stand."""
@@ -208,6 +213,8 @@ class SimplifyUnits(PatchProcessor):
         out = meta
         if coords is not meta.coords or not units_match(attrs.get("data_units"), units):
             out = meta.new(coords=coords, attrs=_replace_data_units(attrs, units))
+        if factor != 1:
+            out = out.new(dtype=_result_dtype(meta.dtype, factor))
         return out, {"factor": factor}
 
     def kernel(self, data, *, factor):
