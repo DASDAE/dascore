@@ -541,7 +541,11 @@ def _scaled_dtype(dtype, *factors):
         numbers = _as_numpy_dtype(dtype).kind in "biufc"
     except TypeError:  # kept, as `_float_dtype` keeps it
         return dtype
-    return _result_dtype(dtype, *factors) if numbers else dtype
+    # One factor at a time, as the kernel multiplies: int8 * 1.0 * float32 is
+    # float64, though the three promoted together are float32.
+    for factor in factors if numbers else ():
+        dtype = _result_dtype(dtype, factor)
+    return dtype
 
 
 def _makes_floats(self, dtype):

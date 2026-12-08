@@ -2300,6 +2300,11 @@ class TestGetDtype:
         assert _float_dtype(unnamed, np.float32) is unnamed
         assert _scaled_dtype(unnamed, 2.0) is unnamed
 
+    def test_scaled_in_kernel_order(self):
+        """Factors promote one at a time, as the kernel multiplies them."""
+        made = (np.ones(1, "int8") * 1.0 * np.float32(2)).dtype
+        assert _scaled_dtype(np.dtype("int8"), 1.0, np.float32(2)) == made
+
     def test_a_lazy_step_is_stated_in_it(self):
         """A lazy step is settled in the dtype its kernel computes, so it loads."""
         recipe = Recipe.from_source(ArraySource.full((4, 3), 3, np.int32))
