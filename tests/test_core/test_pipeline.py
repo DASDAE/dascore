@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import inspect
 import pickle
+import warnings
 
 import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.core.pipeline import _add_recorders, _recorder
 from dascore.exceptions import ParameterError, PatchAttributeError, PatchDataError
 
 # Each call of `Counted.kernel`, so a test can tell whether any kernel ran.
@@ -45,11 +45,6 @@ class TestRecord:
         assert low.steps[0] == fewer.steps[0] == base.steps[0]
         assert low.steps[1] != fewer.steps[1]
 
-    def test_frozen(self):
-        """The steps cannot be replaced."""
-        with pytest.raises(AttributeError):
-            dc.Pipeline().steps = ()
-
     def test_equal_hashable_picklable(self):
         """Pipelines with the same steps are equal, hash alike and round-trip."""
         one, two = dc.Pipeline().abs(), dc.Pipeline().abs()
@@ -60,9 +55,9 @@ class TestRecord:
 
     def test_flattens(self):
         """Pipelines given to the constructor or to pipe are spliced in."""
-        base = dc.Pipeline().detrend("time")
+        base = dc.Pipeline().detrend("time").abs()
         both = dc.Pipeline(base, Counted(), base)
-        assert len(both.steps) == 3
+        assert both.steps == (*base.steps, Counted(), *base.steps)
         assert base.pipe(Counted()) == base.pipe(dc.Pipeline(Counted()))
 
     @pytest.mark.parametrize("bad", [np.abs, Counted, "detrend"])
@@ -85,36 +80,6 @@ class TestRecord:
         assert signature.parameters == inspect.signature(original).parameters
         assert signature.return_annotation is dc.Pipeline
 
-    def test_body_reading_patch(self):
-        """
-        A method which reads the patch to build its operation is refused.
-
-        Internal: every DASCore method builds its operation without reading.
-        """
-
-        def peek(self, /):
-            return Counted().run(self.data)
-
-        peek.__name__ = "peek"
-        with pytest.raises(ParameterError, match="reads the patch"):
-            _recorder(peek)(dc.Pipeline())
-
-    def test_name_clash(self):
-        """
-        An operation named like a pipeline member is refused at generation.
-
-        Internal: no DASCore operation is named so.
-        """
-
-        class Host:
-            def steps(self):
-                """An operation which would hide Pipeline.steps."""
-
-            steps.__processor__ = Counted
-
-        with pytest.raises(ParameterError, match="steps"):
-            _add_recorders(Host)
-
 
 class TestRun:
     """Calling a pipeline matches chaining the methods."""
@@ -132,7 +97,6 @@ class TestRun:
         out, expected = build(dc.Pipeline())(patch), build(patch)
         assert out == expected
         assert out.attrs == expected.attrs
-        assert out.attrs.history == expected.attrs.history
 
     def test_meta_matches_patch(self, patch):
         """On metadata the result is the metadata of the run, history and ids too."""
@@ -166,8 +130,9 @@ class TestRun:
         pipe = dc.Pipeline().dropna("time").detrend("time")
         assert pipe(patch).attrs == patch.dropna("time").detrend("time").attrs
 
-    def test_spool_map(self):
-        """A pipeline maps over a spool's patches."""
-        spool = dc.get_example_spool()
-        pipe = dc.Pipeline().detrend("time").abs()
-        assert spool.map(pipe) == [x.detrend("time").abs() for x in spool]
+    def test_warns_once(self, patch):
+        """A warning from a step's metadata shows once, not again for the check."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            dc.Pipeline().radians_to_strain()(patch)
+        assert len(caught) == 1

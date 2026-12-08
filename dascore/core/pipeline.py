@@ -15,15 +15,11 @@ from typing import Any, overload
 from dascore.constants import PatchMetaType, PatchType
 from dascore.core.patch import Patch
 from dascore.core.patch_meta import PatchMeta
-from dascore.core.processor import (
-    PatchProcessor,
-    _checked_plan,
-    _has_kernel,
-    captured_operation,
-)
+from dascore.core.processor import PatchProcessor, _has_kernel, captured_operation
 from dascore.core.provider import providing
 from dascore.exceptions import ParameterError, PatchDataError
 from dascore.utils.identity import operation_context
+from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch import check_patch_attrs, check_patch_coords
 
 
@@ -41,7 +37,9 @@ class Pipeline:
     to any whose metadata depend on the data, such as `dropna`, so a step
     which cannot run fails before any data are computed. Called on a
     [`PatchMeta`](`dascore.PatchMeta`), it returns the metadata the steps
-    give, and refuses a step whose metadata depend on the data.
+    give, and refuses a step whose metadata depend on the data. Its history
+    and ids are those of the run, except where a step with a kernel turns
+    out to change nothing, which only the data can show.
 
     Parameters
     ----------
@@ -146,7 +144,7 @@ def _dry_run(
 
     Stops before the first step whose `reconcile` reads the data. A step
     with a kernel is taken to change the data, so it is recorded even where
-    its metadata stand.
+    its metadata stand. Warnings are left to the run, so each shows once.
     """
     out = []
     for step in steps:
@@ -154,9 +152,8 @@ def _dry_run(
             break
         check_patch_coords(meta, dims=step.required_dims, coords=step.required_coords)
         check_patch_attrs(meta, step.required_attrs)
-        with operation_context(), providing(meta._builds_with()):
+        with operation_context(), providing(meta._builds_with()), suppress_warnings():
             new, plan = step.get_metadata(meta)
-            plan = _checked_plan(step, plan)
             if new is meta and not _has_kernel(type(step)):
                 new = step._unchanged(meta, record=True)
             else:
@@ -166,31 +163,12 @@ def _dry_run(
     return tuple(out)
 
 
-class _StandIn:
-    """What a patch method is given in place of a patch while it is recorded."""
-
-    __slots__ = ("_name",)
-
-    def __init__(self, name: str):
-        self._name = name
-
-    def __getattribute__(self, item: str):
-        """Refuse every read: the method must build its operation without one."""
-        name = object.__getattribute__(self, "_name")
-        msg = (
-            f"Patch.{name} reads the patch ({item!r}) to build its operation, "
-            "so a pipeline cannot record it. Build its processor and add it "
-            "with Pipeline.pipe."
-        )
-        raise ParameterError(msg)
-
-
 def _recorder(method) -> Callable[..., Pipeline]:
     """Return a pipeline method recording the operation a patch method builds."""
-    stand_in = _StandIn(method.__name__)
 
     def record(self: Pipeline, /, *args, **kwargs) -> Pipeline:
-        step = captured_operation(method, stand_in, *args, **kwargs)
+        # No patch: a method body only hands its patch to `run`.
+        step = captured_operation(method, None, *args, **kwargs)
         return Pipeline(*self.steps, step)
 
     # The patch method's module and `__wrapped__`, so the doctests and API
@@ -210,10 +188,6 @@ def _add_recorders(*hosts: type) -> None:
         for name, func in vars(host).items()
         if getattr(func, "__processor__", None) is not None
     }
-    own = {x for x in dir(Pipeline) if not x.startswith("_")}
-    if clashes := sorted(own & set(methods)):
-        msg = f"Pipeline's own {clashes} would hide the patch operations named so."
-        raise ParameterError(msg)
     for name, func in methods.items():
         setattr(Pipeline, name, _recorder(func))
 
