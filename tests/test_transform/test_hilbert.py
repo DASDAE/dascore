@@ -31,6 +31,13 @@ class TestHilbert:
         # Coordinates should be preserved
         assert result.coords.equals(random_patch.coords)
 
+    def test_float16_on_dask(self, random_patch):
+        """Dask transforms float16 in single precision, as scipy does."""
+        dask_array = pytest.importorskip("dask.array")
+        patch = random_patch.new(data=np.asarray(random_patch.data, np.float16))
+        lazy = patch.new(data=dask_array.from_array(patch.data))
+        assert lazy.hilbert("time").dtype == patch.hilbert("time").dtype
+
     def test_hilbert_distance_dim(self, random_patch):
         """Test Hilbert transform along distance dimension."""
         result = random_patch.hilbert(dim="distance")

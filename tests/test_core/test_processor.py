@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import inspect
 import pickle
+import runpy
 import subprocess
 import sys
 import warnings
+from contextlib import suppress
+from pathlib import Path
 from types import FunctionType, ModuleType, SimpleNamespace
 from typing import Any, ClassVar, Self
 
@@ -43,7 +46,7 @@ from dascore.exceptions import (
 )
 from dascore.proc.basic import Abs, Normalize, Real, _known_real
 from dascore.utils import plugins as plugins_module
-from dascore.utils.array_api import backend_name
+from dascore.utils.array_api import _float_dtype, _scaled_dtype, backend_name
 from dascore.utils.docs import compose_docstring
 from dascore.utils.identity import encode
 from dascore.utils.patch_registry import (
@@ -1960,8 +1963,10 @@ class TestLazyRefusal:
             lambda x: x.normalize("time"),
             lambda x: x.detrend("time"),
             lambda x: x.sobel_filter("time"),
+            # A bad method is never probed, so the lazy refusal comes first.
+            lambda x: x.aggregate("time", method="bogus"),
         ),
-        ids=("seam", "array_api_kernel", "numpy_kernel", "filter"),
+        ids=("seam", "array_api_kernel", "numpy_kernel", "filter", "aggregate"),
     )
     def test_refused(self, unwritten, run):
         """The error is the lazy one, and names a way out."""
@@ -2263,3 +2268,183 @@ class TestCapturedOperation:
         """A function which runs no operation, or several, is not one."""
         with pytest.raises(ParameterError, match="not a single patch operation"):
             captured_operation(method, dc.get_example_patch())
+
+
+class Halved(PatchProcessor):
+    """Halve the data, which makes floats of integers."""
+
+    name = None
+
+    def get_dtype(self, dtype):
+        """Return the dtype of the data divided by a float."""
+        return np.result_type(dtype, 1.0)
+
+    def chunk_contract(self, dtype, plan):
+        """Each sample needs only itself."""
+        return Pointwise()
+
+    def kernel(self, data):
+        """Return half the data."""
+        return data / 2
+
+
+class TestGetDtype:
+    """`get_dtype` states the result's dtype where `get_metadata` does not."""
+
+    def test_unnamed_dtype_kept(self):
+        """A dtype NumPy cannot name, as torch's bfloat16, is kept; a regression."""
+        unnamed = object()
+        meta = dc.get_example_patch().drop_data().new(dtype=unnamed)
+        assert Halved()._resolved(meta)[0].dtype is unnamed
+        # Eager runs state these too, and must not fail on such data.
+        assert _float_dtype(unnamed, np.float32) is unnamed
+        assert _scaled_dtype(unnamed, 2.0) is unnamed
+
+    def test_scaled_in_kernel_order(self):
+        """Factors promote one at a time, as the kernel multiplies them."""
+        made = (np.ones(1, "int8") * 1.0 * np.float32(2)).dtype
+        assert _scaled_dtype(np.dtype("int8"), 1.0, np.float32(2)) == made
+
+    def test_a_lazy_step_is_stated_in_it(self):
+        """A lazy step is settled in the dtype its kernel computes, so it loads."""
+        recipe = Recipe.from_source(ArraySource.full((4, 3), 3, np.int32))
+        coords = {"distance": np.arange(4), "time": np.arange(3)}
+        patch = dc.Patch(data=recipe, coords=coords, dims=("distance", "time"))
+        out = Halved()(patch)
+        assert out.dtype == np.float64
+        assert out.load().data.dtype == np.float64
+
+    def test_an_eager_run_never_asks(self, monkeypatch):
+        """An eager result takes the dtype its kernel computes."""
+        monkeypatch.setattr(Halved, "get_dtype", None)
+        assert Halved()(dc.get_example_patch()).dtype == np.float64
+
+    @pytest.mark.parametrize("backend", ("numpy", "array_api_strict"))
+    def test_get_metadata_wins(self, backend, monkeypatch):
+        """A dtype `get_metadata` changes stands; the engine's own interface."""
+        xp = pytest.importorskip(backend)
+        data = xp.ones((2, 2), dtype=xp.int32)
+        meta = dc.get_example_patch(shape=(2, 2)).new(data=data).drop_data()
+        # `get_dtype` is handed NumPy's dtypes, so nothing compares across libraries.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert Halved()._resolved(meta)[0].dtype == xp.float64
+            stated = (meta.new(dtype=np.float32), {})
+            monkeypatch.setattr(Halved, "get_metadata", lambda self, meta: stated)
+            assert Halved()._resolved(meta)[0].dtype == np.float32
+
+
+# The dtypes every operation is swept with.
+_DTYPES = "int32 uint8 bool float32 float64 complex64 complex128".split()
+
+# The operations MATRIX_CALLS does not reach, called on a longer patch.
+_MORE_CALLS = (
+    lambda p: p.adaptive_spectral_filter(time=32, distance=4, samples=True),
+    lambda p: p.aggregate("time", method=np.nanmean),
+    lambda p: p.append_dims(new=2),
+    lambda p: p.update_attrs(data_units="m").convert_units("ft"),
+    lambda p: p.decimate(time=2),
+    lambda p: p.detrend("time"),
+    lambda p: p.envelope("time"),
+    lambda p: p.fbe(time=(10, 20), window=0.1),
+    lambda p: p.hilbert("time"),
+    # Along datetimes, whose spacing is a float64 scalar.
+    lambda p: p.differentiate("time", order=4),
+    lambda p: p.integrate("time", definite=True),
+    # Linear interpolation computes in float32 positions and int16 coordinates.
+    lambda p: p.update_coords(time=np.int16(range(p.shape[1]))).interpolate(
+        time=np.float32([1.5, 3])
+    ),
+    lambda p: p.isel(time=slice(0, 10)),
+    lambda p: p.kurtosis(time=10, samples=True),
+    lambda p: p.mean("distance").make_broadcastable_to((3, p.shape[1])),
+    lambda p: p.normalize("time", window=5, samples=True),
+    lambda p: p.notch_filter(time=60, q=30),
+    lambda p: p.order(distance=[2, 1]),
+    lambda p: p.update_attrs(data_units="rad", gauge_length=10).radians_to_strain(),
+    lambda p: (
+        p.window(time=16, samples=True).apply(np.positive, mode="stack").reassemble()
+    ),
+    lambda p: p.resample(time=0.0071, interp_kind="nearest"),
+    lambda p: p.sel(distance=[1, 2]),
+    lambda p: p.select(distance=0, samples=True).squeeze(),
+    lambda p: p.update_attrs(data_units="m/mm").simplify_units(),
+    lambda p: p.snap_coords("time"),
+    lambda p: p.sobel_filter("time"),
+    lambda p: p.sort_coords("distance", reverse=True),
+    lambda p: p.tau_p(np.array([1e3, 2e3])),
+    lambda p: p.dispersion_phase_shift(np.arange(100, 200, 50), approx_resolution=10),
+    lambda p: p.unselect(time=(0, 10), samples=True),
+)
+
+
+def _as_dtype(data, dtype: str):
+    """Return float data in a dtype, keeping some of what they vary by."""
+    if dtype == "bool":
+        return data > np.median(data)
+    if np.dtype(dtype).kind == "c":
+        return (data + 1j * data[::-1]).astype(dtype)
+    return (np.abs(data) * 100).astype(dtype)
+
+
+@pytest.fixture(scope="module")
+def swept():
+    """Run every call on every dtype; return each run's stated and made dtype."""
+    found = []
+    run = PatchProcessor.run
+
+    def recorded(self, patch):
+        """Run the operation, noting the dtype it stated and the one it made."""
+        out = run(self, patch)
+        if isinstance(out, dc.Patch):
+            stated = self._resolved(patch.drop_data())[0].dtype
+            found.append((self, patch.dtype, stated, out.dtype))
+        return out
+
+    # scripts/ is not a package, nor in the sdist, so its calls are read by path.
+    script = Path(__file__).absolute().parents[2] / "scripts" / "differential_check.py"
+    if not script.exists():
+        pytest.skip("scripts/differential_check.py is not in this distribution")
+    check = runpy.run_path(str(script))
+    square = check["make_arrays"]()["float64"]
+    longer = dc.get_example_patch(shape=(10, 200))
+    with pytest.MonkeyPatch.context() as context, warnings.catch_warnings():
+        # Observed, not steered: each run is the one the call makes.
+        context.setattr(PatchProcessor, "run", recorded)
+        warnings.simplefilter("ignore")
+        for dtype in _DTYPES:
+            matrix = check["_matrix_patch"](_as_dtype(square, dtype))
+            other = longer.new(data=_as_dtype(np.asarray(longer.data), dtype))
+            calls = [(matrix, x) for x in check["MATRIX_CALLS"].values()]
+            for patch, call in calls + [(other, x) for x in _MORE_CALLS]:
+                # Some refuse a dtype, as a Hilbert transform refuses complex.
+                with suppress(Exception):
+                    call(patch)
+    return found
+
+
+@pytest.mark.wasm_skip
+class TestStatedDtype:
+    """Every operation states the dtype it makes, whatever the data's."""
+
+    def test_stated_is_made(self, swept):
+        """The dtype the metadata states is the one the kernel computes."""
+        wrong = {
+            (type(op).__name__, str(given), str(stated), str(made))
+            for op, given, stated, made in swept
+            if stated != made
+        }
+        assert not wrong
+
+    def test_every_operation_is_swept(self, swept):
+        """Every patch method which computes data runs in the sweep."""
+        methods = (getattr(dc.Patch, x) for x in dir(dc.Patch))
+        owners = {getattr(x, "__processor__", None) for x in methods}
+        computing = {x.name for x in owners - {None} if x.kernel_for("numpy")}
+        assert computing <= {x.name for x, *_ in swept}
+
+    def test_get_dtype_answers_every_dtype(self, swept):
+        """A `get_dtype` which raised would drop that dtype from the sweep."""
+        for op, *_ in swept:
+            for dtype in _DTYPES:
+                op.get_dtype(np.dtype(dtype))

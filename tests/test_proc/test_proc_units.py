@@ -223,3 +223,9 @@ class TestDataConversionValues:
         """Kilometres simplify to metres, and the data scale with them."""
         out = patch.set_units("km/s").simplify_units()
         assert np.allclose(out.data, np.asarray(patch.data) * 1000)
+
+    def test_simplify_scales_timedeltas(self, patch):
+        """Timedelta data scale into timedeltas, as NumPy scales them."""
+        data = (np.asarray(patch.data) * 1e6).astype("m8[ns]")
+        out = patch.new(data=data).set_units("ms").simplify_units()
+        assert out.dtype == data.dtype

@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 from dascore.exceptions import ParameterError
-from dascore.proc.filter import _WindowFilter
+from dascore.proc.filter import NotchFilter, _WindowFilter
 from dascore.utils.imports import lazy_import
 
 wiener = lazy_import("scipy.signal", "wiener")
@@ -84,6 +84,8 @@ class WienerFilter(_WindowFilter):
             )
             raise ParameterError(msg)
         return super().get_metadata(meta)
+
+    get_dtype = NotchFilter.get_dtype
 
     def numpy_kernel(self, data, *, size, axes):
         """Return the Wiener-filtered data."""

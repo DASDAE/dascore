@@ -516,6 +516,10 @@ class Reassemble(PatchProcessor):
             "weights": weights,
         }
 
+    def get_dtype(self, dtype):
+        """Return the dtype that blending `dtype` tiles with their taper gives."""
+        return np.result_type(dtype, _taper_like(np.empty(0), np.empty(0, dtype)))
+
     def numpy_kernel(
         self,
         data,

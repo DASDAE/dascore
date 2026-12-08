@@ -19,6 +19,18 @@ from dascore.utils.imports import lazy_import
 scipy_hilbert = lazy_import("scipy.signal", "hilbert")
 
 
+def _analytic_dtype(dtype, xp=np):
+    """Return the dtype of the analytic signal of real `dtype` data, as scipy's."""
+    # scipy's FFT computes float16 in single precision too.
+    single = xp.isdtype(dtype, "real floating") and xp.finfo(dtype).bits <= 32
+    return xp.complex64 if single else xp.complex128
+
+
+def _amplitude_dtype(self, dtype):
+    """Return the real dtype of the analytic signal: a `get_dtype` to assign."""
+    return np.finfo(_analytic_dtype(dtype)).dtype
+
+
 def analytic_signal(data, axis: int):
     """
     Return the analytic signal of real data along an axis, with the array API.
@@ -33,7 +45,7 @@ def analytic_signal(data, axis: int):
     # A chunked (dask) array transforms along one chunk only.
     if hasattr(data, "rechunk"):
         data = data.rechunk({axis: -1})
-    single = data.dtype == xp.float32
+    single = _analytic_dtype(data.dtype, xp) == xp.complex64
     size = data.shape[axis]
     weights = np.zeros(size, dtype=np.float32 if single else np.float64)
     weights[0] = 1
@@ -94,6 +106,10 @@ class Hilbert(PatchProcessor):
         meta.get_coord(self.dim, require_evenly_sampled=True)
         return meta, {"axis": meta.get_axis(self.dim)}
 
+    def get_dtype(self, dtype):
+        """Return the complex dtype of the analytic signal."""
+        return np.dtype(_analytic_dtype(dtype))
+
     def numpy_kernel(self, data, *, axis):
         """Return the analytic signal along the axis."""
         return scipy_hilbert(data, axis=axis)
@@ -134,6 +150,8 @@ class Envelope(Hilbert):
     """
 
     data_type = "envelope"
+
+    get_dtype = _amplitude_dtype
 
     def numpy_kernel(self, data, *, axis):
         """Return the magnitude of the analytic signal along the axis."""
@@ -268,6 +286,8 @@ class PhaseWeightedStack(PatchProcessor):
             cm = cm.drop_associated(stack_dim, "Stacking")
         cm = cm.update(**{stack_dim: new_coord})
         return meta.new(coords=cm), plan
+
+    get_dtype = _amplitude_dtype
 
     def numpy_kernel(self, data, *, transform_axis, stack_axis, squeeze):
         """Return the phase weighted stack, through scipy's Hilbert transform."""

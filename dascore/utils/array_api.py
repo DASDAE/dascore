@@ -518,4 +518,36 @@ def _result_dtype(dtype, *promote, real: bool = False, like=None):
     if isinstance(like, np.dtype):
         return out
     # Another backend's dtypes are named as numpy's are, in its own package.
-    return getattr(import_module(type(like).__module__.split(".")[0]), out.name)
+    module = import_module(type(like).__module__.split(".")[0])
+    if (found := getattr(module, out.name, None)) is None:
+        msg = f"The result's dtype, {out}, has no counterpart in {module.__name__}."
+        raise TypeError(msg)
+    return found
+
+
+def _float_dtype(dtype, *promote):
+    """Return `dtype` made floats, as `_as_float` does, then promoted with `promote`."""
+    try:
+        floats = _as_numpy_dtype(dtype)
+    except TypeError:  # one NumPy cannot name, as torch's bfloat16, is kept
+        return dtype
+    floats = floats if floats.kind in "fc" else np.dtype(np.float64)
+    return _result_dtype(floats, *promote, like=dtype)
+
+
+def _scaled_dtype(dtype, *factors):
+    """Return the dtype of data scaled by factors; a timedelta stays one."""
+    try:
+        numbers = _as_numpy_dtype(dtype).kind in "biufc"
+    except TypeError:  # kept, as `_float_dtype` keeps it
+        return dtype
+    # One factor at a time, as the kernel multiplies: int8 * 1.0 * float32 is
+    # float64, though the three promoted together are float32.
+    for factor in factors if numbers else ():
+        dtype = _result_dtype(dtype, factor)
+    return dtype
+
+
+def _makes_floats(self, dtype):
+    """Return the dtype of the data made floats: a `get_dtype` to assign."""
+    return _float_dtype(dtype)

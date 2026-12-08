@@ -97,17 +97,22 @@ def _validate_window_and_overlap(
         raise ParameterError(str(exc)) from exc
 
 
-def _restore_dtype(out: np.ndarray, dtype: np.dtype) -> np.ndarray:
+def _restored_dtype(dtype: np.dtype) -> np.dtype:
     """
-    Return float32 output in the input's dtype, if that is a wide enough float.
+    Return the input's dtype, if that is a wide enough float, or float32.
 
     The output grows as the input to the power of one plus the exponent,
     which overflows float16 at the default exponent for inputs of a few
     hundred; those, and integers, come back as float32.
     """
     if np.issubdtype(dtype, np.floating) and np.dtype(dtype).itemsize >= 4:
-        return out.astype(dtype, copy=False)
-    return out
+        return np.dtype(dtype)
+    return np.dtype(np.float32)
+
+
+def _restore_dtype(out: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    """Return float32 output in the dtype `_restored_dtype` gives."""
+    return out.astype(_restored_dtype(dtype), copy=False)
 
 
 def _plan_and_taper(
@@ -327,6 +332,8 @@ class AdaptiveSpectralFilter(PatchProcessor):
         window = self.geometry(meta)
         plan = {"axes": window.axes, "size": window.size, "overlap": window.overlap}
         return meta, plan
+
+    get_dtype = staticmethod(_restored_dtype)
 
     # A NumPy and numba computation, and named as one: on another array
     # backend the data are converted for it, and the patch is told.

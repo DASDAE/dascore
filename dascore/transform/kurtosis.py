@@ -92,6 +92,10 @@ class Kurtosis(PatchProcessor):
         out = meta.new(attrs=meta.attrs.update(data_units=""))
         return out, {"axis": axis, "step": step, "nwin": nwin}
 
+    def get_dtype(self, dtype):
+        """Return float64, which the kernel computes in whatever it is given."""
+        return np.dtype(np.float64)
+
     def numpy_kernel(self, data, *, axis, step, nwin):
         """Return the kurtosis of every window along the axis."""
         # Imported here (not at module scope) to keep numba out of `import dascore`.

@@ -549,8 +549,8 @@ class Windowed(PatchProcessor):
     def _lazy_dtype(self, window, tile, plan) -> np.dtype:
         """Return the dtype of the blended windows, by running one of zeros."""
         # A lazy or dask patch states its dtype before anything is read,
-        # and an operation's metadata need not say what its kernel returns:
-        # a detrend of integers is float. A dtype does not depend on how
+        # and an operation which keeps the default get_dtype need not say
+        # what its kernel returns. A dtype does not depend on how
         # long the other dimensions are, so the window is cut short along
         # those; an operation which cannot plan or run that short is given
         # it longer, and at last whole.

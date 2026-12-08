@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any, ClassVar
 
 import numpy as np
@@ -12,6 +13,7 @@ from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
 from dascore.utils.array import _apply_reduction, is_numpy
 from dascore.utils.array_api import (
+    _result_dtype,
     array_namespace,
     asarray_like,
     backend_name,
@@ -19,7 +21,7 @@ from dascore.utils.array_api import (
     warn_numpy_fallback,
 )
 from dascore.utils.docs import compose_docstring
-from dascore.utils.misc import _get_nullish, iterate
+from dascore.utils.misc import _get_nullish, iterate, suppress_warnings
 from dascore.utils.patch import get_dim_axis_value
 from dascore.utils.time import dtype_time_like
 
@@ -69,6 +71,13 @@ def _reduce_meta(meta, dim, dim_reduce):
     return meta, tuple(steps)
 
 
+@lru_cache
+def _reduced_dtype(func: Callable, dtype: np.dtype) -> np.dtype:
+    """Return the dtype `func`, DASCore's or NumPy's own, reduces `dtype` to."""
+    with suppress_warnings():
+        return np.asarray(func(np.zeros(1, dtype), axis=0)).dtype
+
+
 class _Reduction(PatchProcessor):
     """Reduce the data along dimensions with one aggregator."""
 
@@ -85,6 +94,18 @@ class _Reduction(PatchProcessor):
         values = self.kwargs
         out, steps = _reduce_meta(meta, values["dim"], values["dim_reduce"])
         return out, {"steps": steps}
+
+    def get_dtype(self, dtype):
+        """Return the dtype the aggregator makes of `dtype`; a user's keeps it."""
+        func = self._reducer()
+        # A user's aggregator is called by the kernel alone, and not kept.
+        own = getattr(func, "__module__", "") == "numpy" or func in _AGG_FUNCS.values()
+        if not own:
+            return dtype
+        try:
+            return _reduced_dtype(func, dtype)
+        except Exception:  # the kernel refuses what the probe fails on
+            return dtype
 
     def kernel(self, data, *, steps):
         """Return the data reduced along each axis in turn."""
@@ -475,7 +496,10 @@ class Idxmax(PatchProcessor):
         # A time coord's units describe its step, not its magnitude, so
         # labelling nanoseconds "s" would scale any unit maths by a billion.
         units = None if dtype_time_like(coord.dtype) else coord.units
-        return out.update_attrs(data_units=units), {"axis": axis, "keep": keep}
+        out = out.update_attrs(data_units=units)
+        # The data become the coordinate's values.
+        out = out.new(dtype=_result_dtype(coord.dtype, like=meta.dtype))
+        return out, {"axis": axis, "keep": keep}
 
     # The kernel finds indices; `reconcile` swaps in the coordinate values.
     def numpy_kernel(self, data, *, axis, keep):

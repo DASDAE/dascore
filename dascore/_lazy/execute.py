@@ -384,8 +384,8 @@ class Step:
             msg = (
                 f"{name} computed an array of shape {shape} and dtype "
                 f"{dtype} where its metadata stated one of {expected} "
-                f"and {self.dtype}. Its get_metadata must state what its "
-                "kernel returns."
+                f"and {self.dtype}. Its get_metadata or get_dtype must state "
+                "what its kernel returns."
             )
             raise PatchError(msg)
 

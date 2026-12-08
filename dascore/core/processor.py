@@ -61,6 +61,8 @@ from dascore.exceptions import LazyOperationError, ParameterError
 from dascore.models.base import DascoreBaseModel, model_values
 from dascore.utils.array_api import (
     LAZY_BACKEND,
+    _as_numpy_dtype,
+    _result_dtype,
     asarray_like,
     backend_name,
     to_numpy,
@@ -155,6 +157,8 @@ class PatchProcessor(DascoreBaseModel):
     - `get_metadata(meta)`: the result's metadata and the arguments `kernel`
       needs, worked out together from metadata alone. Deriving the one
       usually computes the other.
+    - `get_dtype(dtype)`: the result's dtype, given the data's, used when
+      `get_metadata` leaves the dtype as the data's.
     - `kernel(data, **plan)`: the array computation. None of it may see a
       patch, so a chain of kernels can be compiled.
     - `numpy_kernel(data, **plan)`: a numpy, scipy or numba computation.
@@ -493,6 +497,47 @@ class PatchProcessor(DascoreBaseModel):
         """
         return meta, {}
 
+    def get_dtype(self, dtype: np.dtype) -> np.dtype:
+        """
+        Return the dtype of the result, given the dtype of the data.
+
+        Both are NumPy dtypes. Asked only where the dtype is needed before the
+        data are read, as on a lazy patch, so it reads only the dtype and the
+        operation's own fields. It applies when `get_metadata` leaves the
+        dtype as the data's, even if it states that dtype outright, and not to
+        a dtype NumPy cannot name. The default keeps it.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> import dascore as dc
+        >>>
+        >>> class Halve(dc.PatchProcessor):
+        ...     '''Halve the data, which makes floats of integers.'''
+        ...
+        ...     name = None  # so this example claims no name of its own
+        ...
+        ...     def get_dtype(self, dtype):
+        ...         return np.result_type(dtype, 1.0)
+        ...
+        ...     def kernel(self, data):
+        ...         return data / 2
+        >>>
+        >>> assert Halve().get_dtype(np.dtype("int32")) == np.float64
+        """
+        return dtype
+
+    def _resolved(self, meta: dc.PatchMeta) -> tuple[dc.PatchMeta, dict[str, Any]]:
+        """Return `get_metadata`'s result, with `get_dtype` for a dtype it kept."""
+        out, plan = self.get_metadata(meta)
+        try:
+            given, stated = _as_numpy_dtype(meta.dtype), _as_numpy_dtype(out.dtype)
+        except TypeError:  # a dtype NumPy has no name for, as torch's bfloat16
+            return out, plan
+        if stated == given and (dtype := self.get_dtype(given)) != given:
+            out = out.new(dtype=_result_dtype(dtype, like=meta.dtype))
+        return out, plan
+
     def reconcile(self, data, out: dc.PatchMeta, meta: dc.PatchMeta) -> dc.PatchMeta:
         """Return metadata or a patch holding the final data; default as is."""
         return out
@@ -578,7 +623,9 @@ class PatchProcessor(DascoreBaseModel):
         name = None if meta._backend is None else meta._backend.name
         _load_plugins(meta._kernel_key, name)
         self.check(patch)
-        out, plan = self.get_metadata(meta)
+        # An eager result takes its kernel's dtype; only a lazy one needs it stated.
+        lazy = meta._kernel_key == LAZY_BACKEND
+        out, plan = self._resolved(meta) if lazy else self.get_metadata(meta)
         plan = _checked_plan(self, plan)
         # Resolved from the metadata, so an operation with no kernel is
         # settled before anything asks the patch for its data.

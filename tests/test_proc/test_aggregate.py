@@ -220,6 +220,18 @@ class TestBasicAggregations:
         assert len(coord) == 1
         assert coord.values[0] == _AGG_FUNCS[name](values)
 
+    def test_a_callable_is_not_probed(self):
+        """A callable method is called by the reduction alone, not for its dtype."""
+        calls = []
+        agg = dc.proc.agg.Aggregate(method=lambda data, axis: calls.append(data))
+        assert agg.get_dtype(np.dtype("int8")) == "int8"
+        assert not calls
+
+    def test_unreducible_dtype_kept(self):
+        """A dtype the aggregator refuses is stated as given; the run refuses it."""
+        dtype = np.dtype("datetime64[ns]")
+        assert dc.proc.agg.Aggregate(method="mean").get_dtype(dtype) == dtype
+
     def test_dim_reduce_distance(self, random_patch):
         """Ensure non-time dims also work."""
         out = random_patch.aggregate(dim="distance", method="mean", dim_reduce=np.var)
@@ -455,3 +467,10 @@ class TestIdxMaxMin:
         assert np.array_equal(np.asarray(out.data), values[data.argmax(axis=1)])
         # The fallback converts back, so the caller keeps its backend.
         assert not isinstance(out.data, np.ndarray)
+
+    def test_backend_without_the_coord_dtype_raises(self, random_patch):
+        """A backend which cannot hold datetimes says so."""
+        xps = pytest.importorskip("array_api_strict")
+        patch = random_patch.new(data=xps.asarray(np.asarray(random_patch.data)))
+        with pytest.raises(TypeError, match="no counterpart in array_api_strict"):
+            patch.idxmax("time")

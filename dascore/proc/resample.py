@@ -13,7 +13,7 @@ import dascore.compat as compat
 from dascore.core.processor import PatchProcessor, _via_numpy
 from dascore.exceptions import FilterValueError, ParameterError
 from dascore.units import get_filter_units
-from dascore.utils.array_api import array_namespace
+from dascore.utils.array_api import _float_dtype, array_namespace
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch import (
@@ -121,6 +121,10 @@ class Decimate(_DecimateFields):
             operator.index(factor)
         plan = {"axis": axis, "factor": int(factor), "slices": slices}
         return meta.new(coords=coords), plan
+
+    def get_dtype(self, dtype):
+        """Return the dtype scipy's decimate gives, when it filters."""
+        return _float_dtype(dtype) if self.filter_type else dtype
 
     def numpy_kernel(self, data, *, axis, factor, slices):
         """Return the data filtered and decimated by scipy, or sliced."""
@@ -254,7 +258,15 @@ class Interpolate(PatchProcessor):
         updates = {dim: (cm.dim_map[dim], coord_new)}
         updates |= _interpolate_associated(cm, dim, coord_num, samples_num, self.kind)
         plan = {"axis": axis, "coord": coord_num, "samples": samples_num}
-        return meta.new(coords=cm._update_grid(dim, **updates)), plan
+        # scipy's linear kind computes in the data's and positions' precision,
+        # with the coordinate's as it is and integer samples made floats.
+        if self.kind == "linear":
+            promote = [coord_num.dtype, _float_dtype(samples_num.dtype)]
+        else:
+            picks = self.kind in ("nearest", "nearest-up", "previous", "next")
+            promote = [] if picks else [np.float64]
+        dtype = _float_dtype(meta.dtype, *promote)
+        return meta.new(coords=cm._update_grid(dim, **updates), dtype=dtype), plan
 
     def numpy_kernel(self, data, *, axis, coord, samples):
         """Return the data interpolated by scipy at the new positions."""
@@ -365,14 +377,16 @@ class Resample(PatchProcessor):
         start = coord[0]
         new_coord = start + (coord[1] - start) * (len(coord) / num) * np.arange(num)
         cm = meta.coords.drop_associated(dim, "Resampling")
-        out = meta.new(coords=cm._update_grid(dim, **{dim: new_coord}))
+        # The dtype scipy's FFT computes in.
+        dtype = _float_dtype(meta.dtype)
+        out = meta.new(coords=cm._update_grid(dim, **{dim: new_coord}), dtype=dtype)
         plan = {"axis": axis, "num": num, "coord": None, "samples": None}
         # Interpolate if new sampling rate is not very close to desired sampling rate.
         if not self.samples and not np.isclose(new_len, num):
             start, stop, _ = get_start_stop_step(out, dim)
             new_coord = np.arange(start, stop, new_step)
             interp = Interpolate(kind=self.interp_kind, **{dim: new_coord})
-            out, interp_plan = interp.get_metadata(out)
+            out, interp_plan = interp._resolved(out)
             plan |= {"coord": interp_plan["coord"], "samples": interp_plan["samples"]}
         return out, plan
 
