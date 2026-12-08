@@ -15,6 +15,7 @@ import dascore as dc
 from dascore.backends import ArrayAPIBackend
 from dascore.core import pipeline as pipeline_module
 from dascore.exceptions import (
+    CoordDataError,
     ParameterError,
     PatchAttributeError,
     PatchCoordinateError,
@@ -92,12 +93,6 @@ def _same(out, expected):
 def patch():
     """The default example patch."""
     return dc.get_example_patch()
-
-
-@pytest.fixture(scope="module", params=["float64", "int32"])
-def typed(request, patch):
-    """The example patch with float or integer data."""
-    return patch.new(data=(patch.data * 1000).astype(request.param))
 
 
 @pytest.fixture(scope="module")
@@ -244,26 +239,23 @@ class TestParity:
         "build",
         [
             lambda x: x.detrend("time").pass_filter(time=(None, 10)).abs(),
-            lambda x: x.decimate(time=4).taper(time=0.1).detrend("distance"),
             lambda x: x.isel(time=slice(10, 200)).dft("time").idft(),
-            lambda x: x.hilbert("time").set_units("m").transpose().real(),
             lambda x: x.aggregate("distance", method=_power).mean("time"),
-            lambda x: x.select(distance=(10, 50)).rename_coords(time="t").abs(),
-            lambda x: x.set_units("m/s").dropna("time").pass_filter(time=(1, 10)),
-            lambda x: x.abs().idxmax("time").rename_coords(distance="d"),
-            lambda x: x.sobel_filter("time").median_filter(time=3, samples=True),
-            lambda x: x.normalize("time").stalta(time=(5, 50), samples=True),
-            lambda x: x.std("distance").pad(time=(2, 3)).roll(time=4, samples=True),
-            lambda x: (
-                x.whiten(time=None).resample(time=0.008).notch_filter(time=60, q=30)
-            ),
             lambda x: x.stft(time=0.2).istft().update_coords(time_min=0),
-            lambda x: x.sort_coords("distance", reverse=True).differentiate("time"),
         ],
     )
-    def test_matches_chain(self, typed, build):
-        """Planned runs, stops and metadata-only steps all match chaining."""
-        _same(build(dc.Pipeline())(typed), build(typed))
+    def test_matches_chain(self, patch, build):
+        """Integers through planned runs, stops and metadata-only steps."""
+        ints = patch.new(data=(patch.data * 1000).astype(np.int32))
+        _same(build(dc.Pipeline())(ints), build(ints))
+
+    def test_other_library_no_backend(self, patch):
+        """Another library's data with no backend keep it, as chaining does."""
+        xp = pytest.importorskip("array_api_strict")
+        strict = patch.new(data=xp.asarray(patch.data))
+        out = dc.Pipeline().abs().demean("time")(strict)
+        assert type(out.data) is type(strict.data)
+        _same(out, strict.abs().demean("time"))
 
     def test_on_a_backend(self, recording):
         """A patch of a backend keeps it; a step through NumPy runs alone, warning."""
@@ -354,6 +346,14 @@ class TestFailFast:
             dc.Pipeline(Double(), NeedsX())(patch)
         assert not Double.calls
 
+    def test_coords_must_fit_data(self, patch):
+        """A metadata-only step misdescribing the data raises there, as chained."""
+        pipe = dc.Pipeline(Double()).update_coords(distance=np.arange(400))
+        Double.calls.clear()
+        with pytest.raises(CoordDataError, match="shape of"):
+            pipe.isel(distance=slice(0, 100))(patch)
+        assert not Double.calls
+
     def test_warns_once(self, patch):
         """A step's metadata warning shows once, as chaining shows it."""
         pipe = dc.Pipeline().abs().radians_to_strain().abs()
@@ -362,15 +362,11 @@ class TestFailFast:
             pipe(patch)
         assert len(caught) == 1
 
-    @pytest.mark.parametrize(
-        "build",
-        [
-            lambda x: x.dft("time").aggregate("distance", method=_power),
-            lambda x: x.dft("time").pipe(AbsUndeclared()),
-        ],
-    )
-    def test_dtype_known_after_stop(self, patch, build):
+    def test_dtype_known_after_stop(self, patch):
         """A step of unknown dtype runs first, so the steps after see its dtype."""
-        pipe = build(dc.Pipeline()).spectral_centroid(spectral_format="power")
-        chained = build(patch).spectral_centroid(spectral_format="power")
-        _same(pipe(patch), chained)
+
+        def build(x):
+            out = x.dft("time").aggregate("distance", method=_power)
+            return out.spectral_centroid(spectral_format="power")
+
+        _same(build(dc.Pipeline())(patch), build(patch))

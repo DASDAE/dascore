@@ -468,8 +468,10 @@ class PatchProcessor(DascoreBaseModel):
         """
         Refuse a patch which does not carry what the operation needs.
 
-        It reads metadata only, and may be given a patch's metadata alone,
-        so a pipeline checks a run of operations before any of it computes.
+        A pipeline hands it a [`PatchMeta`](`dascore.PatchMeta`), to check a
+        run of operations before any of it computes, so it reads metadata
+        only, never `patch.data`. Whether an operation which computes has
+        data is checked when it runs, not here.
 
         Raises
         ------

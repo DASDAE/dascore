@@ -144,12 +144,7 @@ class Pipeline:
                     raise PatchDataError(msg)
                 patch = _planned(step, patch)[0]
             return patch
-        backend = _computing(patch)
-        if backend is None:
-            for step in self.steps:
-                patch = step.run(patch)
-            return patch
-        return _ran(self.steps, patch, backend)
+        return _ran(self.steps, patch, _computing(patch))
 
 
 def _reads_data(step: PatchProcessor) -> bool:
@@ -202,30 +197,31 @@ def _planned(step: PatchProcessor, meta: PatchMeta):
     return new, plan, kernel
 
 
-def _whole(step, kernel, plan, meta: PatchMeta, out: PatchMeta) -> Step:
-    """Return a step given the whole of its input, as a backend runs it."""
-    given, made = (tuple(slice(0, n) for n in x.shape) for x in (meta, out))
-    dtype = _as_numpy_dtype(out.dtype)
-    return Step(step, kernel, plan, None, given, made, out.shape, dtype)
-
-
-def _ran(steps: tuple[PatchProcessor, ...], patch: Patch, backend: ArrayBackend):
-    """Return a patch in memory run through the steps, planning each run first."""
+def _ran(steps, patch: Patch, backend: ArrayBackend | None):
+    """Return a patch run through the steps, planned on a backend, else chained."""
     index = 0
     while index < len(steps):
         start = meta = patch.drop_data()
         run = []
         for step in steps[index:]:
-            if _stops(step, meta):
+            if backend is None or _stops(step, meta):
                 break
             new, plan, kernel = _planned(step, meta)
-            if kernel is not None:
+            if kernel is None:  # It keeps the data, so its coords must fit them.
+                new.coords.validate_data(meta)
+            else:
                 # Let through or refused now, before anything computes.
                 if (name := _converted(step, backend)) is not None:
                     warn_numpy_fallback(name, backend._native, skip_dascore=True)
-                run.append(_whole(step, kernel, plan, meta, new))
+                # Given the whole of its input, as a backend runs it.
+                given, made = (tuple(slice(0, n) for n in x.shape) for x in (meta, new))
+                dtype = _as_numpy_dtype(new.dtype)
+                run.append(
+                    Step(step, kernel, plan, None, given, made, new.shape, dtype)
+                )
             meta, index = new, index + 1
         if meta is not start:
+            assert backend is not None  # Only a run on a backend plans steps.
             data = run_steps(backend, run, patch.data)
             with operation_context(), providing(meta._builds_with()):
                 patch = meta.to_patch(data)
