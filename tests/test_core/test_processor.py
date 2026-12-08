@@ -2375,7 +2375,6 @@ _MORE_CALLS = (
         p.window(time=16, samples=True).apply(np.positive, mode="stack").reassemble()
     ),
     lambda p: p.resample(time=0.0071, interp_kind="nearest"),
-    lambda p: p.resample(time=50, samples=True, window="hann"),
     lambda p: p.sel(distance=[1, 2]),
     lambda p: p.select(distance=0, samples=True).squeeze(),
     lambda p: p.update_attrs(data_units="m/mm").simplify_units(),

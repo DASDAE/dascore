@@ -13,13 +13,7 @@ import dascore.compat as compat
 from dascore.core.processor import PatchProcessor, _via_numpy
 from dascore.exceptions import FilterValueError, ParameterError
 from dascore.units import get_filter_units
-from dascore.utils.array_api import (
-    _as_numpy_dtype,
-    _float_dtype,
-    _result_dtype,
-    _single_or_double,
-    array_namespace,
-)
+from dascore.utils.array_api import _float_dtype, _single_or_double, array_namespace
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch import (
@@ -383,12 +377,8 @@ class Resample(PatchProcessor):
         start = coord[0]
         new_coord = start + (coord[1] - start) * (len(coord) / num) * np.arange(num)
         cm = meta.coords.drop_associated(dim, "Resampling")
-        # The dtype scipy's FFT computes in, at least single precision. A
-        # complex spectrum is scaled by the window in the window's dtype: an
-        # array's own, else float64, as get_window gives.
+        # The dtype scipy's FFT computes in, at least single precision.
         dtype = _float_dtype(meta.dtype, np.float32)
-        if self.window is not None and _as_numpy_dtype(dtype).kind == "c":
-            dtype = _result_dtype(dtype, getattr(self.window, "dtype", np.float64))
         out = meta.new(coords=cm._update_grid(dim, **{dim: new_coord}), dtype=dtype)
         plan = {"axis": axis, "num": num, "coord": None, "samples": None}
         # Interpolate if new sampling rate is not very close to desired sampling rate.
