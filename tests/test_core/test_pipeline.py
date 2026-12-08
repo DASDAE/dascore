@@ -106,6 +106,16 @@ class TestRun:
         meta, ran = pipe(patch.drop_data()), pipe(patch).drop_data()
         assert meta == ran and meta.attrs == ran.attrs
 
+    def test_planned_with_result_dtypes(self, patch):
+        """Later steps are checked against the dtype earlier ones make."""
+        # Hilbert makes complex data, so stft keeps negative frequencies.
+        pipe = dc.Pipeline().hilbert("time").stft(time=0.5)
+        pipe = pipe.spectral_centroid(fmin=-50, fmax=-10, negative_frequencies="keep")
+        assert pipe(patch) == pipe.steps[-1](pipe.steps[1](pipe.steps[0](patch)))
+        ints = patch.new(data=(patch.data * 1000).astype(np.int32))
+        pipe = dc.Pipeline().detrend("time").taper(time=0.05)
+        assert pipe(ints.drop_data()).dtype == pipe(ints).dtype == np.float64
+
     def test_meta_refuses_data_dependent(self, patch):
         """A step whose metadata depend on the data cannot run on metadata."""
         with pytest.raises(PatchDataError, match="Dropna"):

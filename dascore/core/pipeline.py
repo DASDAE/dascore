@@ -153,7 +153,7 @@ def _dry_run(
         check_patch_coords(meta, dims=step.required_dims, coords=step.required_coords)
         check_patch_attrs(meta, step.required_attrs)
         with operation_context(), providing(meta._builds_with()), suppress_warnings():
-            new, plan = step.get_metadata(meta)
+            new, plan = step._resolved(meta)
             if new is meta and not _has_kernel(type(step)):
                 new = step._unchanged(meta, record=True)
             else:
