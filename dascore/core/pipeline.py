@@ -23,6 +23,7 @@ from dascore.core.processor import (
     PatchProcessor,
     _has_kernel,
     _is_dascores,
+    _load_plugins,
     captured_operation,
 )
 from dascore.core.provider import providing
@@ -210,6 +211,8 @@ def _ran(steps, patch: Patch) -> Patch:
     while index < len(steps):
         # As chained, a step runs alone where no backend computes or no run holds it.
         backend = _computing(patch)
+        if backend is not None:  # Its plugins' kernels count when `_stops` asks.
+            _load_plugins(patch._kernel_key, backend.name)
         if backend is None or _stops(steps[index], patch):
             patch, index = steps[index].run(patch), index + 1
             continue

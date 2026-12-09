@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import pickle
 import warnings
+from types import SimpleNamespace
 from typing import ClassVar
 
 import numpy as np
@@ -12,6 +13,7 @@ import pytest
 from array_api_compat import array_namespace
 
 import dascore as dc
+from dascore.core.processor import register_kernel
 from dascore.exceptions import (
     CoordDataError,
     ParameterError,
@@ -21,6 +23,7 @@ from dascore.exceptions import (
 )
 from dascore.proc.tile_apply import TileApply
 from dascore.proc.window import Windowed
+from dascore.utils import plugins as plugins_module
 from dascore.warnings import NumpyFallbackWarning
 from tests.test_lazy.test_execute import _Compiling
 
@@ -341,6 +344,29 @@ class TestRunChain:
         """An index a compiled run hands over as its backend's array still selects."""
         pipe = dc.Pipeline().abs().order(distance=[2, 0, 1]).angle()
         _same(pipe(compiling), compiling.abs().order(distance=[2, 0, 1]).angle())
+
+    def test_plugin_kernel_known(self, compiling, monkeypatch):
+        """A kernel only a backend's plugin registers runs alone, as chained."""
+
+        class Narrow(dc.PatchProcessor):
+            name = None
+
+        def narrow(self, data):
+            xp = array_namespace(data)
+            return xp.astype(data, xp.float32)
+
+        def load():
+            register_kernel(Narrow, _Compiling.name)(narrow)
+
+        found = {_Compiling.name: [SimpleNamespace(value="fake", load=load)]}
+        entries = lambda group, name: found.get(name, [])  # noqa: E731
+        monkeypatch.setattr(plugins_module, "entry_points", entries)
+        plugins_module.load_backend_plugins.cache_clear()
+        try:
+            pipe = dc.Pipeline(Narrow()).abs()
+            _same(pipe(compiling), compiling.pipe(Narrow()).abs())
+        finally:
+            plugins_module.load_backend_plugins.cache_clear()
 
     def test_keys(self, compiling):
         """Patches alike but for their sampling reuse what was compiled; others not."""
