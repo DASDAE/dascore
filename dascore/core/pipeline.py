@@ -40,22 +40,22 @@ class Pipeline:
     has a pipeline method of the same name and parameters, which records
     the operation and returns a new pipeline with it appended. The pipeline
     it was called on is unchanged, so pipelines branch. Calling a pipeline
-    on a patch gives what chaining the methods gives: data, attrs, history
-    and ids. On NumPy data or a backend's arrays, steps are planned in
-    runs, each checked against metadata before any of it computes and then
-    handed to the backend's
-    [`run_chain`](`dascore.backends.ArrayBackend.run_chain`), which may
-    compile what it can of it. A step runs by itself if its metadata depend
-    on the data, as `dropna`'s do, if its dtype is not stated (see
-    [`get_dtype`](`dascore.PatchProcessor.get_dtype`)), or if another
-    package's `check` may read the data.
-    A lazy patch, data of another library with no backend, and data of a
-    dtype NumPy cannot name are chained. Called on a
-    [`PatchMeta`](`dascore.PatchMeta`), a pipeline predicts the result's
-    metadata from what each step states, refusing a step whose metadata
-    depend on the data and taking an unstated dtype as kept. Unlike
-    chaining, a step of a planned run is recorded even where its kernel
-    hands the data back unchanged, which a compiled run cannot show.
+    on a patch runs the steps in turn, so it gives what chaining the methods
+    gives: data, attrs, history and ids. Called on a
+    [`PatchMeta`](`dascore.PatchMeta`), it predicts the result's metadata
+    from what each step states, and refuses a step whose metadata depend on
+    the data, such as `dropna`. An operation which states no change of dtype
+    is taken to keep the dtype, and a step with a kernel is recorded in the
+    history and ids even where the data would show it changes nothing.
+    Unlike chaining, so is a step of a run planned on NumPy data or a backend's
+    arrays, since a compiled run cannot show it changes nothing. Each run is
+    checked against metadata before any of it computes and then handed to the
+    backend's [`run_chain`](`dascore.backends.ArrayBackend.run_chain`), which
+    may compile what it can of it. A step runs by itself if its metadata depend
+    on the data, if its dtype is not stated (see
+    [`get_dtype`](`dascore.PatchProcessor.get_dtype`)), or if another package's
+    `check` may read the data. A lazy patch, data of another library with no
+    backend, and data of a dtype NumPy cannot name are chained.
 
     Parameters
     ----------
@@ -136,18 +136,11 @@ class Pipeline:
 
     def __call__(self, patch):
         """Run the steps on a patch, or work out the metadata they give."""
-        if not isinstance(patch, Patch):
-            for step in self.steps:
-                if _reads_data(step):
-                    msg = (
-                        f"{type(step).__name__} works out its metadata from the "
-                        "data, so a pipeline holding it cannot run on metadata "
-                        "alone."
-                    )
-                    raise PatchDataError(msg)
-                patch = _planned(step, patch)[0]
-            return patch
-        return _ran(self.steps, patch)
+        if isinstance(patch, Patch):
+            return _ran(self.steps, patch)
+        for step in self.steps:
+            patch = _planned(step, patch)[0]
+        return patch
 
 
 def _reads_data(step: PatchProcessor) -> bool:
@@ -162,8 +155,7 @@ def _stops(step: PatchProcessor, meta: PatchMeta) -> bool:
     # Another package's check may read the data, so it is handed the patch.
     if _reads_data(step) or (not own and kind.check is not PatchProcessor.check):
         return True
-    # The default is a guess only for a kernel written outside DASCore; a
-    # test checks the dtypes DASCore's own processors state.
+    # The default is a guess only outside DASCore; a test checks DASCore's dtypes.
     if kind.get_dtype is PatchProcessor.get_dtype:
         return not own and _has_kernel(kind)
     return step.get_dtype(_as_numpy_dtype(meta.dtype)) is None
@@ -186,11 +178,19 @@ def _planned(step: PatchProcessor, meta: PatchMeta):
     """
     Return the metadata a step gives, its plan and its kernel.
 
-    The metadata carry the history and ids running the step writes, except
-    that a step with a kernel is taken to change the data, so is recorded
-    even where its metadata are unchanged; a selection whose metadata are
-    unchanged selects nothing, so is no step.
+    The metadata carry the history and ids running the step writes.
+    A step's dtype is the one its `get_metadata` or `get_dtype` states. A
+    step with a kernel is taken to change the data, so it is recorded even
+    where its metadata are unchanged. A step which overrides `reconcile`,
+    the hook which may read the data, is refused. A selection whose metadata
+    are unchanged selects nothing, so is no step.
     """
+    if _reads_data(step):
+        msg = (
+            f"{type(step).__name__} works out its metadata from the data, "
+            "so a pipeline holding it cannot run on metadata alone."
+        )
+        raise PatchDataError(msg)
     name = None if meta._backend is None else meta._backend.name
     with operation_context(), providing(meta._builds_with()):
         step.check(meta)
@@ -208,8 +208,7 @@ def _ran(steps, patch: Patch) -> Patch:
     """Return a patch run through the steps, in planned runs where it can be."""
     index = 0
     while index < len(steps):
-        # A step runs alone, as chained, on data no backend computes or of a
-        # dtype NumPy cannot name, or where no run can hold it.
+        # As chained, a step runs alone where no backend computes or no run holds it.
         backend = _computing(patch)
         if backend is None or _stops(steps[index], patch):
             patch, index = steps[index].run(patch), index + 1

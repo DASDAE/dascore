@@ -570,14 +570,11 @@ def compute(array: LazyArray, box: Box) -> np.ndarray:
 
 
 def run_steps(backend: ArrayBackend, steps: Sequence[Step], data):
-    """
-    Run steps on one of a backend's arrays, handing each run of them to `run_chain`.
-
-    A step with no kernel for the library is run by itself, with the
-    backend's chain run up to it and on from it: a backend never sees a
-    step which goes through NumPy. Its conversion was let through, or
-    refused, when the step was planned, so it is not asked about again.
-    """
+    """Run steps on a backend's array, handing each run of them to `run_chain`."""
+    # A step with no kernel for the library is run by itself, with the
+    # backend's chain run up to it and on from it: a backend never sees a
+    # step which goes through NumPy. It was let through, or refused, when
+    # it was chained or planned, so it is not asked again.
     names = [_converted(x.processor, backend) for x in steps]
     for name, group in groupby(zip(names, steps, strict=True), key=lambda x: x[0]):
         section = [x for _, x in group]

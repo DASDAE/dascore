@@ -500,16 +500,15 @@ class PatchProcessor(DascoreBaseModel):
         Return the dtype of the result, given the dtype of the data.
 
         Both are NumPy dtypes. Asked only where the dtype is needed before the
-        data are read, as on a lazy patch or in a pipeline, so it reads only
-        the dtype and the operation's own fields. It applies when
-        `get_metadata` leaves the dtype as the data's, even if it states that
-        dtype outright, and not to a dtype NumPy cannot name. The default
-        keeps it. None says the data's dtype alone does not decide it, as for
-        an aggregator a user passes; `get_metadata`'s dtype then stands.
-
-        A [`Pipeline`](`dascore.Pipeline`) runs a step by itself, as chaining
-        does, if it returns None here, or if it computes, keeps this default
-        and is written outside DASCore.
+        data are read, as on a lazy patch, so it reads only the dtype and the
+        operation's own fields. It applies when `get_metadata` leaves the
+        dtype as the data's, even if it states that dtype outright, and not to
+        a dtype NumPy cannot name. The default keeps it. None says the data's
+        dtype alone does not decide it, as for an aggregator a user passes;
+        `get_metadata`'s dtype then stands. A [`Pipeline`](`dascore.Pipeline`)
+        asks it too, and runs a step by itself, as chaining does, if it
+        returns None, or if the step computes, keeps this default and is
+        written outside DASCore.
 
         Examples
         --------
@@ -545,11 +544,10 @@ class PatchProcessor(DascoreBaseModel):
 
     def _prepared(self, meta: dc.PatchMeta, resolve: bool, name: str | None):
         """
-        Return the result's metadata, the kernel's plan and the kernel.
+        Return the result's metadata, the kernel's plan, and the kernel or None.
 
-        The planning half of a run, which reads no data. `resolve` asks
-        `get_dtype` for a dtype `get_metadata` kept; the kernel is the one
-        for what `meta` describes on the backend `name`, or None for none.
+        The planning half of a run, which reads no data; `resolve` asks
+        `get_dtype` for a dtype `get_metadata` kept.
         """
         out, plan = self._resolved(meta) if resolve else self.get_metadata(meta)
         return out, _checked_plan(self, plan), self.kernel_for(meta._kernel_key, name)
@@ -635,7 +633,7 @@ class PatchProcessor(DascoreBaseModel):
     def _run(self, patch: dc.PatchMeta, record: bool) -> dc.PatchMeta:
         """Run the operation; `record=False` writes no history or ids."""
         meta = patch.drop_data() if isinstance(patch, dc.Patch) else patch
-        # Before asking, below, whether the class has any kernel.
+        # Before the check, which asks whether the class has any kernel.
         name = None if meta._backend is None else meta._backend.name
         _load_plugins(meta._kernel_key, name)
         # Only an operation which computes needs data, asked of the class: a

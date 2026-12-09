@@ -12,7 +12,6 @@ import pytest
 from array_api_compat import array_namespace
 
 import dascore as dc
-from dascore.core import pipeline as pipeline_module
 from dascore.exceptions import (
     CoordDataError,
     ParameterError,
@@ -203,23 +202,24 @@ class TestRun:
             return np.dtype(dtype)
 
         spectrum = patch.dft("time")
-        monkeypatch.setattr(pipeline_module, "_as_numpy_dtype", unnamed)
+        monkeypatch.setattr("dascore.core.pipeline._as_numpy_dtype", unnamed)
         # As a step which runs by itself makes them.
         out = dc.Pipeline(AbsUndeclared()).abs()(spectrum)
         assert out == spectrum.pipe(AbsUndeclared()).abs()
 
-    def test_tile_apply_function_dtype(self, patch):
-        """A tile function which changes the dtype runs alone, as chained."""
-        tiled = TileApply(function=np.abs, mode="stack", time=16, samples=True)
-        spectrum = patch.new(data=patch.data + 1j * patch.data)
-        assert dc.Pipeline(tiled)(spectrum) == tiled(spectrum)
-
-    @pytest.mark.parametrize("name", ["hilbert", "envelope"])
-    def test_longdouble_analytic(self, patch, name):
-        """Extended precision keeps its width through the analytic signal."""
-        wide = patch.new(data=patch.data.astype(np.longdouble))
-        pipe = getattr(dc.Pipeline(), name)("time")
-        assert pipe(wide) == getattr(wide, name)("time")
+    @pytest.mark.parametrize(
+        ("dtype", "build"),
+        [
+            (complex, lambda x: x.pipe(TileApply(np.abs, mode="stack", time=0.1))),
+            (np.longdouble, lambda x: x.hilbert("time")),
+            (np.longdouble, lambda x: x.envelope("time")),
+            (np.int32, lambda x: x.aggregate("distance", method=_power).abs()),
+        ],
+    )
+    def test_dtype_known_after(self, patch, dtype, build):
+        """Steps of unknown dtype run first; longdouble keeps its width, as chained."""
+        data = patch.new(data=(patch.data * 1000).astype(dtype))
+        _same(build(dc.Pipeline())(data), build(data))
 
     def test_meta_runs_own_check(self, patch):
         """A plugin's check is handed metadata, or the patch, which it may read."""
@@ -376,9 +376,3 @@ class TestFailFast:
             warnings.simplefilter("always")
             pipe(patch)
         assert len(caught) == 1
-
-    def test_dtype_known_after_stop(self, patch):
-        """A step of unknown dtype runs first, so the steps after see its dtype."""
-        ints = patch.new(data=(patch.data * 1000).astype(np.int32))
-        pipe = dc.Pipeline().aggregate("distance", method=_power).abs()
-        _same(pipe(ints), ints.aggregate("distance", method=_power).abs())
