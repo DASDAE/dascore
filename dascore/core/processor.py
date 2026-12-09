@@ -159,7 +159,7 @@ class PatchProcessor(DascoreBaseModel):
       usually computes the other.
     - `get_dtype(dtype)`: the result's dtype, given the data's, used when
       `get_metadata` leaves the dtype as the data's, or None where the
-      data's dtype alone does not say.
+      data's dtype alone does not decide it.
     - `kernel(data, **plan)`: the array computation. None of it may see a
       patch, so a chain of kernels can be compiled.
     - `numpy_kernel(data, **plan)`: a numpy, scipy or numba computation.
@@ -468,10 +468,10 @@ class PatchProcessor(DascoreBaseModel):
         """
         Refuse a patch which does not carry what the operation needs.
 
-        A pipeline hands it a [`PatchMeta`](`dascore.PatchMeta`), to check a
-        run of operations before any of it computes, so it reads metadata
-        only, never `patch.data`. Whether an operation which computes has
-        data is checked when it runs, not here.
+        A pipeline hands DASCore's own a [`PatchMeta`](`dascore.PatchMeta`),
+        to check a run before any of it computes, and runs another package's
+        override alone, on the patch. Whether an operation which computes
+        has data is checked when it runs, not here.
 
         Raises
         ------
@@ -507,10 +507,9 @@ class PatchProcessor(DascoreBaseModel):
         keeps it. None says the data's dtype alone does not decide it, as for
         an aggregator a user passes; `get_metadata`'s dtype then stands.
 
-        A processor states its dtype to be planned and compiled: a
-        [`Pipeline`](`dascore.Pipeline`) runs by itself a step which returns
-        None here, or one written outside DASCore which computes data and
-        keeps this default.
+        A [`Pipeline`](`dascore.Pipeline`) runs a step by itself, uncompiled,
+        if it returns None here, or if it computes, keeps this default and
+        is written outside DASCore.
 
         Examples
         --------
@@ -544,18 +543,15 @@ class PatchProcessor(DascoreBaseModel):
             out = out.new(dtype=_result_dtype(dtype, like=meta.dtype))
         return out, plan
 
-    def _prepared(self, patch, meta: dc.PatchMeta, resolve: bool):
+    def _prepared(self, meta: dc.PatchMeta, resolve: bool, name: str | None):
         """
-        Check metadata; return the result's, the kernel's plan and the kernel.
+        Return the result's metadata, the kernel's plan and the kernel.
 
-        The planning half of a run, which reads no data. `check` is given
-        `patch`, which a run hands it whole so its messages name the patch.
-        `resolve` states with `get_dtype` a dtype `get_metadata` kept; the
-        kernel is the one for what `meta` describes, or None for none.
+        The planning half of a run, which reads no data. `resolve` asks
+        `get_dtype` for a dtype `get_metadata` kept; the kernel is the one
+        for what `meta` describes on the backend `name`, or None for none.
         """
-        self.check(patch)
         out, plan = self._resolved(meta) if resolve else self.get_metadata(meta)
-        name = None if meta._backend is None else meta._backend.name
         return out, _checked_plan(self, plan), self.kernel_for(meta._kernel_key, name)
 
     def reconcile(self, data, out: dc.PatchMeta, meta: dc.PatchMeta) -> dc.PatchMeta:
@@ -639,7 +635,7 @@ class PatchProcessor(DascoreBaseModel):
     def _run(self, patch: dc.PatchMeta, record: bool) -> dc.PatchMeta:
         """Run the operation; `record=False` writes no history or ids."""
         meta = patch.drop_data() if isinstance(patch, dc.Patch) else patch
-        # Before the check, which asks whether the class has any kernel.
+        # Before asking, below, whether the class has any kernel.
         name = None if meta._backend is None else meta._backend.name
         _load_plugins(meta._kernel_key, name)
         # Only an operation which computes data needs any; one without a
@@ -648,11 +644,10 @@ class PatchProcessor(DascoreBaseModel):
         # a kernel for some other backend still means to compute.
         if _has_kernel(type(self)):
             check_patch_data(patch)
-        # An eager result takes its kernel's dtype; only a lazy one needs it
-        # stated. The kernel is resolved from the metadata, so an operation
-        # with none is settled before anything asks the patch for its data.
+        self.check(patch)
+        # An eager result takes its kernel's dtype; only a lazy one needs it stated.
         lazy = meta._kernel_key == LAZY_BACKEND
-        out, plan, kernel = self._prepared(patch, meta, resolve=lazy)
+        out, plan, kernel = self._prepared(meta, resolve=lazy, name=name)
         if kernel is None:
             if out is meta:
                 return self._finished(patch, self._unchanged(patch, record), record)

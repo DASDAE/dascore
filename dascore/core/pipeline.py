@@ -12,7 +12,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, overload
 
+import numpy as np
+
 from dascore._lazy.execute import Step, _converted, run_steps
+from dascore._lazy.kernels import _contract
 from dascore.backends import ArrayBackend, LazyBackend, NumpyBackend
 from dascore.constants import PatchMetaType, PatchType
 from dascore.core.patch import Patch
@@ -39,20 +42,21 @@ class Pipeline:
     the operation and returns a new pipeline with it appended. The pipeline
     it was called on is unchanged, so pipelines branch. Calling a pipeline
     on a patch gives what chaining the methods gives: data, attrs, history
-    and ids. Each run of steps is checked against metadata before any of
-    it computes, then handed to the backend's
-    [`run_chain`](`dascore.backends.ArrayBackend.run_chain`), which a
-    backend that compiles chains compiles; a lazy patch's steps reach it as
-    the patch loads. A step whose metadata depend on the data, such as
-    `dropna`, or whose dtype is not stated (see
-    [`get_dtype`](`dascore.PatchProcessor.get_dtype`)), runs by itself.
-    Called on a [`PatchMeta`](`dascore.PatchMeta`), a pipeline predicts the
-    result's metadata from what each step states, refusing a step whose
-    metadata depend on the data and taking an unstated dtype as kept.
-
-    Unlike chaining, a step with a kernel is recorded in the history and
-    ids even where its kernel hands the data back unchanged, which a
-    compiled run cannot show.
+    and ids. On NumPy data or a backend's arrays, steps are planned in
+    runs, each checked against metadata before any of it computes and then
+    handed to the backend's
+    [`run_chain`](`dascore.backends.ArrayBackend.run_chain`), which may
+    compile it. A step runs by itself if its metadata depend on the data,
+    as `dropna`'s do, if its dtype is not stated (see
+    [`get_dtype`](`dascore.PatchProcessor.get_dtype`)), if it computes with
+    no chunk contract, or if another package's `check` may read the data.
+    A lazy patch, data of another library with no backend, and data of a
+    dtype NumPy cannot name are chained. Called on a
+    [`PatchMeta`](`dascore.PatchMeta`), a pipeline predicts the result's
+    metadata from what each step states, refusing a step whose metadata
+    depend on the data and taking an unstated dtype as kept. Unlike
+    chaining, a step of a planned run is recorded even where its kernel
+    hands the data back unchanged, which a compiled run cannot show.
 
     Parameters
     ----------
@@ -144,7 +148,7 @@ class Pipeline:
                     raise PatchDataError(msg)
                 patch = _planned(step, patch)[0]
             return patch
-        return _ran(self.steps, patch, _computing(patch))
+        return _ran(self.steps, patch)
 
 
 def _reads_data(step: PatchProcessor) -> bool:
@@ -153,14 +157,19 @@ def _reads_data(step: PatchProcessor) -> bool:
 
 
 def _stops(step: PatchProcessor, meta: PatchMeta) -> bool:
-    """Whether a run stops before a step, which reads data or has an unknown dtype."""
+    """Whether a run stops before a step it cannot plan from metadata alone."""
     kind = type(step)
-    if _reads_data(step):
+    own, computes = _is_dascores(kind), _has_kernel(kind)
+    # Another package's check may read the data, and a kernel with no
+    # contract may not trace, so a run never holds it, as a lazy chain never does.
+    if _reads_data(step) or (not own and kind.check is not PatchProcessor.check):
         return True
-    # The default is an assumption only for a kernel written outside DASCore;
-    # the dtypes DASCore's own state are checked by a test.
+    if computes and kind.chunk_contract is PatchProcessor.chunk_contract:
+        return True
+    # The default is a guess only for a kernel written outside DASCore; a
+    # test checks the dtypes DASCore's own processors state.
     if kind.get_dtype is PatchProcessor.get_dtype:
-        return _has_kernel(kind) and not _is_dascores(kind)
+        return computes and not own
     return step.get_dtype(_as_numpy_dtype(meta.dtype)) is None
 
 
@@ -173,8 +182,7 @@ def _computing(patch: Patch) -> ArrayBackend | None:
     backend = patch._backend
     if backend is None and patch._kernel_key == NUMPY_BACKEND:
         return NumpyBackend()
-    # A lazy patch's steps reach `run_chain` as it loads; data of another
-    # library and no backend run as chaining runs them.
+    # A lazy patch's steps reach `run_chain` as it loads.
     return None if isinstance(backend, LazyBackend) else backend
 
 
@@ -182,14 +190,17 @@ def _planned(step: PatchProcessor, meta: PatchMeta):
     """
     Return the metadata a step gives, its plan and its kernel.
 
-    They are recorded as running the step records them, except that a step
-    with a kernel is taken to change the data, so is recorded even where
-    its metadata are unchanged.
+    The metadata carry the history and ids running the step writes, except
+    that a step with a kernel is taken to change the data, so is recorded
+    even where its metadata are unchanged; a selection whose metadata are
+    unchanged selects nothing, so is no step.
     """
+    name = None if meta._backend is None else meta._backend.name
     with operation_context(), providing(meta._builds_with()):
-        out, plan, kernel = step._prepared(meta, meta, resolve=True)
-        if kernel is None and out is meta:
-            return step._unchanged(meta, record=True), plan, kernel
+        step.check(meta)
+        out, plan, kernel = step._prepared(meta, resolve=True, name=name)
+        if out is meta and (kernel is None or step._names_windows):
+            return step._unchanged(meta, record=True), plan, None
         new = meta._reattach(out, step._record(meta, out, plan))
     if kernel is not None and out._source is meta._source:
         # What a kernel made is not what the source loads, unless it says so.
@@ -197,31 +208,37 @@ def _planned(step: PatchProcessor, meta: PatchMeta):
     return new, plan, kernel
 
 
-def _ran(steps, patch: Patch, backend: ArrayBackend | None):
-    """Return a patch run through the steps, planned on a backend, else chained."""
+def _ran(steps, patch: Patch) -> Patch:
+    """Return a patch run through the steps, in planned runs where it can be."""
     index = 0
     while index < len(steps):
+        # A step runs alone, as chained, on data no backend computes or of a
+        # dtype NumPy cannot name, or where no run can hold it.
+        backend = _computing(patch)
+        if backend is None or _stops(steps[index], patch):
+            patch, index = steps[index].run(patch), index + 1
+            continue
         start = meta = patch.drop_data()
         run = []
         for step in steps[index:]:
-            if backend is None or _stops(step, meta):
+            if _stops(step, meta):
                 break
             new, plan, kernel = _planned(step, meta)
-            if kernel is None:  # It keeps the data, so its coords must fit them.
-                new.coords.validate_data(meta)
+            if kernel is None:
+                if new.shape != meta.shape:  # It keeps the data, refused as chained.
+                    new.coords.validate_data(np.broadcast_to(0, meta.shape))
+            elif _contract(step, _as_numpy_dtype(meta.dtype), plan) is None:
+                break  # It runs alone, planned again, as this plan has no contract.
             else:
-                # Let through or refused now, before anything computes.
+                # A NumPy fallback is let through or refused now.
                 if (name := _converted(step, backend)) is not None:
                     warn_numpy_fallback(name, backend._native, skip_dascore=True)
                 # Given the whole of its input, as a backend runs it.
                 given, made = (tuple(slice(0, n) for n in x.shape) for x in (meta, new))
                 dtype = _as_numpy_dtype(new.dtype)
-                run.append(
-                    Step(step, kernel, plan, None, given, made, new.shape, dtype)
-                )
+                run += [Step(step, kernel, plan, None, given, made, new.shape, dtype)]
             meta, index = new, index + 1
         if meta is not start:
-            assert backend is not None  # Only a run on a backend plans steps.
             data = run_steps(backend, run, patch.data)
             with operation_context(), providing(meta._builds_with()):
                 patch = meta.to_patch(data)

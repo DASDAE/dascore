@@ -160,7 +160,7 @@ See the [whitening recipe](../recipes/whiten.qmd) for [`Patch.whiten`](`dascore.
 
 # Pipelines
 
-A [`Pipeline`](`dascore.Pipeline`) records patch operations to run later. Most methods above, though not `window`, have a pipeline method of the same name, which returns a new pipeline with that step added. Calling the pipeline on a patch gives what chaining the methods gives, history included. It checks each run of steps against the patch's metadata before computing any of it, so a mistake late in the pipeline raises before the early steps spend time on the data.
+A [`Pipeline`](`dascore.Pipeline`) records patch operations to run later. Most methods above, though not `window`, have a pipeline method of the same name, which returns a new pipeline with that step added. Calling the pipeline on a patch gives what chaining the methods gives, history included, though a step of a planned run (below) whose kernel changes nothing is still recorded.
 
 ```{python}
 pipe = dc.Pipeline().detrend("time").taper(time=0.05)
@@ -179,7 +179,7 @@ assert meta.shape == filtered.shape
 
 A step whose metadata depend on the data, such as `dropna`, cannot run on metadata alone; on a patch it runs by itself, and the steps after it are checked against its result.
 
-Each run of steps is handed to the patch's [array backend](`dascore.backends.ArrayBackend.run_chain`) as one chain. A backend which compiles chains compiles a pipeline's runs, and reuses what it compiled for patches of the same shapes and dtypes, as the patches of a spool usually are.
+On NumPy data, or a backend's arrays, a pipeline plans runs of the steps which could run on a lazy patch a chunk at a time, such as `abs`, `pass_filter` and `select`, with any metadata-only steps between them. Each run is checked against the patch's metadata before any of it computes, so a mistake late in a run raises before its early steps spend time on the data, and is handed as one chain to [`run_chain`](`dascore.backends.ArrayBackend.run_chain`) of the array backend the patch computes on. A backend which compiles chains compiles each run, and reuses what it compiled for patches of the same shapes and dtypes, as the patches of a spool usually are. Every other step, and every step on a lazy patch, runs as chaining runs it.
 
 A pipeline is a function of a patch, so [`Spool.map`](`dascore.core.spool.Spool.map`) runs one on every patch of a spool:
 

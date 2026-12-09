@@ -12,7 +12,7 @@ import pytest
 from array_api_compat import array_namespace
 
 import dascore as dc
-from dascore.backends import ArrayAPIBackend
+from dascore._lazy.contract import Pointwise
 from dascore.core import pipeline as pipeline_module
 from dascore.exceptions import (
     CoordDataError,
@@ -21,11 +21,13 @@ from dascore.exceptions import (
     PatchCoordinateError,
     PatchDataError,
 )
+from dascore.proc.window import Windowed
 from dascore.warnings import NumpyFallbackWarning
+from tests.test_lazy.test_execute import _Compiling
 
 
 class Double(dc.PatchProcessor):
-    """Double the data, counting the kernel's calls; it states its dtype."""
+    """Double the data, counting the kernel's calls; it states dtype and contract."""
 
     name = None
     calls: ClassVar[list] = []
@@ -33,6 +35,10 @@ class Double(dc.PatchProcessor):
     def get_dtype(self, dtype):
         """Keep the dtype."""
         return dtype
+
+    def chunk_contract(self, dtype, plan):
+        """Make each sample from its own."""
+        return Pointwise()
 
     def kernel(self, data):
         """Double the data."""
@@ -64,19 +70,6 @@ class NeedsColor(dc.PatchProcessor):
     required_attrs = ("color",)
 
 
-class Recording(ArrayAPIBackend):
-    """Arrays of array_api_strict, noting each run of steps it is handed."""
-
-    name = "pipeline_recording"
-    array_type = "array_api_strict._array_object.Array"
-    sections: ClassVar[list] = []
-
-    def run_chain(self, steps, data):
-        """Note the steps, then run them."""
-        type(self).sections.append(tuple(steps))
-        return super().run_chain(steps, data)
-
-
 def _power(data, axis):
     """Sum the power along an axis; an aggregator DASCore does not know."""
     xp = array_namespace(data)
@@ -96,19 +89,28 @@ def patch():
 
 
 @pytest.fixture(scope="module")
-def stored(patch, tmp_path_factory):
-    """The path of a file holding the example patch."""
+def signed(patch):
+    """The example patch detrended, so of both signs, with a NaN."""
+    data = np.array(patch.detrend("time").data)
+    data[0, 0] = np.nan
+    return patch.new(data=data)
+
+
+@pytest.fixture(scope="module")
+def stored(signed, tmp_path_factory):
+    """The path of a file holding the signed patch."""
     path = tmp_path_factory.mktemp("pipeline") / "patch.h5"
-    patch.io.write(path, "dasdae")
+    signed.io.write(path, "dasdae")
     return path
 
 
 @pytest.fixture()
-def recording(patch):
-    """The example patch on a backend which notes each run it is handed."""
+def compiling(signed):
+    """The signed patch on a backend which compiles each run it is handed."""
     pytest.importorskip("array_api_strict")
-    Recording.sections.clear()
-    return patch.set_backend(Recording())
+    _Compiling.sections.clear()
+    _Compiling.compiled.clear()
+    return signed.set_backend(_Compiling())
 
 
 class TestRecord:
@@ -164,17 +166,21 @@ class TestRecord:
 class TestRun:
     """Calling a pipeline matches chaining the methods."""
 
+    @pytest.mark.parametrize("dtype", [np.float64, np.int32])
     @pytest.mark.parametrize(
         "build",
         [
-            lambda x: x.detrend("time").pass_filter(time=(None, 10)),
+            lambda x: x.pass_filter(time=(None, 10)).detrend("time").abs(),
             lambda x: x.set_units("m/s").rename_coords(time="t").decimate(t=2),
             lambda x: x.select(distance=(10, 50)).taper(time=0.1).abs(),
             lambda x: x.dropna("time").detrend("time"),
+            lambda x: x.stft(time=0.2).istft().update_coords(time_min=0),
+            lambda x: x.pipe(Windowed(dc.proc.Detrend(dim="time"), time=0.2)),
         ],
     )
-    def test_matches_chain(self, patch, build):
+    def test_matches_chain(self, patch, build, dtype):
         """Data, attrs, history and ids are those of the chained methods."""
+        patch = patch.new(data=(patch.data * 1000).astype(dtype))
         out, expected = build(dc.Pipeline())(patch), build(patch)
         assert out == expected
         assert out.attrs == expected.attrs
@@ -191,24 +197,28 @@ class TestRun:
     def test_unnamed_dtype_chains(self, patch, monkeypatch):
         """Data of a dtype NumPy cannot name, as torch's bfloat16, are chained."""
 
-        def unnamed(dtype):
-            raise TypeError("no NumPy name")
+        def unnamed(dtype):  # complex128 stands for one
+            if np.dtype(dtype) == np.complex128:
+                raise TypeError("no NumPy name")
+            return np.dtype(dtype)
 
         monkeypatch.setattr(pipeline_module, "_as_numpy_dtype", unnamed)
-        pipe = dc.Pipeline().detrend("time").abs()
-        assert pipe(patch) == patch.detrend("time").abs()
+        # As a step which runs by itself makes them.
+        assert dc.Pipeline().dft("time").abs()(patch) == patch.dft("time").abs()
 
     def test_meta_runs_own_check(self, patch):
-        """A metadata-only step's own check runs on metadata too."""
+        """A plugin's check is handed metadata, or the patch, which it may read."""
 
         class Unready(dc.PatchProcessor):
             name = None
 
             def check(self, patch):
-                raise ParameterError("not ready")
+                raise ParameterError(f"not ready: {type(patch).__name__}")
 
-        with pytest.raises(ParameterError, match="not ready"):
+        with pytest.raises(ParameterError, match="ready: PatchMeta"):
             dc.Pipeline(Unready())(patch.drop_data())
+        with pytest.raises(ParameterError, match=r"ready: Patch$"):
+            dc.Pipeline(Unready())(patch)
 
     def test_meta_refuses_data_dependent(self, patch):
         """On metadata, the step whose metadata depend on the data is named."""
@@ -235,20 +245,6 @@ class TestRun:
 class TestParity:
     """A run equals chaining the methods: data, attrs, history and ids."""
 
-    @pytest.mark.parametrize(
-        "build",
-        [
-            lambda x: x.detrend("time").pass_filter(time=(None, 10)).abs(),
-            lambda x: x.isel(time=slice(10, 200)).dft("time").idft(),
-            lambda x: x.aggregate("distance", method=_power).mean("time"),
-            lambda x: x.stft(time=0.2).istft().update_coords(time_min=0),
-        ],
-    )
-    def test_matches_chain(self, patch, build):
-        """Integers through planned runs, stops and metadata-only steps."""
-        ints = patch.new(data=(patch.data * 1000).astype(np.int32))
-        _same(build(dc.Pipeline())(ints), build(ints))
-
     def test_other_library_no_backend(self, patch):
         """Another library's data with no backend keep it, as chaining does."""
         xp = pytest.importorskip("array_api_strict")
@@ -257,18 +253,18 @@ class TestParity:
         assert type(out.data) is type(strict.data)
         _same(out, strict.abs().demean("time"))
 
-    def test_on_a_backend(self, recording):
+    def test_on_a_backend(self, compiling):
         """A patch of a backend keeps it; a step through NumPy runs alone, warning."""
 
         def build(x):
-            return x.demean("time").detrend("time").abs().rename_coords(time="t")
+            return x.abs().median_filter(time=3, samples=True).abs()
 
         with pytest.warns(NumpyFallbackWarning) as caught:
-            out = build(dc.Pipeline())(recording)
-        assert len(caught) == 1 and out.backend == recording.backend
-        assert [len(x) for x in Recording.sections] == [1, 1]
+            out = build(dc.Pipeline())(compiling)
+        assert len(caught) == 1 and out.backend == compiling.backend
+        assert [len(x) for x in _Compiling.sections] == [1, 1]
         with pytest.warns(NumpyFallbackWarning):
-            _same(out, build(recording))
+            _same(out, build(compiling))
 
     def test_read_from_file(self, stored):
         """A patch read from a file ids its windows as chaining does."""
@@ -276,22 +272,22 @@ class TestParity:
         pipe = dc.Pipeline().abs().isel(time=slice(0, 100))
         _same(pipe(read), read.abs().isel(time=slice(0, 100)))
         assert pipe(read.drop_data()).attrs == pipe(read).attrs
-        # Still a window of the file, so a window of it is named from the file.
-        window = dc.Pipeline().isel(time=slice(0, 100))(read).isel(time=slice(0, 50))
-        assert window.attrs.data_id == read.isel(time=slice(0, 50)).attrs.data_id
+        # Selecting everything is no step, so a window is still named from the file.
+        kept = dc.Pipeline().select(time=(None, None)).isel(time=slice(0, 50))
+        _same(kept(read), read.isel(time=slice(0, 50)))
 
-    def test_lazy(self, recording, stored):
+    def test_lazy(self, compiling, stored):
         """A lazy patch's steps reach run_chain as it loads."""
-        lazy = dc.spool(stored).set_backend("lazy[pipeline_recording]")[0]
-        pipe = dc.Pipeline().abs().rename_coords(time="t").angle()
+        lazy = dc.spool(stored).set_backend("lazy[compiling_strict]")[0]
+        pipe = dc.Pipeline().angle().rename_coords(time="t").abs()
         out = pipe(lazy)
-        assert not Recording.sections
-        _same(out.load(), lazy.abs().rename_coords(time="t").angle().load())
-        assert [len(x) for x in Recording.sections] == [2, 2]
+        assert not _Compiling.sections
+        _same(out.load(), lazy.angle().rename_coords(time="t").abs().load())
+        assert [len(x) for x in _Compiling.sections] == [2, 2]
 
     def test_unchanged_kernel_step_recorded(self, patch):
-        """A kernel handing back its data is recorded: compiled runs cannot see it."""
-        out, chained = dc.Pipeline().fillna(0)(patch), patch.fillna(0)
+        """A kernel handing back its data in a run is recorded, unlike chained."""
+        out, chained = dc.Pipeline().real()(patch), patch.real()
         assert chained is patch and out.equals(patch)
         assert len(out.attrs.history) == 1
         assert out.attrs.data_id != patch.attrs.data_id
@@ -304,12 +300,12 @@ class TestParity:
 class TestRunChain:
     """Runs of steps reach the backend's run_chain, checked against metadata."""
 
-    def test_one_section(self, recording):
+    def test_one_section(self, compiling):
         """Kernels with metadata-only steps between them are one section."""
-        pipe = dc.Pipeline().demean("time").rename_coords(time="t").abs()
-        pipe(recording)
-        (section,) = Recording.sections
-        assert [type(x.processor).__name__ for x in section] == ["Demean", "Abs"]
+        pipe = dc.Pipeline().abs().rename_coords(time="t").angle()
+        pipe(compiling)
+        (section,) = _Compiling.sections
+        assert [type(x.processor).__name__ for x in section] == ["Abs", "Angle"]
 
     @pytest.mark.parametrize(
         "stop",
@@ -317,23 +313,24 @@ class TestRunChain:
             lambda x: x.dropna("time"),
             lambda x: x.aggregate("time", method=_power, dim_reduce="mean"),
             lambda x: x.pipe(AbsUndeclared()),
+            lambda x: x.fillna(0),
+            lambda x: x.order(distance=[2, 0, 1]),
         ],
     )
     @pytest.mark.filterwarnings("ignore::dascore.warnings.NumpyFallbackWarning")
-    def test_split(self, recording, stop):
-        """A step reading the data, or of unknown dtype, runs between sections."""
-        pipe = stop(dc.Pipeline().abs()).abs()
-        _same(pipe(recording), stop(recording.abs()).abs())
-        assert [len(x) for x in Recording.sections] == [1, 1]
+    def test_split(self, compiling, stop):
+        """A step reading data, of unknown dtype or no contract, runs between runs."""
+        pipe = stop(dc.Pipeline().abs()).angle()
+        _same(pipe(compiling), stop(compiling.abs()).angle())
+        assert [len(x) for x in _Compiling.sections] == [1, 1]
 
-    def test_keys(self, recording):
-        """Patches alike but for their sampling share keys; other shapes do not."""
-        pipe = dc.Pipeline().taper(time=0.1).demean("time").abs()
-        faster = recording.update_coords(time_step=recording.get_coord("time").step / 2)
-        for one in (recording, faster, recording.isel(time=slice(0, 100))):
+    def test_keys(self, compiling):
+        """Patches alike but for their sampling reuse what was compiled; others not."""
+        pipe = dc.Pipeline().abs().angle()
+        faster = compiling.update_coords(time_step=compiling.get_coord("time").step / 2)
+        for one in (compiling, faster, compiling.isel(time=slice(0, 100))):
             pipe(one)
-        same, faster, shorter = ([x.key for x in y] for y in Recording.sections)
-        assert None not in same and same == faster and same != shorter
+        assert len(_Compiling.sections) == 3 and len(_Compiling.compiled) == 2
 
 
 class TestFailFast:
@@ -364,9 +361,6 @@ class TestFailFast:
 
     def test_dtype_known_after_stop(self, patch):
         """A step of unknown dtype runs first, so the steps after see its dtype."""
-
-        def build(x):
-            out = x.dft("time").aggregate("distance", method=_power)
-            return out.spectral_centroid(spectral_format="power")
-
-        _same(build(dc.Pipeline())(patch), build(patch))
+        ints = patch.new(data=(patch.data * 1000).astype(np.int32))
+        pipe = dc.Pipeline().aggregate("distance", method=_power).abs()
+        _same(pipe(ints), ints.aggregate("distance", method=_power).abs())

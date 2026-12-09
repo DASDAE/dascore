@@ -217,10 +217,11 @@ def _signature(value: Any) -> Hashable:
 @dataclass(frozen=True)
 class Step:
     """
-    One step of a lazy array's chain, for one box, as a backend runs it.
+    One step of a chain, for one box of its array, as a backend runs it.
 
-    A [`Pipeline`](`dascore.Pipeline`) builds them for the whole of a
-    patch's array, with no contract.
+    A lazy array builds one for each box it computes; a
+    [`Pipeline`](`dascore.Pipeline`), one for the whole of a patch's array,
+    with no contract.
 
     [`ArrayBackend.run_chain`](`dascore.backends.ArrayBackend.run_chain`)
     is handed the steps, so a backend which compiles a chain needs nothing
@@ -572,7 +573,7 @@ def compute(array: LazyArray, box: Box) -> np.ndarray:
 
 def run_steps(backend: ArrayBackend, steps: Sequence[Step], data):
     """
-    Run steps on one of a backend's arrays, each run of them by `run_chain`.
+    Run steps on one of a backend's arrays, handing each run of them to `run_chain`.
 
     A step with no kernel for the library is run by itself, with the
     backend's chain run up to it and on from it: a backend never sees a
