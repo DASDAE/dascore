@@ -2301,6 +2301,9 @@ class TestGetDtype:
         unnamed = object()
         meta = dc.get_example_patch().drop_data().new(dtype=unnamed)
         assert Halved()._resolved(meta)[0].dtype is unnamed
+        # Planned on a backend, it is the library's own, which no backend maps.
+        backed = dc.get_example_patch().set_backend("numpy").drop_data()
+        assert dc.Pipeline(Halved())(backed.new(dtype=unnamed)).dtype is unnamed
         # Eager runs state these too, and must not fail on such data.
         assert _float_dtype(unnamed, np.float32) is unnamed
         assert _scaled_dtype(unnamed, 2.0) is unnamed
@@ -2396,18 +2399,17 @@ def _as_dtype(data, dtype: str):
     return (np.abs(data) * 100).astype(dtype)
 
 
-@pytest.fixture(scope="module")
-def swept():
-    """Run every call on every dtype; return each run's stated and made dtype."""
+def sweep():
+    """Run every call on every dtype; return each run's dtypes and plan."""
     found = []
     run = PatchProcessor.run
 
     def recorded(self, patch):
-        """Run the operation, noting the dtype it stated and the one it made."""
+        """Run the operation, noting the dtypes it stated and made, and its plan."""
         out = run(self, patch)
         if isinstance(out, dc.Patch):
-            stated = self._resolved(patch.drop_data())[0].dtype
-            found.append((self, patch.dtype, stated, out.dtype))
+            stated, plan = self._resolved(patch.drop_data())
+            found.append((self, patch.dtype, stated.dtype, out.dtype, plan))
         return out
 
     # scripts/ is not a package, nor in the sdist, so its calls are read by path.
@@ -2432,6 +2434,12 @@ def swept():
     return found
 
 
+@pytest.fixture(scope="module")
+def swept():
+    """Each run of the sweep, which `scripts/extensions_api.py` runs too."""
+    return sweep()
+
+
 @pytest.mark.wasm_skip
 class TestStatedDtype:
     """Every operation states the dtype it makes, whatever the data's."""
@@ -2440,7 +2448,7 @@ class TestStatedDtype:
         """The dtype the metadata states is the one the kernel computes."""
         wrong = {
             (type(op).__name__, str(given), str(stated), str(made))
-            for op, given, stated, made in swept
+            for op, given, stated, made, _ in swept
             if not _same_dtype(stated, made)
         }
         assert not wrong
@@ -2457,3 +2465,16 @@ class TestStatedDtype:
         for op, *_ in swept:
             for dtype in _DTYPES:
                 op.get_dtype(np.dtype(dtype))
+
+
+@pytest.mark.wasm_skip
+class TestPlanKeys:
+    """The keys of each class's plan are frozen, as kernels for it take them."""
+
+    def test_baseline(self, swept):
+        """A key added, renamed or dropped needs the baseline regenerated."""
+        script = Path(__file__).absolute().parents[2] / "scripts" / "extensions_api.py"
+        api = runpy.run_path(str(script))
+        assert api["render_plans"](swept) == api["PLANS"].read_text("utf-8"), (
+            "Run python scripts/extensions_api.py and add a release-note entry."
+        )

@@ -7,6 +7,7 @@ import shutil
 import sys
 import warnings
 from contextlib import contextmanager
+from functools import reduce
 from itertools import pairwise
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ import pytest
 import dascore as dc
 from dascore import backends as backends_module
 from dascore._lazy import execute
+from dascore._lazy.contract import WholeAxis
 from dascore._lazy.execute import chunk_boxes
 from dascore._lazy.recipe import Recipe
 from dascore.backends import (
@@ -40,6 +42,8 @@ from dascore.exceptions import (
     PatchError,
 )
 from dascore.io import core as io_core
+from dascore.proc.aggregate import Mean
+from dascore.proc.detrend import Detrend
 from dascore.proc.filter import PassFilter
 from dascore.proc.window import Windowed
 from dascore.utils import array_api as array_api_module
@@ -1157,6 +1161,106 @@ class TestNamespace:
             assert all(_triples(x) for x in spool.set_backend(name).load())
         # And held in memory under a lazy backend, of the one it computes on.
         assert _triples(dc.spool([spool[0]]).set_backend("lazy[fast_numpy]")[0])
+
+
+def _single(array):
+    """Return an array with float64 held as float32, as JAX holds it by default."""
+    return array.astype(np.float32) if array.dtype == np.float64 else array
+
+
+class _Single(NumpyBackend):
+    """NumPy's arrays, holding float64 as float32, which it says."""
+
+    name = "single_numpy"
+
+    def from_array(self, array):
+        """Return the array NumPy's backend makes, float64 held as float32."""
+        return _single(super().from_array(array))
+
+    def result_dtype(self, dtype):
+        """Return float32 for float64, which the arrays hold as float32."""
+        return np.dtype(np.float32) if dtype == np.float64 else dtype
+
+
+class _Unstated(_Single):
+    """The same arrays, not saying that they hold float64 as float32."""
+
+    result_dtype = ArrayBackend.result_dtype
+
+
+class _Mean(Mean):
+    """A mean, which a lazy chain may run a few traces at a time."""
+
+    name = None
+
+    def chunk_contract(self, dtype, plan):
+        """Return that a mean needs the whole of each axis it reduces."""
+        return WholeAxis(tuple(x for x, _ in plan["steps"]))
+
+
+class _Detrend(Detrend):
+    """Detrending, which a lazy chain may run a few traces at a time."""
+
+    name = None
+
+    def chunk_contract(self, dtype, plan):
+        """Return that a trend needs the whole of its axis."""
+        return WholeAxis((plan["axis"],))
+
+
+@register_kernel(_Mean, "single_numpy")
+@register_kernel(_Detrend, "single_numpy")
+def _single_kernel(self, data, **plan):
+    """Return what NumPy's kernel makes, holding float64 as float32."""
+    return _single(type(self).kernel_for("numpy")(self, data, **plan))
+
+
+# The steps run on data of each dtype: NumPy's mean of integers is float64,
+# and detrending float64 keeps it.
+_NARROWED = {
+    "int32": (_Mean(dim="distance"), _Detrend(dim="time")),
+    "float64": (_Detrend(dim="time"),),
+}
+
+
+def _chained(patch, steps):
+    """Return the patch run through the steps one at a time."""
+    return reduce(lambda out, step: step(out), steps, patch)
+
+
+class TestResultDtype:
+    """A backend holding results narrower than NumPy's says in which dtype."""
+
+    @pytest.fixture(scope="class")
+    def stored(self, patch, tmp_path_factory):
+        """The directory of a file of part of the patch in each dtype."""
+        part = patch.select(distance=(0, 40), time=(0, 300), samples=True)
+        data = np.asarray(part.data) / np.abs(part.data).max() * 1000
+        directory = tmp_path_factory.mktemp("result_dtype")
+        for dtype in _NARROWED:
+            part.new(data=data.astype(dtype)).io.write(directory / dtype, "dasdae")
+        return directory
+
+    @pytest.mark.parametrize("dtype", _NARROWED)
+    def test_planned_steps_expect_what_is_made(self, stored, dtype):
+        """A pipeline and a lazy chain give the backend's float32 results."""
+        steps, spool = _NARROWED[dtype], dc.spool(stored / dtype)
+        eager = spool.set_backend(_Single())[0]
+        expected = _chained(eager, steps)
+        lazy = spool.set_backend(LazyBackend(compute=_Single()))[0]
+        for out in (dc.Pipeline(*steps)(eager), _chained(lazy, steps).load()):
+            assert out.dtype == expected.dtype == np.float32
+            np.testing.assert_allclose(out.data, expected.data, rtol=1e-6)
+
+    @pytest.mark.parametrize(
+        "dtype, lazy", [("int32", 0), ("int32", 1), ("float64", 1)]
+    )
+    def test_unstated_fails_the_check(self, stored, dtype, lazy):
+        """Unsaid, the kernels make another dtype than the metadata state."""
+        backend = LazyBackend(compute=_Unstated()) if lazy else _Unstated()
+        patch = dc.spool(stored / dtype).set_backend(backend)[0]
+        with pytest.raises(PatchError, match="dtype float32 where"):
+            dc.Pipeline(*_NARROWED[dtype])(patch).load()
 
 
 class TestFallbackSetting:

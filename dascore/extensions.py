@@ -7,6 +7,7 @@ pytest. See [Interfaces](`dascore/docs/notes/interfaces.qmd`) for the contract.
 """
 
 from dascore._lazy.array import LazyArray, lazy_array
+from dascore._lazy.execute import Step
 from dascore._lazy.recipe import Recipe
 from dascore.backends import (
     ArrayBackend,
@@ -78,6 +79,7 @@ __all__ = [
     "Readers",
     "Recipe",
     "RunRecord",
+    "Step",
     "derive",
     "drop_selector_names",
     "get_backend",

@@ -1,0 +1,94 @@
+abs
+adaptive_spectral_filter	axes	overlap	size
+aggregate	steps
+align_to_coord	coord_axes	dest	dim_axis	shape	source
+all	steps
+angle
+any	steps
+append_dims	axes	shape
+conj
+convert_units	add	mult1	mult2
+correlate	dft	idft	index	pad_width	shift	source_axis	transform
+correlate_shift	axis	step
+dascore.proc.tile_apply:TileApply	axes	size	stride
+decimate	axis	factor	slices
+demean	axis
+demedian	axis
+detrend	axis
+dft	axes	db	divisor	pad_width	real	scale	square	step
+differentiate	axes	spacing	step
+dispersion_phase_shift	axes	dist	live	nf	step	w
+dropna	axis
+envelope	axis
+fbe	axis	pandas	sos	step	window
+fill_gaps	axis	blocks	length
+fillna
+first	steps
+flip	axes
+full
+gaussian_filter	axes	size
+hampel_filter	axes	size
+hilbert	axis
+idft	axes	indexer	real	sizes	step
+idxmax	axis	keep
+idxmin	axis	keep
+imag
+integrate	axes	spacing
+interpolate	axis	coord	samples
+isel	indexer
+istft	centres	cycles	nffts	offset_axes	real	shape	size	sizes	starts	steps	strides	swap	tile_axes	weights
+kurtosis	axis	nwin	step
+last	steps
+line_mute	env
+make_broadcastable_to	shape
+max	steps
+mean	steps
+median	steps
+median_filter	axes	size
+median_frequency	axis	fmt	freqs	keep	order	symmetric
+min	steps
+normalize	axis	window
+notch_filter	filters
+order	indexer
+pad	pad_width
+pass_filter	axis	sos
+phase_weighted_stack	squeeze	stack_axis	transform_axis
+pow_coord	curves
+radians_to_strain	const	factor
+real
+reassemble	offset_axes	shape	size	starts	strides	tile_axes	weights
+rename_coords
+resample	axis	coord	num	samples
+roll	axis	shift
+savgol_filter	axes	size
+sel	indexer
+select	indexer
+simplify_units	factor
+slope_filter	dft	idft	mask	transform
+slope_mute	env
+snap_coords
+sobel_filter	axis
+sort_coords	keys
+spectral_centroid	axis	fmt	freqs	keep	order	symmetric
+spectral_entropy	axis	fmt	freqs	keep	order	symmetric
+spectral_flatness	axis	fmt	freqs	keep	order	symmetric
+spectral_kurtosis	axis	fmt	freqs	keep	order	symmetric
+spectral_peak_amplitude	axis	fmt	freqs	keep	order	symmetric
+spectral_peak_frequency	axis	fmt	freqs	keep	order	symmetric
+squeeze	axes
+stalta	axis	pandas	scale	sizes
+standardize	axis
+std	steps
+stft	axes	cycles	nffts	real	size	steps	stride
+sum	steps
+taper	axis	head	start	stop	tail
+taper_range	env
+tau_p	axes	distance	dt	p_vals	uniform
+transpose	axes
+unselect	indexer
+update_coords
+velocity_to_strain_rate	axes	spacing	step
+velocity_to_strain_rate_edgeless	ahead	behind	gauge_length
+where	cond_steps	data_steps	other_steps
+whiten	axis	dft	env	idft	transform	window
+wiener_filter	axes	size
