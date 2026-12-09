@@ -12,7 +12,6 @@ import pytest
 from array_api_compat import array_namespace
 
 import dascore as dc
-from dascore._lazy.contract import Pointwise
 from dascore.core import pipeline as pipeline_module
 from dascore.exceptions import (
     CoordDataError,
@@ -27,7 +26,7 @@ from tests.test_lazy.test_execute import _Compiling
 
 
 class Double(dc.PatchProcessor):
-    """Double the data, counting the kernel's calls; it states dtype and contract."""
+    """Double the data, counting the kernel's calls; it states its dtype."""
 
     name = None
     calls: ClassVar[list] = []
@@ -35,10 +34,6 @@ class Double(dc.PatchProcessor):
     def get_dtype(self, dtype):
         """Keep the dtype."""
         return dtype
-
-    def chunk_contract(self, dtype, plan):
-        """Make each sample from its own."""
-        return Pointwise()
 
     def kernel(self, data):
         """Double the data."""
@@ -197,14 +192,16 @@ class TestRun:
     def test_unnamed_dtype_chains(self, patch, monkeypatch):
         """Data of a dtype NumPy cannot name, as torch's bfloat16, are chained."""
 
-        def unnamed(dtype):  # complex128 stands for one
-            if np.dtype(dtype) == np.complex128:
+        def unnamed(dtype):  # float64 stands for one
+            if np.dtype(dtype) == np.float64:
                 raise TypeError("no NumPy name")
             return np.dtype(dtype)
 
+        spectrum = patch.dft("time")
         monkeypatch.setattr(pipeline_module, "_as_numpy_dtype", unnamed)
         # As a step which runs by itself makes them.
-        assert dc.Pipeline().dft("time").abs()(patch) == patch.dft("time").abs()
+        out = dc.Pipeline(AbsUndeclared()).abs()(spectrum)
+        assert out == spectrum.pipe(AbsUndeclared()).abs()
 
     def test_meta_runs_own_check(self, patch):
         """A plugin's check is handed metadata, or the patch, which it may read."""
@@ -301,11 +298,11 @@ class TestRunChain:
     """Runs of steps reach the backend's run_chain, checked against metadata."""
 
     def test_one_section(self, compiling):
-        """Kernels with metadata-only steps between them are one section."""
-        pipe = dc.Pipeline().abs().rename_coords(time="t").angle()
+        """Kernels, fillna's too, and metadata-only steps between are one section."""
+        pipe = dc.Pipeline().abs().rename_coords(time="t").fillna(0).angle()
         pipe(compiling)
         (section,) = _Compiling.sections
-        assert [type(x.processor).__name__ for x in section] == ["Abs", "Angle"]
+        assert [x.processor.name for x in section] == ["abs", "fillna", "angle"]
 
     @pytest.mark.parametrize(
         "stop",
@@ -313,16 +310,19 @@ class TestRunChain:
             lambda x: x.dropna("time"),
             lambda x: x.aggregate("time", method=_power, dim_reduce="mean"),
             lambda x: x.pipe(AbsUndeclared()),
-            lambda x: x.fillna(0),
-            lambda x: x.order(distance=[2, 0, 1]),
         ],
     )
     @pytest.mark.filterwarnings("ignore::dascore.warnings.NumpyFallbackWarning")
     def test_split(self, compiling, stop):
-        """A step reading data, of unknown dtype or no contract, runs between runs."""
+        """A step reading data, or of unknown dtype, runs between runs."""
         pipe = stop(dc.Pipeline().abs()).angle()
         _same(pipe(compiling), stop(compiling.abs()).angle())
         assert [len(x) for x in _Compiling.sections] == [1, 1]
+
+    def test_selection_indices(self, compiling):
+        """An index a compiled run hands over as its backend's array still selects."""
+        pipe = dc.Pipeline().abs().order(distance=[2, 0, 1]).angle()
+        _same(pipe(compiling), compiling.abs().order(distance=[2, 0, 1]).angle())
 
     def test_keys(self, compiling):
         """Patches alike but for their sampling reuse what was compiled; others not."""

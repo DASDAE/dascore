@@ -507,9 +507,9 @@ class PatchProcessor(DascoreBaseModel):
         keeps it. None says the data's dtype alone does not decide it, as for
         an aggregator a user passes; `get_metadata`'s dtype then stands.
 
-        A [`Pipeline`](`dascore.Pipeline`) runs a step by itself, uncompiled,
-        if it returns None here, or if it computes, keeps this default and
-        is written outside DASCore.
+        A [`Pipeline`](`dascore.Pipeline`) runs a step by itself, as chaining
+        does, if it returns None here, or if it computes, keeps this default
+        and is written outside DASCore.
 
         Examples
         --------

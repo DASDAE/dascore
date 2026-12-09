@@ -15,7 +15,6 @@ from typing import Any, overload
 import numpy as np
 
 from dascore._lazy.execute import Step, _converted, run_steps
-from dascore._lazy.kernels import _contract
 from dascore.backends import ArrayBackend, LazyBackend, NumpyBackend
 from dascore.constants import PatchMetaType, PatchType
 from dascore.core.patch import Patch
@@ -46,10 +45,10 @@ class Pipeline:
     runs, each checked against metadata before any of it computes and then
     handed to the backend's
     [`run_chain`](`dascore.backends.ArrayBackend.run_chain`), which may
-    compile it. A step runs by itself if its metadata depend on the data,
-    as `dropna`'s do, if its dtype is not stated (see
-    [`get_dtype`](`dascore.PatchProcessor.get_dtype`)), if it computes with
-    no chunk contract, or if another package's `check` may read the data.
+    compile what it can of it. A step runs by itself if its metadata depend
+    on the data, as `dropna`'s do, if its dtype is not stated (see
+    [`get_dtype`](`dascore.PatchProcessor.get_dtype`)), or if another
+    package's `check` may read the data.
     A lazy patch, data of another library with no backend, and data of a
     dtype NumPy cannot name are chained. Called on a
     [`PatchMeta`](`dascore.PatchMeta`), a pipeline predicts the result's
@@ -159,17 +158,14 @@ def _reads_data(step: PatchProcessor) -> bool:
 def _stops(step: PatchProcessor, meta: PatchMeta) -> bool:
     """Whether a run stops before a step it cannot plan from metadata alone."""
     kind = type(step)
-    own, computes = _is_dascores(kind), _has_kernel(kind)
-    # Another package's check may read the data, and a kernel with no
-    # contract may not trace, so a run never holds it, as a lazy chain never does.
+    own = _is_dascores(kind)
+    # Another package's check may read the data, so it is handed the patch.
     if _reads_data(step) or (not own and kind.check is not PatchProcessor.check):
-        return True
-    if computes and kind.chunk_contract is PatchProcessor.chunk_contract:
         return True
     # The default is a guess only for a kernel written outside DASCore; a
     # test checks the dtypes DASCore's own processors state.
     if kind.get_dtype is PatchProcessor.get_dtype:
-        return computes and not own
+        return not own and _has_kernel(kind)
     return step.get_dtype(_as_numpy_dtype(meta.dtype)) is None
 
 
@@ -227,8 +223,6 @@ def _ran(steps, patch: Patch) -> Patch:
             if kernel is None:
                 if new.shape != meta.shape:  # It keeps the data, refused as chained.
                     new.coords.validate_data(np.broadcast_to(0, meta.shape))
-            elif _contract(step, _as_numpy_dtype(meta.dtype), plan) is None:
-                break  # It runs alone, planned again, as this plan has no contract.
             else:
                 # A NumPy fallback is let through or refused now.
                 if (name := _converted(step, backend)) is not None:
