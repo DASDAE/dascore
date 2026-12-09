@@ -638,10 +638,8 @@ class PatchProcessor(DascoreBaseModel):
         # Before asking, below, whether the class has any kernel.
         name = None if meta._backend is None else meta._backend.name
         _load_plugins(meta._kernel_key, name)
-        # Only an operation which computes data needs any; one without a
-        # kernel is metadata all the way through, so it runs on a PatchMeta.
-        # Asked of the class, not of this patch's backend: an operation with
-        # a kernel for some other backend still means to compute.
+        # Only an operation which computes needs data, asked of the class: a
+        # kernel for another backend still means to compute.
         if _has_kernel(type(self)):
             check_patch_data(patch)
         self.check(patch)
