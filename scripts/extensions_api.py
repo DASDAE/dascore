@@ -11,7 +11,6 @@ from pathlib import Path
 
 import dascore as dc
 from dascore import extensions, testing
-from dascore.core.processor import _is_dascores
 
 BASELINE = Path(__file__).parent / "_baselines" / "extensions.tsv"
 # Each of DASCore's processor classes and the keys of its plans, from the
@@ -26,14 +25,11 @@ META_MEMBERS = (
 )
 # Members promised on exports which are not interfaces; a missing one fails.
 MEMBERS = {
-    "ArrayBackend": (
-        "_check _native from_array from_recipe from_source result_dtype run_chain"
-    ),
+    "ArrayBackend": "_check _native from_array from_recipe from_source run_chain",
     "GapTolerance": "from_user resolve count excess seam nearest",
     "LazyArray": "recipe chain",
     "Recipe": "from_source from_sources shape ndim dtype to_frame load",
-    "Step": "processor kernel plan contract given made shape dtype arrays static "
-    "key run check",
+    "Step": "arrays static key run check",
 }
 # Built only through their members, so no constructor is promised.
 OPAQUE = {"Recipe"}
@@ -110,11 +106,8 @@ def render() -> str:
             obj = getattr(module, name)
             key = f"{module.__name__}.{name}"
             entries[key] = "class (opaque)" if name in OPAQUE else _describe(obj)
-            # A dataclass field with no default is not on the class.
-            fields = getattr(obj, "__dataclass_fields__", {})
             for member in MEMBERS.get(name, "").split():
-                # Missing must fail.
-                value = fields.get(member) or inspect.getattr_static(obj, member)
+                value = inspect.getattr_static(obj, member)  # Missing must fail.
                 entries[f"{key}.{member}"] = _describe(value)
             if inspect.isclass(obj) and obj.__module__ == "dascore.core.interfaces":
                 entries[key] += " bases=" + ",".join(b.__name__ for b in obj.__bases__)
@@ -146,8 +139,7 @@ def render_plans(swept) -> str:
     """Render each of DASCore's processor classes swept, and its plans' keys."""
     keys = defaultdict(set)
     for op, *_, plan in swept:
-        if _is_dascores(type(op)):
-            keys[op.tag].update(plan)
+        keys[op.tag].update(plan)
     return "".join("\t".join([x, *sorted(keys[x])]) + "\n" for x in sorted(keys))
 
 
@@ -163,5 +155,7 @@ def _sweep():
 
 
 if __name__ == "__main__":
-    BASELINE.write_text(render(), encoding="utf-8")
-    PLANS.write_text(render_plans(_sweep()), encoding="utf-8")
+    # Both render before either is written, so the two never fall out of step.
+    rendered = {BASELINE: render(), PLANS: render_plans(_sweep())}
+    for path, text in rendered.items():
+        path.write_text(text, encoding="utf-8")

@@ -541,7 +541,7 @@ def compute(array: LazyArray, box: Box) -> np.ndarray:
     stored = array.recipe[needed[0]]
     data = backend.from_recipe(stored)
     read = (tuple(data.shape), _as_numpy_dtype(data.dtype))
-    if read != (stored.shape, backend.result_dtype(stored.dtype)):
+    if read != (stored.shape, stored.dtype):
         msg = (
             f"The {backend.name} backend read an array of shape {read[0]} and "
             f"dtype {read[1]} where the stored one has {stored.shape} and "

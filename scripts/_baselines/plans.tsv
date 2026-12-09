@@ -10,7 +10,10 @@ conj
 convert_units	add	mult1	mult2
 correlate	dft	idft	index	pad_width	shift	source_axis	transform
 correlate_shift	axis	step
+dascore.proc.impulse:Impulsed	halo	inner	like	shape
 dascore.proc.tile_apply:TileApply	axes	size	stride
+dascore.proc.window:WindowReduce	axis	before	first	size	step	total	valid
+dascore.proc.window:Windowed	axes	factor	halo	inner	length	like	others	quiet	size	stride
 decimate	axis	factor	slices
 demean	axis
 demedian	axis

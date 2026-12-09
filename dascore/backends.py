@@ -241,38 +241,6 @@ class ArrayBackend(BaseModel, ABC):
             data = self.from_array(step.run(data))
         return data
 
-    def result_dtype(self, dtype: np.dtype) -> np.dtype:
-        """
-        Return the dtype the backend's arrays have for a result stated in `dtype`.
-
-        DASCore's metadata state each result's dtype as NumPy makes it. A
-        backend whose arrays hold some in another, as JAX with 64-bit mode
-        off holds float64 as float32, int64 as int32 and complex128 as
-        complex64, says so here: a step planned to run on it, lazy or in a
-        [`Pipeline`](`dascore.Pipeline`), expects that dtype of its kernel,
-        and the steps after it plan from it. The default keeps `dtype`.
-
-        Parameters
-        ----------
-        dtype
-            The NumPy dtype the metadata state.
-
-        Examples
-        --------
-        >>> import numpy as np
-        >>> from dascore.backends import NumpyBackend
-        >>>
-        >>> class Single(NumpyBackend):
-        ...     '''NumPy's arrays, holding float64 as float32.'''
-        ...
-        ...     def result_dtype(self, dtype):
-        ...         return np.dtype("float32") if dtype == np.float64 else dtype
-        >>>
-        >>> assert Single().result_dtype(np.dtype("float64")) == np.float32
-        >>> assert NumpyBackend().result_dtype(np.dtype("float64")) == np.float64
-        """
-        return dtype
-
     @abstractmethod
     def from_array(self, array: Any) -> Any:
         """
@@ -483,10 +451,6 @@ class LazyBackend(ArrayBackend):
     def _native(self) -> str:
         """Return what the arrays are once loaded: the computing backend's."""
         return self.compute._native
-
-    def result_dtype(self, dtype: np.dtype) -> np.dtype:
-        """Return the dtype of a result as the backend computed on holds it."""
-        return self.compute.result_dtype(dtype)
 
     @classmethod
     def from_string(cls, argument: str | None = None) -> Self:

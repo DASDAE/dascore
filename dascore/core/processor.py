@@ -547,15 +547,10 @@ class PatchProcessor(DascoreBaseModel):
         Return the result's metadata, the kernel's plan, and the kernel or None.
 
         The planning half of a run, which reads no data; `resolve` asks
-        `get_dtype` for a dtype `get_metadata` kept, and the metadata's backend
-        for the dtype its arrays hold the result in.
+        `get_dtype` for a dtype `get_metadata` kept.
         """
         out, plan = self._resolved(meta) if resolve else self.get_metadata(meta)
-        plan = _checked_plan(self, plan)
-        kernel = self.kernel_for(meta._kernel_key, name)
-        if resolve and kernel is not None and meta._backend is not None:
-            out = _held_by(meta._backend, out)
-        return out, plan, kernel
+        return out, _checked_plan(self, plan), self.kernel_for(meta._kernel_key, name)
 
     def reconcile(self, data, out: dc.PatchMeta, meta: dc.PatchMeta) -> dc.PatchMeta:
         """Return metadata or a patch holding the final data; default as is."""
@@ -1276,18 +1271,6 @@ def _checked_plan(processor: PatchProcessor, plan: dict[str, Any]) -> dict[str, 
             )
             raise ParameterError(msg)
     return plan
-
-
-def _held_by(backend: ArrayBackend, out: dc.PatchMeta) -> dc.PatchMeta:
-    """Return `out` stating the dtype a backend's arrays hold its data in."""
-    try:
-        stated = _as_numpy_dtype(out.dtype)
-    except TypeError:  # a dtype NumPy has no name for is the library's own
-        return out
-    held = backend.result_dtype(stated)
-    if held == stated:
-        return out
-    return out.new(dtype=_result_dtype(held, like=out.dtype))
 
 
 def _is_plain(value) -> bool:
