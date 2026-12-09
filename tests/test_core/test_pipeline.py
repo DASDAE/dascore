@@ -20,6 +20,7 @@ from dascore.exceptions import (
     PatchCoordinateError,
     PatchDataError,
 )
+from dascore.proc.tile_apply import TileApply
 from dascore.proc.window import Windowed
 from dascore.warnings import NumpyFallbackWarning
 from tests.test_lazy.test_execute import _Compiling
@@ -190,7 +191,11 @@ class TestRun:
         assert meta == ran and meta.attrs == ran.attrs
 
     def test_unnamed_dtype_chains(self, patch, monkeypatch):
-        """Data of a dtype NumPy cannot name, as torch's bfloat16, are chained."""
+        """
+        Data of a dtype NumPy cannot name, as torch's bfloat16, are chained.
+
+        Internal: no installed library makes such a dtype, so the lookup is patched.
+        """
 
         def unnamed(dtype):  # float64 stands for one
             if np.dtype(dtype) == np.float64:
@@ -202,6 +207,19 @@ class TestRun:
         # As a step which runs by itself makes them.
         out = dc.Pipeline(AbsUndeclared()).abs()(spectrum)
         assert out == spectrum.pipe(AbsUndeclared()).abs()
+
+    def test_tile_apply_function_dtype(self, patch):
+        """A tile function which changes the dtype runs alone, as chained."""
+        tiled = TileApply(function=np.abs, mode="stack", time=16, samples=True)
+        spectrum = patch.new(data=patch.data + 1j * patch.data)
+        assert dc.Pipeline(tiled)(spectrum) == tiled(spectrum)
+
+    @pytest.mark.parametrize("name", ["hilbert", "envelope"])
+    def test_longdouble_analytic(self, patch, name):
+        """Extended precision keeps its width through the analytic signal."""
+        wide = patch.new(data=patch.data.astype(np.longdouble))
+        pipe = getattr(dc.Pipeline(), name)("time")
+        assert pipe(wide) == getattr(wide, name)("time")
 
     def test_meta_runs_own_check(self, patch):
         """A plugin's check is handed metadata, or the patch, which it may read."""
