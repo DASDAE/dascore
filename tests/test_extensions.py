@@ -14,7 +14,7 @@ _PATH = Path(__file__).absolute().parents[1] / "scripts" / "extensions_api.py"
 _SPEC = importlib.util.spec_from_file_location("extensions_api", _PATH)
 _SCRIPT = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_SCRIPT)
-BASELINE, render = _SCRIPT.BASELINE, _SCRIPT.render
+BASELINE, render, FIX = _SCRIPT.BASELINE, _SCRIPT.render, _SCRIPT.FIX
 
 
 class TestExtensions:
@@ -22,9 +22,7 @@ class TestExtensions:
 
     def test_baseline(self):
         """Changing a contract requires an explicit baseline and release-note update."""
-        assert render() == BASELINE.read_text(encoding="utf-8"), (
-            "Run python scripts/extensions_api.py and add a release-note entry."
-        )
+        assert render() == BASELINE.read_text(encoding="utf-8"), FIX
 
     def test_missing_member(self, monkeypatch):
         """A promised member which goes missing fails the render."""

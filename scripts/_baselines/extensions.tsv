@@ -16,6 +16,10 @@ dascore.PatchMeta._source	attribute
 dascore.extensions.ArrayBackend	class()
 dascore.extensions.ArrayBackend._check	function(self)
 dascore.extensions.ArrayBackend._native	property
+dascore.extensions.ArrayBackend.from_array	abstract function(self, array)
+dascore.extensions.ArrayBackend.from_recipe	function(self, recipe)
+dascore.extensions.ArrayBackend.from_source	function(self, source)
+dascore.extensions.ArrayBackend.run_chain	function(self, steps, data)
 dascore.extensions.ArraySource	class(path='', format='', version='', key='', windows=(), shape=(), dtype=None, origin_id='', extent=(), filled=False, value=None, offsets=(), chunk_rows=0, mtime_ns=None, size_bytes=None)
 dascore.extensions.BaseCoord	class() bases=ABC abstract=__eq__,__getitem__,__len__,_gap_tolerance,_get_compatible_value,_get_index,_get_index_values,_get_slice_tuple,_identity,_repr_fields,_samples_in,align_to,approx_equal,change_length,convert_units,coord_range,data_id,degenerate,evenly_sampled,get_next_index,get_sample_count,index,max,min,model_dump,ndim,new,order,reduce_coord,reverse_sorted,select,set_units,simplify_units,size,snap,sort,sorted,step_exact,to_summary,update,update_limits
 dascore.extensions.BaseCoord.__eq__	abstract function(self, other)
@@ -190,6 +194,12 @@ dascore.extensions.Recipe.shape	property
 dascore.extensions.Recipe.to_frame	function(self)
 dascore.extensions.Recipe.to_frame()	columns ordinal:int64 out_axis:int64 out_start:int64 out_stop:int64 src_axis:int64 src_start:int64 src_extent:int64 base_uri:str path:str format:str version:str key:str origin_id:str dtype:str offsets:str chunk_rows:Int64 mtime_ns:Int64 size_bytes:Int64 cast:str filled:bool value:object
 dascore.extensions.RunRecord	class(count, min, max, step=None)
+dascore.extensions.Step	class(processor, kernel, plan, contract, given, made, shape, dtype)
+dascore.extensions.Step.arrays	property
+dascore.extensions.Step.check	function(self, out)
+dascore.extensions.Step.key	attribute
+dascore.extensions.Step.run	function(self, data, arrays=None)
+dascore.extensions.Step.static	property
 dascore.extensions.derive	function(inputs, operation, output=None)
 dascore.extensions.drop_selector_names	function(spec, names)
 dascore.extensions.get_backend	function(backend)

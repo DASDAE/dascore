@@ -45,6 +45,7 @@ from dascore.exceptions import (
     PatchError,
 )
 from dascore.proc.basic import Abs, Normalize, Real, _known_real
+from dascore.proc.window import Windowed
 from dascore.utils import plugins as plugins_module
 from dascore.utils.array_api import (
     _float_dtype,
@@ -2350,6 +2351,8 @@ _MORE_CALLS = (
     lambda p: p.aggregate("time", method=np.nanmean),
     lambda p: p.append_dims(new=2),
     lambda p: p.update_attrs(data_units="m").convert_units("ft"),
+    lambda p: p.correlate(distance=0, samples=True, normalize=True),
+    lambda p: p.correlate(other=p, lag_dim="time"),
     lambda p: p.decimate(time=2),
     lambda p: p.decimate(time=2, filter_type="fir"),
     lambda p: p.detrend("time"),
@@ -2357,6 +2360,7 @@ _MORE_CALLS = (
     lambda p: p.envelope("time"),
     lambda p: p.fbe(time=(10, 20), window=0.1),
     lambda p: p.hilbert("time"),
+    lambda p: p.impulse_window(time=1e-6).pass_filter(time=(1, 20)),
     # Along datetimes, whose spacing is a float64 scalar.
     lambda p: p.differentiate("time", order=4),
     lambda p: p.integrate("time", definite=True),
@@ -2374,11 +2378,13 @@ _MORE_CALLS = (
     lambda p: (
         p.window(time=16, samples=True).apply(np.positive, mode="stack").reassemble()
     ),
+    lambda p: p.window(time=16, samples=True).detrend("time"),
+    lambda p: p.window(time=16, samples=True).mean(),
     lambda p: p.resample(time=0.0071, interp_kind="nearest"),
     lambda p: p.sel(distance=[1, 2]),
     lambda p: p.select(distance=0, samples=True).squeeze(),
     lambda p: p.update_attrs(data_units="m/mm").simplify_units(),
-    lambda p: p.snap_coords("time"),
+    lambda p: p.snap_coords("time", reverse=True),
     lambda p: p.sobel_filter("time"),
     lambda p: p.sort_coords("distance", reverse=True),
     lambda p: p.tau_p(np.array([1e3, 2e3])),
@@ -2396,22 +2402,25 @@ def _as_dtype(data, dtype: str):
     return (np.abs(data) * 100).astype(dtype)
 
 
-@pytest.fixture(scope="module")
-def swept():
-    """Run every call on every dtype; return each run's stated and made dtype."""
+# scripts/ is not a package, nor in the sdist, so its files are read by path.
+_SCRIPTS = Path(__file__).absolute().parents[2] / "scripts"
+
+
+def sweep():
+    """Run every call on every dtype; return each run's dtypes and plan."""
     found = []
     run = PatchProcessor.run
 
     def recorded(self, patch):
-        """Run the operation, noting the dtype it stated and the one it made."""
+        """Run the operation, noting the dtypes it stated and made, and its plan."""
         out = run(self, patch)
-        if isinstance(out, dc.Patch):
-            stated = self._resolved(patch.drop_data())[0].dtype
-            found.append((self, patch.dtype, stated, out.dtype))
+        # A window takes its operation by a capture, which runs nothing.
+        if isinstance(out, dc.Patch) and processor_module._CAPTURE.get() is None:
+            stated, plan = self._resolved(patch.drop_data())
+            found.append((self, patch.dtype, stated.dtype, out.dtype, plan))
         return out
 
-    # scripts/ is not a package, nor in the sdist, so its calls are read by path.
-    script = Path(__file__).absolute().parents[2] / "scripts" / "differential_check.py"
+    script = _SCRIPTS / "differential_check.py"
     if not script.exists():
         pytest.skip("scripts/differential_check.py is not in this distribution")
     check = runpy.run_path(str(script))
@@ -2432,6 +2441,12 @@ def swept():
     return found
 
 
+@pytest.fixture(scope="module")
+def swept():
+    """Each run of the sweep, which `scripts/extensions_api.py` runs too."""
+    return sweep()
+
+
 @pytest.mark.wasm_skip
 class TestStatedDtype:
     """Every operation states the dtype it makes, whatever the data's."""
@@ -2440,8 +2455,10 @@ class TestStatedDtype:
         """The dtype the metadata states is the one the kernel computes."""
         wrong = {
             (type(op).__name__, str(given), str(stated), str(made))
-            for op, given, stated, made in swept
-            if not _same_dtype(stated, made)
+            for op, given, stated, made, _ in swept
+            # Windowed states no dtype of its own for data in memory, so the
+            # input's stands where blending int, bool or float16 makes float64.
+            if not isinstance(op, Windowed) and not _same_dtype(stated, made)
         }
         assert not wrong
 
@@ -2457,3 +2474,21 @@ class TestStatedDtype:
         for op, *_ in swept:
             for dtype in _DTYPES:
                 op.get_dtype(np.dtype(dtype))
+
+
+@pytest.mark.wasm_skip
+class TestPlanKeys:
+    """The keys of each class's plan are frozen, as kernels for it take them."""
+
+    def test_baseline(self, swept):
+        """A key added, renamed or dropped needs the baseline regenerated."""
+        api = runpy.run_path(str(_SCRIPTS / "extensions_api.py"))
+        live = api["render_plans"](swept)
+        frozen = api["PLANS"].read_text("utf-8")
+        was, now = ({x.split("\t")[0] for x in y.splitlines()} for y in (frozen, live))
+        gone = sorted(was - now)
+        assert not gone, (
+            f"{gone} no longer run in the sweep, likely from a broken call; "
+            "check that before regenerating the baseline."
+        )
+        assert live == frozen, api["FIX"]
