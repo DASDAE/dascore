@@ -2351,6 +2351,8 @@ _MORE_CALLS = (
     lambda p: p.aggregate("time", method=np.nanmean),
     lambda p: p.append_dims(new=2),
     lambda p: p.update_attrs(data_units="m").convert_units("ft"),
+    lambda p: p.correlate(distance=0, samples=True, normalize=True),
+    lambda p: p.correlate(other=p, lag_dim="time"),
     lambda p: p.decimate(time=2),
     lambda p: p.decimate(time=2, filter_type="fir"),
     lambda p: p.detrend("time"),
@@ -2382,7 +2384,7 @@ _MORE_CALLS = (
     lambda p: p.sel(distance=[1, 2]),
     lambda p: p.select(distance=0, samples=True).squeeze(),
     lambda p: p.update_attrs(data_units="m/mm").simplify_units(),
-    lambda p: p.snap_coords("time"),
+    lambda p: p.snap_coords("time", reverse=True),
     lambda p: p.sobel_filter("time"),
     lambda p: p.sort_coords("distance", reverse=True),
     lambda p: p.tau_p(np.array([1e3, 2e3])),
@@ -2400,6 +2402,10 @@ def _as_dtype(data, dtype: str):
     return (np.abs(data) * 100).astype(dtype)
 
 
+# scripts/ is not a package, nor in the sdist, so its files are read by path.
+_SCRIPTS = Path(__file__).absolute().parents[2] / "scripts"
+
+
 def sweep():
     """Run every call on every dtype; return each run's dtypes and plan."""
     found = []
@@ -2414,8 +2420,7 @@ def sweep():
             found.append((self, patch.dtype, stated.dtype, out.dtype, plan))
         return out
 
-    # scripts/ is not a package, nor in the sdist, so its calls are read by path.
-    script = Path(__file__).absolute().parents[2] / "scripts" / "differential_check.py"
+    script = _SCRIPTS / "differential_check.py"
     if not script.exists():
         pytest.skip("scripts/differential_check.py is not in this distribution")
     check = runpy.run_path(str(script))
@@ -2451,7 +2456,8 @@ class TestStatedDtype:
         wrong = {
             (type(op).__name__, str(given), str(stated), str(made))
             for op, given, stated, made, _ in swept
-            # In memory, the array a window blends says its own dtype.
+            # Windowed states no dtype of its own for data in memory, so the
+            # input's stands where blending int, bool or float16 makes float64.
             if not isinstance(op, Windowed) and not _same_dtype(stated, made)
         }
         assert not wrong
@@ -2476,8 +2482,13 @@ class TestPlanKeys:
 
     def test_baseline(self, swept):
         """A key added, renamed or dropped needs the baseline regenerated."""
-        script = Path(__file__).absolute().parents[2] / "scripts" / "extensions_api.py"
-        api = runpy.run_path(str(script))
-        assert api["render_plans"](swept) == api["PLANS"].read_text("utf-8"), (
-            "Run python scripts/extensions_api.py and add a release-note entry."
+        api = runpy.run_path(str(_SCRIPTS / "extensions_api.py"))
+        live = api["render_plans"](swept)
+        frozen = api["PLANS"].read_text("utf-8")
+        was, now = ({x.split("\t")[0] for x in y.splitlines()} for y in (frozen, live))
+        gone = sorted(was - now)
+        assert not gone, (
+            f"{gone} no longer run in the sweep, likely from a broken call; "
+            "check that before regenerating the baseline."
         )
+        assert live == frozen, api["FIX"]

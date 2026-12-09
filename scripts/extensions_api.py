@@ -13,10 +13,11 @@ import dascore as dc
 from dascore import extensions, testing
 
 BASELINE = Path(__file__).parent / "_baselines" / "extensions.tsv"
-# Each of DASCore's processor classes and the keys of its plans, from the
-# dtype sweep of its processor tests, which runs every operation.
+# By tag, each processor with a kernel which the patch-method calls of the
+# dtype sweep reach, and every key its plans held.
 PLANS = BASELINE.with_name("plans.tsv")
 SWEEP = Path(__file__).parents[1] / "tests" / "test_core" / "test_processor.py"
+FIX = "Run python scripts/extensions_api.py and add a release-note entry."
 PATCH_MEMBERS = (
     "_data _backend _source _provider _instance_id _with_backend _kernel_key _reattach"
 )
@@ -136,10 +137,11 @@ def render() -> str:
 
 
 def render_plans(swept) -> str:
-    """Render each of DASCore's processor classes swept, and its plans' keys."""
+    """Render the tag of each swept processor with a kernel, and its plans' keys."""
     keys = defaultdict(set)
     for op, *_, plan in swept:
-        keys[op.tag].update(plan)
+        if type(op).kernel_for("numpy") is not None:
+            keys[op.tag].update(plan)
     return "".join("\t".join([x, *sorted(keys[x])]) + "\n" for x in sorted(keys))
 
 
@@ -155,7 +157,7 @@ def _sweep():
 
 
 if __name__ == "__main__":
-    # Both render before either is written, so the two never fall out of step.
+    # Render both before writing either, so a failed render writes neither.
     rendered = {BASELINE: render(), PLANS: render_plans(_sweep())}
     for path, text in rendered.items():
         path.write_text(text, encoding="utf-8")
