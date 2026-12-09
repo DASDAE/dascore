@@ -46,7 +46,12 @@ from dascore.exceptions import (
 )
 from dascore.proc.basic import Abs, Normalize, Real, _known_real
 from dascore.utils import plugins as plugins_module
-from dascore.utils.array_api import _float_dtype, _scaled_dtype, backend_name
+from dascore.utils.array_api import (
+    _float_dtype,
+    _same_dtype,
+    _scaled_dtype,
+    backend_name,
+)
 from dascore.utils.docs import compose_docstring
 from dascore.utils.identity import encode
 from dascore.utils.patch_registry import (
@@ -2334,8 +2339,10 @@ class TestGetDtype:
             assert Halved()._resolved(meta)[0].dtype == np.float32
 
 
-# The dtypes every operation is swept with.
-_DTYPES = "int32 uint8 bool float32 float64 complex64 complex128".split()
+# The dtypes every operation is swept with; big-endian ones as files give.
+_DTYPES = (
+    "int32 uint8 bool float16 >f2 float32 >f4 float64 complex64 complex128".split()
+)
 
 # The operations MATRIX_CALLS does not reach, called on a longer patch.
 _MORE_CALLS = (
@@ -2344,7 +2351,9 @@ _MORE_CALLS = (
     lambda p: p.append_dims(new=2),
     lambda p: p.update_attrs(data_units="m").convert_units("ft"),
     lambda p: p.decimate(time=2),
+    lambda p: p.decimate(time=2, filter_type="fir"),
     lambda p: p.detrend("time"),
+    lambda p: p.detrend("time", type="constant"),
     lambda p: p.envelope("time"),
     lambda p: p.fbe(time=(10, 20), window=0.1),
     lambda p: p.hilbert("time"),
@@ -2432,7 +2441,7 @@ class TestStatedDtype:
         wrong = {
             (type(op).__name__, str(given), str(stated), str(made))
             for op, given, stated, made in swept
-            if stated != made
+            if not _same_dtype(stated, made)
         }
         assert not wrong
 

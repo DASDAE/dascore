@@ -59,6 +59,7 @@ from dascore.exceptions import PatchError
 from dascore.utils.array_api import (
     NUMPY_BACKEND,
     _as_numpy_dtype,
+    _same_dtype,
     array_namespace,
     fallbacks_decided,
     is_numpy,
@@ -379,7 +380,8 @@ class Step:
         # taken from it.
         expected = _sizes(self.made) if self.contract else self.shape
         shape, dtype = tuple(out.shape), _as_numpy_dtype(out.dtype)
-        if shape != expected or dtype != self.dtype:
+        # Byte order aside: kernels give their own, whatever the data's.
+        if shape != expected or not _same_dtype(dtype, self.dtype):
             name = type(self.processor).__name__
             msg = (
                 f"{name} computed an array of shape {shape} and dtype "

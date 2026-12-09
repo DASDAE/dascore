@@ -8,14 +8,14 @@ import numpy as np
 
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
-from dascore.utils.array_api import _makes_floats
+from dascore.utils.array_api import _float_dtype, _single_or_double
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import broadcast_for_index, suppress_warnings
 
 scipy_detrend = lazy_import("scipy.signal", "detrend")
 
 
-def _nan_detrend(data, axis, type):
+def _nan_detrend(data, axis, type, dtype):
     """Subtract a trend fit to the non-NaN samples of each trace."""
 
     def total(values):
@@ -34,7 +34,7 @@ def _nan_detrend(data, axis, type):
             x_mean = total(x * valid) / total(valid)
             dx = np.where(valid, x - x_mean, 0)
             trend = trend + total(dx * y) / total(dx * dx) * (x - x_mean)
-    return (data - trend).astype(data.dtype)
+    return (data - trend).astype(dtype)
 
 
 class Detrend(PatchProcessor):
@@ -81,10 +81,14 @@ class Detrend(PatchProcessor):
             raise ParameterError(msg)
         return meta, {"axis": meta.get_axis(self.dim)}
 
-    get_dtype = _makes_floats
+    def get_dtype(self, dtype):
+        """Return the dtype scipy's detrend gives; a linear fit widens half floats."""
+        if self.type == "linear":
+            return _single_or_double(dtype)
+        return _float_dtype(dtype)
 
     def numpy_kernel(self, data, *, axis):
         """Return the data with the trend along the axis removed."""
         if data.dtype.kind in "fc" and np.isnan(data).any():
-            return _nan_detrend(data, axis, self.type)
+            return _nan_detrend(data, axis, self.type, self.get_dtype(data.dtype))
         return scipy_detrend(data, axis=axis, type=self.type)

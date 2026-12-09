@@ -644,14 +644,8 @@ class Angle(PatchProcessor):
     position_free = True
 
     def get_metadata(self, meta):
-        """
-        The angle is real, and floating point for integer and bool data.
-
-        Numpy's own promotion, worked out on an empty array of the dtype:
-        it is not one rule, since bool goes to float64 and int8 to float16.
-        """
-        empty = np.empty(0, _as_numpy_dtype(meta.dtype))
-        return _with_dtype(meta, _result_dtype(np.angle(empty).dtype, like=meta.dtype))
+        """The angle is real, and floating point for integer and bool data."""
+        return _with_dtype(meta, _angle_dtype(meta.dtype))
 
     def chunk_contract(self, dtype, plan):
         """Each sample's angle needs only that sample."""
@@ -666,8 +660,20 @@ class Angle(PatchProcessor):
         xp = array_namespace(data)
         if xp.isdtype(data.dtype, "complex floating"):
             return xp.atan2(xp.imag(data), xp.real(data))
-        real = _as_float(data)
+        # In the dtype numpy's angle gives, which another library may not.
+        real = xp.astype(data, _angle_dtype(data.dtype), copy=False)
         return xp.atan2(xp.zeros_like(real), real)
+
+
+def _angle_dtype(dtype):
+    """
+    Return the dtype numpy's angle gives data of a dtype, in their backend.
+
+    Numpy's own promotion, worked out on an empty array of the dtype:
+    it is not one rule, since bool goes to float64 and int8 to float16.
+    """
+    empty = np.empty(0, _as_numpy_dtype(dtype))
+    return _result_dtype(np.angle(empty).dtype, like=dtype)
 
 
 @compose_docstring(sample_explanation=samples_arg_description)
@@ -760,7 +766,11 @@ class Normalize(PatchProcessor):
         )
         return meta, {"axis": axis, "window": int(window.size[0])}
 
-    get_dtype = _makes_floats
+    def get_dtype(self, dtype):
+        """Return the data made floats; scipy's windows widen half floats."""
+        if self.window is None:
+            return _float_dtype(dtype)
+        return _float_dtype(dtype, np.float32)
 
     def kernel(self, data, *, axis, window=None):
         """Return the data with each slice, or window, divided by its norm."""
@@ -803,10 +813,8 @@ def _windowed_normalize_kernel(data, axis: int, norm: str, window: int):
         # The moving windows come from scipy, which numpy alone can feed.
         warn_numpy_fallback("normalize", backend_name(data))
         data = to_numpy(data)
-    data = _as_float(data)
-    if data.dtype == np.float16:
-        # The moving windows are scipy filters, which have no float16.
-        data = data.astype(np.float32)
+    # The moving windows are scipy filters, which have no float16.
+    data = data.astype(_float_dtype(data.dtype, np.float32), copy=False)
     # Anything not finite is read as zero so the window sums skip it, and
     # counted separately so it does not drag the mean toward zero either.
     # Infinities are excluded along with the nulls because these windows

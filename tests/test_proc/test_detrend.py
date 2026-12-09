@@ -66,11 +66,22 @@ class TestDetrendNaN:
         coords = {"x": np.arange(2), "time": np.arange(1000)}
         patch = dc.Patch(data=data, coords=coords, dims=("x", "time"))
         out = patch.detrend("time", type=type).data
-        assert out.dtype == np.float16
+        # The dtype scipy gives data without NaN: its linear fit widens.
+        assert out.dtype == (np.float64 if type == "linear" else np.float16)
         np.testing.assert_allclose(out[1], 0, atol=0.1)
 
+    @pytest.mark.parametrize("dtype", [">f2", np.longdouble])
+    def test_fit_in_double(self, dtype):
+        """Data scipy fits in double come back in it, with a NaN or without."""
+        data = np.full((2, 16), 100, dtype=dtype)
+        data[0, 5] = np.nan
+        coords = {"x": np.arange(2), "time": np.arange(16)}
+        patch = dc.Patch(data=data, coords=coords, dims=("x", "time"))
+        assert patch.detrend("time").dtype == np.float64
+        assert patch.isel(x=1).detrend("time").dtype == np.float64
+
     def test_narrow_float_residuals(self):
-        """The trend is subtracted before the result is narrowed to float16."""
+        """The trend is fit in float64, not in the data's float16."""
         data = np.array([[1000, 1000.5, np.nan, 1001]], dtype=np.float16)
         coords = {"x": np.arange(1), "time": np.arange(4)}
         patch = dc.Patch(data=data, coords=coords, dims=("x", "time"))
