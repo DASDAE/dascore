@@ -96,12 +96,12 @@ class _Reduction(PatchProcessor):
         return out, {"steps": steps}
 
     def get_dtype(self, dtype):
-        """Return the dtype the aggregator makes of `dtype`; a user's keeps it."""
+        """Return the dtype the aggregator makes of `dtype`; None for a user's."""
         func = self._reducer()
         # A user's aggregator is called by the kernel alone, and not kept.
         own = getattr(func, "__module__", "") == "numpy" or func in _AGG_FUNCS.values()
         if not own:
-            return dtype
+            return None
         try:
             return _reduced_dtype(func, dtype)
         except Exception:  # the kernel refuses what the probe fails on

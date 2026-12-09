@@ -183,3 +183,5 @@ A step whose metadata depend on the data, such as `dropna`, cannot run on metada
 spool = dc.get_example_spool()
 results = spool.map(pipe)
 ```
+
+On NumPy data, or a backend's arrays, a pipeline plans the steps in runs, each stopping before a step whose metadata depend on the data, whose dtype is unknown, as `aggregate`'s with a function of your own, or whose `check` comes from another package; such a step runs by itself, and the steps after it are checked against its result. Each run is checked against the patch's metadata before any of it computes, so a mistake late in a run raises before its early steps spend time on the data, and is handed as one chain to [`run_chain`](`dascore.backends.ArrayBackend.run_chain`) of the array backend the patch computes on. A backend which compiles chains compiles what it can of each run, and reuses what it compiled for patches of the same shapes and dtypes, as the patches of a spool usually are. Every other step, and every step on a lazy patch, runs as chaining runs it. Unlike chaining, a step of a planned run whose kernel changes nothing is still recorded.

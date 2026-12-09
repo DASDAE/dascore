@@ -21,7 +21,7 @@ from typing import Literal, TypeVar, get_args, overload
 import numpy as np
 import pandas as pd
 
-from dascore.compat import UPath, is_array
+from dascore.compat import UPath, is_array, is_array_like
 from dascore.config import config_context, get_config
 from dascore.constants import (
     PROGRESS_LEVELS,
@@ -37,7 +37,7 @@ from dascore.exceptions import (
     ParameterError,
     ScanError,
 )
-from dascore.utils.array_api import array_namespace, backend_name, device
+from dascore.utils.array_api import array_namespace, backend_name, device, to_numpy
 from dascore.utils.paths import (
     coerce_to_local_path,
     coerce_to_upath,
@@ -1223,6 +1223,8 @@ def _apply_union_indexers(indexer, array):
         return None
     xp = array_namespace(array)
     backend = backend_name(array)
+    # An index a compiled run hands over as one of its backend's arrays.
+    indexer = tuple(to_numpy(x) if is_array_like(x) else x for x in indexer)
     # Preserve direct NumPy/file-backed reads when orthogonal expansion is unnecessary.
     if backend == "numpy" and sum(is_array(ind) for ind in indexer) <= 1:
         out = array[indexer]

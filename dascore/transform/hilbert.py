@@ -21,9 +21,11 @@ scipy_hilbert = lazy_import("scipy.signal", "hilbert")
 
 def _analytic_dtype(dtype, xp=np):
     """Return the dtype of the analytic signal of real `dtype` data, as scipy's."""
-    # scipy's FFT computes float16 in single precision too.
-    single = xp.isdtype(dtype, "real floating") and xp.finfo(dtype).bits <= 32
-    return xp.complex64 if single else xp.complex128
+    # scipy's FFT computes float16 in single precision, and keeps longdouble.
+    bits = xp.finfo(dtype).bits if xp.isdtype(dtype, "real floating") else 64
+    if bits > 64:
+        return np.clongdouble
+    return xp.complex64 if bits <= 32 else xp.complex128
 
 
 def _amplitude_dtype(self, dtype):

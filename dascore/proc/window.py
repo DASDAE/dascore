@@ -805,6 +805,10 @@ class Windowed(PatchProcessor):
         # An empty array says the dtype: a plan holds numbers and arrays.
         return out.new(dtype=dtype), {**plan, "quiet": True, "like": np.empty(0, dtype)}
 
+    def get_dtype(self, dtype):
+        """Return None: blending decides it, which only a lazy plan works out."""
+        return None
+
     def chunk_contract(self, dtype, plan):
         """Return the tiles a chunk needs, and what the operation reads besides."""
         # Imported here: dascore._lazy.kernels imports the lazy array, which

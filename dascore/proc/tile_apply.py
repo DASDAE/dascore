@@ -239,6 +239,10 @@ class TileApply(PatchProcessor):
         out = meta.new(coords=coords, attrs=meta.attrs.update(**strides))
         return out, plan
 
+    def get_dtype(self, dtype):
+        """Return None: the function decides it, which only running it shows."""
+        return None
+
     def kernel(self, data, *, axes, size, stride):
         """Tile every batch over the windowed axes; blend or stack."""
         engine = _engine_for(self.engine, self.function)
