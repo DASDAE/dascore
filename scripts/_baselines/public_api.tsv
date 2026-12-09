@@ -176,6 +176,7 @@ dascore.PatchAttrs	class
 dascore.PatchMeta	class
 dascore.PatchProcessor	class
 dascore.PatchSummary	class
+dascore.Pipeline	class
 dascore.Spool	class
 dascore.Spool.attach_inventory	(self, inventory=None)
 dascore.Spool.backend	attribute
