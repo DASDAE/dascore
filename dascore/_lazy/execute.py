@@ -219,9 +219,7 @@ class Step:
     """
     One step of a chain, for one box of its array, as a backend runs it.
 
-    A lazy array builds one for each box it computes; a
-    [`Pipeline`](`dascore.Pipeline`), one for the whole of a patch's array,
-    with no contract.
+    A [`Pipeline`](`dascore.Pipeline`)'s box is a patch's whole array.
 
     [`ArrayBackend.run_chain`](`dascore.backends.ArrayBackend.run_chain`)
     is handed the steps, so a backend which compiles a chain needs nothing
