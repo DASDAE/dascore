@@ -273,6 +273,42 @@ class TestNumericalIntegrals:
         np.testing.assert_allclose(out.data, offsets / 1e9)
 
 
+class TestSinglePrecision:
+    """Single data are summed in double, then given back in single."""
+
+    @pytest.fixture(scope="class")
+    def long_ones(self):
+        """Return ones over a million float32 samples at 1 kHz, time first."""
+        n = 1_000_000
+        time = np.datetime64("2024-01-01") + np.arange(n) * np.timedelta64(1, "ms")
+        coords = {"time": time, "distance": [0.0, 1.0]}
+        data = np.ones((n, 2), np.float32)
+        return dc.Patch(data=data, coords=coords, dims=("time", "distance"))
+
+    @pytest.mark.parametrize("definite", [False, True])
+    def test_long_record(self, long_ones, definite):
+        """A long record keeps double's accuracy."""
+        out = long_ones.integrate("time", definite=definite)
+        assert out.dtype == np.float32
+        assert out.data[-1, 0] == pytest.approx(999.999, rel=1e-6)
+
+    @pytest.mark.parametrize("definite", [False, True])
+    def test_samples_summed_in_double(self, definite):
+        """Two samples whose sum single cannot hold give a finite area."""
+        coords = {"time": np.array([0, 1e-38])}
+        data = np.array([2e38, 2e38], np.float32)
+        patch = dc.Patch(data=data, coords=coords, dims=("time",))
+        out = patch.integrate("time", definite=definite)
+        assert out.dtype == np.float32 and out.data[-1] == pytest.approx(2)
+
+    def test_uneven_axis(self):
+        """A definite integral along uneven labels is single too."""
+        coords = {"distance": np.array([0.0, 1, 3, 6])}
+        patch = dc.Patch(data=np.ones(4, np.float32), coords=coords, dims=("distance",))
+        out = patch.integrate("distance", definite=True)
+        assert out.dtype == np.float32 and out.data[0] == 6
+
+
 class TestHoles:
     """Integration must not integrate across a coordinate hole."""
 

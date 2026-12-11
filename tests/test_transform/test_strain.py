@@ -16,6 +16,7 @@ from dascore.exceptions import (
 )
 from dascore.transform.strain import VelocityToStrainRateEdgeless
 from dascore.units import get_quantity
+from dascore.utils.patch_registry import call_operation_id
 
 
 @pytest.fixture(scope="class")
@@ -146,6 +147,11 @@ class TestStrainRateConversion:
         assert result is not None
         assert result.attrs.data_type == "strain_rate"
 
+    def test_operation_id(self):
+        """Its kernel, differentiate's, keeps single data single: a new id."""
+        called = call_operation_id(dc.transform.velocity_to_strain_rate, (2, 4))
+        assert called == "09e1a66a33d024ee408db80d74e07d6d"
+
 
 class TestStaggeredStrainRateConversion:
     """Tests for converting velocity to strain-rate with staggered function."""
@@ -212,6 +218,16 @@ class TestStaggeredStrainRateConversion:
         expected = 1.0 / step
         out1 = linear_velocity_patch.velocity_to_strain_rate_edgeless()
         assert np.allclose(out1.data, expected)
+
+    def test_single_divided_in_double(self):
+        """A gauge length single cannot hold still divides single data."""
+        coords = {"distance": np.array([0, 1e40, 2e40])}
+        data = np.array([0, 1e10, 2e10], np.float32)
+        attrs = {"data_type": "velocity"}
+        patch = dc.Patch(data=data, coords=coords, dims=("distance",), attrs=attrs)
+        out = patch.velocity_to_strain_rate_edgeless()
+        assert out.dtype == np.float32
+        np.testing.assert_allclose(out.data, 1e-30, rtol=1e-6)
 
     def test_functions_equal(self, terra15_das_patch):
         """Ensure the functions are equal for even steps."""

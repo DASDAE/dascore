@@ -20,6 +20,7 @@ from dascore.transform.fourier import (
     _is_complex,
     _result_dtype,
 )
+from dascore.utils.array_api import _single_or_double
 from dascore.utils.docs import compose_docstring
 from dascore.utils.misc import broadcast_for_index
 
@@ -306,6 +307,7 @@ class _SpectralDescriptor(PatchProcessor):
     bins, and `describe` reduces it along the frequency axis.
     """
 
+    __version__ = "1.1"
     name = None
 
     dim: Any = None
@@ -348,12 +350,19 @@ class _SpectralDescriptor(PatchProcessor):
         attrs = meta.attrs.drop(*obsolete).update(
             data_type=self.label, data_units=units
         )
-        # The power is the coefficients' squared magnitude, else the data as float.
-        power = _as_numpy_dtype(meta.dtype) if fmt == "fft" else np.dtype(np.float64)
-        dtype = _result_dtype(self.result_dtype(np.finfo(power).dtype), like=meta.dtype)
+        dtype = _result_dtype(
+            self._dtype(_as_numpy_dtype(meta.dtype), fmt), like=meta.dtype
+        )
         out = meta.new(coords=coords, attrs=attrs, dtype=dtype)
         axis = meta.dims.index(freq_dim)
         return out, plan | {"axis": axis, "fmt": _FORMATS.index(fmt)}
+
+    def _dtype(self, dtype, fmt: str) -> np.dtype:
+        """Return the dtype of the descriptor of data of `dtype` in format `fmt`."""
+        # The coefficients' squared magnitude, else the data as floats: single
+        # spectra are squared in double, so their power cannot overflow.
+        power = dtype if fmt == "fft" else _single_or_double(dtype)
+        return self.result_dtype(np.finfo(power).dtype)
 
     def units(self, meta, freq_dim: str, fmt: str):
         """Return the output's data units: the frequencies' by default."""
@@ -374,7 +383,8 @@ class _SpectralDescriptor(PatchProcessor):
         if order is not None:
             power = np.take(power, order, axis=axis)
         power = np.take(power, keep, axis=axis)
-        return self.describe(power, freqs, axis)
+        out = self.describe(power, freqs, axis)
+        return out.astype(self._dtype(data.dtype, _FORMATS[fmt]), copy=False)
 
     def describe(self, power: np.ndarray, freqs: np.ndarray, axis: int) -> Any:
         """Return the descriptor of linear power along an axis; each class's own."""
@@ -641,8 +651,8 @@ class SpectralEntropy(_SpectralDescriptor):
     label = "Spectral Entropy"
 
     def result_dtype(self, power):
-        """Return the power's dtype, at least double."""
-        return np.result_type(power, np.float64)
+        """Return the power's own dtype."""
+        return power
 
     def units(self, meta, freq_dim, fmt):
         """Return no units: entropy, in bits or normalized to [0, 1], is unitless."""

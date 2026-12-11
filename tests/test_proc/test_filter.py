@@ -442,6 +442,37 @@ class TestNotchFilter:
         assert np.allclose(out.data, expected)
 
 
+class TestSingleIIR:
+    """Single data are filtered with double coefficients, then given back single."""
+
+    @pytest.fixture(scope="class")
+    def noise(self):
+        """Return 20 s of noise sampled at 1 kHz."""
+        n = 20_000
+        time = np.datetime64("2024-01-01") + np.arange(n) * np.timedelta64(1, "ms")
+        data = np.random.default_rng(3).normal(size=(2, n))
+        coords = {"distance": [0.0, 1.0], "time": time}
+        return dc.Patch(data=data, coords=coords, dims=("distance", "time"))
+
+    @pytest.mark.parametrize(
+        ("call", "dtype"),
+        [
+            (lambda p: p.notch_filter(time=0.5, q=30), "float32"),
+            (lambda p: p.pass_filter(time=(None, 0.1)), ">f4"),
+            (lambda p: p.pass_filter(time=(None, 0.1)), "complex64"),
+        ],
+    )
+    def test_close_to_double(self, noise, call, dtype):
+        """A low frequency, where single coefficients fail, matches double."""
+        single = noise.new(data=noise.data.astype(dtype))
+        out = call(single)
+        double = np.promote_types(dtype, np.float64)
+        expected = call(single.new(data=single.data.astype(double)))
+        assert out.dtype == np.dtype(dtype).newbyteorder("=")
+        scale = np.abs(expected.data).max()
+        np.testing.assert_allclose(out.data, expected.data, atol=1e-5 * scale)
+
+
 class TestSavgolFilter:
     """Simple tests on Savgol filter."""
 
@@ -758,12 +789,12 @@ class TestSlopeFilterMetadata:
     """slope_filter works out its result from metadata alone."""
 
     def test_single_precision(self, random_patch):
-        """The filtered data are real doubles, whatever went in."""
+        """Single data are filtered to real singles."""
         patch = random_patch.new(data=np.asarray(random_patch.data, np.float32))
         filt = SlopeFilter(filt=[2e3, 2.2e3, 8e3, 2e4])
         out, _ = filt.get_metadata(patch.drop_data())
         assert out.dims == ("distance", "time")
-        assert out.dtype == filt(patch).dtype == np.float64
+        assert out.dtype == filt(patch).dtype == np.float32
 
     def test_invert_keeps_the_rest(self, random_patch):
         """The filter and its notch split the data between them."""

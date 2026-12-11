@@ -11,6 +11,7 @@ from dascore.exceptions import ParameterError
 from dascore.proc.coords import Transpose
 from dascore.proc.units import ConvertUnits, SetUnits
 from dascore.units import convert_units
+from dascore.utils.array_api import _makes_real_floats
 from dascore.utils.time import to_float
 
 
@@ -54,6 +55,7 @@ class TauP(PatchProcessor):
     >>> _ = taup_patch.viz.waterfall(ax=ax)
     """
 
+    __version__ = "1.1"
     velocities: Any
 
     required_dims = ("time", "distance")
@@ -80,7 +82,7 @@ class TauP(PatchProcessor):
         # Slowness replaces distance, and what rides it; time keeps its own.
         coords = meta_cop.coords.drop_associated("distance", "Transforming")
         coords = coords.update(distance=slowness).rename_coord(distance="slowness")
-        out = meta.new(coords=coords, attrs=attrs, dtype=np.float64)
+        out = meta.new(coords=coords, attrs=attrs)
         out, _ = SetUnits(data_units=None, slowness="s/m", time="s").get_metadata(out)
         # Chooses code version based on whether distance between channels
         # is uniform or not
@@ -93,6 +95,8 @@ class TauP(PatchProcessor):
             "p_vals": p_vals,
         }
 
+    get_dtype = _makes_real_floats
+
     def numpy_kernel(self, data, *, axes, uniform, distance, dt, p_vals):
         """Return the transform of the gather, distance first."""
         # Imported here (not at module scope) to keep numba out of `import dascore`.
@@ -103,4 +107,6 @@ class TauP(PatchProcessor):
 
         data = data if axes is None else np.permute_dims(data, axes)
         func = _jit_taup_uniform if uniform else _jit_taup_general
-        return func(data, distance, dt, p_vals)[1]
+        # Summed in double, as many channels add up.
+        out = func(data, distance, dt, p_vals)[1]
+        return out.astype(self.get_dtype(data.dtype), copy=False)

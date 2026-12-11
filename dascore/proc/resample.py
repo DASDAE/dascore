@@ -13,7 +13,12 @@ import dascore.compat as compat
 from dascore.core.processor import PatchProcessor, _via_numpy
 from dascore.exceptions import FilterValueError, ParameterError
 from dascore.units import get_filter_units
-from dascore.utils.array_api import _float_dtype, _single_or_double, array_namespace
+from dascore.utils.array_api import (
+    _float_dtype,
+    _is_single,
+    _single_or_double,
+    array_namespace,
+)
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch import (
@@ -234,6 +239,7 @@ class Interpolate(PatchProcessor):
     >>> patch_time_even = patch.interpolate(time=None)
     """
 
+    __version__ = "1.1"
     kind: Any = "linear"
 
     model_config = ConfigDict(extra="allow")
@@ -265,6 +271,8 @@ class Interpolate(PatchProcessor):
         else:
             picks = self.kind in ("nearest", "nearest-up", "previous", "next")
             promote = [] if picks else [np.float64]
+        if _is_single(meta.dtype):  # single data stay so, as the kernel casts them
+            promote = []
         dtype = _float_dtype(meta.dtype, *promote)
         return meta.new(coords=cm._update_grid(dim, **updates), dtype=dtype), plan
 
@@ -276,7 +284,9 @@ class Interpolate(PatchProcessor):
 def _interp(data, coord, samples, axis, kind):
     """Return data sampled at `coord` interpolated onto `samples` along an axis."""
     func = compat.interp1d(coord, data, axis=axis, kind=kind, fill_value="extrapolate")
-    return func(samples)
+    out = func(samples)
+    # Single data stay single, however precise the positions.
+    return out.astype(_float_dtype(data.dtype)) if _is_single(data.dtype) else out
 
 
 class Resample(PatchProcessor):
@@ -342,6 +352,7 @@ class Resample(PatchProcessor):
     [interpolate](`dascore.Patch.interpolate`)
     """
 
+    __version__ = "1.1"
     window: Any = None
     interp_kind: Any = "linear"
     samples: Any = False

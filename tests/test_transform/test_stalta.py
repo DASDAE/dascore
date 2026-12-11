@@ -97,11 +97,11 @@ class TestStaltaProcessor:
             Stalta(True, time=(5, 20))
 
     def test_single_precision(self, random_patch):
-        """The ratio is double, and the metadata predicts it without data."""
+        """The ratio stays single, and the metadata predicts it without data."""
         patch = random_patch.new(data=np.asarray(random_patch.data, np.float32))
         stalta = Stalta(time=(5, 20), samples=True)
         out, _ = stalta.get_metadata(patch.drop_data())
-        assert out.dtype == stalta(patch).dtype == np.float64
+        assert out.dtype == stalta(patch).dtype == np.float32
 
 
 class TestStaltaUnits:

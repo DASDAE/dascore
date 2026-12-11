@@ -122,6 +122,20 @@ class TestKurtosis:
         assert out.attrs.data_type == "kurtosis"
         assert out.attrs.data_units is None
 
+    def test_single_computed_in_double(self):
+        """Single data far from zero are computed in double: the moments cancel."""
+        patch = dc.get_example_patch(shape=(1, 20_000))
+        data = np.random.default_rng(0).normal(size=patch.shape) + 1000
+        single = patch.new(data=data.astype(np.float32))
+        out, expected = (
+            single.new(data=single.data.astype(x)).kurtosis(
+                time=100, samples=True, recursive=False
+            )
+            for x in (np.float32, np.float64)
+        )
+        assert out.dtype == np.float32
+        np.testing.assert_allclose(out.data, expected.data, rtol=1e-5)
+
     def test_bypass_keeps_the_metadata(self, random_patch):
         """The result is kurtosis however the function is called."""
         out = dc.transform.kurtosis.func(random_patch, time=0.01)

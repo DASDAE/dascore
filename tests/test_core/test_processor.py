@@ -48,7 +48,9 @@ from dascore.proc.basic import Abs, Normalize, Real, _known_real
 from dascore.proc.window import Windowed
 from dascore.utils import plugins as plugins_module
 from dascore.utils.array_api import (
+    _as_numpy_dtype,
     _float_dtype,
+    _is_single,
     _same_dtype,
     _scaled_dtype,
     backend_name,
@@ -2305,6 +2307,7 @@ class TestGetDtype:
         # Eager runs state these too, and must not fail on such data.
         assert _float_dtype(unnamed, np.float32) is unnamed
         assert _scaled_dtype(unnamed, 2.0) is unnamed
+        assert not _is_single(unnamed)
 
     def test_scaled_in_kernel_order(self):
         """Factors promote one at a time, as the kernel multiplies them."""
@@ -2380,6 +2383,7 @@ _MORE_CALLS = (
     ),
     lambda p: p.window(time=16, samples=True).detrend("time"),
     lambda p: p.window(time=16, samples=True).mean(),
+    lambda p: p.resample(time=0.0071),
     lambda p: p.resample(time=0.0071, interp_kind="nearest"),
     lambda p: p.sel(distance=[1, 2]),
     lambda p: p.select(distance=0, samples=True).squeeze(),
@@ -2391,6 +2395,74 @@ _MORE_CALLS = (
     lambda p: p.dispersion_phase_shift(np.arange(100, 200, 50), approx_resolution=10),
     lambda p: p.unselect(time=(0, 10), samples=True),
 )
+
+
+# What these give is not computed from the data alone, so it keeps its own
+# precision: a coordinate's values or a statistic of them, or a fill value.
+_NOT_FROM_DATA = {
+    "Idxmax",
+    "Idxmin",
+    "MedianFrequency",
+    "SpectralCentroid",
+    "SpectralKurtosis",
+    "SpectralPeakFrequency",
+    "Full",
+    # A follow-up: these widen with their NaN fill, an array, not a weak scalar.
+    "AlignToCoord",
+    "Where",
+}
+
+
+def _arrays(plan):
+    """Yield every array a plan holds, however nested."""
+    if isinstance(plan, np.ndarray):
+        yield plan
+    elif isinstance(plan, dict | list | tuple):
+        for value in plan.values() if isinstance(plan, dict) else plan:
+            yield from _arrays(value)
+
+
+def _fourth_order(patch):
+    """Return the fourth-order derivative along time, which needs findiff."""
+    pytest.importorskip("findiff")
+    return patch.differentiate("time", order=4)
+
+
+def _edgeless(patch):
+    """Return the edgeless strain rate along a float distance, of step 0.5."""
+    distance = patch.get_array("distance") * 0.5
+    velocity = patch.update_coords(distance=distance).update_attrs(data_type="velocity")
+    return velocity.velocity_to_strain_rate_edgeless()
+
+
+# Half-precision data a float64 spacing widens to double, as it did.
+_HALF_WIDENED = (_fourth_order, lambda p: p.integrate("time", definite=True), _edgeless)
+
+
+def _midpoints(patch, dim):
+    """Return the points halfway between a dimension's samples."""
+    values = patch.get_array(dim)
+    return values[:-1] + (values[1:] - values[:-1]) / 2
+
+
+# A call of each operation now keeping single precision, and a dtype it widened;
+# those computing in double and casting once are left out, as they cannot differ.
+_KEPT_SINGLE = {
+    "differentiate": (_fourth_order, "float32"),
+    "fbe": (lambda p: p.fbe(time=(10, 20), window=0.1), "float32"),
+    "interpolate": (lambda p: p.interpolate(time=_midpoints(p, "time")), "float32"),
+    "notch_filter": (lambda p: p.notch_filter(time=60, q=30), "float32"),
+    "pass_filter": (lambda p: p.pass_filter(time=(None, 20)), "complex64"),
+    "slope_filter": (lambda p: p.slope_filter(filt=[1e3, 2e3, 8e3, 2e4]), "float32"),
+    "spectral_entropy": (lambda p: p.dft("time").spectral_entropy(), "float32"),
+    "spectral_peak_amplitude": (
+        lambda p: p.dft("time", output="AS").spectral_peak_amplitude(),
+        "float32",
+    ),
+    "stalta": (lambda p: p.stalta(time=(2, 4), samples=True), "float32"),
+    "wiener_filter": (lambda p: p.wiener_filter(time=3, samples=True), "float32"),
+    "window_mean": (lambda p: p.window(time=16, samples=True).mean(), "float32"),
+}
 
 
 def _as_dtype(data, dtype: str):
@@ -2474,6 +2546,50 @@ class TestStatedDtype:
         for op, *_ in swept:
             for dtype in _DTYPES:
                 op.get_dtype(np.dtype(dtype))
+
+    def test_single_stays_single(self, swept):
+        """Floats made of single-precision data are single, real or complex."""
+        double = {
+            type(op).__name__
+            for op, given, _, made, _ in swept
+            if _is_single(given) and _as_numpy_dtype(made).kind in "fc"
+            if not _is_single(made) and type(op).__name__ not in _NOT_FROM_DATA
+        }
+        assert not double
+
+    def test_double_stays_double(self, swept):
+        """Float64 data give doubles, from double coefficients, as they did."""
+        single = {
+            type(op).__name__
+            for op, given, _, made, plan in swept
+            if _as_numpy_dtype(given) == np.float64
+            for x in (made, *(y.dtype for y in _arrays(plan)))
+            if _is_single(x)
+        }
+        # The sweep gives interpolate its positions in float32.
+        assert single == {"Interpolate"}
+
+    @pytest.mark.parametrize("call", _HALF_WIDENED)
+    def test_half_widened(self, call):
+        """Widened by a float64 spacing, as before, half precision cannot overflow."""
+        longer = dc.get_example_patch(shape=(10, 200))
+        out = call(longer.new(data=_as_dtype(np.asarray(longer.data), "float16")))
+        assert out.dtype == np.float64 and np.isfinite(out.data).all()
+
+    @pytest.mark.parametrize(("call", "dtype"), _KEPT_SINGLE.values(), ids=_KEPT_SINGLE)
+    def test_single_close_to_double(self, call, dtype):
+        """Kept single, a result is the double one's, to single precision."""
+        longer = dc.get_example_patch(shape=(10, 200))
+        single = longer.new(data=_as_dtype(np.asarray(longer.data), dtype))
+        wide = np.promote_types(dtype, np.float64)
+        out, expected = (
+            call(single.new(data=single.data.astype(x))) for x in (dtype, wide)
+        )
+        assert _is_single(out.dtype) and out.dtype.kind == expected.dtype.kind
+        scale = np.nanmax(np.abs(expected.data))
+        np.testing.assert_allclose(
+            out.data, expected.data, rtol=1e-4, atol=1e-4 * scale
+        )
 
 
 @pytest.mark.wasm_skip

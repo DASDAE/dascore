@@ -73,6 +73,20 @@ class TestSpectralPeaks:
         assert np.isnan(out.data[0])
         assert out.data[1] == 1.0
 
+    @pytest.mark.parametrize("scale", [1e20, 1e-25])
+    def test_single_amplitudes_squared_in_double(self, scale):
+        """Single amplitudes whose power single cannot hold keep their peak."""
+        patch = dc.Patch(
+            data=np.array([[1, 2, 1]], np.float32) * np.float32(scale),
+            coords={"distance": np.array([0.0]), "ft_time": np.arange(3.0)},
+            dims=("distance", "ft_time"),
+        )
+        peak = patch.spectral_peak_amplitude(spectral_format="amplitude")
+        assert peak.dtype == np.float32
+        np.testing.assert_allclose(peak.data, 2 * scale, rtol=1e-6)
+        frequency = patch.spectral_peak_frequency(spectral_format="amplitude")
+        assert frequency.data[0] == 1
+
 
 class TestOutputCoordinates:
     """Tests for coordinate metadata after spectral reduction."""

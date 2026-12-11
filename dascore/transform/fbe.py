@@ -15,6 +15,7 @@ from dascore.proc.filter import PassFilter
 from dascore.proc.rolling import _PandasPatchRoller, _roller, _rolling_mean
 from dascore.units import get_quantity
 from dascore.utils.array import _is_offset_unit
+from dascore.utils.array_api import _makes_real_floats
 from dascore.utils.misc import check_filter_kwargs
 from dascore.utils.patch import get_dim_sampling_rate
 
@@ -89,6 +90,7 @@ class Fbe(PatchProcessor):
       between theirs in decibels.
     """
 
+    __version__ = "1.1"
     window: Any
     step: Any = None
     db: Any = True
@@ -117,12 +119,14 @@ class Fbe(PatchProcessor):
         attrs = {"data_type": "frequency_band_energy"}
         if self.db:
             attrs["data_units"] = "dB"
-        out = meta.new(coords=roller.get_coords(), dtype=np.float64)
+        out = meta.new(coords=roller.get_coords())
         return out.new(attrs=attrs), plan | {
             "window": roller.window,
             "step": roller.step,
             "pandas": isinstance(roller, _PandasPatchRoller),
         }
+
+    get_dtype = _makes_real_floats
 
     def halo(self, plan):
         """Return the samples a rolling window reads before the one it fills."""
@@ -131,8 +135,12 @@ class Fbe(PatchProcessor):
     def numpy_kernel(self, data, *, axis, sos, window, step, pandas):
         """Return the root-mean-square of the filtered data in each window."""
         filtered = PassFilter().numpy_kernel(data, axis=axis, sos=sos)
+        # Squared in double, which holds the square of any single sample.
+        double = np.promote_types(filtered.dtype, np.float64)
+        filtered = filtered.astype(double, copy=False)
         mean = _rolling_mean(
             filtered**2, window=window, step=step, axis=axis, pandas=pandas
         )
         energy = mean**0.5
-        return np.log10(energy) * 20 if self.db else energy
+        out = np.log10(energy) * 20 if self.db else energy
+        return out.astype(self.get_dtype(data.dtype), copy=False)

@@ -541,6 +541,14 @@ def _float_dtype(dtype, *promote):
     return _result_dtype(floats, *promote, like=dtype)
 
 
+def _is_single(dtype) -> bool:
+    """Return whether `dtype` is single precision, real or complex, any byte order."""
+    try:
+        return _as_numpy_dtype(dtype).char in "fF"
+    except TypeError:  # kept, as `_float_dtype` keeps it
+        return False
+
+
 def _single_or_double(dtype):
     """Return the dtype scipy.signal's filters and fits give data of `dtype`."""
     # scipy keeps single and double precision, real or complex, in either
@@ -566,3 +574,13 @@ def _scaled_dtype(dtype, *factors):
 def _makes_floats(self, dtype):
     """Return the dtype of the data made floats: a `get_dtype` to assign."""
     return _float_dtype(dtype)
+
+
+def _makes_real_floats(self, dtype):
+    """Return `_single_or_double`'s dtype made real: a `get_dtype` to assign."""
+    return _result_dtype(_single_or_double(dtype), real=True)
+
+
+def _double_unless_single(self, dtype):
+    """Return the data promoted with `_single_or_double`'s: a `get_dtype` too."""
+    return _result_dtype(dtype, _single_or_double(dtype))

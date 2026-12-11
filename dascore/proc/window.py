@@ -45,6 +45,7 @@ from dascore.proc.tile_apply import TileApply, _blended_window, _windowed, _wind
 from dascore.utils.array_api import (
     LAZY_BACKEND,
     _as_numpy_dtype,
+    _double_unless_single,
     array_namespace,
     asarray_like,
     backend_name,
@@ -124,6 +125,7 @@ class WindowReduce(PatchProcessor):
     >>> assert out.shape == patch.shape
     """
 
+    __version__ = "1.1"
     model_config = ConfigDict(extra="allow", frozen=True, arbitrary_types_allowed=True)
 
     # Reached through `Patch.window`, so it has no patch method of its own.
@@ -194,7 +196,7 @@ class WindowReduce(PatchProcessor):
         # A window at every sample, the usual one, keeps every label.
         if kept != slice(None, None, 1):
             coords, _ = coords.isel(**{dim: kept})
-        dtype = np.result_type(meta.dtype, np.float64)
+        dtype = self._floats(meta.dtype, total, valid)
         # Each output sample summarizes a window, not the input's cell.
         out = meta.new(coords=coords._update_grid(dim), dtype=dtype)
         return out, {
@@ -259,7 +261,18 @@ class WindowReduce(PatchProcessor):
         # Float64, or complex for complex data, so a window can hold NaN.
         return np.asarray(raw, dtype=np.result_type(data.dtype, np.float64))
 
-    def numpy_kernel(self, data, *, axis, size, step, before, first, valid, total):
+    def _floats(self, dtype, total, valid):
+        """Return the result's floats, so a window can hold NaN; single stay so."""
+        if self.fill is not None and total != valid:  # promoted with the fill
+            dtype = fill_dtype(dtype, self.fill)
+        return _double_unless_single(self, dtype)
+
+    def numpy_kernel(self, data, **plan):
+        """Return one value for each window, in the dtype `get_metadata` states."""
+        dtype = self._floats(data.dtype, plan["total"], plan["valid"])
+        return self._reduced(data, **plan).astype(dtype, copy=False)
+
+    def _reduced(self, data, *, axis, size, step, before, first, valid, total):
         """Return one value for each window; NaN where a window is incomplete."""
         where = {"axis": axis, "size": size, "step": step}
         if self.fill is not None and total != valid:
@@ -1441,8 +1454,9 @@ class PatchWindow:
         Returns
         -------
         Patch
-            One value for each window, in float64 (complex for complex
-            data), along the windowed dimension. A window is labelled by
+            One value for each window, in floats (complex for complex
+            data) as precise as the data, single or double, along the
+            windowed dimension. A window is labelled by
             one of the input's samples, the one its `align` names, so with
             a step of one sample the patch keeps its shape and coordinates;
             ``align="middle"`` labels it halfway between its ends instead.

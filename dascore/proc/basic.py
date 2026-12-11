@@ -38,6 +38,7 @@ from dascore.utils.array import _apply_binary_ufunc
 from dascore.utils.array_api import (
     _as_numpy_dtype,
     _float_dtype,
+    _is_single,
     _makes_floats,
     _result_dtype,
     array_namespace,
@@ -914,6 +915,7 @@ class PowCoord(PatchProcessor):
     >>> gained = patch.pow_coord(time=2, distance=1)
     """
 
+    __version__ = "1.1"
     relative: Any = True
 
     model_config = ConfigDict(extra="allow")
@@ -927,9 +929,7 @@ class PowCoord(PatchProcessor):
         dim_axis_values = get_dim_axis_value(meta, kwargs=extras, allow_multiple=True)
         # The curve is built in the data's own precision, so a float32 patch is
         # not doubled in size by being gained.
-        # Read by name: a backend's own dtype does not compare with numpy's.
-        single = str(meta.dtype).rsplit(".", 1)[-1] in ("float32", "complex64")
-        gain_dtype = np.float32 if single else np.float64
+        gain_dtype = np.float32 if _is_single(meta.dtype) else np.float64
         data_units = get_quantity(meta.attrs.data_units)
         curves = []
         for dim, axis, power in dim_axis_values:

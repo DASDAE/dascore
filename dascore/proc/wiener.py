@@ -7,7 +7,8 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 from dascore.exceptions import ParameterError
-from dascore.proc.filter import NotchFilter, _WindowFilter
+from dascore.proc.filter import _WindowFilter
+from dascore.utils.array_api import _double_unless_single
 from dascore.utils.imports import lazy_import
 
 wiener = lazy_import("scipy.signal", "wiener")
@@ -66,6 +67,7 @@ class WienerFilter(_WindowFilter):
     noise reduction based on local statistics within the specified window.
     """
 
+    __version__ = "1.1"
     noise: Any = None
     samples: Any = False
 
@@ -85,8 +87,10 @@ class WienerFilter(_WindowFilter):
             raise ParameterError(msg)
         return super().get_metadata(meta)
 
-    get_dtype = NotchFilter.get_dtype
+    get_dtype = _double_unless_single
 
     def numpy_kernel(self, data, *, size, axes):
         """Return the Wiener-filtered data."""
-        return wiener(data, mysize=size, noise=self.noise)
+        # scipy filters single data in double.
+        out = wiener(data, mysize=size, noise=self.noise)
+        return out.astype(self.get_dtype(data.dtype), copy=False)
