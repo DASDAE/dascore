@@ -910,8 +910,9 @@ class Stft(PatchProcessor):
 
     def numpy_kernel(self, data, *, axes, size, stride, nffts, steps, cycles, real):
         """Return each window's spectrum, its phase referred to the centre."""
-        cut = TileApply.kernel_for("numpy")
-        tiles = cut(self._tiler(), data, axes=axes, size=size, stride=stride)
+        tiler = self._tiler()
+        cut = TileApply.kernel_for("numpy", processor=tiler)
+        tiles = cut(tiler, data, axes=axes, size=size, stride=stride)
         tail = tuple(range(-len(axes), 0))
         if self.detrend:
             for axis in tail:
@@ -1033,7 +1034,8 @@ class Istft(PatchProcessor):
         stack = ifft(spectra, s=nffts, axes=tail)
         # The FFT was zero padded past the window; the window is its first samples.
         stack = stack[(..., *(slice(0, size) for size in sizes))]
-        return Reassemble.kernel_for("numpy")(Reassemble(), stack, **tiles)
+        blend = Reassemble()
+        return Reassemble.kernel_for("numpy", processor=blend)(blend, stack, **tiles)
 
 
 def _stft_dims(patch) -> list[str]:
