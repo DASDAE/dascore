@@ -182,9 +182,9 @@ class Integrate(PatchProcessor):
         """Return the integral of the data along the axes."""
         if axes and data.dtype.kind in "biu":
             data = data.astype(np.float64)
-        cast = _is_single(data.dtype)
-        if cast:  # a double spacing, so a long record is summed in double
-            spacing = tuple(x if is_array(x) else np.float64(x) for x in spacing)
+        dtype = data.dtype
+        if cast := _is_single(dtype):  # summed in double, then given back single
+            data = data.astype(np.promote_types(dtype, np.float64))
         func = _get_definite_integral if self.definite else _get_indefinite_integral
         out = func(data, spacing, axes)
         # A NaN sample reaches the last sample of each integrated axis longer
@@ -194,4 +194,4 @@ class Integrate(PatchProcessor):
         maybe_nan = out.size and (single or np.isnan(out[last]).any())
         if maybe_nan and np.isnan(data).any():
             out = func(data, spacing, axes, skip_nan=True)
-        return out.astype(self.get_dtype(data.dtype), copy=False) if cast else out
+        return out.astype(self.get_dtype(dtype), copy=False) if cast else out

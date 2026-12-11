@@ -292,6 +292,15 @@ class TestSinglePrecision:
         assert out.dtype == np.float32
         assert out.data[-1, 0] == pytest.approx(999.999, rel=1e-6)
 
+    @pytest.mark.parametrize("definite", [False, True])
+    def test_samples_summed_in_double(self, definite):
+        """Two samples whose sum single cannot hold give a finite area."""
+        coords = {"time": np.array([0, 1e-38])}
+        data = np.array([2e38, 2e38], np.float32)
+        patch = dc.Patch(data=data, coords=coords, dims=("time",))
+        out = patch.integrate("time", definite=definite)
+        assert out.dtype == np.float32 and out.data[-1] == pytest.approx(2)
+
     def test_uneven_axis(self):
         """A definite integral along uneven labels is single too."""
         coords = {"distance": np.array([0.0, 1, 3, 6])}

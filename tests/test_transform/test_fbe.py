@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from numpy import timedelta64
 
+import dascore as dc
 import dascore.units as ureg
 from dascore.exceptions import UnitError
 from dascore.transform.fbe import Fbe
@@ -38,6 +39,18 @@ class TestFBE:
         expected = (filtered**2).rolling(time=0.01, step=0.01).mean() ** 0.5
 
         assert np.allclose(out.data, expected.data, equal_nan=True)
+
+    def test_single_squared_in_double(self):
+        """Single samples whose square single cannot hold keep a finite energy."""
+        time = np.arange(0, 4, 1 / 250)
+        data = 1e20 * np.sin(2 * np.pi * 15 * time)
+        patch = dc.Patch(data=data, coords={"time": time}, dims=("time",))
+        out, expected = (
+            patch.new(data=data.astype(x)).fbe(time=(10, 20), window=0.1, db=False)
+            for x in (np.float32, np.float64)
+        )
+        assert out.dtype == np.float32
+        np.testing.assert_allclose(out.data, expected.data, rtol=1e-5)
 
     def test_db_true_matches_expected_db(self, random_patch):
         """Ensure db=True converts filtered rolling RMS to dB."""

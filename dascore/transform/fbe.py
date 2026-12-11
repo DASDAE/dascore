@@ -135,6 +135,9 @@ class Fbe(PatchProcessor):
     def numpy_kernel(self, data, *, axis, sos, window, step, pandas):
         """Return the root-mean-square of the filtered data in each window."""
         filtered = PassFilter().numpy_kernel(data, axis=axis, sos=sos)
+        # Squared in double, which holds the square of any single sample.
+        double = np.promote_types(filtered.dtype, np.float64)
+        filtered = filtered.astype(double, copy=False)
         mean = _rolling_mean(
             filtered**2, window=window, step=step, axis=axis, pandas=pandas
         )
