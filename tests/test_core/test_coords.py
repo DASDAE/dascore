@@ -3247,6 +3247,21 @@ class TestStringCoords:
         assert np.array_equal(out.values, np.array(["beta"]))
         assert np.array_equal(indexer, np.array([False, True, False, False]))
 
+    @pytest.mark.parametrize("pattern", ("a*", re.compile("^a")))
+    def test_pattern_select_2d(self, pattern):
+        """Globs and regexes match each label of a 2D coordinate."""
+        coord = get_coord(data=np.array([["ab", "b"], ["c", "ad"]]))
+        out, indexer = coord.select(pattern)
+        assert out.values.tolist() == ["ab", "ad"]
+        assert np.array_equal(indexer, np.array([[True, False], [False, True]]))
+
+    @pytest.mark.parametrize("pattern", ("a*", re.compile("^a")))
+    def test_pattern_select_empty(self, pattern):
+        """A pattern on a coordinate with no labels selects nothing."""
+        coord = get_coord(data=np.empty((2, 0), dtype="U4"))
+        out, indexer = coord.select(pattern)
+        assert not out.size and indexer.shape == (2, 0)
+
     def test_exact_value_select_does_not_truncate_probe(self, string_coord):
         """Longer string probes should not be truncated to the coord dtype."""
         out, indexer = string_coord.select("alphabet")
@@ -3640,6 +3655,12 @@ class TestDimensionalityErrors:
         assert coord_0d.ndim == 0
         with pytest.raises(CoordError, match="1D coords"):
             coord_0d.select(np.array([0, 1]), samples=True)
+
+    @pytest.mark.parametrize("step", (None, 0.5))
+    def test_snap_2d_raises(self, coord_2d, step):
+        """Snap requires a 1D coord, with or without a step."""
+        with pytest.raises(CoordError, match="1D coords"):
+            coord_2d.snap(step=step)
 
     def test_get_sample_count_2d_raises(self, coord_2d):
         """get_sample_count requires a 1D coord."""
