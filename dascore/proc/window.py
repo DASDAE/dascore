@@ -808,7 +808,7 @@ class Windowed(PatchProcessor):
         out = meta.new(attrs=operation._result_attrs(made))
         if coords is not meta.coords:
             out = out.new(coords=coords)
-        if type(operation).kernel_for("numpy") is None:
+        if type(operation).kernel_for("numpy", processor=operation) is None:
             # Nothing is computed, so nothing is blended.
             return out, {**plan, "quiet": True, "like": None}
         if not deferred:
@@ -828,7 +828,8 @@ class Windowed(PatchProcessor):
         # reads files through modules which import the processors.
         from dascore._lazy.kernels import _contract  # noqa: PLC0415
 
-        if type(self.operation).kernel_for("numpy") is None:
+        operation = self.operation
+        if type(operation).kernel_for("numpy", processor=operation) is None:
             return Unchanged()
         axes, others = plan["axes"], plan["others"]
         spans = dict(zip(axes, zip(plan["size"], plan["stride"], plan["length"])))
@@ -836,7 +837,7 @@ class Windowed(PatchProcessor):
         # Its kernel reads where its tiles are only by their count, their
         # colour and how far they reach past the ends; see `Tiles`.
         tiles = partial(Tiles, spans, factors=factors, periodic=True)
-        inner = _contract(self.operation, self._given_dtype(dtype), plan["inner"])
+        inner = _contract(operation, self._given_dtype(dtype), plan["inner"])
         if isinstance(inner, Pointwise | Unchanged):
             return tiles()
         if isinstance(inner, Halo):
@@ -871,7 +872,8 @@ class Windowed(PatchProcessor):
         are the whole array and hold every window. `quiet` says the caller
         has already said what blending does to integers.
         """
-        if type(self.operation).kernel_for("numpy") is None:
+        operation = self.operation
+        if type(operation).kernel_for("numpy", processor=operation) is None:
             return data
         where = {"axes": axes, "size": size, "stride": stride, "length": length}
         where |= {"factor": factor, "halo": halo}
@@ -909,7 +911,9 @@ class Windowed(PatchProcessor):
         """
         operation = self.operation
         backend = backend_name(data)
-        kernel = type(operation).kernel_for(backend, running_name(data))
+        kernel = type(operation).kernel_for(
+            backend, running_name(data), processor=operation
+        )
         if kernel is None:
             return data
         where = {"axes": axes, "size": size, "stride": stride, "length": length}
@@ -1058,7 +1062,9 @@ class Windowed(PatchProcessor):
     def _blend(self, data, *, axes, size, stride, length, factor, halo, inner, tiles):
         """Return the blended windows, and the dtype the operation made."""
         operation = self.operation
-        kernel = type(operation).kernel_for("numpy", running_name(data))
+        kernel = type(operation).kernel_for(
+            "numpy", running_name(data), processor=operation
+        )
         plan = get_tile_plan(length, size, stride)
         tiles = tiles or tuple((0, count) for count in plan.grid)
         ndim = len(axes)
@@ -1136,7 +1142,7 @@ def _blended_piece(shared, piece, box, needed):
     is outside a window, and never silently.
     """
     contract, windowed, plan, dtype = shared
-    kernel = type(windowed).kernel_for(backend_name(piece))
+    kernel = type(windowed).kernel_for(backend_name(piece), processor=windowed)
     with _DASK_TURN:
         out = contract.apply(partial(kernel, windowed, **plan), piece, box, needed)
     # In the dtype the result states, whatever this piece's values made.

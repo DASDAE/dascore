@@ -119,7 +119,7 @@ def _impulsed(operation, plan, shape, dtype, room=None) -> np.ndarray:
     the patch, until the kernel runs or none can be lengthened further. No
     probe holds more than the budget allows.
     """
-    kernel = type(operation).kernel_for("numpy")
+    kernel = type(operation).kernel_for("numpy", processor=operation)
     shape = list(shape)
     while True:
         if math.prod(shape) > _PROBE_BUDGET:
@@ -398,7 +398,7 @@ class Impulsed(PatchProcessor):
                 "position, which its class says by `linear` and "
                 "`position_free`."
             )
-        if type(operation).kernel_for("numpy") is None:
+        if type(operation).kernel_for("numpy", processor=operation) is None:
             self._refuse("it computes no data, so it has no response to measure.")
         if not _linear_kernel(type(operation)):
             self._refuse(
@@ -478,8 +478,11 @@ class Impulsed(PatchProcessor):
     def numpy_kernel(self, data, *, inner, halo, like, shape):
         """Return the operation's result on the data, computed as it computes it."""
         _refuse_cut_nonfinite(data, halo, shape)
-        kernel = type(self.operation).kernel_for("numpy", running_name(data))
-        return kernel(self.operation, data, **inner)
+        operation = self.operation
+        kernel = type(operation).kernel_for(
+            "numpy", running_name(data), processor=operation
+        )
+        return kernel(operation, data, **inner)
 
     def kernel(self, data, *, inner, halo, like, shape):
         """
@@ -513,7 +516,9 @@ class Impulsed(PatchProcessor):
             # Chunks shorter than the reach are joined to it; the result is
             # cut back into the chunks the data came in.
             return out.rechunk(data.chunks)
-        kernel = type(operation).kernel_for(backend_name(data), running_name(data))
+        kernel = type(operation).kernel_for(
+            backend_name(data), running_name(data), processor=operation
+        )
         return kernel(operation, data, **inner)
 
 
@@ -571,7 +576,7 @@ def _filtered_block(operation, inner, halo, shape, block):
     from dascore.proc.window import _DASK_TURN  # noqa: PLC0415
 
     _refuse_cut_nonfinite(block, halo, shape)
-    kernel = type(operation).kernel_for(backend_name(block))
+    kernel = type(operation).kernel_for(backend_name(block), processor=operation)
     with _DASK_TURN:
         return kernel(operation, block, **inner)
 

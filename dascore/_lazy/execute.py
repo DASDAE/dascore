@@ -75,7 +75,7 @@ def _converted(processor, backend: ArrayBackend) -> str | None:
     native = backend._native
     if native == NUMPY_BACKEND:
         return None
-    kernel = type(processor).kernel_for(native, backend.name)
+    kernel = type(processor).kernel_for(native, backend.name, processor=processor)
     if hasattr(kernel, "_converts"):
         return processor.name or type(processor).__name__
     # A step which runs another operation, as one in a window does, has a
@@ -555,7 +555,7 @@ def compute(array: LazyArray, box: Box) -> np.ndarray:
     steps = [
         Step(
             node.processor,
-            type(node.processor).kernel_for(native, under),
+            type(node.processor).kernel_for(native, under, processor=node.processor),
             node.plan,
             node.contract,
             before,
