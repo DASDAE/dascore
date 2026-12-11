@@ -3264,6 +3264,9 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         """
         if self._partial or (self._grid is not None and step is None):
             return self
+        if self.ndim != 1:
+            msg = "snap only works on 1D coords."
+            raise CoordError(msg)
         out = self._spread() if step is None else self._on_step(step)
         if len(self) < 2 or (max_shift is None and not warn):
             return out
@@ -4084,13 +4087,14 @@ class CoordString(_CoordModel, BaseStringCoord):
             return self._select_by_samples(args)
         if isinstance(args, slice | tuple):
             _raise_string_coord_error("range selection")
+        labels = self.values.ravel()  # patterns match labels, whatever the shape
         if isinstance(args, re.Pattern):
-            mask = np.array([bool(args.search(value)) for value in self.values])
-            return self._select_by_value_array(self.values[mask])
+            mask = np.array([bool(args.search(value)) for value in labels])
+            return self._select_by_value_array(labels[mask])
         if isinstance(args, str) and any(char in args for char in "*?["):
             pattern = glob_to_regex(args)
-            mask = np.array([bool(pattern.match(value)) for value in self.values])
-            return self._select_by_value_array(self.values[mask])
+            mask = np.array([bool(pattern.match(value)) for value in labels])
+            return self._select_by_value_array(labels[mask])
         values = np.asarray([args])
         return self._select_by_value_array(values)
 
