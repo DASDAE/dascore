@@ -1099,10 +1099,8 @@ def _get_dx_or_spacing_and_axes(
             # which float seconds since 1970 would round away.
             if val.dtype.kind == "M" and val.size:
                 val = val - val[0]
-        # need to convert val to float so datetimes work; a step as a Python
-        # float, which keeps the data's precision as `patch * 0.5` keeps it.
-        val = to_float(val)
-        out.append(float(val) if coord.evenly_sampled else val)
+        # need to convert val to float so datetimes work
+        out.append(to_float(val))
         axes.append(patch.get_axis(dim_))
 
     return tuple(out), tuple(axes)

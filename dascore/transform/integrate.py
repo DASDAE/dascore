@@ -10,7 +10,7 @@ import numpy as np
 from dascore.compat import is_array
 from dascore.core.coords import get_coord
 from dascore.core.processor import PatchProcessor
-from dascore.utils.array_api import _float_dtype, _makes_floats
+from dascore.utils.array_api import _float_dtype, _is_single, _makes_floats
 from dascore.utils.misc import broadcast_for_index, iterate
 from dascore.utils.patch import (
     _get_data_type_from_dims,
@@ -127,7 +127,7 @@ class Integrate(PatchProcessor):
     stay NaN.
 
     Integer and boolean data are converted to float64 before integration.
-    Floating-point and complex data are used without an explicit dtype cast.
+    Single-precision data are summed in double and given back in single.
 
     The output `data_type` is mapped through the pairs an integral is
     known to relate, which are those of
@@ -171,8 +171,8 @@ class Integrate(PatchProcessor):
         data_type = _get_data_type_from_dims(meta, dims, differentiate=False)
         attrs = meta.attrs.update(data_units=new_units, data_type=data_type)
         out = meta.new(attrs=attrs, coords=coords)
-        if self.definite:
-            # Promoted with the spacing: an uneven axis's labels are float64.
+        if self.definite and not _is_single(meta.dtype):
+            # Promoted with the spacing: a datetime's is a float64 scalar.
             out = out.new(dtype=_float_dtype(meta.dtype, *dxs_or_vals))
         return out, {"axes": axes, "spacing": dxs_or_vals}
 
@@ -182,6 +182,9 @@ class Integrate(PatchProcessor):
         """Return the integral of the data along the axes."""
         if axes and data.dtype.kind in "biu":
             data = data.astype(np.float64)
+        cast = _is_single(data.dtype)
+        if cast:  # a double spacing, so a long record is summed in double
+            spacing = tuple(x if is_array(x) else np.float64(x) for x in spacing)
         func = _get_definite_integral if self.definite else _get_indefinite_integral
         out = func(data, spacing, axes)
         # A NaN sample reaches the last sample of each integrated axis longer
@@ -191,4 +194,4 @@ class Integrate(PatchProcessor):
         maybe_nan = out.size and (single or np.isnan(out[last]).any())
         if maybe_nan and np.isnan(data).any():
             out = func(data, spacing, axes, skip_nan=True)
-        return out
+        return out.astype(self.get_dtype(data.dtype), copy=False) if cast else out

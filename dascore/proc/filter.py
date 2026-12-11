@@ -36,7 +36,9 @@ from dascore.units import (
     quant_sequence_to_quant_array,
 )
 from dascore.utils.array_api import (
+    _as_numpy_dtype,
     _double_unless_single,
+    _is_single,
     _makes_real_floats,
     _result_dtype,
     array_namespace,
@@ -197,7 +199,8 @@ class PassFilter(PatchProcessor):
         sr = get_dim_sampling_rate(meta, dim)
         # get nyquist and low/high in terms of nyquist
         sos = _get_sos(sr, filt_min, filt_max, self.corners)
-        sos = sos.astype(_makes_real_floats(self, meta.dtype), copy=False)
+        if _as_numpy_dtype(meta.dtype) == np.float32:
+            sos = sos.astype(np.float32, copy=False)
         return meta, {"axis": axis, "sos": sos}
 
     get_dtype = _double_unless_single
@@ -209,7 +212,9 @@ class PassFilter(PatchProcessor):
     def numpy_kernel(self, data, *, axis, sos):
         """Return the data filtered along the axis."""
         apply_sos = sosfiltfilt if self.zerophase else sosfilt
-        return apply_sos(sos, data, axis=axis)
+        # Filtered in double unless native float32, then cast back.
+        out = apply_sos(sos, data, axis=axis)
+        return out.astype(self.get_dtype(data.dtype), copy=False)
 
 
 class SobelFilter(PatchProcessor):
@@ -449,20 +454,18 @@ class NotchFilter(PatchProcessor):
             if w0 > nyquist:
                 msg = f"possible filter values are in [0, {nyquist}] you passed {w0}"
                 raise FilterValueError(msg)
-            # Coefficients in single for single data, as pass_filter's sections.
-            ba = np.asarray(
-                iirnotch(w0, Q=self.q, fs=sr), _makes_real_floats(self, meta.dtype)
-            )
-            filters.append((axis, *ba))
+            filters.append((axis, *iirnotch(w0, Q=self.q, fs=sr)))
         return meta, {"filters": filters}
 
     get_dtype = _double_unless_single
 
     def numpy_kernel(self, data, *, filters):
         """Return the data with each notch applied in turn."""
+        dtype = self.get_dtype(data.dtype)
         for axis, b, a in filters:
             data = filtfilt(b, a, data, axis=axis)
-        return data
+        # Filtered in double, which a low notch needs, then cast back.
+        return data.astype(dtype, copy=False)
 
 
 @compose_docstring(sample_explanation=samples_arg_description)
@@ -812,8 +815,9 @@ class SlopeFilter(PatchProcessor):
         slope = self._get_slope_array(out, self.directional, freq_dims)
         filt = self._maybe_transform_units(filt, out, freq_dims, dims)
         mask = self._get_taper_mask(filt, slope, self.invert)
-        # Single for single data; a double mask promotes float16's spectra.
-        mask = mask.astype(_makes_real_floats(self, meta.dtype), copy=False)
+        # Single for single data; a double mask would promote their spectra.
+        if _is_single(meta.dtype):
+            mask = mask.astype(np.float32)
         out = out.new(dtype=_result_dtype(out.dtype, mask.dtype))
         plan = {"transform": transform, "mask": mask, "dft": dft_plan, "idft": None}
         if transform:

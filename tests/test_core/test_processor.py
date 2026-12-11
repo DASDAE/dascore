@@ -2383,6 +2383,7 @@ _MORE_CALLS = (
     ),
     lambda p: p.window(time=16, samples=True).detrend("time"),
     lambda p: p.window(time=16, samples=True).mean(),
+    lambda p: p.resample(time=0.0071),
     lambda p: p.resample(time=0.0071, interp_kind="nearest"),
     lambda p: p.sel(distance=[1, 2]),
     lambda p: p.select(distance=0, samples=True).squeeze(),
@@ -2406,9 +2407,36 @@ _NOT_FROM_DATA = {
     "SpectralKurtosis",
     "SpectralPeakFrequency",
     "Full",
+    # A follow-up: these widen with their NaN fill, an array, not a weak scalar.
     "AlignToCoord",
     "Where",
 }
+
+
+def _arrays(plan):
+    """Yield every array a plan holds, however nested."""
+    if isinstance(plan, np.ndarray):
+        yield plan
+    elif isinstance(plan, dict | list | tuple):
+        for value in plan.values() if isinstance(plan, dict) else plan:
+            yield from _arrays(value)
+
+
+def _fourth_order(patch):
+    """Return the fourth-order derivative along time, which needs findiff."""
+    pytest.importorskip("findiff")
+    return patch.differentiate("time", order=4)
+
+
+def _edgeless(patch):
+    """Return the edgeless strain rate along a float distance, of step 0.5."""
+    distance = patch.get_array("distance") * 0.5
+    velocity = patch.update_coords(distance=distance).update_attrs(data_type="velocity")
+    return velocity.velocity_to_strain_rate_edgeless()
+
+
+# Half-precision data a float64 spacing widens to double, as it did.
+_HALF_WIDENED = (_fourth_order, lambda p: p.integrate("time", definite=True), _edgeless)
 
 
 def _midpoints(patch, dim):
@@ -2417,23 +2445,14 @@ def _midpoints(patch, dim):
     return values[:-1] + (values[1:] - values[:-1]) / 2
 
 
-# A call of each operation now keeping single precision, and a dtype it widened.
+# A call of each operation now keeping single precision, and a dtype it widened;
+# those computing in double and casting once are left out, as they cannot differ.
 _KEPT_SINGLE = {
-    "differentiate": (lambda p: p.differentiate("time", order=4), "float32"),
-    "dispersion": (
-        lambda p: p.dispersion_phase_shift(
-            np.arange(100, 200, 50), approx_resolution=10
-        ),
-        "float32",
-    ),
+    "differentiate": (_fourth_order, "float32"),
     "fbe": (lambda p: p.fbe(time=(10, 20), window=0.1), "float32"),
-    "integrate": (lambda p: p.integrate("time", definite=True), "float32"),
     "interpolate": (lambda p: p.interpolate(time=_midpoints(p, "time")), "float32"),
-    "kurtosis": (lambda p: p.kurtosis(time=10, samples=True), "float32"),
     "notch_filter": (lambda p: p.notch_filter(time=60, q=30), "float32"),
     "pass_filter": (lambda p: p.pass_filter(time=(None, 20)), "complex64"),
-    "pow_coord": (lambda p: p.pow_coord(time=2), ">f4"),
-    "savgol_filter": (lambda p: p.savgol_filter(1, time=5, samples=True), ">f4"),
     "slope_filter": (lambda p: p.slope_filter(filt=[1e3, 2e3, 8e3, 2e4]), "float32"),
     "spectral_entropy": (lambda p: p.dft("time").spectral_entropy(), "float32"),
     "spectral_peak_amplitude": (
@@ -2441,16 +2460,6 @@ _KEPT_SINGLE = {
         "float32",
     ),
     "stalta": (lambda p: p.stalta(time=(2, 4), samples=True), "float32"),
-    # A float distance, whose step is a float64 scalar.
-    "strain_rate_edgeless": (
-        lambda p: (
-            p.update_coords(distance=p.get_array("distance") * 0.5)
-            .update_attrs(data_type="velocity")
-            .velocity_to_strain_rate_edgeless()
-        ),
-        "float32",
-    ),
-    "tau_p": (lambda p: p.tau_p(np.array([1e3, 2e3])), "float32"),
     "wiener_filter": (lambda p: p.wiener_filter(time=3, samples=True), "float32"),
     "window_mean": (lambda p: p.window(time=16, samples=True).mean(), "float32"),
 }
@@ -2547,6 +2556,25 @@ class TestStatedDtype:
             if not _is_single(made) and type(op).__name__ not in _NOT_FROM_DATA
         }
         assert not double
+
+    def test_double_stays_double(self, swept):
+        """Float64 data give doubles, from double coefficients, as they did."""
+        single = {
+            type(op).__name__
+            for op, given, _, made, plan in swept
+            if _as_numpy_dtype(given) == np.float64
+            for x in (made, *(y.dtype for y in _arrays(plan)))
+            if _is_single(x)
+        }
+        # The sweep gives interpolate its positions in float32.
+        assert single == {"Interpolate"}
+
+    @pytest.mark.parametrize("call", _HALF_WIDENED)
+    def test_half_widened(self, call):
+        """Widened by a float64 spacing, as before, half precision cannot overflow."""
+        longer = dc.get_example_patch(shape=(10, 200))
+        out = call(longer.new(data=_as_dtype(np.asarray(longer.data), "float16")))
+        assert out.dtype == np.float64 and np.isfinite(out.data).all()
 
     @pytest.mark.parametrize(("call", "dtype"), _KEPT_SINGLE.values(), ids=_KEPT_SINGLE)
     def test_single_close_to_double(self, call, dtype):

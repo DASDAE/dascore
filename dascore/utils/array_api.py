@@ -577,10 +577,10 @@ def _makes_floats(self, dtype):
 
 
 def _makes_real_floats(self, dtype):
-    """Return real floats, single for single-precision data; a `get_dtype` too."""
-    return np.dtype(np.float32 if _is_single(dtype) else np.float64)
+    """Return `_single_or_double`'s dtype made real: a `get_dtype` to assign."""
+    return _result_dtype(_single_or_double(dtype), real=True)
 
 
 def _double_unless_single(self, dtype):
-    """Return the data promoted with doubles, unless single: a `get_dtype` to assign."""
-    return _result_dtype(dtype, _makes_real_floats(self, dtype))
+    """Return the data promoted with `_single_or_double`'s: a `get_dtype` too."""
+    return _result_dtype(dtype, _single_or_double(dtype))

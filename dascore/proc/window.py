@@ -196,8 +196,9 @@ class WindowReduce(PatchProcessor):
         # A window at every sample, the usual one, keeps every label.
         if kept != slice(None, None, 1):
             coords, _ = coords.isel(**{dim: kept})
+        dtype = self._floats(meta.dtype, total, valid)
         # Each output sample summarizes a window, not the input's cell.
-        out = meta.new(coords=coords._update_grid(dim))
+        out = meta.new(coords=coords._update_grid(dim), dtype=dtype)
         return out, {
             "axis": axis,
             "size": size,
@@ -260,14 +261,16 @@ class WindowReduce(PatchProcessor):
         # Float64, or complex for complex data, so a window can hold NaN.
         return np.asarray(raw, dtype=np.result_type(data.dtype, np.float64))
 
-    # Floats, so a window can hold NaN; single data stay single.
-    get_dtype = _double_unless_single
+    def _floats(self, dtype, total, valid):
+        """Return the result's floats, so a window can hold NaN; single stay so."""
+        if self.fill is not None and total != valid:  # promoted with the fill
+            dtype = fill_dtype(dtype, self.fill)
+        return _double_unless_single(self, dtype)
 
     def numpy_kernel(self, data, **plan):
-        """Return one value for each window, in the dtype `get_dtype` states."""
-        return self._reduced(data, **plan).astype(
-            self.get_dtype(data.dtype), copy=False
-        )
+        """Return one value for each window, in the dtype `get_metadata` states."""
+        dtype = self._floats(data.dtype, plan["total"], plan["valid"])
+        return self._reduced(data, **plan).astype(dtype, copy=False)
 
     def _reduced(self, data, *, axis, size, step, before, first, valid, total):
         """Return one value for each window; NaN where a window is incomplete."""

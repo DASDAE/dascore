@@ -15,7 +15,7 @@ from dascore.core.processor import PatchProcessor
 from dascore.exceptions import CoordError, ParameterError, UnitError
 from dascore.transform.differentiate import _Derivative, _derivative_metadata
 from dascore.units import convert_units, get_factor_and_unit, get_unit
-from dascore.utils.array_api import _float_dtype, _scaled_dtype
+from dascore.utils.array_api import _float_dtype, _is_single, _scaled_dtype
 from dascore.utils.misc import broadcast_for_index
 from dascore.utils.patch import _refuse_segments
 
@@ -205,8 +205,9 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
             raise CoordError(_UNEVEN_MSG)
         coord = meta.get_coord("distance", require_evenly_sampled=True)
         distance_step = coord.step
-        # A Python float, which keeps the data's precision as `patch / 2.0` does.
-        gauge_length = float(step_multiple * distance_step)
+        gauge_length = step_multiple * distance_step
+        if _is_single(meta.dtype):  # a Python float, which keeps them single
+            gauge_length = float(gauge_length)
         # The two samples, step_multiple apart, which straddle each new one.
         keys = [
             meta.coords.select_indexers(distance=x, samples=True)[1]

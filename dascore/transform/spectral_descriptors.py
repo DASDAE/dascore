@@ -188,7 +188,7 @@ def _get_power(data: np.ndarray, fmt: str) -> np.ndarray:
     if fmt == "fft":
         return np.abs(data) ** 2
 
-    data = data.astype(_single_or_double(data.dtype), copy=False)
+    data = data.astype(float, copy=False)
     if fmt == "amplitude":
         if np.any(data < 0):
             msg = "Amplitude spectra must be non-negative."
@@ -350,13 +350,19 @@ class _SpectralDescriptor(PatchProcessor):
         attrs = meta.attrs.drop(*obsolete).update(
             data_type=self.label, data_units=units
         )
-        # The power is the coefficients' squared magnitude, else the data as float.
-        power = _as_numpy_dtype(meta.dtype)
-        power = power if fmt == "fft" else _single_or_double(power)
-        dtype = _result_dtype(self.result_dtype(np.finfo(power).dtype), like=meta.dtype)
+        dtype = _result_dtype(
+            self._dtype(_as_numpy_dtype(meta.dtype), fmt), like=meta.dtype
+        )
         out = meta.new(coords=coords, attrs=attrs, dtype=dtype)
         axis = meta.dims.index(freq_dim)
         return out, plan | {"axis": axis, "fmt": _FORMATS.index(fmt)}
+
+    def _dtype(self, dtype, fmt: str) -> np.dtype:
+        """Return the dtype of the descriptor of data of `dtype` in format `fmt`."""
+        # The coefficients' squared magnitude, else the data as floats: single
+        # spectra are squared in double, so their power cannot overflow.
+        power = dtype if fmt == "fft" else _single_or_double(dtype)
+        return self.result_dtype(np.finfo(power).dtype)
 
     def units(self, meta, freq_dim: str, fmt: str):
         """Return the output's data units: the frequencies' by default."""
@@ -377,7 +383,8 @@ class _SpectralDescriptor(PatchProcessor):
         if order is not None:
             power = np.take(power, order, axis=axis)
         power = np.take(power, keep, axis=axis)
-        return self.describe(power, freqs, axis)
+        out = self.describe(power, freqs, axis)
+        return out.astype(self._dtype(data.dtype, _FORMATS[fmt]), copy=False)
 
     def describe(self, power: np.ndarray, freqs: np.ndarray, axis: int) -> Any:
         """Return the descriptor of linear power along an axis; each class's own."""
@@ -660,11 +667,11 @@ class SpectralEntropy(_SpectralDescriptor):
             axis=axis,
         )
 
-        if self.normalize:  # by a Python float, which keeps single entropy single
+        if self.normalize:
             entropy = (
                 np.zeros_like(entropy)
                 if freqs.size == 1
-                else entropy / float(np.log2(freqs.size))
+                else entropy / np.log2(freqs.size)
             )
         return entropy
 

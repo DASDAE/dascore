@@ -278,16 +278,15 @@ class Interpolate(PatchProcessor):
 
     def numpy_kernel(self, data, *, axis, coord, samples):
         """Return the data interpolated by scipy at the new positions."""
-        out = _interp(data, coord, samples, axis, self.kind)
-        # Single data stay single, however precise the positions.
-        single = _is_single(data.dtype)
-        return out.astype(_float_dtype(data.dtype), copy=False) if single else out
+        return _interp(data, coord, samples, axis, self.kind)
 
 
 def _interp(data, coord, samples, axis, kind):
     """Return data sampled at `coord` interpolated onto `samples` along an axis."""
     func = compat.interp1d(coord, data, axis=axis, kind=kind, fill_value="extrapolate")
-    return func(samples)
+    out = func(samples)
+    # Single data stay single, however precise the positions.
+    return out.astype(_float_dtype(data.dtype)) if _is_single(data.dtype) else out
 
 
 class Resample(PatchProcessor):
@@ -353,6 +352,7 @@ class Resample(PatchProcessor):
     [interpolate](`dascore.Patch.interpolate`)
     """
 
+    __version__ = "1.1"
     window: Any = None
     interp_kind: Any = "linear"
     samples: Any = False

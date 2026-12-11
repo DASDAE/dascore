@@ -333,6 +333,13 @@ class TestReduce:
         holed = ints.window(time=3, samples=True, fill=np.nan).reduce(np.nanmean)
         np.testing.assert_allclose(holed.data, [0.5, 1, 2, 3, 4, 4.5])
 
+    def test_complex_fill_on_doubles(self):
+        """A complex fill makes the result complex, so it is kept."""
+        ones = dc.Patch(data=np.ones(6), coords={"time": np.arange(6)}, dims=("time",))
+        out = ones.window(time=3, samples=True, fill=1j).mean()
+        assert out.dtype == out.data.dtype == np.complex128
+        assert out.data[0] == pytest.approx(2 / 3 + 1j / 3)
+
     def test_fill_out_of_the_dtypes_range(self):
         """A fill outside what the data's integers hold is still itself."""
         coords = {"time": np.arange(6)}
