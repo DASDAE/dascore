@@ -758,12 +758,12 @@ class TestSlopeFilterMetadata:
     """slope_filter works out its result from metadata alone."""
 
     def test_single_precision(self, random_patch):
-        """The filtered data are real doubles, whatever went in."""
+        """Single data are filtered to real singles."""
         patch = random_patch.new(data=np.asarray(random_patch.data, np.float32))
         filt = SlopeFilter(filt=[2e3, 2.2e3, 8e3, 2e4])
         out, _ = filt.get_metadata(patch.drop_data())
         assert out.dims == ("distance", "time")
-        assert out.dtype == filt(patch).dtype == np.float64
+        assert out.dtype == filt(patch).dtype == np.float32
 
     def test_invert_keeps_the_rest(self, random_patch):
         """The filter and its notch split the data between them."""

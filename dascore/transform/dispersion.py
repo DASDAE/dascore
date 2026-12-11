@@ -12,6 +12,7 @@ from dascore.exceptions import ParameterError, PatchCoordinateError
 from dascore.proc.coords import Transpose
 from dascore.proc.units import ConvertUnits, SetUnits
 from dascore.units import convert_units
+from dascore.utils.array_api import _makes_real_floats
 from dascore.utils.patch import check_patch_coords
 
 
@@ -101,7 +102,7 @@ class DispersionPhaseShift(PatchProcessor):
     ```
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     phase_velocities: Any
     approx_resolution: Any = None
     approx_freq: Any = None
@@ -167,7 +168,7 @@ class DispersionPhaseShift(PatchProcessor):
         }
         coords |= dict(velocity=phase_velocities, frequency=w / (2 * np.pi))
         dims = [*extras, "velocity", "frequency"]
-        out = meta.new(coords=coords, attrs=attrs, dims=dims, dtype=np.float64)
+        out = meta.new(coords=coords, attrs=attrs, dims=dims)
         data_units = (
             meta.attrs.data_units if self.normalize is None else "dimensionless"
         )
@@ -182,6 +183,8 @@ class DispersionPhaseShift(PatchProcessor):
             "dist": dist,
             "w": w,
         }
+
+    get_dtype = _makes_real_floats
 
     def numpy_kernel(self, data, *, axes, nf, step, live, dist, w):
         """Return the normalized phase-shift stack of each velocity and frequency."""
@@ -207,7 +210,8 @@ class DispersionPhaseShift(PatchProcessor):
         for i, velocity in enumerate(velocities):
             out[..., i, :] = abs(sum(np.exp(preamb / velocity) * fft_d))
         out /= nchan
-        return out
+        # Stacked in double, which the phase shifts need.
+        return out.astype(self.get_dtype(data.dtype), copy=False)
 
 
 def _frequency_range(phase_velocities, approx_resolution, approx_freq, dt):

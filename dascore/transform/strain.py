@@ -190,6 +190,7 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
     for more details on step_multiple and order effects.
     """
 
+    __version__ = "1.1"
     step_multiple: Any = 1
 
     required_dims = ("distance",)
@@ -204,7 +205,8 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
             raise CoordError(_UNEVEN_MSG)
         coord = meta.get_coord("distance", require_evenly_sampled=True)
         distance_step = coord.step
-        gauge_length = step_multiple * distance_step
+        # A Python float, which keeps the data's precision as `patch / 2.0` does.
+        gauge_length = float(step_multiple * distance_step)
         # The two samples, step_multiple apart, which straddle each new one.
         keys = [
             meta.coords.select_indexers(distance=x, samples=True)[1]

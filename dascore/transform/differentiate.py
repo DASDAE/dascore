@@ -10,7 +10,7 @@ import numpy as np
 from dascore.compat import is_array
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
-from dascore.utils.array_api import _float_dtype, _makes_floats
+from dascore.utils.array_api import _makes_floats
 from dascore.utils.misc import broadcast_for_index, iterate, optional_import
 from dascore.utils.patch import (
     _get_data_type_from_dims,
@@ -174,7 +174,7 @@ class Differentiate(_Derivative):
     >>> patch_diff_3 = patch.differentiate(dim="distance", step=3, order=2)
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     dim: Any
     order: Any = 2
     step: Any = 1
@@ -186,9 +186,4 @@ class Differentiate(_Derivative):
         """Return the derivative's units and data_type, and the spacing."""
         dims = iterate(self.dim if self.dim is not None else meta.dims)
         attrs, plan = _derivative_metadata(meta, dims, self.step)
-        out = meta.new(attrs=attrs)
-        if self.order != 2:
-            # findiff promotes with a scalar spacing: a datetime's is float64.
-            scalars = [x for x in plan["spacing"] if not is_array(x)]
-            out = out.new(dtype=_float_dtype(meta.dtype, *scalars))
-        return out, plan
+        return meta.new(attrs=attrs), plan

@@ -20,6 +20,7 @@ from dascore.transform.fourier import (
     _is_complex,
     _result_dtype,
 )
+from dascore.utils.array_api import _single_or_double
 from dascore.utils.docs import compose_docstring
 from dascore.utils.misc import broadcast_for_index
 
@@ -187,7 +188,7 @@ def _get_power(data: np.ndarray, fmt: str) -> np.ndarray:
     if fmt == "fft":
         return np.abs(data) ** 2
 
-    data = data.astype(float, copy=False)
+    data = data.astype(_single_or_double(data.dtype), copy=False)
     if fmt == "amplitude":
         if np.any(data < 0):
             msg = "Amplitude spectra must be non-negative."
@@ -306,6 +307,7 @@ class _SpectralDescriptor(PatchProcessor):
     bins, and `describe` reduces it along the frequency axis.
     """
 
+    __version__ = "1.1"
     name = None
 
     dim: Any = None
@@ -349,7 +351,8 @@ class _SpectralDescriptor(PatchProcessor):
             data_type=self.label, data_units=units
         )
         # The power is the coefficients' squared magnitude, else the data as float.
-        power = _as_numpy_dtype(meta.dtype) if fmt == "fft" else np.dtype(np.float64)
+        power = _as_numpy_dtype(meta.dtype)
+        power = power if fmt == "fft" else _single_or_double(power)
         dtype = _result_dtype(self.result_dtype(np.finfo(power).dtype), like=meta.dtype)
         out = meta.new(coords=coords, attrs=attrs, dtype=dtype)
         axis = meta.dims.index(freq_dim)
@@ -641,8 +644,8 @@ class SpectralEntropy(_SpectralDescriptor):
     label = "Spectral Entropy"
 
     def result_dtype(self, power):
-        """Return the power's dtype, at least double."""
-        return np.result_type(power, np.float64)
+        """Return the power's own dtype."""
+        return power
 
     def units(self, meta, freq_dim, fmt):
         """Return no units: entropy, in bits or normalized to [0, 1], is unitless."""
@@ -657,11 +660,11 @@ class SpectralEntropy(_SpectralDescriptor):
             axis=axis,
         )
 
-        if self.normalize:
+        if self.normalize:  # by a Python float, which keeps single entropy single
             entropy = (
                 np.zeros_like(entropy)
                 if freqs.size == 1
-                else entropy / np.log2(freqs.size)
+                else entropy / float(np.log2(freqs.size))
             )
         return entropy
 

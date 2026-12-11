@@ -36,7 +36,8 @@ from dascore.units import (
     quant_sequence_to_quant_array,
 )
 from dascore.utils.array_api import (
-    _as_numpy_dtype,
+    _double_unless_single,
+    _makes_real_floats,
     _result_dtype,
     array_namespace,
     asarray_like,
@@ -175,6 +176,7 @@ class PassFilter(PatchProcessor):
     filtering, bandpass, low pass, high pass, frequency
     """
 
+    __version__ = "1.1"
     # Loose here and below, so values reach scipy, history and ids as given.
     corners: Any = 4
     zerophase: Any = True
@@ -195,13 +197,10 @@ class PassFilter(PatchProcessor):
         sr = get_dim_sampling_rate(meta, dim)
         # get nyquist and low/high in terms of nyquist
         sos = _get_sos(sr, filt_min, filt_max, self.corners)
-        if _as_numpy_dtype(meta.dtype) == np.float32:
-            sos = sos.astype(np.float32, copy=False)
+        sos = sos.astype(_makes_real_floats(self, meta.dtype), copy=False)
         return meta, {"axis": axis, "sos": sos}
 
-    def get_dtype(self, dtype):
-        """Return the dtype filtering gives; float32 data get float32 sections."""
-        return dtype if dtype == np.float32 else _result_dtype(dtype, np.float64)
+    get_dtype = _double_unless_single
 
     def chunk_contract(self, dtype, plan):
         """Return the filtered axis as needed whole: the filter is recursive."""
@@ -413,6 +412,7 @@ class NotchFilter(PatchProcessor):
     >>> filtered = pa.notch_filter(distance=5 * m, q=30)
     """
 
+    __version__ = "1.1"
     q: Any
 
     model_config = ConfigDict(extra="allow")
@@ -449,12 +449,14 @@ class NotchFilter(PatchProcessor):
             if w0 > nyquist:
                 msg = f"possible filter values are in [0, {nyquist}] you passed {w0}"
                 raise FilterValueError(msg)
-            filters.append((axis, *iirnotch(w0, Q=self.q, fs=sr)))
+            # Coefficients in single for single data, as pass_filter's sections.
+            ba = np.asarray(
+                iirnotch(w0, Q=self.q, fs=sr), _makes_real_floats(self, meta.dtype)
+            )
+            filters.append((axis, *ba))
         return meta, {"filters": filters}
 
-    def get_dtype(self, dtype):
-        """Return the dtype promoting with float64 coefficients gives."""
-        return np.result_type(dtype, np.float64)
+    get_dtype = _double_unless_single
 
     def numpy_kernel(self, data, *, filters):
         """Return the data with each notch applied in turn."""
@@ -508,6 +510,7 @@ class SavgolFilter(_WindowFilter):
     >>> filtered_pa_3 = pa.savgol_filter(distance=10, time=0.1, polyorder=4)
     """
 
+    __version__ = "1.1"
     polyorder: Any
     samples: Any = False
     mode: Any = "interp"
@@ -522,12 +525,11 @@ class SavgolFilter(_WindowFilter):
         mode = "wrap" if self.mode == "interp" else self.mode
         return _reach(mode, widths, dtype)
 
-    def get_dtype(self, dtype):
-        """Return the dtype scipy's filter gives, which widens big-endian float32."""
-        return dtype if dtype in (np.float32, np.float64) else np.dtype(np.float64)
+    get_dtype = _makes_real_floats
 
     def numpy_kernel(self, data, *, size, axes):
         """Return the data filtered along each axis in turn."""
+        dtype = self.get_dtype(data.dtype)
         for ax in axes:
             data = np_savgol_filter(
                 x=data,
@@ -537,7 +539,8 @@ class SavgolFilter(_WindowFilter):
                 cval=self.cval,
                 axis=ax,
             )
-        return data
+        # scipy fits big-endian single, and complex, data in double.
+        return data.astype(dtype, copy=False)
 
 
 # Durations carry their units, so they are never sample counts.
@@ -716,7 +719,7 @@ class SlopeFilter(PatchProcessor):
     directional: Any = False
     invert: Any = False
 
-    __version__ = "1.1"
+    __version__ = "1.2"
 
     @staticmethod
     def _check_inputs(patch, filt, dims):
@@ -809,7 +812,8 @@ class SlopeFilter(PatchProcessor):
         slope = self._get_slope_array(out, self.directional, freq_dims)
         filt = self._maybe_transform_units(filt, out, freq_dims, dims)
         mask = self._get_taper_mask(filt, slope, self.invert)
-        # The double mask promotes single-precision spectra.
+        # Single for single data; a double mask promotes float16's spectra.
+        mask = mask.astype(_makes_real_floats(self, meta.dtype), copy=False)
         out = out.new(dtype=_result_dtype(out.dtype, mask.dtype))
         plan = {"transform": transform, "mask": mask, "dft": dft_plan, "idft": None}
         if transform:

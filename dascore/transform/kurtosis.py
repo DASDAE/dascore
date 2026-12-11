@@ -10,6 +10,7 @@ from pydantic import ConfigDict
 from dascore.constants import samples_arg_description
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
+from dascore.utils.array_api import _makes_real_floats
 from dascore.utils.docs import compose_docstring
 from dascore.utils.patch import get_dim_axis_value
 from dascore.utils.time import to_float
@@ -74,6 +75,7 @@ class Kurtosis(PatchProcessor):
     >>> onset = synthetic.kurtosis(time=0.002)
     """
 
+    __version__ = "1.1"
     samples: bool = False
     recursive: bool = True
 
@@ -92,9 +94,7 @@ class Kurtosis(PatchProcessor):
         out = meta.new(attrs=meta.attrs.update(data_units=""))
         return out, {"axis": axis, "step": step, "nwin": nwin}
 
-    def get_dtype(self, dtype):
-        """Return float64, which the kernel computes in whatever it is given."""
-        return np.dtype(np.float64)
+    get_dtype = _makes_real_floats
 
     def numpy_kernel(self, data, *, axis, step, nwin):
         """Return the kurtosis of every window along the axis."""
@@ -105,6 +105,7 @@ class Kurtosis(PatchProcessor):
             _windowed_kurtosis_numpy,
         )
 
+        # In double: the fourth moments cancel, which single cannot afford.
         moved = np.moveaxis(np.asarray(data, dtype=float), axis, 0)
         data_2d = moved.reshape(moved.shape[0], -1)
         if self.recursive:
@@ -114,4 +115,5 @@ class Kurtosis(PatchProcessor):
             jit = _windowed_kurtosis.jit_available
             windowed = _windowed_kurtosis if jit else _windowed_kurtosis_numpy
             out = windowed(data_2d, nwin=nwin)
-        return np.moveaxis(out.reshape(moved.shape), 0, axis)
+        out = np.moveaxis(out.reshape(moved.shape), 0, axis)
+        return out.astype(self.get_dtype(data.dtype), copy=False)

@@ -14,6 +14,7 @@ from dascore.exceptions import ParameterError, UnitError
 from dascore.proc.rolling import _PandasPatchRoller, _roller, _rolling_mean
 from dascore.units import get_quantity, get_quantity_str
 from dascore.utils.array import _is_offset_unit, _quantity
+from dascore.utils.array_api import _makes_real_floats
 from dascore.utils.misc import check_filter_kwargs
 
 
@@ -52,6 +53,7 @@ class Stalta(PatchProcessor):
     ... );
     """
 
+    __version__ = "1.1"
     samples: Any = False
 
     model_config = ConfigDict(extra="allow")
@@ -88,7 +90,9 @@ class Stalta(PatchProcessor):
             "pandas": isinstance(sta_roll, _PandasPatchRoller),
             "scale": scale,
         }
-        return meta.new(coords=coords, attrs=attrs, dtype=np.float64), plan
+        return meta.new(coords=coords, attrs=attrs), plan
+
+    get_dtype = _makes_real_floats
 
     def halo(self, plan):
         """Return the samples the long window reads before the one it fills."""
@@ -102,4 +106,4 @@ class Stalta(PatchProcessor):
         )
         if scale is not None:
             sta, lta = sta * scale, lta * scale
-        return sta / lta
+        return (sta / lta).astype(self.get_dtype(data.dtype), copy=False)

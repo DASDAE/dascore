@@ -154,7 +154,7 @@ class Integrate(PatchProcessor):
     >>> all_integrated = patch.integrate(dim=None, definite=False)
     """
 
-    __version__ = "1.3"
+    __version__ = "1.4"
     dim: Any
     definite: Any = False
 
@@ -172,7 +172,7 @@ class Integrate(PatchProcessor):
         attrs = meta.attrs.update(data_units=new_units, data_type=data_type)
         out = meta.new(attrs=attrs, coords=coords)
         if self.definite:
-            # Promoted with the spacing: a datetime's is a float64 scalar.
+            # Promoted with the spacing: an uneven axis's labels are float64.
             out = out.new(dtype=_float_dtype(meta.dtype, *dxs_or_vals))
         return out, {"axes": axes, "spacing": dxs_or_vals}
 

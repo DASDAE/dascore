@@ -13,7 +13,12 @@ import dascore.compat as compat
 from dascore.core.processor import PatchProcessor, _via_numpy
 from dascore.exceptions import FilterValueError, ParameterError
 from dascore.units import get_filter_units
-from dascore.utils.array_api import _float_dtype, _single_or_double, array_namespace
+from dascore.utils.array_api import (
+    _float_dtype,
+    _is_single,
+    _single_or_double,
+    array_namespace,
+)
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch import (
@@ -234,6 +239,7 @@ class Interpolate(PatchProcessor):
     >>> patch_time_even = patch.interpolate(time=None)
     """
 
+    __version__ = "1.1"
     kind: Any = "linear"
 
     model_config = ConfigDict(extra="allow")
@@ -265,12 +271,17 @@ class Interpolate(PatchProcessor):
         else:
             picks = self.kind in ("nearest", "nearest-up", "previous", "next")
             promote = [] if picks else [np.float64]
+        if _is_single(meta.dtype):  # single data stay so, as the kernel casts them
+            promote = []
         dtype = _float_dtype(meta.dtype, *promote)
         return meta.new(coords=cm._update_grid(dim, **updates), dtype=dtype), plan
 
     def numpy_kernel(self, data, *, axis, coord, samples):
         """Return the data interpolated by scipy at the new positions."""
-        return _interp(data, coord, samples, axis, self.kind)
+        out = _interp(data, coord, samples, axis, self.kind)
+        # Single data stay single, however precise the positions.
+        single = _is_single(data.dtype)
+        return out.astype(_float_dtype(data.dtype), copy=False) if single else out
 
 
 def _interp(data, coord, samples, axis, kind):

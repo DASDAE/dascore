@@ -48,7 +48,9 @@ from dascore.proc.basic import Abs, Normalize, Real, _known_real
 from dascore.proc.window import Windowed
 from dascore.utils import plugins as plugins_module
 from dascore.utils.array_api import (
+    _as_numpy_dtype,
     _float_dtype,
+    _is_single,
     _same_dtype,
     _scaled_dtype,
     backend_name,
@@ -2305,6 +2307,7 @@ class TestGetDtype:
         # Eager runs state these too, and must not fail on such data.
         assert _float_dtype(unnamed, np.float32) is unnamed
         assert _scaled_dtype(unnamed, 2.0) is unnamed
+        assert not _is_single(unnamed)
 
     def test_scaled_in_kernel_order(self):
         """Factors promote one at a time, as the kernel multiplies them."""
@@ -2393,6 +2396,66 @@ _MORE_CALLS = (
 )
 
 
+# What these give is not computed from the data alone, so it keeps its own
+# precision: a coordinate's values or a statistic of them, or a fill value.
+_NOT_FROM_DATA = {
+    "Idxmax",
+    "Idxmin",
+    "MedianFrequency",
+    "SpectralCentroid",
+    "SpectralKurtosis",
+    "SpectralPeakFrequency",
+    "Full",
+    "AlignToCoord",
+    "Where",
+}
+
+
+def _midpoints(patch, dim):
+    """Return the points halfway between a dimension's samples."""
+    values = patch.get_array(dim)
+    return values[:-1] + (values[1:] - values[:-1]) / 2
+
+
+# A call of each operation now keeping single precision, and a dtype it widened.
+_KEPT_SINGLE = {
+    "differentiate": (lambda p: p.differentiate("time", order=4), "float32"),
+    "dispersion": (
+        lambda p: p.dispersion_phase_shift(
+            np.arange(100, 200, 50), approx_resolution=10
+        ),
+        "float32",
+    ),
+    "fbe": (lambda p: p.fbe(time=(10, 20), window=0.1), "float32"),
+    "integrate": (lambda p: p.integrate("time", definite=True), "float32"),
+    "interpolate": (lambda p: p.interpolate(time=_midpoints(p, "time")), "float32"),
+    "kurtosis": (lambda p: p.kurtosis(time=10, samples=True), "float32"),
+    "notch_filter": (lambda p: p.notch_filter(time=60, q=30), "float32"),
+    "pass_filter": (lambda p: p.pass_filter(time=(None, 20)), "complex64"),
+    "pow_coord": (lambda p: p.pow_coord(time=2), ">f4"),
+    "savgol_filter": (lambda p: p.savgol_filter(1, time=5, samples=True), ">f4"),
+    "slope_filter": (lambda p: p.slope_filter(filt=[1e3, 2e3, 8e3, 2e4]), "float32"),
+    "spectral_entropy": (lambda p: p.dft("time").spectral_entropy(), "float32"),
+    "spectral_peak_amplitude": (
+        lambda p: p.dft("time", output="AS").spectral_peak_amplitude(),
+        "float32",
+    ),
+    "stalta": (lambda p: p.stalta(time=(2, 4), samples=True), "float32"),
+    # A float distance, whose step is a float64 scalar.
+    "strain_rate_edgeless": (
+        lambda p: (
+            p.update_coords(distance=p.get_array("distance") * 0.5)
+            .update_attrs(data_type="velocity")
+            .velocity_to_strain_rate_edgeless()
+        ),
+        "float32",
+    ),
+    "tau_p": (lambda p: p.tau_p(np.array([1e3, 2e3])), "float32"),
+    "wiener_filter": (lambda p: p.wiener_filter(time=3, samples=True), "float32"),
+    "window_mean": (lambda p: p.window(time=16, samples=True).mean(), "float32"),
+}
+
+
 def _as_dtype(data, dtype: str):
     """Return float data in a dtype, keeping some of what they vary by."""
     if dtype == "bool":
@@ -2474,6 +2537,31 @@ class TestStatedDtype:
         for op, *_ in swept:
             for dtype in _DTYPES:
                 op.get_dtype(np.dtype(dtype))
+
+    def test_single_stays_single(self, swept):
+        """Floats made of single-precision data are single, real or complex."""
+        double = {
+            type(op).__name__
+            for op, given, _, made, _ in swept
+            if _is_single(given) and _as_numpy_dtype(made).kind in "fc"
+            if not _is_single(made) and type(op).__name__ not in _NOT_FROM_DATA
+        }
+        assert not double
+
+    @pytest.mark.parametrize(("call", "dtype"), _KEPT_SINGLE.values(), ids=_KEPT_SINGLE)
+    def test_single_close_to_double(self, call, dtype):
+        """Kept single, a result is the double one's, to single precision."""
+        longer = dc.get_example_patch(shape=(10, 200))
+        single = longer.new(data=_as_dtype(np.asarray(longer.data), dtype))
+        wide = np.promote_types(dtype, np.float64)
+        out, expected = (
+            call(single.new(data=single.data.astype(x))) for x in (dtype, wide)
+        )
+        assert _is_single(out.dtype) and out.dtype.kind == expected.dtype.kind
+        scale = np.nanmax(np.abs(expected.data))
+        np.testing.assert_allclose(
+            out.data, expected.data, rtol=1e-4, atol=1e-4 * scale
+        )
 
 
 @pytest.mark.wasm_skip
