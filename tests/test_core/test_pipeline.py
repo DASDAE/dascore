@@ -423,6 +423,7 @@ class TestRunChain:
 
     def test_declined_on_subclass(self, stored, signed):
         """A subclass's declined kernel leaves its parent's contract in force."""
+        pytest.importorskip("array_api_strict")
 
         class Shift(dc.PatchProcessor):
             """Add an offset, each sample from its own."""
