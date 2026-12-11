@@ -3255,6 +3255,13 @@ class TestStringCoords:
         assert out.values.tolist() == ["ab", "ad"]
         assert np.array_equal(indexer, np.array([[True, False], [False, True]]))
 
+    @pytest.mark.parametrize("pattern", ("a*", re.compile("^a")))
+    def test_pattern_select_empty(self, pattern):
+        """A pattern on a coordinate with no labels selects nothing."""
+        coord = get_coord(data=np.empty((2, 0), dtype="U4"))
+        out, indexer = coord.select(pattern)
+        assert not out.size and indexer.shape == (2, 0)
+
     def test_exact_value_select_does_not_truncate_probe(self, string_coord):
         """Longer string probes should not be truncated to the coord dtype."""
         out, indexer = string_coord.select("alphabet")

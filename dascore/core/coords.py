@@ -3261,6 +3261,7 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         go to the nearest positions of its grid through the first. A move
         over ``max_shift`` steps raises; one over one step warns if ``warn``
         (`snap_coords` asks, operations snapping for their own use do not).
+        Only 1D coordinates snap; others raise.
         """
         if self._partial or (self._grid is not None and step is None):
             return self
@@ -4089,11 +4090,11 @@ class CoordString(_CoordModel, BaseStringCoord):
             _raise_string_coord_error("range selection")
         labels = self.values.ravel()  # patterns match labels, whatever the shape
         if isinstance(args, re.Pattern):
-            mask = np.array([bool(args.search(value)) for value in labels])
+            mask = np.array([bool(args.search(value)) for value in labels], bool)
             return self._select_by_value_array(labels[mask])
         if isinstance(args, str) and any(char in args for char in "*?["):
             pattern = glob_to_regex(args)
-            mask = np.array([bool(pattern.match(value)) for value in labels])
+            mask = np.array([bool(pattern.match(value)) for value in labels], bool)
             return self._select_by_value_array(labels[mask])
         values = np.asarray([args])
         return self._select_by_value_array(values)
