@@ -458,17 +458,14 @@ class PatchProcessor(DascoreBaseModel):
         for klass in cls.__mro__:
             contents = klass.__dict__
             kernels = contents.get("_kernels", {})
-            accepts = contents.get("_accepts", {})
             for key in (name, backend):
-                found, test = kernels.get(key), accepts.get(key)
-                if found is not None and (
-                    processor is None or test is None or test(processor)
-                ):
+                found = kernels.get(key)
+                if found is not None and not _declined(contents, key, processor):
                     return found
             if backend == LAZY_BACKEND:
                 # Never the array api kernel or the numpy fallback; a kernel
                 # registered for any backend says the class computes too.
-                if _computes(klass):
+                if _computes(klass, processor):
                     return _lazy_kernel()
                 continue
             numpy_only = contents.get("numpy_kernel")
@@ -855,14 +852,24 @@ def _unrecorded_attrs(attrs: PatchAttrs) -> PatchAttrs:
     return attrs.update(data_id=new_id())
 
 
-def _computes(klass: type) -> bool:
-    """Whether a class's own body, or a registration on it, gives it a kernel."""
+def _computes(klass: type, processor: PatchProcessor | None = None) -> bool:
+    """
+    Whether a class's own body, or a registration on it, gives it a kernel;
+    given a processor, a registration declining it does not count.
+    """
     contents = klass.__dict__
+    kernels = contents.get("_kernels", {})
     return (
         contents.get("kernel") is not None
         or contents.get("numpy_kernel") is not None
-        or bool(contents.get("_kernels"))
+        or any(not _declined(contents, x, processor) for x in kernels)
     )
+
+
+def _declined(contents, key, processor) -> bool:
+    """Whether a class's kernel registered under a key declines a processor."""
+    test = contents.get("_accepts", {}).get(key)
+    return processor is not None and test is not None and not test(processor)
 
 
 def _has_kernel(cls: type[PatchProcessor]) -> bool:

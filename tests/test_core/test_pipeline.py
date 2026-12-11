@@ -421,6 +421,46 @@ class TestRunChain:
         shifts = {x.kernel for x in steps if isinstance(x.processor, Shift)}
         assert shifts == ({add_hundred} if accepted and how != "whole" else set())
 
+    def test_declined_on_subclass(self, stored, signed):
+        """A subclass's declined kernel leaves its parent's contract in force."""
+
+        class Shift(dc.PatchProcessor):
+            """Add an offset, each sample from its own."""
+
+            name = None
+            offset: int = 1
+
+            def get_dtype(self, dtype):
+                """Keep the dtype."""
+                return dtype
+
+            def chunk_contract(self, dtype, plan):
+                """Make each sample from its own."""
+                return Pointwise()
+
+            def numpy_kernel(self, data):
+                """Add the offset."""
+                return data + self.offset
+
+        class Child(Shift):
+            """A class a plugin registers against."""
+
+            name = None
+
+        register_kernel(Child, _Compiling.name, accepts=lambda x: x.offset == 1)(
+            lambda processor, data: data + 100
+        )
+        patch = dc.spool(stored).set_backend("lazy[compiling_strict]")[0]
+        with (
+            config_context(numpy_fallback="warn"),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            out = Child(offset=2)(patch).load()
+        # Chunk by chunk, by the parent's contract, not read whole.
+        assert [str(x.message).split("; ")[1][:10] for x in caught] == ["each chunk"]
+        np.testing.assert_allclose(np.asarray(out.data), np.asarray(signed.data) + 2)
+
     def test_keys(self, compiling):
         """Patches alike but for their sampling reuse what was compiled; others not."""
         pipe = dc.Pipeline().abs().angle()

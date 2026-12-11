@@ -1292,6 +1292,25 @@ class TestDeclinedKernels:
         assert local.kernel_for("array_api_strict", processor=taken) is kernel
         assert local.kernel_for("array_api_strict", processor=declined) is not kernel
 
+    def test_declined_lazy_kernel_passes_to_parent(self):
+        """A subclass's declined lazy kernel leaves its parent's in force."""
+
+        class Parent(self.Shift):
+            """A class with its own lazy kernel."""
+
+            name = None
+
+        class Child(Parent):
+            """A class whose lazy kernel takes an offset of one."""
+
+            name = None
+
+        parent = register_kernel(Parent, "lazy")(lambda processor, data: data)
+        register_kernel(Child, "lazy", accepts=lambda x: x.offset == 1)(
+            lambda processor, data: data
+        )
+        assert Child.kernel_for("lazy", processor=Child(offset=2)) is parent
+
     def test_registering_again_without_accepts_takes_all(self, local, strict_patch):
         """No `accepts` takes every processor, replacing an earlier one."""
         register_kernel(local, "array_api_strict")(lambda processor, data: data * 0)
