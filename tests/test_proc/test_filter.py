@@ -230,6 +230,15 @@ class TestPassFilter:
         assert out.data.dtype == np.float32
         assert not np.any(pd.isnull(out.data))
 
+    def test_float32_low_corner(self, random_patch):
+        """Single precision data are filtered with double sections, then cast."""
+        patch = self._get_float32_patch(random_patch)
+        out = patch.pass_filter(time=(0.05, None))
+        double = patch.new(data=np.asarray(patch.data, np.float64))
+        expected = double.pass_filter(time=(0.05, None)).data.astype(np.float32)
+        assert out.dtype == np.float32
+        assert np.allclose(out.data, expected, rtol=1e-6, atol=1e-7)
+
     def test_float32_on_another_backend(self, random_patch):
         """Float32 data stay float32 on another backend too, as stated."""
         xp = pytest.importorskip("array_api_strict")
