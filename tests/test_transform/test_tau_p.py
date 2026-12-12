@@ -175,3 +175,34 @@ class TestTauP:
         _jit_taup_uniform.func(data, dx, dt, p_vals)
         distance = np.arange(10) * dt
         _jit_taup_general.func(data, distance, dt, p_vals)
+
+    @pytest.mark.parametrize("distance", ([0.0, 10, 20, 30], [0.0, 10, 25, 30]))
+    def test_decreasing_distance(self, distance):
+        """The channel order shouldn't change the transform, see #1804."""
+        pytest.importorskip("numba")
+        data = np.random.default_rng(0).normal(size=(4, 64))
+        velocities = np.array([100.0, 200.0])
+        dims = ("distance", "time")
+        # With the small time step the offsets span more samples than the trace has.
+        for time_step in (0.01, 0.001):
+            time = np.arange(64) * time_step
+            dist = np.array(distance)
+            increasing = dc.Patch(
+                data=data, coords={"distance": dist, "time": time}, dims=dims
+            )
+            decreasing = dc.Patch(
+                data=data[::-1],
+                coords={"distance": dist[::-1], "time": time},
+                dims=dims,
+            )
+            expected = increasing.tau_p(velocities)
+            assert np.allclose(decreasing.tau_p(velocities).data, expected.data)
+
+    def test_time_first_patch(self, random_patch):
+        """The order of the patch dimensions shouldn't change the transform."""
+        pytest.importorskip("numba")
+        velocities = np.linspace(1500, 5000, 10)
+        distance_first = random_patch.transpose("distance", "time")
+        time_first = random_patch.transpose("time", "distance")
+        expected = distance_first.tau_p(velocities)
+        assert np.allclose(time_first.tau_p(velocities).data, expected.data)

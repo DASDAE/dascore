@@ -120,6 +120,9 @@ def tau_p(
     patch_cop = patch.convert_units(distance="m", time="s").transpose(
         "distance", "time"
     )
+    # The kernels measure offsets from the first channel, so they need distance to increase.
+    if not patch_cop.get_coord("distance").sorted:
+        patch_cop = patch_cop.sort_coords("distance")
     dist = patch_cop.get_coord("distance")
     time = patch_cop.get_coord("time", require_evenly_sampled=True)
     dt = to_float(time.step)
@@ -143,7 +146,7 @@ def tau_p(
         func = _jit_taup_general
         dist_val = dist.values
 
-    slowness, tau_p_data = func(patch.data, dist_val, dt, 1.0 / velocities)
+    slowness, tau_p_data = func(patch_cop.data, dist_val, dt, 1.0 / velocities)
 
     attrs = patch.attrs.update(category="taup")
     coords = dict(slowness=slowness, time=time)
