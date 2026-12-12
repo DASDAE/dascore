@@ -42,7 +42,7 @@ import inspect
 import numbers
 import sys
 import textwrap
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import FunctionType
@@ -254,6 +254,8 @@ class PatchProcessor(DascoreBaseModel):
     # Kernels registered per backend by `register_kernel`, looked up in each
     # class's own `__dict__` so a subclass never answers with its parent's.
     _kernels: ClassVar[dict[str, Any]] = {}
+    # Each registered kernel's `accepts`, keyed as `_kernels`; None accepts all.
+    _accepts: ClassVar[dict[str, Any]] = {}
     # The method which runs this operation, found at class creation:
     # written in `Patch` or `PatchMeta` for one of DASCore's own, and
     # declared on the class itself for anything out of tree.
@@ -419,7 +421,13 @@ class PatchProcessor(DascoreBaseModel):
         return self.run(patch)
 
     @classmethod
-    def kernel_for(cls, backend: str, name: str | None = None):
+    def kernel_for(
+        cls,
+        backend: str,
+        name: str | None = None,
+        *,
+        processor: PatchProcessor | None = None,
+    ):
         """
         Return the kernel this class runs for a backend, or None.
 
@@ -437,6 +445,9 @@ class PatchProcessor(DascoreBaseModel):
         whatever the class runs for the data as they are, which takes no
         conversion. With no name, the kernel is the array's own.
 
+        Given the `processor` to run, a registered kernel whose `accepts`
+        declines it is passed over, as if it were not registered.
+
         The lazy backend never falls back unasked: the first class which
         computes anything is answered by its own registered lazy kernel, or
         else by `dascore._lazy.kernels.lazy_kernel`, which
@@ -447,12 +458,14 @@ class PatchProcessor(DascoreBaseModel):
         for klass in cls.__mro__:
             contents = klass.__dict__
             kernels = contents.get("_kernels", {})
-            if (found := kernels.get(name) or kernels.get(backend)) is not None:
-                return found
+            for key in (name, backend):
+                found = kernels.get(key)
+                if found is not None and not _declined(contents, key, processor):
+                    return found
             if backend == LAZY_BACKEND:
                 # Never the array api kernel or the numpy fallback; a kernel
                 # registered for any backend says the class computes too.
-                if _computes(klass):
+                if _computes(klass, processor):
                     return _lazy_kernel()
                 continue
             numpy_only = contents.get("numpy_kernel")
@@ -550,7 +563,8 @@ class PatchProcessor(DascoreBaseModel):
         `get_dtype` for a dtype `get_metadata` kept.
         """
         out, plan = self._resolved(meta) if resolve else self.get_metadata(meta)
-        return out, _checked_plan(self, plan), self.kernel_for(meta._kernel_key, name)
+        kernel = self.kernel_for(meta._kernel_key, name, processor=self)
+        return out, _checked_plan(self, plan), kernel
 
     def reconcile(self, data, out: dc.PatchMeta, meta: dc.PatchMeta) -> dc.PatchMeta:
         """Return metadata or a patch holding the final data; default as is."""
@@ -838,14 +852,24 @@ def _unrecorded_attrs(attrs: PatchAttrs) -> PatchAttrs:
     return attrs.update(data_id=new_id())
 
 
-def _computes(klass: type) -> bool:
-    """Whether a class's own body, or a registration on it, gives it a kernel."""
+def _computes(klass: type, processor: PatchProcessor | None = None) -> bool:
+    """
+    Whether a class's own body, or a registration on it, gives it a kernel;
+    given a processor, a registration declining it does not count.
+    """
     contents = klass.__dict__
+    kernels = contents.get("_kernels", {})
     return (
         contents.get("kernel") is not None
         or contents.get("numpy_kernel") is not None
-        or bool(contents.get("_kernels"))
+        or any(not _declined(contents, x, processor) for x in kernels)
     )
+
+
+def _declined(contents, key, processor) -> bool:
+    """Whether a class's kernel registered under a key declines a processor."""
+    test = contents.get("_accepts", {}).get(key)
+    return processor is not None and test is not None and not test(processor)
 
 
 def _has_kernel(cls: type[PatchProcessor]) -> bool:
@@ -1014,7 +1038,12 @@ def check_patch_listings(patch_class, meta_class) -> None:
         _check_patch_listing(cls)
 
 
-def register_kernel(cls: type[PatchProcessor] | str, backend: str | tuple[str, ...]):
+def register_kernel(
+    cls: type[PatchProcessor] | str,
+    backend: str | tuple[str, ...],
+    *,
+    accepts: Callable[[PatchProcessor], bool] | None = None,
+):
     """
     Say that a function is how an operation runs on given array backends.
 
@@ -1031,6 +1060,11 @@ def register_kernel(cls: type[PatchProcessor] | str, backend: str | tuple[str, .
         it -- "numpy", "cupy", "dask" -- or the name of an
         [`ArrayBackend`](`dascore.backends.ArrayBackend`), or a tuple of
         them.
+    accepts
+        A function of the processor returning False where the kernel does
+        not apply; the processor then runs as if the kernel were not
+        registered. Asked while a run is planned, so it reads the
+        processor alone, never the data. None accepts every processor.
     """
     owner = _processor_named(cls) if isinstance(cls, str) else cls
     backends = (backend,) if isinstance(backend, str) else tuple(backend)
@@ -1043,6 +1077,8 @@ def register_kernel(cls: type[PatchProcessor] | str, backend: str | tuple[str, .
         _recheck_for_kernel(owner)
         kernels = owner.__dict__.get("_kernels", {})
         owner._kernels = {**kernels, **dict.fromkeys(backends, func)}
+        accepted = owner.__dict__.get("_accepts", {})
+        owner._accepts = {**accepted, **dict.fromkeys(backends, accepts)}
         _REGISTERED[0] += 1
         return func
 

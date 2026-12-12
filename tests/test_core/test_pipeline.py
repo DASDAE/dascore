@@ -13,6 +13,8 @@ import pytest
 from array_api_compat import array_namespace
 
 import dascore as dc
+from dascore._lazy.contract import Pointwise
+from dascore.config import config_context
 from dascore.core.processor import register_kernel
 from dascore.exceptions import (
     CoordDataError,
@@ -367,6 +369,98 @@ class TestRunChain:
             _same(pipe(compiling), compiling.pipe(Narrow()).abs())
         finally:
             plugins_module.load_backend_plugins.cache_clear()
+
+    @pytest.mark.parametrize("how", ["eager", "lazy", "whole"])
+    @pytest.mark.parametrize("offset", [1, 2])
+    def test_declined_kernel(self, compiling, stored, signed, how, offset):
+        """A step its kernel declines runs the NumPy kernel, outside any run."""
+
+        class Shift(dc.PatchProcessor):
+            """Add an offset; the backend's kernel takes only an offset of one."""
+
+            name = None
+            offset: int = 1
+
+            def get_dtype(self, dtype):
+                """Keep the dtype."""
+                return dtype
+
+            def chunk_contract(self, dtype, plan):
+                """Make each sample from its own, or read the data whole."""
+                return None if how == "whole" else Pointwise()
+
+            def numpy_kernel(self, data):
+                """Add the offset."""
+                return data + self.offset
+
+        @register_kernel(Shift, _Compiling.name, accepts=lambda x: x.offset == 1)
+        def add_hundred(processor, data):
+            """Add 100, so it can be told apart."""
+            return data + 100
+
+        patch = compiling
+        if how != "eager":
+            patch = dc.spool(stored).set_backend("lazy[compiling_strict]")[0]
+        with (
+            config_context(numpy_fallback="warn"),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            out = dc.Pipeline(Shift(offset=offset)).abs()(patch)
+            out = out if how == "eager" else out.load()
+        accepted = offset == 1
+        expected = np.abs(np.asarray(signed.data) + (100 if accepted else offset))
+        np.testing.assert_allclose(np.asarray(out.data), expected)
+        # Reading lazy data whole warns too, whichever kernel runs.
+        warned = not accepted or how == "whole"
+        assert {x.category for x in caught} == (
+            {NumpyFallbackWarning} if warned else set()
+        )
+        # A declined step never reaches run_chain, so no backend traces it.
+        steps = [x for section in _Compiling.sections for x in section]
+        shifts = {x.kernel for x in steps if isinstance(x.processor, Shift)}
+        assert shifts == ({add_hundred} if accepted and how != "whole" else set())
+
+    def test_declined_on_subclass(self, stored, signed):
+        """A subclass's declined kernel leaves its parent's contract in force."""
+        pytest.importorskip("array_api_strict")
+
+        class Shift(dc.PatchProcessor):
+            """Add an offset, each sample from its own."""
+
+            name = None
+            offset: int = 1
+
+            def get_dtype(self, dtype):
+                """Keep the dtype."""
+                return dtype
+
+            def chunk_contract(self, dtype, plan):
+                """Make each sample from its own."""
+                return Pointwise()
+
+            def numpy_kernel(self, data):
+                """Add the offset."""
+                return data + self.offset
+
+        class Child(Shift):
+            """A class a plugin registers against."""
+
+            name = None
+
+        register_kernel(Child, _Compiling.name, accepts=lambda x: x.offset == 1)(
+            lambda processor, data: data + 100
+        )
+        patch = dc.spool(stored).set_backend("lazy[compiling_strict]")[0]
+        with (
+            config_context(numpy_fallback="warn"),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            out = Child(offset=2)(patch).load()
+        # Chunk by chunk, by the parent's contract, not read whole.
+        assert [str(x.message).split("; ")[1][:10] for x in caught] == ["each chunk"]
+        np.testing.assert_allclose(np.asarray(out.data), np.asarray(signed.data) + 2)
 
     def test_keys(self, compiling):
         """Patches alike but for their sampling reuse what was compiled; others not."""

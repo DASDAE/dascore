@@ -1237,6 +1237,86 @@ class TestRegisterKernelForms:
             register_kernel(name, "numpy")
 
 
+class TestDeclinedKernels:
+    """A kernel registered with `accepts` runs only for the processors it takes."""
+
+    class Shift(PatchProcessor):
+        """Add an offset, with a NumPy kernel alone."""
+
+        name = None
+        offset: int = 1
+
+        def numpy_kernel(self, data):
+            """Add the offset."""
+            return data + self.offset
+
+    @pytest.fixture()
+    def local(self):
+        """Return a subclass with a kernel for offset one, as a plugin registers."""
+
+        class Local(self.Shift):
+            """A class to register against, so nothing leaks."""
+
+            name = None
+
+        @register_kernel(Local, "array_api_strict", accepts=lambda x: x.offset == 1)
+        def _hundred(processor, data):
+            """Add 100, so it can be told apart."""
+            return data + 100
+
+        return Local
+
+    @pytest.fixture(scope="class")
+    def strict_patch(self, patch):
+        """The patch on the array_api_strict backend."""
+        xp = pytest.importorskip("array_api_strict")
+        return patch.new(data=xp.asarray(np.asarray(patch.data)))
+
+    def test_accepted(self, local, strict_patch):
+        """A processor it accepts runs the registered kernel, silently."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = local(offset=1)(strict_patch)
+        assert np.allclose(np.asarray(out.data), np.asarray(strict_patch.data) + 100)
+
+    def test_declined(self, local, strict_patch):
+        """One it declines falls back to its parent's NumPy kernel, warning."""
+        with pytest.warns(NumpyFallbackWarning, match="Local"):
+            out = local(offset=2)(strict_patch)
+        assert np.allclose(np.asarray(out.data), np.asarray(strict_patch.data) + 2)
+
+    def test_the_class_alone_still_has_it(self, local):
+        """Asked without a processor, as whether a class computes, it counts."""
+        kernel = local.kernel_for("array_api_strict")
+        taken, declined = local(offset=1), local(offset=2)
+        assert local.kernel_for("array_api_strict", processor=taken) is kernel
+        assert local.kernel_for("array_api_strict", processor=declined) is not kernel
+
+    def test_declined_lazy_kernel_passes_to_parent(self):
+        """A subclass's declined lazy kernel leaves its parent's in force."""
+
+        class Parent(self.Shift):
+            """A class with its own lazy kernel."""
+
+            name = None
+
+        class Child(Parent):
+            """A class whose lazy kernel takes an offset of one."""
+
+            name = None
+
+        parent = register_kernel(Parent, "lazy")(lambda processor, data: data)
+        register_kernel(Child, "lazy", accepts=lambda x: x.offset == 1)(
+            lambda processor, data: data
+        )
+        assert Child.kernel_for("lazy", processor=Child(offset=2)) is parent
+
+    def test_registering_again_without_accepts_takes_all(self, local, strict_patch):
+        """No `accepts` takes every processor, replacing an earlier one."""
+        register_kernel(local, "array_api_strict")(lambda processor, data: data * 0)
+        assert not np.asarray(local(offset=2)(strict_patch).data).any()
+
+
 @pytest.fixture()
 def kernel_plugins(monkeypatch):
     """Serve the kernel entry points from a dict of loaders per backend."""

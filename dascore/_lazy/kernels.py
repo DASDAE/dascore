@@ -83,7 +83,7 @@ def lazy_kernel(processor, data: LazyArray, **plan: Any) -> LazyArray:
         return data
     backend = data._backend
     native = backend._native
-    kernel = type(processor).kernel_for(native, backend.name)
+    kernel = type(processor).kernel_for(native, backend.name, processor=processor)
     if isinstance(contract, ChunkContract):
         if (converted := _converted(processor, backend)) is not None:
             # It runs a chunk at a time still, each chunk through NumPy.
@@ -120,7 +120,7 @@ def _contract(processor, dtype, plan: dict[str, Any]):
     # A reconcile is handed the kernel's result, and may read it.
     if type(processor).reconcile is not PatchProcessor.reconcile:
         return None
-    owner = next((x for x in mro if _computes(x)), mro[0])
+    owner = next((x for x in mro if _computes(x, processor)), mro[0])
     stated = next(x for x in mro if "chunk_contract" in x.__dict__)
     if not issubclass(stated, owner):
         return None
