@@ -536,6 +536,16 @@ class TestSavgolFilter:
         expected = signal.savgol_filter(random_patch.data, 7, 2, axis=axis)
         assert np.allclose(out.data, expected)
 
+    def test_float32_ends_fit_in_double(self, random_patch):
+        """Single precision ends are fit as double ones, then rounded."""
+        patch = random_patch.new(data=random_patch.data.astype(np.float32))
+        out = patch.savgol_filter(polyorder=8, time=51, samples=True)
+        axis = patch.get_axis("time")
+        double = np.asarray(patch.data, dtype=np.float64)
+        expected = signal.savgol_filter(double, 51, 8, axis=axis)
+        assert out.dtype == np.float32
+        assert np.allclose(out.data, expected.astype(np.float32))
+
 
 class TestGaussianFilter:
     """Test the Gaussian Filter."""

@@ -533,6 +533,8 @@ class SavgolFilter(_WindowFilter):
     def numpy_kernel(self, data, *, size, axes):
         """Return the data filtered along each axis in turn."""
         dtype = self.get_dtype(data.dtype)
+        if self.mode == "interp":  # scipy fits single precision ends in single.
+            data = data.astype(np.result_type(data.dtype, np.float64), copy=False)
         for ax in axes:
             data = np_savgol_filter(
                 x=data,
