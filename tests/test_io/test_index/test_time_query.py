@@ -316,15 +316,25 @@ class TestPlannedTimeQueries:
         expected = [patch.coords.get_coord("time").min() for patch in patches]
         assert list(ordered.get_contents()["time_min"]) == sorted(expected)
 
-    def test_rebuilt_record_bounds(self, time_backend):
-        """Re-ingested records take their time bounds from their coordinates."""
-        time_backend.write_sources(time_backend.export_records())
-        bounds = (None, np.datetime64("2025-01-01"))
-        assert (
-            time_backend.count(Query(coords={"time": bounds}))
-            == time_backend.count(Query(coords={"reference_time": bounds}))
-            == 2
-        )
+    def test_reingest_takes_ends_from_coords(self):
+        """Re-ingested records write only an absolute time's ends to patch rows."""
+        start = np.datetime64("2024-01-01", "ns")
+        offsets = np.arange(4) * np.timedelta64(1, "s")
+        values = [start + offsets, offsets, np.arange(4.0), np.array(list("abcd"))]
+        patches = [
+            dc.Patch(data=np.arange(4), coords={"time": value}, dims=("time",))
+            for value in values
+        ]
+        back = PatchCatalog.from_patches(patches).backend
+        before = back.query_rows()
+        back.write_sources(back.export_records())
+        # new rows, so the records were written again
+        assert min(back.query_rows()) > max(before)
+        sql = "SELECT time_min, time_max FROM patches ORDER BY patch_row"
+        ends = back._fetch_df(sql)
+        assert ends["time_min"].tolist()[0] == start.astype(int)
+        # relative, numeric and text times have none
+        assert ends.iloc[1:].isna().all().all()
 
 
 _INT64 = np.iinfo(np.int64)

@@ -96,7 +96,8 @@ class TestStoredShapes:
         info = backend._con.execute("PRAGMA table_info(patches)")
         names = {row[1] for row in info}
         assert {"time_min", "time_max"} <= names
-        assert not names & {"time_step", "distance_min", "distance_max"}
+        gone = {"time_step", "distance_min", "distance_max", "distance_step"}
+        assert not names & gone
         contents = dasdae_spool.get_contents()
         for patch, (_, row) in zip(dasdae_spool, contents.iterrows(), strict=True):
             time, distance = patch.get_coord("time"), patch.get_coord("distance")

@@ -628,6 +628,14 @@ class TestCoordPivot:
         for name in ("distance_min", "distance_max", "distance_step"):
             assert df[name].isna().all() and df[name].dtype == np.float64
 
+    def test_fixed_columns_keep_their_place(self):
+        """The fixed time and distance columns stay together, time first."""
+        columns = list(dc.spool([dc.get_example_patch()]).get_contents().columns)
+        start = columns.index("time_min")
+        expected = [f"time_{x}" for x in ("min", "max", "step")]
+        expected += [f"distance_{x}" for x in ("min", "max", "step")]
+        assert columns[start : start + 6] == expected
+
     def test_fixed_columns_follow_each_patch(self):
         """Beside a patch lacking distance, another's distance range is stated."""
         patch = dc.get_example_patch()

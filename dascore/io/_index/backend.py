@@ -1359,50 +1359,32 @@ class SQLiteIndexBackend:
         return out
 
     @staticmethod
-    def _state_fixed_columns(out: pd.DataFrame, name: str, group: pd.DataFrame):
+    def _state_time_step(out: pd.DataFrame, group: pd.DataFrame):
         """
-        Fill the relation's fixed time step or distance envelope, in place.
+        Fill the relation's fixed time step, in place, from the time links.
 
-        `group` is the coordinate links named `name`. Only an absolute time
-        coordinate states the fixed time step, and only a numeric distance
-        coordinate the fixed distance envelope; another kind leaves them
-        null, and `_pivot_coords` serves its envelope where it must.
+        The patch rows hold the ends of an absolute time, not its step. Only
+        a time-valued range has an integer step; `_pivot_coords` restates
+        the row of any other kind.
         """
-        kind = "time" if name == "time" else "num"
-        keep = (group["value_kind"] == kind).to_numpy()
-        if name == "time":
-            relative = pd.to_numeric(group["is_relative"], errors="coerce")
-            keep = keep & ~relative.to_numpy(dtype="float64", na_value=0.0).astype(bool)
-        group = group[keep]
-        rows = out["patch_row"].to_numpy()
+        steps = pd.Series(
+            pd.array(group["step_int"], dtype="Int64"),
+            index=group["patch_row"].to_numpy(),
+        )
         # the step of a range only
-        exact = (group["is_exact"] != 0).to_numpy()
-        if name == "time":
-            steps = pd.Series(
-                pd.array(group["step_int"], dtype="Int64"),
-                index=group["patch_row"].to_numpy(),
-            ).where(exact)
-            # reindexing Int64 keeps nanoseconds exact where rows are missing
-            stated = pd.Series(steps.reindex(rows).array, index=out.index)
-            out["time_step"] = _ns_to_time(stated, "timedelta")
-            return
-        columns = {
-            "distance_min": group["min_float"],
-            "distance_max": group["max_float"],
-            "distance_step": group["step_float"].where(exact),
-        }
-        for column, values in columns.items():
-            values = pd.Series(values.to_numpy(), index=group["patch_row"].to_numpy())
-            out[column] = pd.to_numeric(values.reindex(rows).to_numpy())
+        steps = steps.where((group["is_exact"] != 0).to_numpy())
+        # reindexing Int64 keeps nanoseconds exact where rows are missing
+        stated = steps.reindex(out["patch_row"].to_numpy()).array
+        out["time_step"] = _ns_to_time(pd.Series(stated, index=out.index), "timedelta")
 
     def _pivot_coords(self, out: pd.DataFrame) -> pd.DataFrame:
         """
         Add per-coord envelope columns to the flat relation.
 
         Emits {name}_min/{name}_max/{name}_step for every coord in the
-        result beyond the fixed time/distance envelopes (memory-spool
-        parity: chunking on any dim needs these), fills the fixed columns
-        the patch rows do not hold (see COORD_STATED_COLUMNS), and adds a
+        result (memory-spool parity: chunking on any dim needs these),
+        the fixed time step and distance columns the patch rows do not
+        hold among them (see COORD_STATED_COLUMNS), and adds a
         private _{name}_def_key column for every coord — the
         globally-stable coordinate identity future chunk/merge grouping
         uses (private so it does not yet participate in merge
@@ -1482,13 +1464,13 @@ class SQLiteIndexBackend:
             stated = out["patch_row"].map(units).astype(object)
             out[f"_{name}_units"] = stated.where(stated.notna(), None)
             kinds = set(group["value_kind"])
-            # the fixed time/distance envelopes state these coordinates...
-            if name in ("time", "distance"):
-                self._state_fixed_columns(out, str(name), group)
-                col = f"{name}_min"
-                # ...but relative-time and numeric-time patches leave them
+            # the patch rows state an absolute time...
+            if name == "time":
+                self._state_time_step(out, group)
+                col = "time_min"
+                # ...but relative-time and numeric-time patches leave it
                 # NULL; when the whole result does (#553), or a row's
-                # coordinate states what the fixed columns cannot (#1639), serve
+                # coordinate states what the patch row cannot (#1639), serve
                 # the coord-link envelopes, each row in its own kind.
                 blank = out[col].isnull() if col in out.columns else None
                 if blank is None or (
