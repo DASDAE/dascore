@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pickle
-from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -318,19 +317,8 @@ class TestPlannedTimeQueries:
         assert list(ordered.get_contents()["time_min"]) == sorted(expected)
 
     def test_rebuilt_record_bounds(self, time_backend):
-        """Re-ingesting legacy records derives cached bounds from their coordinates."""
-        records = time_backend.export_records()
-        records = [
-            replace(
-                record,
-                patches=tuple(
-                    replace(patch, time_min=0, time_max=3, time_step=1)
-                    for patch in record.patches
-                ),
-            )
-            for record in records
-        ]
-        time_backend.write_sources(records)
+        """Re-ingested records take their time bounds from their coordinates."""
+        time_backend.write_sources(time_backend.export_records())
         bounds = (None, np.datetime64("2025-01-01"))
         assert (
             time_backend.count(Query(coords={"time": bounds}))

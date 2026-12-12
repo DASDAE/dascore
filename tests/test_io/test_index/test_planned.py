@@ -24,7 +24,6 @@ from dascore.io._index.planned import (
     _coord_record_from_row,
     _extrema,
     _group_extreme,
-    _ns,
     _record_once,
     _stated_units,
     collapse_working_df,
@@ -44,16 +43,6 @@ def patches():
 class TestHelpers:
     """Unit coverage for the conversion helpers."""
 
-    def test_ns_forms(self):
-        """All datetime/timedelta forms convert to the same ns."""
-        ts = pd.Timestamp("2020-01-01")
-        assert _ns(ts) == _ns(ts.to_datetime64()) == ts.value
-        td = pd.Timedelta(seconds=1)
-        td_ns = _ns(td)
-        assert td_ns is not None
-        assert td_ns == _ns(td.to_timedelta64()) == td.value
-        assert _ns(None) is None
-
     def test_coord_record_numpy_datetimes(self):
         """np.datetime64 envelope values build the same record."""
         lo = np.datetime64("2020-01-01", "ns")
@@ -62,7 +51,7 @@ class TestHelpers:
         record = _coord_record_from_row(row, "time")
         assert record is not None
         assert record.value_kind == "time"
-        assert record.min_int == _ns(lo)
+        assert record.min_int == pd.Timestamp(lo).value
 
     def test_coord_record_without_values(self):
         """A null envelope is a coordinate only with a data_id."""

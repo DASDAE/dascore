@@ -6492,3 +6492,25 @@ class TestChunkMergeRegressions:
         np.testing.assert_array_equal(np.concatenate(seconds), expected)
         data = np.concatenate([x.data for x in chunked])
         np.testing.assert_array_equal(data, expected)
+
+
+class TestChunkTextDistance:
+    """A distance coordinate holding text does not stop a merge along time."""
+
+    @pytest.fixture(scope="class")
+    def text_spool(self):
+        """Two contiguous patches whose distance labels are text."""
+        patch = dc.get_example_patch().select(distance=(0, 3), samples=True)
+        patch = patch.update_coords(distance=np.array(["a", "b", "c"]))
+        time = patch.get_coord("time")
+        return dc.spool([patch, patch.update_coords(time_min=time.max() + time.step)])
+
+    @pytest.mark.parametrize("method", ["chunk", "concatenate"])
+    def test_merges(self, text_spool, method):
+        """Both plans state the text distance and load one patch."""
+        out = getattr(text_spool, method)(time=None)
+        assert len(out) == 1
+        assert out.get_contents()["distance_min"].tolist() == ["a"]
+        patch = out[0]
+        assert patch.get_array("distance").tolist() == ["a", "b", "c"]
+        assert patch.shape == (3, 2 * text_spool[0].shape[1])

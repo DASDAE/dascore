@@ -497,10 +497,10 @@ def _absolutize_record(record, root, upaths: dict):
     if isinstance(root, UPath) and not is_local_path(root):
         upath = root / path
         upaths[str(upath)] = upath
-        return replace(record, source_path=str(upath), base_uri=None)
+        return replace(record, source_path=str(upath))
     # POSIX, as the index stores paths, so one file's rows and decodes match
     resolved = (Path(root) / (path if path != "." else "")).as_posix()
-    return replace(record, source_path=resolved, base_uri=None)
+    return replace(record, source_path=resolved)
 
 
 def _membership_resolver(
@@ -948,13 +948,13 @@ class PatchCatalog:
         out = cls(resolver=resolver, stamps=stamps, presented=presented)
         backend = out.backend
         # Collect and merge every member's records before writing:
-        # write_sources replaces at (base_uri, source_path) grain, so
+        # write_sources replaces at source_path grain, so
         # partial records for the same source — two members selecting
         # different patches of one multi-patch file — must merge into a
         # complete record or the later write would delete the earlier
         # member's patches. Dict insertion order keeps first-occurrence
         # position; the merge keeps last-occurrence metadata.
-        merged: dict[tuple, SourceRecord] = {}
+        merged: dict[str, SourceRecord] = {}
         for catalog in catalogs:
             # a view transfers only the rows it presents; a root transfers
             # all of them, which lets the whole table move as-is
@@ -967,8 +967,8 @@ class PatchCatalog:
                 upaths = resolver.file._upaths
                 records = [_absolutize_record(x, root, upaths) for x in records]
             for record in records:
-                identity = (record.base_uri or "", record.source_path)
-                merged[identity] = _merge_source_records(merged.get(identity), record)
+                path = record.source_path
+                merged[path] = _merge_source_records(merged.get(path), record)
             # only the live entries this member actually transfers ride
             # along; the rest of the registry stays with its own catalog
             member_paths = {record.source_path for record in records}
@@ -1877,12 +1877,12 @@ class PatchCatalog:
             self._invalidate()
         return self
 
-    def remove(self, source_paths: Sequence[str], base_uri: str = "") -> PatchCatalog:
+    def remove(self, source_paths: Sequence[str]) -> PatchCatalog:
         """Remove sources (and their patches) from the catalog."""
         with self._revision.lock:
             self._require_root("remove")
             source_paths = list(source_paths)
-            self.backend.delete_sources(source_paths, base_uri=base_uri)
+            self.backend.delete_sources(source_paths)
             # The live registry is the store for in-memory patches; it must
             # stay in step with the backend rows (pickling rebuilds from it).
             registry = self.resolver.live_entries()

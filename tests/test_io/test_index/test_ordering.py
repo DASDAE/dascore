@@ -200,8 +200,23 @@ class TestSortNonHotCoords:
         firsts = [x.get_coord("station").values[0] for x in srt]
         assert firsts == ["a", "b"]
 
-    def test_hot_coords_still_sort(self):
-        """time/distance keep the cached patches-column path."""
+    def test_sort_distance(self):
+        """Distance sorts through coord_defs: numbers, then text, each in order."""
+        patch = dc.get_example_patch().select(distance=(0, 1), samples=True)
+        time = patch.get_coord("time")
+        span = time.max() - time.min() + time.step
+        firsts = ("q", 5.0, "a", 1.0)
+        patches = [
+            patch.update_coords(
+                distance=np.array([first]), time_min=time.min() + num * span
+            )
+            for num, first in enumerate(firsts)
+        ]
+        ordered = dc.spool(patches).sort("distance")
+        assert [x.get_array("distance")[0] for x in ordered] == [1.0, 5.0, "a", "q"]
+
+    def test_absolute_time_still_sorts(self):
+        """Absolute time keeps the patch rows' column path."""
         p = dc.get_example_patch()
         t = p.get_coord("time")
         p2 = p.update_coords(time_min=t.max() + t.step)

@@ -111,22 +111,6 @@ def _source_units_column(name: str) -> str:
     return f"_{name}_units_source"
 
 
-def _ns(value) -> int | None:
-    """Convert a datetime/timedelta-like envelope value to ns int."""
-    if value is None or pd.isnull(value):
-        return None
-    if isinstance(value, pd.Timedelta | np.timedelta64):
-        return int(pd.Timedelta(value).value)
-    return int(pd.Timestamp(value).value)
-
-
-def _num(value) -> float | None:
-    """Convert a numeric envelope value to float."""
-    if value is None or pd.isnull(value):
-        return None
-    return float(value)
-
-
 def _is_local(path: str) -> bool:
     """Whether a stored path names a local file this process can stat."""
     try:
@@ -781,12 +765,6 @@ def _output_records(
             # "nan" and poison every later np.dtype() of this column.
             dtype=_row_str(row.get("_dtype")),
             data_size=sizes.get(output_id),
-            time_min=_ns(row.get("time_min")),
-            time_max=_ns(row.get("time_max")),
-            time_step=_ns(row.get("time_step")),
-            distance_min=_num(row.get("distance_min")),
-            distance_max=_num(row.get("distance_max")),
-            distance_step=_num(row.get("distance_step")),
             attrs=attrs,
             coords=tuple(coords),
             # Plan attributes are resolved through members, not this row.

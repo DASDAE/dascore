@@ -618,6 +618,31 @@ class TestCoordPivot:
         assert pd.api.types.is_datetime64_dtype(df["time_min"])
         assert df.columns.tolist().count("distance_min") == 1
 
+    def test_fixed_columns_without_the_coordinate(self):
+        """A patch with no time or distance still has their columns, empty."""
+        data = np.zeros((3, 4))
+        coords = {"x": np.arange(3.0), "y": np.arange(4.0)}
+        df = dc.spool([dc.Patch(data=data, coords=coords, dims=("x", "y"))])._df
+        assert df["time_step"].isna().all()
+        assert pd.api.types.is_timedelta64_dtype(df["time_step"])
+        for name in ("distance_min", "distance_max", "distance_step"):
+            assert df[name].isna().all() and df[name].dtype == np.float64
+
+    def test_fixed_columns_follow_each_patch(self):
+        """Beside a patch lacking distance, another's distance range is stated."""
+        patch = dc.get_example_patch()
+        time = patch.get_coord("time")
+        other = patch.select(distance=0, samples=True).squeeze("distance")
+        other = other.drop_coords("distance").update_coords(time_min=time.max() + 1)
+        df = dc.spool([patch, other]).get_contents()
+        distance = patch.get_coord("distance")
+        assert list(df["time_step"]) == [time.step, time.step]
+        assert df["distance_min"].tolist()[0] == distance.min()
+        assert df["distance_step"].tolist()[0] == distance.step
+        assert (
+            df[["distance_min", "distance_max", "distance_step"]].iloc[1].isna().all()
+        )
+
     def test_def_key_columns_private_and_shared(self, backend):
         """_{name}_def_key exists for every coord; shared coords share keys."""
         df = backend.query()

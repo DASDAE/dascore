@@ -86,6 +86,37 @@ class TestStoredShapes:
         ids = {c.data_id for r in records for p in r.patches for c in p.coords}
         assert expected in ids
 
+    def test_patch_rows_hold_only_time_ends(self, dasdae_spool):
+        """
+        Patches keeps no step or distance range; the contents still state them.
+
+        An engine test (rule E) of the index's tables.
+        """
+        backend = dasdae_spool._catalog.backend
+        info = backend._con.execute("PRAGMA table_info(patches)")
+        names = {row[1] for row in info}
+        assert {"time_min", "time_max"} <= names
+        assert not names & {"time_step", "distance_min", "distance_max"}
+        contents = dasdae_spool.get_contents()
+        for patch, (_, row) in zip(dasdae_spool, contents.iterrows(), strict=True):
+            time, distance = patch.get_coord("time"), patch.get_coord("distance")
+            assert row["time_step"] == time.step
+            assert row["distance_min"] == distance.min()
+            assert row["distance_max"] == distance.max()
+            assert row["distance_step"] == distance.step
+
+    def test_row_floor_is_a_meta_data_column(self, dasdae_spool):
+        """
+        The first patch row never handed out is kept in meta_data, not a table.
+
+        An engine test (rule E) of the index's tables.
+        """
+        backend = dasdae_spool._catalog.backend
+        tables = backend._con.execute("SELECT name FROM sqlite_master")
+        assert "patch_row_floor" not in {row[0] for row in tables}
+        rows = backend.query_rows()
+        assert backend.get_metadata()["next_patch_row"] == max(rows) + 1
+
     def test_only_several_patches_need_keys(self, dasdae_spool):
         """A one-patch source stores no key; a two-patch source keeps both."""
         keys = _stored_keys(dasdae_spool)
@@ -195,9 +226,9 @@ class TestSchemaValidation:
         """The column states an invariant every ingest path already keeps."""
         backend = get_backend(tmp_path / "index.sqlite3")
         backend._execute(
-            "INSERT INTO sources (source_row, base_uri, source_path, source_format, "
-            "format_version, mtime_ns, size_bytes, path_attrs, last_indexed_ns, "
-            "ordinal) VALUES (1, '', 'p', 'DASDAE', '1', 0, 0, NULL, 0, 0)"
+            "INSERT INTO sources (source_row, source_path, source_format, "
+            "format_version, mtime_ns, size_bytes, path_attrs, ordinal) "
+            "VALUES (1, 'p', 'DASDAE', '1', 0, 0, NULL, 0)"
         )
         with pytest.raises(sqlite3.IntegrityError, match="dims"):
             backend._execute(

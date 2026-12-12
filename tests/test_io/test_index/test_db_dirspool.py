@@ -74,13 +74,12 @@ class TestDBDirectorySpools:
         A second update with no changes rescans nothing.
 
         A performance guard (rule C): a rescan builds the same index, so the
-        times the sources were indexed at are its witness.
+        patch rows, which a rescan hands out anew, are its witness.
         """
         indexer = db_spool.indexer
-        before = indexer._backend.get_sources()["last_indexed_ns"].max()
+        before = sorted(indexer._backend.query_rows())
         db_spool.update(progress=None)
-        after = indexer._backend.get_sources()["last_indexed_ns"].max()
-        assert before == after
+        assert sorted(indexer._backend.query_rows()) == before
 
 
 class TestUpdateLifecycle:

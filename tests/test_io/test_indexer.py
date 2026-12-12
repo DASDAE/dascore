@@ -417,11 +417,10 @@ class TestUpdate:
         assert len(indexer.update(progress=None)._backend.query_rows()) == 1
 
     def test_noop_update_rescans_nothing(self, basic_indexer):
-        """Unchanged sources are not rescanned."""
-        before = basic_indexer._backend.get_sources()["last_indexed_ns"].max()
+        """Unchanged sources are not rescanned: a rescan gives patches new rows."""
+        before = sorted(basic_indexer._backend.query_rows())
         basic_indexer.update(progress=None)
-        after = basic_indexer._backend.get_sources()["last_indexed_ns"].max()
-        assert before == after
+        assert sorted(basic_indexer._backend.query_rows()) == before
 
     def test_update_with_specific_paths(self, two_patch_directory, tmp_path_factory):
         """Updating with specific paths restricts the rescan."""
@@ -430,30 +429,31 @@ class TestUpdate:
         directory = tmp_path_factory.mktemp("specific_paths") / "data"
         shutil.copytree(two_patch_directory, directory)
         # Whatever indexed the shared directory before left its index in it,
-        # and the timestamps below would then be that run's, not this one's.
+        # and the rows below would then be that run's, not this one's.
         for index in Path(directory).glob(".dascore_index*"):
             index.unlink()
         indexer = DBDirectoryIndexer(directory).update(progress=None)
         files = sorted(indexer.path.rglob("*.hdf5"))
         assert len(files) >= 2
 
-        def _indexed_times():
-            sources = indexer._backend.get_sources().set_index("source_path")
-            return sources["last_indexed_ns"].to_dict()
+        def _patch_rows():
+            """Each source's highest patch row; a rescan hands out new rows."""
+            rows = indexer._backend.query()
+            return rows.groupby("source_path")["_patch_row"].max().to_dict()
 
-        before = _indexed_times()
+        before = _patch_rows()
         for path in files[:2]:
             stat = path.stat()
             os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
 
         first, second = (indexer._rel(path) for path in files[:2])
         indexer.update(paths=[files[0].name], progress=None)
-        after_relative = _indexed_times()
+        after_relative = _patch_rows()
         assert after_relative[first] > before[first]
         assert after_relative[second] == before[second]
 
         indexer.update(paths=[str(files[1])], progress=None)
-        after_absolute = _indexed_times()
+        after_absolute = _patch_rows()
         assert after_absolute[first] == after_relative[first]
         assert after_absolute[second] > after_relative[second]
         indexer.close()
