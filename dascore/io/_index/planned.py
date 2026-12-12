@@ -703,7 +703,7 @@ def _output_records(
         for key in outputs.columns
         if key.startswith("_") and key.endswith("_def_key")
     }
-    base_names |= {"time", "distance"}  # fixed patches-table envelopes
+    base_names |= {"time", "distance"}  # the flat relation always has them
     public = [x for x in outputs.columns if not (x in _NON_ATTR or x.startswith("_"))]
     attr_cache: dict[tuple, list[str]] = {}
     coord_cache: dict[tuple, CoordRecord | None] = {}

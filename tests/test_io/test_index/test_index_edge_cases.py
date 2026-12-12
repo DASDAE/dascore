@@ -541,7 +541,7 @@ class TestAdaptAndBackendBasics:
         back.write_sources(summaries_to_records(make_summaries()))
         before = len(back.query())
 
-        def boom(paths, base_uri=""):
+        def boom(paths):
             raise RuntimeError("simulated failure")
 
         monkeypatch.setattr(back, "_delete_by_paths", boom)
