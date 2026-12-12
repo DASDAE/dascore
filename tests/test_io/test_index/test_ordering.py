@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 
 import dascore as dc
+from dascore.io._index.catalog import PatchCatalog
 from dascore.io._index.indexer import DBDirectoryIndexer
 
 
@@ -159,11 +160,11 @@ class TestIndexVersionRebuild:
 
 
 class TestSortNonHotCoords:
-    """Sorting by coords without patches-table columns (2026-07-18 F3)."""
+    """Sorting by coords the patch rows do not hold (2026-07-18 F3)."""
 
     @pytest.fixture()
     def renamed_spool(self):
-        """Two patches whose time coord is renamed (not a hot column)."""
+        """Two patches whose time coord is renamed (not in the patch rows)."""
         p = dc.get_example_patch().rename_coords(time="event_time")
         t = p.get_coord("event_time")
         span = t.max() - t.min() + t.step
@@ -200,8 +201,33 @@ class TestSortNonHotCoords:
         firsts = [x.get_coord("station").values[0] for x in srt]
         assert firsts == ["a", "b"]
 
-    def test_hot_coords_still_sort(self):
-        """time/distance keep the cached patches-column path."""
+    def test_sort_distance(self):
+        """Distance sorts through coord_defs: numbers, then text, each in order."""
+        patch = dc.get_example_patch().select(distance=(0, 1), samples=True)
+        time = patch.get_coord("time")
+        span = time.max() - time.min() + time.step
+        firsts = ("q", 5.0, "a", 1.0)
+        patches = [
+            patch.update_coords(
+                distance=np.array([first]), time_min=time.min() + num * span
+            )
+            for num, first in enumerate(firsts)
+        ]
+        ordered = dc.spool(patches).sort("distance")
+        assert [x.get_array("distance")[0] for x in ordered] == [1.0, 5.0, "a", "q"]
+
+    def test_sorted_view_outlives_its_coordinate(self):
+        """A view sorted by a coordinate still reads once no patch holds it."""
+        patch = dc.get_example_patch()
+        other = patch.rename_coords(distance="x")
+        catalog = PatchCatalog.from_patches([patch, other])
+        view = catalog.order_by("distance")
+        holder = catalog.to_df()["source_path"].iloc[0]
+        catalog.remove([holder])
+        assert len(view.to_df()) == 1
+
+    def test_absolute_time_still_sorts(self):
+        """Absolute time keeps the patch rows' column path."""
         p = dc.get_example_patch()
         t = p.get_coord("time")
         p2 = p.update_coords(time_min=t.max() + t.step)

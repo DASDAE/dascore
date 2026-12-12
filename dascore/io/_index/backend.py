@@ -37,7 +37,6 @@ from dascore.io._index.ingest import (
     _COORD_DEF_FIELDS,
     CoordRecord,
     SourceRecord,
-    _envelope,
     _runs_by_def,
     assemble_source_records,
     attr_column_name,
@@ -46,6 +45,7 @@ from dascore.io._index.ingest import (
     dump_path_attrs,
     hive_typed_attrs,
     index_runs,
+    time_ends,
 )
 from dascore.io._index.query import (
     MetaRows,
@@ -369,9 +369,7 @@ class SQLiteIndexBackend:
             self._execute(sql if where is None else f"{sql} WHERE {where}")
         self._create_triggers()
         shift = dc.get_config().max_shift
-        row = MetaDataRow(
-            WHAT_IS_THIS, INDEX_VERSION, dc.__version__, 0, 0, "null", shift, 0
-        )
+        row = MetaDataRow(WHAT_IS_THIS, INDEX_VERSION, 0, 0, "null", shift, 0, 1)
         self._bulk_insert("meta_data", MetaDataRow._fields, [row])
 
     def _create_triggers(self) -> None:
@@ -560,26 +558,17 @@ class SQLiteIndexBackend:
         Return the first patch row never handed out.
 
         Catalog views pin patch rows, so a row, once allocated, must never
-        name another patch after its own is deleted. The high-water mark
-        lives in a side table that each writer creates on demand, seeded
-        from the rows present at creation, so older indexes work without a
-        rebuild. Writers call this before deleting any patch. Rows a writer
-        unaware of the table added raise the mark before anything is deleted.
+        name another patch after its own is deleted. The high-water mark is
+        meta_data.next_patch_row. Writers call this before deleting any
+        patch, so rows written straight through SQL raise the mark before
+        anything is deleted.
         """
         self._execute(
-            "CREATE TABLE IF NOT EXISTS patch_row_floor (key INTEGER PRIMARY KEY "
-            "CHECK (key = 0), next_row INTEGER NOT NULL) STRICT"
-        )
-        self._execute(
-            "INSERT OR IGNORE INTO patch_row_floor "
-            "SELECT 0, coalesce(max(patch_row), 0) + 1 FROM patches"
-        )
-        self._execute(
-            "UPDATE patch_row_floor SET next_row = max(next_row, "
+            "UPDATE meta_data SET next_patch_row = max(next_patch_row, "
             "(SELECT coalesce(max(patch_row), 0) + 1 FROM patches))"
         )
-        df = self._fetch_df("SELECT next_row FROM patch_row_floor")
-        return int(df["next_row"].iloc[0])
+        df = self._fetch_df("SELECT next_patch_row FROM meta_data")
+        return int(df["next_patch_row"].iloc[0])
 
     @staticmethod
     def _units_compatible(to_units: str, from_units: str) -> bool:
@@ -732,52 +721,41 @@ class SQLiteIndexBackend:
         rather than inserted one at a time.
         """
         with self._transaction():
-            by_base: dict[str, list[str]] = {}
-            for record in records:
-                by_base.setdefault(record.base_uri or "", []).append(record.source_path)
+            paths = [record.source_path for record in records]
             # Ordering contract: a replaced source keeps its ordinal
             # (first-occurrence position, dict-merge semantics) while new
             # sources append after every existing position. Read both
             # before the delete below discards them.
-            kept_ordinals = self._existing_ordinals(by_base)
+            kept_ordinals = self._existing_ordinals(paths)
             max_df = self._fetch_df("SELECT max(ordinal) AS m FROM sources")
             max_ordinal = max_df["m"].iloc[0]
             next_ordinal = 0 if pd.isnull(max_ordinal) else int(max_ordinal) + 1
             patch_row = first_row = self._patch_row_floor()
-            for base_uri, paths in by_base.items():
-                self._delete_by_paths(paths, base_uri=base_uri)
+            self._delete_by_paths(paths)
             column_map, skip_units = self._ensure_attr_columns(records)
             source_row = self._next_id("sources", "source_row")
-            now = time.time_ns()
             source_rows, patch_rows, link_rows = [], [], []
             defs_needed: dict[str, object] = {}
             attr_groups: dict[tuple[str, ...], list] = {}
             for record in records:
-                identity = (record.base_uri or "", record.source_path)
-                ordinal = kept_ordinals.get(identity)
+                ordinal = kept_ordinals.get(record.source_path)
                 if ordinal is None:
                     ordinal = next_ordinal
                     next_ordinal += 1
                 source_rows.append(
                     (
                         source_row,
-                        record.base_uri or "",
                         record.source_path,
                         record.source_format,
                         record.format_version,
                         record.mtime_ns,
                         record.size_bytes,
                         dump_path_attrs(record.path_attrs),
-                        now,
                         ordinal,
                     )
                 )
                 for patch in record.patches:
-                    # Plans and rebuilt records can carry incomplete or non-time
-                    # hot bounds. Coordinate records are the authority at ingest.
-                    time_min, time_max, time_step = _envelope(
-                        patch.coords, "time", "time"
-                    )
+                    time_min, time_max = time_ends(patch.coords)
                     patch_rows.append(
                         (
                             patch_row,
@@ -788,10 +766,6 @@ class SQLiteIndexBackend:
                             patch.data_size,
                             time_min,
                             time_max,
-                            time_step,
-                            patch.distance_min,
-                            patch.distance_max,
-                            patch.distance_step,
                             int(patch.attrs_complete),
                             patch.attr_dtypes,
                             patch.attr_defaults,
@@ -826,7 +800,7 @@ class SQLiteIndexBackend:
                         )
                     patch_row += 1
                 source_row += 1
-            self._execute("UPDATE patch_row_floor SET next_row = ?", (patch_row,))
+            self._execute("UPDATE meta_data SET next_patch_row = ?", (patch_row,))
             with self._counted_inserts(first_row, patch_row):
                 self._bulk_insert("sources", SourceRow._fields, source_rows)
                 self._bulk_insert("patches", PatchRow._fields, patch_rows)
@@ -844,8 +818,7 @@ class SQLiteIndexBackend:
             # meta_data.last_indexed_ns is the initial-update-complete
             # marker; only mark_initial_update_done (after renumbering
             # succeeds) may set it, or an interruption here would defeat
-            # the reopen recovery path. Per-source timestamps already
-            # live on the sources rows.
+            # the reopen recovery path.
 
     # Batch size for IN (...) parameter lists; SQLite caps bound
     # variables (32766 by default) so large replacements must chunk.
@@ -869,19 +842,18 @@ class SQLiteIndexBackend:
             chunk = items[start : start + batch]
             yield chunk, self._placeholders(len(chunk))
 
-    def _existing_ordinals(self, by_base: dict[str, list[str]]) -> dict:
-        """Map (base_uri, source_path) -> ordinal for already-stored sources."""
-        out: dict[tuple[str, str], int] = {}
-        for base_uri, paths in by_base.items():
-            for chunk, marks in self._iter_in_batches(paths):
-                df = self._fetch_df(
-                    f"SELECT source_path, ordinal FROM sources "
-                    f"WHERE source_path IN ({marks}) AND base_uri = ?",
-                    [*chunk, base_uri],
-                )
-                for path, ordinal in zip(df["source_path"], df["ordinal"], strict=True):
-                    if not pd.isnull(ordinal):
-                        out[(base_uri, path)] = int(ordinal)
+    def _existing_ordinals(self, paths: list[str]) -> dict[str, int]:
+        """Map source_path -> ordinal for already-stored sources."""
+        out: dict[str, int] = {}
+        for chunk, marks in self._iter_in_batches(paths):
+            df = self._fetch_df(
+                f"SELECT source_path, ordinal FROM sources "
+                f"WHERE source_path IN ({marks})",
+                chunk,
+            )
+            for path, ordinal in zip(df["source_path"], df["ordinal"], strict=True):
+                if not pd.isnull(ordinal):
+                    out[path] = int(ordinal)
         return out
 
     def renumber_ordinals_by_time(self) -> None:
@@ -913,9 +885,9 @@ class SQLiteIndexBackend:
                 " AND sources.ordinal IS NOT ranked.rn"
             )
 
-    def _delete_by_paths(self, source_paths: list[str], base_uri: str = "") -> None:
+    def _delete_by_paths(self, source_paths: list[str]) -> None:
         """
-        Delete sources by (base_uri, source_path) identity.
+        Delete sources by path.
 
         The schema declares sources -> patches -> attrs/patch_coords with
         ON DELETE CASCADE and the connection enables foreign keys, so
@@ -925,22 +897,18 @@ class SQLiteIndexBackend:
         if not source_paths:
             return
         for chunk, marks in self._iter_in_batches(source_paths):
-            self._execute(
-                f"DELETE FROM sources WHERE source_path IN ({marks}) AND base_uri = ?",
-                [*chunk, base_uri],
-            )
+            self._execute(f"DELETE FROM sources WHERE source_path IN ({marks})", chunk)
 
-    def delete_sources(self, source_paths: list[str], base_uri: str = "") -> None:
-        """Remove sources (identified by base_uri + path) and dependents."""
+    def delete_sources(self, source_paths: list[str]) -> None:
+        """Remove sources (identified by path) and dependents."""
         with self._transaction():
             self._patch_row_floor()
-            self._delete_by_paths(source_paths, base_uri=base_uri)
+            self._delete_by_paths(source_paths)
 
     def move_sources(
         self,
         moves: dict[str, str],
         new_path_attrs: dict[str, dict[str, str]] | None = None,
-        base_uri: str = "",
     ) -> None:
         """
         Rewrite source paths in place (filesystem renames), atomically.
@@ -962,28 +930,22 @@ class SQLiteIndexBackend:
             # each attr name's (kind, column) rows, read once; per-move
             # dataframe filtering dominated large renames.
             meta = self._attr_rows()
-            now = time.time_ns()
             ids: dict[str, int] = {}
             for chunk, marks in self._iter_in_batches(list(moves)):
                 df = self._fetch_df(
                     f"SELECT source_row, source_path FROM sources "
-                    f"WHERE source_path IN ({marks}) AND base_uri = ?",
-                    [*chunk, base_uri],
+                    f"WHERE source_path IN ({marks})",
+                    chunk,
                 )
                 ids.update(zip(df["source_path"], (int(x) for x in df["source_row"])))
             source_rows = [
-                (
-                    new,
-                    dump_path_attrs(path_attrs.get(old)),
-                    now,
-                    ids[old],
-                )
+                (new, dump_path_attrs(path_attrs.get(old)), ids[old])
                 for old, new in moves.items()
                 if old in ids
             ]
             self._executemany(
-                "UPDATE sources SET source_path = ?, path_attrs = ?, "
-                "last_indexed_ns = ? WHERE source_row = ?",
+                "UPDATE sources SET source_path = ?, path_attrs = ? "
+                "WHERE source_row = ?",
                 source_rows,
             )
             # hive wins: set the str column and clear any other-kind columns
@@ -1261,14 +1223,6 @@ class SQLiteIndexBackend:
             "path_attrs": "_path_attrs",
         }
         out = out.rename(columns=renames)
-        if "base_uri" in out:
-            has_base = out["base_uri"].notna() & (out["base_uri"] != "")
-            out.loc[has_base, "source_path"] = (
-                out.loc[has_base, "base_uri"].str.rstrip("/")
-                + "/"
-                + out.loc[has_base, "source_path"]
-            )
-            out = out.drop(columns=["base_uri"])
         return out.drop(columns=["source_row"], errors="ignore"), new_columns
 
     def _apply_attr_columns(
@@ -1408,8 +1362,8 @@ class SQLiteIndexBackend:
         Add per-coord envelope columns to the flat relation.
 
         Emits {name}_min/{name}_max/{name}_step for every coord in the
-        result beyond the time/distance envelopes already cached on
-        patches (memory-spool parity: chunking on any dim needs these),
+        result beyond the absolute time ends the patch rows hold
+        (memory-spool parity: chunking on any dim needs these),
         plus a private _{name}_def_key column for every coord — the
         globally-stable coordinate identity future chunk/merge grouping
         uses (private so it does not yet participate in merge
@@ -1489,17 +1443,20 @@ class SQLiteIndexBackend:
             stated = out["patch_row"].map(units).astype(object)
             out[f"_{name}_units"] = stated.where(stated.notna(), None)
             kinds = set(group["value_kind"])
-            # time/distance envelopes already live on patches...
-            if name in ("time", "distance"):
-                col = f"{name}_min"
+            # the patch rows state the ends of an absolute time...
+            if name == "time":
                 # ...but relative-time and numeric-time patches leave them
                 # NULL; when the whole result does (#553), or a row's
                 # coordinate states what the patch row cannot (#1639), serve
                 # the coord-link envelopes, each row in its own kind.
-                blank = out[col].isnull() if col in out.columns else None
-                if blank is None or (
-                    not blank.all() and out["patch_row"][blank].map(mins).isna().all()
-                ):
+                blank = out["time_min"].isnull()
+                if not blank.all() and out["patch_row"][blank].map(mins).isna().all():
+                    # the patch rows hold no step; the coordinate rows do
+                    stated = group["_env_step"].where(
+                        group["value_kind"] == "time", None
+                    )
+                    stated = out["patch_row"].map(dict(zip(pids, stated)))
+                    out["time_step"] = stated.astype("timedelta64[ns]")
                     continue
             out[f"{name}_min"] = out["patch_row"].map(mins)
             out[f"{name}_max"] = out["patch_row"].map(maxs)
@@ -1608,10 +1565,8 @@ class SQLiteIndexBackend:
         on the next reads as dimensional there; whether a name is
         associated anywhere is a question about every pair.
         """
-        # `+` keeps SQLite scanning the table, not looking up every row
-        # through idx_pcoords_name.
         sql = (
-            "SELECT DISTINCT +coord_name AS coord_name FROM patch_coords "
+            "SELECT DISTINCT coord_name FROM patch_coords "
             "WHERE coord_dims != coord_name"
         )
         names = self._cached(

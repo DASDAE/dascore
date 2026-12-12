@@ -206,12 +206,6 @@ class PatchRecord:
     dims: str
     dtype: str
     data_size: int | None
-    time_min: int | None
-    time_max: int | None
-    time_step: int | None
-    distance_min: float | None
-    distance_max: float | None
-    distance_step: float | None
     attrs: dict[str, TypedValue] = field(default_factory=dict)
     coords: tuple[CoordRecord, ...] = ()
     # whether ``attrs`` holds every attr the patch defines
@@ -229,7 +223,6 @@ class SourceRecord:
     source_path: str
     source_format: str
     format_version: str
-    base_uri: str | None = None
     mtime_ns: int | None = None
     size_bytes: int | None = None
     path_attrs: dict[str, str] | None = None
@@ -600,21 +593,13 @@ def _coord_record(name: str, summary) -> CoordRecord | None:
     return CoordRecord(value_kind="num", **common)
 
 
-def _envelope(coords: tuple[CoordRecord, ...], name: str, kind: str):
-    """Pull the (min, max, step) envelope for one coord if present."""
+def time_ends(coords: tuple[CoordRecord, ...]) -> tuple[int | None, int | None]:
+    """Return the ns ends of an absolute time coordinate, as patch rows keep them."""
     for rec in coords:
-        if rec.coord_name != name or rec.value_kind != kind:
-            continue
-        # the step of a range only, as the patch rows cache it
-        if kind == "time" and not rec.is_relative:
-            return rec.min_int, rec.max_int, rec.step_int if rec.is_exact else None
-        if kind == "num":
-            return (
-                rec.min_float,
-                rec.max_float,
-                rec.step_float if rec.is_exact else None,
-            )
-    return None, None, None
+        if rec.coord_name == "time" and rec.value_kind == "time":
+            if not rec.is_relative:
+                return rec.min_int, rec.max_int
+    return None, None
 
 
 def patch_record(summary: PatchSummary) -> PatchRecord:
@@ -624,8 +609,6 @@ def patch_record(summary: PatchSummary) -> PatchRecord:
         if (rec := _coord_record(name, csum)) is not None:
             coords.append(rec)
     coords = tuple(coords)
-    time_min, time_max, time_step = _envelope(coords, "time", "time")
-    dist_min, dist_max, dist_step = _envelope(coords, "distance", "num")
     attrs, attrs_complete, attr_dtypes, attr_defaults = _extract_attrs(summary)
     return PatchRecord(
         source_patch_key=normalize_source_patch_key(summary.source_patch_key),
@@ -638,12 +621,6 @@ def patch_record(summary: PatchSummary) -> PatchRecord:
             if summary.shape or (not summary.dims and summary.dtype)
             else None
         ),
-        time_min=time_min,
-        time_max=time_max,
-        time_step=time_step,
-        distance_min=dist_min,
-        distance_max=dist_max,
-        distance_step=dist_step,
         attrs=attrs,
         coords=coords,
         attrs_complete=attrs_complete,
@@ -684,7 +661,6 @@ def _warn_unstored_runs(path: str, summary: PatchSummary) -> None:
 
 def summaries_to_records(
     summaries: list[PatchSummary],
-    base_uri: str | None = None,
     relative_to: str | None = None,
     mtimes_ns: dict[str, int] | None = None,
     sizes_bytes: dict[str, int] | None = None,
@@ -696,13 +672,8 @@ def summaries_to_records(
     ----------
     summaries
         Patch summaries, e.g. from `dc.scan`.
-    base_uri
-        Optional common root persisted with each source (remote spools);
-        source paths are stored relative to it.
     relative_to
-        Optional local spool root: source paths are stored relative to it
-        but the root itself is *not* persisted (local directory spools
-        resolve against their current root, per the design doc).
+        Optional local spool root; source paths are stored relative to it.
     mtimes_ns, sizes_bytes
         Optional maps of source_path -> stat values. A source with no
         value recorded is one nothing can be promised about, so a merge
@@ -715,8 +686,7 @@ def summaries_to_records(
     by_source: dict[str, list[PatchSummary]] = {}
     for summary in summaries:
         by_source.setdefault(str(summary.source_path), []).append(summary)
-    root = base_uri or relative_to
-    root_posix = str(root).replace(os.sep, "/") if root else None
+    root_posix = str(relative_to).replace(os.sep, "/") if relative_to else None
     root_prefix = root_posix.rstrip("/") if root_posix else None
     out = []
     # Names a directory renamed out from under the file which states them,
@@ -765,7 +735,6 @@ def summaries_to_records(
         out.append(
             SourceRecord(
                 source_path=store_path,
-                base_uri=base_uri,
                 source_format=first.source_format,
                 format_version=first.source_version,
                 mtime_ns=(mtimes_ns or {}).get(path),
@@ -904,7 +873,7 @@ def assemble_source_records(
     This is the transfer format for merging catalogs: feeding the result
     to another backend's `write_sources` re-ingests the metadata with
     fresh ids, coord-def deduplication (def keys are preserved), and
-    replace-semantics on (base_uri, source_path) identity. The caller
+    replace-semantics on source_path identity. The caller
     (an index backend's export_records) is responsible for narrowing the
     frames — filtering by patch id belongs in SQL, not here.
     """
@@ -968,7 +937,6 @@ def assemble_source_records(
         out.append(
             SourceRecord(
                 source_path=_py_scalar(src.source_path) or "",
-                base_uri=_py_scalar(src.base_uri) or None,
                 source_format=_py_scalar(src.source_format) or "",
                 format_version=_py_scalar(src.format_version) or "",
                 mtime_ns=_py_scalar(src.mtime_ns),

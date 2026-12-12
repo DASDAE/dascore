@@ -29,7 +29,7 @@ from dascore.exceptions import (
     UnitError,
 )
 from dascore.io._index.ingest import TypedValue, typed_value
-from dascore.io._index.schema import glob_expr, quote
+from dascore.io._index.schema import PatchRow, glob_expr, quote
 from dascore.units import convert_units, get_quantity
 from dascore.utils.misc import glob_to_regex, is_range
 from dascore.utils.misc import stated_units as _normalize_unit
@@ -96,10 +96,15 @@ def _is_collection(value) -> bool:
     return isinstance(value, list | tuple | set | frozenset)
 
 
-# The source path as the flat relation shows it, base URI joined on.
-_SOURCE_PATH_SQL = (
-    "(CASE WHEN COALESCE(s.base_uri, '') = '' THEN s.source_path "
-    "ELSE RTRIM(s.base_uri, '/') || '/' || s.source_path END)"
+# The flat relation's fixed columns the patch rows do not hold. The query
+# states them NULL, in their place, so every row has them; `_pivot_coords`
+# fills them from the coordinate rows.
+_COORD_STATED = "".join(
+    f", NULL AS {quote(x)}"
+    for x in ("time_step", "distance_min", "distance_max", "distance_step")
+)
+_PATCH_COLUMNS = ", ".join(
+    f"p.{quote(x)}{_COORD_STATED if x == 'time_max' else ''}" for x in PatchRow._fields
 )
 
 # Shared join skeleton for the patch relation. The attrs join is 1:1 (one
@@ -335,7 +340,7 @@ def build_attr_clause(
     predicate must be re-applied in pandas (regex).
     """
     rows = attr_meta.named(name)
-    kinds, columns, units = {"str"}, {"str": _SOURCE_PATH_SQL}, {}
+    kinds, columns, units = {"str"}, {"str": "s.source_path"}, {}
     if name not in SOURCE_ATTRS:
         if rows.empty:
             msg = f"{name!r} is not an attribute of any patch in this spool."
@@ -707,7 +712,7 @@ def build_coord_clause(
             branches.append("(" + " AND ".join(sub_clauses) + ")")
             params.extend(sub_params)
         conditions.append("(" + " OR ".join(branches) + ")")
-    # A semi-join the engine can evaluate once (idx_pcoords_name) beats a
+    # A semi-join the engine can evaluate once beats a
     # correlated EXISTS probed per patch row (~2.5x on a 200k-source index).
     where.add(
         "p.patch_row IN (SELECT pc.patch_row FROM patch_coords pc "
@@ -738,8 +743,6 @@ def _build_where(
 
 # typed coord_defs envelope-minimum column per value kind
 _COORD_MIN_COLUMNS = {"num": "min_float", "time": "min_int", "str": "min_str"}
-# the two conventional dims cached as columns on the patches table
-_HOT_COORDS = ("time", "distance")
 
 
 def _order_clause(
@@ -750,8 +753,8 @@ def _order_clause(
 
     ``order_by`` is ``(kind, name, ascending)`` where kind is "attr"
     (an attrs-table column ordered by its typed column) or "coord"
-    (ordered by the coordinate's envelope minimum — the hot patches
-    column when cached, otherwise the linked coord_defs typed minimum).
+    (ordered by the coordinate's envelope minimum — the patch rows' time
+    column for absolute times, otherwise the linked coord_defs typed minimum).
     The ordinal contract supplies the deterministic tiebreak.
     """
     kind, name, ascending = order_by
@@ -759,13 +762,11 @@ def _order_clause(
     params: list = []
     missing_time = ""
     # (expression, parameters) of each sort key
-    if kind == "coord" and name in _HOT_COORDS:
-        column = f"p.{quote(f'{name}_min')}"
+    if kind == "coord" and name == "time":
+        column = "p.time_min"
         rows = coord_meta.named(name)
-        if name == "time" and (
-            any(x != "time" for x in rows["value_kind"]) or any(rows["is_relative"])
-        ):
-            # Only absolute times populate the hot column. Other time
+        if any(x != "time" for x in rows["value_kind"]) or any(rows["is_relative"]):
+            # Only absolute times populate the patch rows' column. Other time
             # coordinate kinds sort by their own minimum after absolute times.
             column = (
                 f"COALESCE({column}, (SELECT "
@@ -798,9 +799,10 @@ def _order_clause(
     # rows without a value sort last regardless of direction (matching
     # the ordinal renumberer's missing-time-last rule); NULLS LAST rather
     # than an IS NULL key, so time order can read idx_patches_time
-    sql = ", ".join(f"{column} {direction} NULLS LAST" for column, _ in keys)
+    # a coordinate no patch states any more leaves no key, only the tiebreak
+    sql = "".join(f"{column} {direction} NULLS LAST, " for column, _ in keys)
     params = [x for _, key_params in keys for x in key_params]
-    return f"ORDER BY {missing_time}{sql}, s.ordinal, p.patch_row", params
+    return f"ORDER BY {missing_time}{sql}s.ordinal, p.patch_row", params
 
 
 def build_sql(
@@ -859,9 +861,9 @@ def build_sql(
         f", a.{quote(col)}" for col in dict.fromkeys(attr_meta.all["column_name"])
     )
     sql = (
-        "SELECT s.source_path, s.base_uri, s.source_format, s.format_version, "
+        "SELECT s.source_path, s.source_format, s.format_version, "
         "s.path_attrs, s.mtime_ns, s.size_bytes, "
-        f"p.*{attr_cols} "
+        f"{_PATCH_COLUMNS}{attr_cols} "
         f"{_FROM}"
         f"WHERE {where.sql} "
         f"{order}"

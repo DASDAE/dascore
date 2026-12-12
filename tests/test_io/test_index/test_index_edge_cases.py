@@ -541,7 +541,7 @@ class TestAdaptAndBackendBasics:
         back.write_sources(summaries_to_records(make_summaries()))
         before = len(back.query())
 
-        def boom(paths, base_uri=""):
+        def boom(paths):
             raise RuntimeError("simulated failure")
 
         monkeypatch.setattr(back, "_delete_by_paths", boom)
@@ -1176,11 +1176,10 @@ class TestIndexerEdges:
             assert len(spool) == 2
         finally:
             spool.indexer.close()
-        # unchanged: second update rescans nothing
-        before = indexer._backend.get_sources()["last_indexed_ns"].max()
+        # unchanged: second update rescans nothing (a rescan gives new rows)
+        before = sorted(indexer._backend.query_rows())
         indexer.update(progress=None)
-        after = indexer._backend.get_sources()["last_indexed_ns"].max()
-        assert before == after
+        assert sorted(indexer._backend.query_rows()) == before
         indexer.close()
 
 
@@ -1239,23 +1238,12 @@ class TestPatchRowsNeverReused:
         assert min(self._rows(back, record.source_path)) > top
         back.close()
 
-    def test_index_without_floor_seeds_it(self, path):
-        """An index written before the floor existed seeds it before deleting."""
-        record = summaries_to_records(make_summaries())[-1]
-        back = get_backend(path)
-        back._execute("DROP TABLE patch_row_floor")
-        top = max(self._rows(back))
-        back.delete_sources([record.source_path])
-        back.write_sources([record])
-        assert min(self._rows(back, record.source_path)) > top
-        back.close()
-
     def test_rows_added_without_the_floor_count(self, path):
-        """Rows a writer unaware of the floor added are not reused once deleted."""
+        """Rows written without moving the floor are not reused once deleted."""
         records = summaries_to_records(make_summaries())
         back = get_backend(path)
-        # an older writer appends a row above the floor without moving it
-        back._execute("UPDATE patch_row_floor SET next_row = 1")
+        # as rows written straight through SQL leave it
+        back._execute("UPDATE meta_data SET next_patch_row = 1")
         top = max(self._rows(back))
         back.delete_sources([records[-1].source_path])
         back.write_sources(records[-1:])
@@ -1420,68 +1408,6 @@ class TestPivotEdge:
         contents = spool.select(time=(time[10], time[40])).get_contents()
         assert contents["time_min"].tolist() == [time[10]]
         assert contents["time_max"].tolist() == [time[40]]
-
-
-class TestCompositeSourceIdentity:
-    """Sources are identified by (base_uri, source_path)."""
-
-    def test_same_path_different_base_coexist(self, tmp_path):
-        """Identical relative paths under different bases don't collide."""
-        base: dict[str, Any] = make_summaries()[0].dump_structured()
-        one = PatchSummary(**base)
-        records_a = summaries_to_records([one], base_uri="s3://bucket-a")
-
-        # base_uri strip only applies when paths share the base; set directly
-        def _rebase(record, base_uri: str):
-            """Rebuild a record under a different base."""
-            # Annotated because merging a str literal in widens the value
-            # type to `Any | str`, which none of the fields accept.
-            fields: dict[str, Any] = {**record.__dict__, "base_uri": base_uri}
-            return type(record)(**fields)
-
-        records_a = [_rebase(r, "s3://bucket-a") for r in records_a]
-        records_b = [_rebase(r, "s3://bucket-b") for r in records_a]
-        back = get_backend(tmp_path / "multi.sqlite3")
-        back.write_sources(records_a)
-        back.write_sources(records_b)
-        df = back.query()
-        assert len(df) == 2
-        prefixes = {p.split("/das/")[0] for p in df["source_path"]}
-        assert prefixes == {"s3://bucket-a", "s3://bucket-b"}
-        # deletion is base-scoped
-        back.delete_sources([records_a[0].source_path], base_uri="s3://bucket-a")
-        df = back.query()
-        assert len(df) == 1
-        assert df["source_path"].iloc[0].startswith("s3://bucket-b")
-        back.close()
-
-    def test_select_source_path_with_base(self, tmp_path):
-        """Exact, glob and regex selectors all match the shown source path."""
-        record = summaries_to_records(make_summaries()[:1])[0]
-        back = get_backend(tmp_path / "base.sqlite3")
-        back.write_sources([dataclasses.replace(record, base_uri="s3://bucket/")])
-        shown = back.query()["source_path"].iloc[0]
-        assert shown.startswith("s3://bucket/") and "//" not in shown[5:]
-        for value in (shown, "s3://bucket/*", re.compile("^s3://bucket/")):
-            df = back.query(Query(attrs={"source_path": value}))
-            assert list(df["source_path"]) == [shown]
-        back.close()
-
-    def test_replacement_is_base_scoped(self, tmp_path):
-        """Rewriting a source under one base leaves the other base alone."""
-        base = make_summaries()[0].dump_structured()
-        one = PatchSummary(**base)
-        rec = summaries_to_records([one])[0]
-        fields_a: dict[str, Any] = {**rec.__dict__, "base_uri": "s3://a"}
-        fields_b: dict[str, Any] = {**rec.__dict__, "base_uri": "s3://b"}
-        rec_a = type(rec)(**fields_a)
-        rec_b = type(rec)(**fields_b)
-        back = get_backend(tmp_path / "scoped.sqlite3")
-        back.write_sources([rec_a, rec_b])
-        assert len(back.query()) == 2
-        back.write_sources([rec_a])  # replace only the s3://a copy
-        assert len(back.query()) == 2
-        back.close()
 
 
 class TestResourceCleanup:
