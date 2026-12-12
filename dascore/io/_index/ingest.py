@@ -673,9 +673,7 @@ def summaries_to_records(
     summaries
         Patch summaries, e.g. from `dc.scan`.
     relative_to
-        Optional local spool root: source paths are stored relative to it
-        but the root itself is *not* persisted (local directory spools
-        resolve against their current root, per the design doc).
+        Optional local spool root; source paths are stored relative to it.
     mtimes_ns, sizes_bytes
         Optional maps of source_path -> stat values. A source with no
         value recorded is one nothing can be promised about, so a merge

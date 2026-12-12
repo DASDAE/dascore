@@ -160,11 +160,11 @@ class TestIndexVersionRebuild:
 
 
 class TestSortNonHotCoords:
-    """Sorting by coords without patches-table columns (2026-07-18 F3)."""
+    """Sorting by coords the patch rows do not hold (2026-07-18 F3)."""
 
     @pytest.fixture()
     def renamed_spool(self):
-        """Two patches whose time coord is renamed (not a hot column)."""
+        """Two patches whose time coord is renamed (not in the patch rows)."""
         p = dc.get_example_patch().rename_coords(time="event_time")
         t = p.get_coord("event_time")
         span = t.max() - t.min() + t.step

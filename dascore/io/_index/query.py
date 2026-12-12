@@ -96,19 +96,15 @@ def _is_collection(value) -> bool:
     return isinstance(value, list | tuple | set | frozenset)
 
 
-# The flat relation's fixed columns the patch rows do not hold: the step of an
-# absolute time coordinate and the envelope of a numeric distance coordinate.
-# The query states them NULL, in their place, so every row has them whether or
-# not its patch has the coordinate; the backend fills them from the coordinate
-# rows (see `_pivot_coords`).
-COORD_STATED_COLUMNS = ("time_step", "distance_min", "distance_max", "distance_step")
-_AFTER = PatchRow._fields.index("time_max") + 1
+# The flat relation's fixed columns the patch rows do not hold. The query
+# states them NULL, in their place, so every row has them; `_pivot_coords`
+# fills them from the coordinate rows.
+_COORD_STATED = "".join(
+    f", NULL AS {quote(x)}"
+    for x in ("time_step", "distance_min", "distance_max", "distance_step")
+)
 _PATCH_COLUMNS = ", ".join(
-    [
-        *(f"p.{quote(x)}" for x in PatchRow._fields[:_AFTER]),
-        *(f"NULL AS {quote(x)}" for x in COORD_STATED_COLUMNS),
-        *(f"p.{quote(x)}" for x in PatchRow._fields[_AFTER:]),
-    ]
+    f"p.{quote(x)}{_COORD_STATED if x == 'time_max' else ''}" for x in PatchRow._fields
 )
 
 # Shared join skeleton for the patch relation. The attrs join is 1:1 (one

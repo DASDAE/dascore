@@ -34,11 +34,8 @@ from typing import NamedTuple, get_args, get_type_hints
 # when an index written by an older dascore would be read wrongly rather
 # than merely incompletely -- including when what a *stored value* means
 # changes, not only when a column does.
-# Version 45 slims the tables: the first patch row never handed out is a
-# meta_data column, not a side table; the patch rows keep only the absolute
-# time envelope (a time step and the distance envelope are read from the
-# coordinate rows); and sources lose their base URI and scan time, meta_data
-# the dascore version, and patch_coords its index on the coordinate name.
+# Version 45 slims the tables: patches keeps only the absolute time ends, the
+# next patch row moves into meta_data, and unused columns and an index go.
 # Version 44 stores the direction of coordinates without a step.
 # Version 43 reads Aragon HDAS netCDF-4 exports as ARAGON_NETCDF, not
 # NETCDF_CF.
@@ -133,8 +130,7 @@ class MetaDataRow(NamedTuple):
     # The most nanoseconds any patch's absolute times span, kept as
     # patch_count is; removing patches leaves it (see _WIDEN_SPAN).
     max_time_span: int
-    # The first patch row never handed out. Catalog views pin patch rows,
-    # so a row must never name another patch once its own is deleted.
+    # The first patch row never handed out (see _patch_row_floor).
     next_patch_row: int
 
 

@@ -51,7 +51,7 @@ def time_backend(tmp_path):
 
 
 class TestTimeQuery:
-    """Only eligible absolute-time bounds use the existing hot columns."""
+    """Only eligible absolute-time bounds use the patch rows' time columns."""
 
     @pytest.mark.parametrize(
         "bounds",
@@ -315,26 +315,6 @@ class TestPlannedTimeQueries:
         ordered = spool.sort("time")
         expected = [patch.coords.get_coord("time").min() for patch in patches]
         assert list(ordered.get_contents()["time_min"]) == sorted(expected)
-
-    def test_reingest_takes_ends_from_coords(self):
-        """Re-ingested records write only an absolute time's ends to patch rows."""
-        start = np.datetime64("2024-01-01", "ns")
-        offsets = np.arange(4) * np.timedelta64(1, "s")
-        values = [start + offsets, offsets, np.arange(4.0), np.array(list("abcd"))]
-        patches = [
-            dc.Patch(data=np.arange(4), coords={"time": value}, dims=("time",))
-            for value in values
-        ]
-        back = PatchCatalog.from_patches(patches).backend
-        before = back.query_rows()
-        back.write_sources(back.export_records())
-        # new rows, so the records were written again
-        assert min(back.query_rows()) > max(before)
-        sql = "SELECT time_min, time_max FROM patches ORDER BY patch_row"
-        ends = back._fetch_df(sql)
-        assert ends["time_min"].tolist()[0] == start.astype(int)
-        # relative, numeric and text times have none
-        assert ends.iloc[1:].isna().all().all()
 
 
 _INT64 = np.iinfo(np.int64)

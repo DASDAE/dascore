@@ -755,7 +755,6 @@ class SQLiteIndexBackend:
                     )
                 )
                 for patch in record.patches:
-                    # the ends of an absolute time coordinate, else NULL
                     time_min, time_max = time_ends(patch.coords)
                     patch_rows.append(
                         (
@@ -1358,34 +1357,14 @@ class SQLiteIndexBackend:
                 out[key] = (*(int(x) for x in exact), int(length))
         return out
 
-    @staticmethod
-    def _state_time_step(out: pd.DataFrame, group: pd.DataFrame):
-        """
-        Fill the relation's fixed time step, in place, from the time links.
-
-        The patch rows hold the ends of an absolute time, not its step. Only
-        a time-valued range has an integer step; `_pivot_coords` restates
-        the row of any other kind.
-        """
-        steps = pd.Series(
-            pd.array(group["step_int"], dtype="Int64"),
-            index=group["patch_row"].to_numpy(),
-        )
-        # the step of a range only
-        steps = steps.where((group["is_exact"] != 0).to_numpy())
-        # reindexing Int64 keeps nanoseconds exact where rows are missing
-        stated = steps.reindex(out["patch_row"].to_numpy()).array
-        out["time_step"] = _ns_to_time(pd.Series(stated, index=out.index), "timedelta")
-
     def _pivot_coords(self, out: pd.DataFrame) -> pd.DataFrame:
         """
         Add per-coord envelope columns to the flat relation.
 
         Emits {name}_min/{name}_max/{name}_step for every coord in the
-        result (memory-spool parity: chunking on any dim needs these),
-        the fixed time step and distance columns the patch rows do not
-        hold among them (see COORD_STATED_COLUMNS), and adds a
-        private _{name}_def_key column for every coord — the
+        result beyond the absolute time ends the patch rows hold
+        (memory-spool parity: chunking on any dim needs these),
+        plus a private _{name}_def_key column for every coord — the
         globally-stable coordinate identity future chunk/merge grouping
         uses (private so it does not yet participate in merge
         compatibility comparisons).
@@ -1464,18 +1443,20 @@ class SQLiteIndexBackend:
             stated = out["patch_row"].map(units).astype(object)
             out[f"_{name}_units"] = stated.where(stated.notna(), None)
             kinds = set(group["value_kind"])
-            # the patch rows state an absolute time...
+            # the patch rows state the ends of an absolute time...
             if name == "time":
-                self._state_time_step(out, group)
-                col = "time_min"
-                # ...but relative-time and numeric-time patches leave it
+                # ...but relative-time and numeric-time patches leave them
                 # NULL; when the whole result does (#553), or a row's
                 # coordinate states what the patch row cannot (#1639), serve
                 # the coord-link envelopes, each row in its own kind.
-                blank = out[col].isnull() if col in out.columns else None
-                if blank is None or (
-                    not blank.all() and out["patch_row"][blank].map(mins).isna().all()
-                ):
+                blank = out["time_min"].isnull()
+                if not blank.all() and out["patch_row"][blank].map(mins).isna().all():
+                    # the patch rows hold no step; the coordinate rows do
+                    stated = group["_env_step"].where(
+                        group["value_kind"] == "time", None
+                    )
+                    stated = out["patch_row"].map(dict(zip(pids, stated)))
+                    out["time_step"] = stated.astype("timedelta64[ns]")
                     continue
             out[f"{name}_min"] = out["patch_row"].map(mins)
             out[f"{name}_max"] = out["patch_row"].map(maxs)
