@@ -127,6 +127,20 @@ class TestAsArrayLike:
         out = asarray_like(np.array([1.0, 2.0]), xps.asarray([1.0]))
         assert backend_name(out) == "array_api_strict"
 
+    @pytest.mark.parametrize("array", [np.arange(3.0)[::-1], np.arange(3.0)[::-1][:1]])
+    def test_negative_strides(self, xps, monkeypatch, array):
+        """Reversed views are copied for libraries refusing them, as torch."""
+        asarray = xps.asarray
+
+        def refusing(array, **kwargs):
+            if isinstance(array, np.ndarray) and min(array.strides) < 0:
+                raise ValueError("negative strides")
+            return asarray(array, **kwargs)
+
+        monkeypatch.setattr(xps, "asarray", refusing)
+        out = asarray_like(array, xps.asarray([1.0]))
+        assert np.array_equal(to_numpy(out), array)
+
 
 class TestPatchBackends:
     """Tests for patches backed by a non-numpy array library."""

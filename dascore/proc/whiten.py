@@ -14,7 +14,12 @@ from dascore.exceptions import ParameterError
 from dascore.proc.basic import Angle
 from dascore.proc.taper import TaperRange, _scale_by
 from dascore.transform.fourier import Dft, Idft, _dft_kernel, _fft_input, _is_complex
-from dascore.utils.array_api import _result_dtype, array_namespace, asarray_like
+from dascore.utils.array_api import (
+    _as_numpy_dtype,
+    _result_dtype,
+    array_namespace,
+    asarray_like,
+)
 from dascore.utils.transformatter import FourierTransformatter
 
 
@@ -169,7 +174,9 @@ class Whiten(PatchProcessor):
             taper = TaperRange(**{fft_dim: freq_range})
             env = taper.get_metadata(out)[1]["env"]
             # At the spectrum's precision, so single precision stays single.
-            plan["env"] = np.asarray(env, dtype=np.finfo(out.dtype).dtype)
+            plan["env"] = np.asarray(
+                env, dtype=np.finfo(_as_numpy_dtype(out.dtype)).dtype
+            )
         # Convert back to time domain if input was in time-domain.
         if transform:
             out, plan["idft"] = Idft().get_metadata(out)

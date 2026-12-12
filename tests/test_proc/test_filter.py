@@ -230,6 +230,15 @@ class TestPassFilter:
         assert out.data.dtype == np.float32
         assert not np.any(pd.isnull(out.data))
 
+    def test_float32_low_corner(self, random_patch):
+        """Single precision data are filtered with double sections, then cast."""
+        patch = self._get_float32_patch(random_patch)
+        out = patch.pass_filter(time=(0.05, None))
+        double = patch.new(data=np.asarray(patch.data, np.float64))
+        expected = double.pass_filter(time=(0.05, None)).data.astype(np.float32)
+        assert out.dtype == np.float32
+        assert np.allclose(out.data, expected, rtol=1e-6, atol=1e-7)
+
     def test_float32_on_another_backend(self, random_patch):
         """Float32 data stay float32 on another backend too, as stated."""
         xp = pytest.importorskip("array_api_strict")
@@ -535,6 +544,22 @@ class TestSavgolFilter:
         axis = random_patch.get_axis("time")
         expected = signal.savgol_filter(random_patch.data, 7, 2, axis=axis)
         assert np.allclose(out.data, expected)
+
+    def test_float32_ends_fit_in_double(self, random_patch):
+        """Single precision ends are fit as double ones, then rounded."""
+        patch = random_patch.new(data=random_patch.data.astype(np.float32))
+        out = patch.savgol_filter(polyorder=8, time=51, samples=True)
+        axis = patch.get_axis("time")
+        double = np.asarray(patch.data, dtype=np.float64)
+        expected = signal.savgol_filter(double, 51, 8, axis=axis)
+        assert out.dtype == np.float32
+        assert np.allclose(out.data, expected.astype(np.float32))
+
+    def test_timedelta_data(self, random_patch):
+        """Durations are filtered as scipy's floats."""
+        data = (random_patch.data * 1e9).astype("timedelta64[ns]")
+        out = random_patch.new(data=data).savgol_filter(2, time=7, samples=True)
+        assert out.dtype == np.float64
 
 
 class TestGaussianFilter:

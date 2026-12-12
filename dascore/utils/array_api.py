@@ -361,6 +361,9 @@ def asarray_like(array: Any, like: Any) -> Any:
     if is_numpy(like):
         return np.asarray(array)
     xp = array_namespace(like)
+    # Some libraries, as torch, refuse negative strides.
+    if isinstance(array, np.ndarray) and any(x < 0 for x in array.strides):
+        array = array.copy()  # A singleton axis's stride counts too.
     return xp.asarray(array, device=device(like))
 
 

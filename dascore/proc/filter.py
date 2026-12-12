@@ -36,7 +36,6 @@ from dascore.units import (
     quant_sequence_to_quant_array,
 )
 from dascore.utils.array_api import (
-    _as_numpy_dtype,
     _double_unless_single,
     _is_single,
     _makes_real_floats,
@@ -178,7 +177,7 @@ class PassFilter(PatchProcessor):
     filtering, bandpass, low pass, high pass, frequency
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     # Loose here and below, so values reach scipy, history and ids as given.
     corners: Any = 4
     zerophase: Any = True
@@ -198,9 +197,8 @@ class PassFilter(PatchProcessor):
         filt_min, filt_max = get_filter_units(arg1, arg2, to_unit=coord_units, dim=dim)
         sr = get_dim_sampling_rate(meta, dim)
         # get nyquist and low/high in terms of nyquist
+        # Double sections even for single data: low corners need them.
         sos = _get_sos(sr, filt_min, filt_max, self.corners)
-        if _as_numpy_dtype(meta.dtype) == np.float32:
-            sos = sos.astype(np.float32, copy=False)
         return meta, {"axis": axis, "sos": sos}
 
     get_dtype = _double_unless_single
@@ -212,7 +210,7 @@ class PassFilter(PatchProcessor):
     def numpy_kernel(self, data, *, axis, sos):
         """Return the data filtered along the axis."""
         apply_sos = sosfiltfilt if self.zerophase else sosfilt
-        # Filtered in double unless native float32, then cast back.
+        # Filtered in double, then cast back.
         out = apply_sos(sos, data, axis=axis)
         return out.astype(self.get_dtype(data.dtype), copy=False)
 
@@ -513,7 +511,7 @@ class SavgolFilter(_WindowFilter):
     >>> filtered_pa_3 = pa.savgol_filter(distance=10, time=0.1, polyorder=4)
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     polyorder: Any
     samples: Any = False
     mode: Any = "interp"
@@ -533,6 +531,9 @@ class SavgolFilter(_WindowFilter):
     def numpy_kernel(self, data, *, size, axes):
         """Return the data filtered along each axis in turn."""
         dtype = self.get_dtype(data.dtype)
+        # scipy fits single precision ends in single, and others in double.
+        if self.mode == "interp" and data.dtype.kind in "fc":
+            data = data.astype(np.result_type(data.dtype, np.float64), copy=False)
         for ax in axes:
             data = np_savgol_filter(
                 x=data,

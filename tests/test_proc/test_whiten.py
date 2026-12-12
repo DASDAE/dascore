@@ -11,6 +11,7 @@ from dascore import get_example_patch
 from dascore.exceptions import ParameterError
 from dascore.proc.whiten import Whiten
 from dascore.units import Hz
+from dascore.utils.array_api import to_numpy
 from dascore.warnings import NumpyFallbackWarning
 
 
@@ -249,6 +250,13 @@ class TestWhitenMetadata:
         out, _ = Whiten(smooth_size=5).get_metadata(patch.drop_data())
         assert out.shape == (300, 2000)
         assert out.dtype == patch.whiten(smooth_size=5).dtype == np.float32
+
+    def test_band_on_another_backend(self, random_patch):
+        """A band's taper is planned at another backend's precision too."""
+        xp = pytest.importorskip("array_api_strict")
+        patch = random_patch.new(data=xp.asarray(random_patch.data))
+        out = patch.whiten(time=(10, 40))
+        assert np.allclose(to_numpy(out.data), random_patch.whiten(time=(10, 40)).data)
 
     @pytest.mark.parametrize("band", [{}, {"time": (10, 40)}])
     @pytest.mark.parametrize("transformed", [False, True])
