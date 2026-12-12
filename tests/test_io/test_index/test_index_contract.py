@@ -622,7 +622,8 @@ class TestCoordPivot:
         """A patch with no time or distance still has their columns, empty."""
         data = np.zeros((3, 4))
         coords = {"x": np.arange(3.0), "y": np.arange(4.0)}
-        df = dc.spool([dc.Patch(data=data, coords=coords, dims=("x", "y"))])._df
+        patch = dc.Patch(data=data, coords=coords, dims=("x", "y"))
+        df = dc.spool([patch]).get_contents()
         assert df["time_step"].isna().all()
         assert pd.api.types.is_timedelta64_dtype(df["time_step"])
         for name in ("distance_min", "distance_max", "distance_step"):
