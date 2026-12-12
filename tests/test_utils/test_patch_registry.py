@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from pydantic import Field
@@ -369,9 +371,11 @@ class TestCallOperationId:
             """Run the script with one body and return its result's data_id."""
             path = tmp_path / f"{name}.py"
             path.write_text(script.format(factor))
-            cmd = [sys.executable, "-I", "-W", "ignore", str(path)]
+            cmd = [sys.executable, "-W", "ignore", str(path)]
+            # The dascore under test, not whichever one is installed.
+            env = dict(os.environ, PYTHONPATH=str(Path(dc.__file__).parents[1]))
             run = subprocess.run(
-                cmd, check=True, timeout=120, capture_output=True, text=True
+                cmd, check=True, timeout=120, capture_output=True, text=True, env=env
             )
             return run.stdout.split()[-1]
 
