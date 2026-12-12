@@ -546,6 +546,12 @@ class TestSavgolFilter:
         assert out.dtype == np.float32
         assert np.allclose(out.data, expected.astype(np.float32))
 
+    def test_timedelta_data(self, random_patch):
+        """Durations are filtered as scipy's floats."""
+        data = (random_patch.data * 1e9).astype("timedelta64[ns]")
+        out = random_patch.new(data=data).savgol_filter(2, time=7, samples=True)
+        assert out.dtype == np.float64
+
 
 class TestGaussianFilter:
     """Test the Gaussian Filter."""

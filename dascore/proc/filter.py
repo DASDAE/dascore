@@ -513,7 +513,7 @@ class SavgolFilter(_WindowFilter):
     >>> filtered_pa_3 = pa.savgol_filter(distance=10, time=0.1, polyorder=4)
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     polyorder: Any
     samples: Any = False
     mode: Any = "interp"
@@ -533,7 +533,8 @@ class SavgolFilter(_WindowFilter):
     def numpy_kernel(self, data, *, size, axes):
         """Return the data filtered along each axis in turn."""
         dtype = self.get_dtype(data.dtype)
-        if self.mode == "interp":  # scipy fits single precision ends in single.
+        # scipy fits single precision ends in single, and others in double.
+        if self.mode == "interp" and data.dtype.kind in "fc":
             data = data.astype(np.result_type(data.dtype, np.float64), copy=False)
         for ax in axes:
             data = np_savgol_filter(
