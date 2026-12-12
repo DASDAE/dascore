@@ -240,9 +240,9 @@ def _coord_record_from_row(
         dtype = _numeric_dtype_str(row.get(f"_{name}_coord_dtype"))
     if isinstance(step, pd.Timedelta):
         step = step.to_timedelta64()
-    if step is not None and not step:
-        # a degenerate (zero) step is not a range; drop it rather than
-        # letting range reconstruction divide by it
+    if step is not None and not step and lo != hi:
+        # a zero step between different ends is not a range; drop it rather
+        # than letting range reconstruction divide by it
         step = None
     # envelope values and the units column are both the coordinate's
     # ORIGINAL spelling, never converted, so reattaching the pivot's
@@ -254,7 +254,8 @@ def _coord_record_from_row(
     if step is not None:
         # lo, hi, and step always share a time kind (or are all floats), but
         # ty unions the branch types and rejects the mixed combinations.
-        span = (hi - lo) / step  # ty: ignore[unsupported-operator]
+        # a zero step is the one sample its equal ends name
+        span = (hi - lo) / step if step else 0  # ty: ignore[unsupported-operator]
         length = round(abs(span)) + 1
     key = row.get(f"_{name}_def_key")
     data_id = def_key_data_id(key)

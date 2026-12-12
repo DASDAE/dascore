@@ -80,6 +80,14 @@ class TestHelpers:
         assert record is not None
         assert record.length is None
 
+    def test_coord_record_zero_step_one_sample(self):
+        """A zero step between equal ends is one sample and keeps its step."""
+        row = {"y_min": 1.5, "y_max": 1.5, "y_step": 0.0}
+        record = _coord_record_from_row(row, "y")
+        assert record is not None
+        assert record.length == 1
+        assert record.step_float == 0.0
+
     def test_coord_record_empty_units_dropped(self):
         """An empty-string units cell normalizes to None (a real step keeps length)."""
         row = {

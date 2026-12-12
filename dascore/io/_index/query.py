@@ -803,9 +803,10 @@ def _order_clause(
     # rows without a value sort last regardless of direction (matching
     # the ordinal renumberer's missing-time-last rule); NULLS LAST rather
     # than an IS NULL key, so time order can read idx_patches_time
-    sql = ", ".join(f"{column} {direction} NULLS LAST" for column, _ in keys)
+    # a coordinate no patch states any more leaves no key, only the tiebreak
+    sql = "".join(f"{column} {direction} NULLS LAST, " for column, _ in keys)
     params = [x for _, key_params in keys for x in key_params]
-    return f"ORDER BY {missing_time}{sql}, s.ordinal, p.patch_row", params
+    return f"ORDER BY {missing_time}{sql}s.ordinal, p.patch_row", params
 
 
 def build_sql(

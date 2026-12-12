@@ -6514,3 +6514,20 @@ class TestChunkTextDistance:
         patch = out[0]
         assert patch.get_array("distance").tolist() == ["a", "b", "c"]
         assert patch.shape == (3, 2 * text_spool[0].shape[1])
+
+
+class TestChunkZeroStep:
+    """A one-sample coordinate with a zero step keeps the step through a merge."""
+
+    @pytest.mark.parametrize("name", ["distance", "y"])
+    @pytest.mark.parametrize("method", ["chunk", "concatenate"])
+    def test_step_stated(self, name, method):
+        """The merged row states the zero step its patch holds."""
+        patch = dc.get_example_patch().select(distance=(0, 1), samples=True)
+        patch = patch.rename_coords(distance=name)
+        patch = patch.update_coords(**{name: dc.get_coord(data=[1.5], step=0)})
+        time = patch.get_coord("time")
+        spool = dc.spool([patch, patch.update_coords(time_min=time.max() + time.step)])
+        out = getattr(spool, method)(time=None)
+        assert out.get_contents()[f"{name}_step"].tolist() == [0.0]
+        assert out[0].get_coord(name).step == 0

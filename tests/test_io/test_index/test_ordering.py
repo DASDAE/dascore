@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 
 import dascore as dc
+from dascore.io._index.catalog import PatchCatalog
 from dascore.io._index.indexer import DBDirectoryIndexer
 
 
@@ -214,6 +215,16 @@ class TestSortNonHotCoords:
         ]
         ordered = dc.spool(patches).sort("distance")
         assert [x.get_array("distance")[0] for x in ordered] == [1.0, 5.0, "a", "q"]
+
+    def test_sorted_view_outlives_its_coordinate(self):
+        """A view sorted by a coordinate still reads once no patch holds it."""
+        patch = dc.get_example_patch()
+        other = patch.rename_coords(distance="x")
+        catalog = PatchCatalog.from_patches([patch, other])
+        view = catalog.order_by("distance")
+        holder = catalog.to_df()["source_path"].iloc[0]
+        catalog.remove([holder])
+        assert len(view.to_df()) == 1
 
     def test_absolute_time_still_sorts(self):
         """Absolute time keeps the patch rows' column path."""
