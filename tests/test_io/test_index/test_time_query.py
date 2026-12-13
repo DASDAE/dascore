@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pickle
-from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -52,7 +51,7 @@ def time_backend(tmp_path):
 
 
 class TestTimeQuery:
-    """Only eligible absolute-time bounds use the existing hot columns."""
+    """Only eligible absolute-time bounds use the patch rows' time columns."""
 
     @pytest.mark.parametrize(
         "bounds",
@@ -316,27 +315,6 @@ class TestPlannedTimeQueries:
         ordered = spool.sort("time")
         expected = [patch.coords.get_coord("time").min() for patch in patches]
         assert list(ordered.get_contents()["time_min"]) == sorted(expected)
-
-    def test_rebuilt_record_bounds(self, time_backend):
-        """Re-ingesting legacy records derives cached bounds from their coordinates."""
-        records = time_backend.export_records()
-        records = [
-            replace(
-                record,
-                patches=tuple(
-                    replace(patch, time_min=0, time_max=3, time_step=1)
-                    for patch in record.patches
-                ),
-            )
-            for record in records
-        ]
-        time_backend.write_sources(records)
-        bounds = (None, np.datetime64("2025-01-01"))
-        assert (
-            time_backend.count(Query(coords={"time": bounds}))
-            == time_backend.count(Query(coords={"reference_time": bounds}))
-            == 2
-        )
 
 
 _INT64 = np.iinfo(np.int64)

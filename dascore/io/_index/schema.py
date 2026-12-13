@@ -34,6 +34,8 @@ from typing import NamedTuple, get_args, get_type_hints
 # when an index written by an older dascore would be read wrongly rather
 # than merely incompletely -- including when what a *stored value* means
 # changes, not only when a column does.
+# Version 45 slims the tables: patches keeps only the absolute time ends, the
+# next patch row moves into meta_data, and unused columns and an index go.
 # Version 44 stores the direction of coordinates without a step.
 # Version 43 reads Aragon HDAS netCDF-4 exports as ARAGON_NETCDF, not
 # NETCDF_CF.
@@ -86,7 +88,7 @@ from typing import NamedTuple, get_args, get_type_hints
 # version 15 stored source coordinate and numeric attribute dtypes.
 # Earlier indexes lack the metadata required for reconstruction and are
 # rebuilt when opened.
-INDEX_VERSION = 44
+INDEX_VERSION = 45
 # Identity string so any tool can sanity-check what it opened.
 WHAT_IS_THIS = "dascore_spool_index"
 
@@ -114,7 +116,8 @@ class MetaDataRow(NamedTuple):
 
     what_is_this: str
     index_version: int
-    dascore_version: str
+    # When a directory index's first update finished: 0 before it does,
+    # and -1 once the index is cleared (see SQLiteIndexBackend.clear).
     last_indexed_ns: int
     # every patch in the index, kept by the counting triggers
     patch_count: int
@@ -127,13 +130,14 @@ class MetaDataRow(NamedTuple):
     # The most nanoseconds any patch's absolute times span, kept as
     # patch_count is; removing patches leaves it (see _WIDEN_SPAN).
     max_time_span: int
+    # The first patch row never handed out (see _patch_row_floor).
+    next_patch_row: int
 
 
 class SourceRow(NamedTuple):
     """A row of the sources table (one scan unit)."""
 
     source_row: int
-    base_uri: str
     source_path: str
     source_format: str
     format_version: str
@@ -145,7 +149,6 @@ class SourceRow(NamedTuple):
     # them and patch loading can stamp them without re-parsing paths
     # (derived/union catalogs absolutize paths, losing the segments).
     path_attrs: str | None
-    last_indexed_ns: int
     # The catalog's explicit ordering contract: patch rows present in
     # (ordinal, patch_row) order. Assigned at ingest (insertion
     # sequence); a replaced source keeps its position while new
@@ -162,8 +165,9 @@ class PatchRow(NamedTuple):
     A row of the patches table.
 
     Frozen structural table; nothing dynamic is ever added here. The
-    time/distance envelopes are cached summaries of the two conventional
-    dims (hot path), not attr promotion.
+    time envelope copies the ends of an absolute time coordinate, which
+    time selections and time order seek (`idx_patches_time`); every other
+    envelope, and each step, is read from the coordinate rows.
     """
 
     patch_row: int
@@ -176,10 +180,6 @@ class PatchRow(NamedTuple):
     data_size: int | None
     time_min: int | None  # epoch ns; NULL for relative-time patches
     time_max: int | None
-    time_step: int | None
-    distance_min: float | None  # original units, as the coord states them
-    distance_max: float | None
-    distance_step: float | None
     # 1 when every attr the patch defines is a column; 0 when ingest had
     # to leave one out (an array, a name a structural column owns), so a
     # row built into a patch would be missing what the file holds.
@@ -374,8 +374,7 @@ TABLE_CONSTRAINTS = MappingProxyType(
         ),
         "sources": (
             "PRIMARY KEY (source_row)",
-            "UNIQUE (base_uri, source_path)",
-            "CHECK (base_uri IS NOT NULL)",
+            "UNIQUE (source_path)",
             "CHECK (source_path IS NOT NULL)",
         ),
         "patches": (
@@ -433,7 +432,6 @@ RESERVED_ATTR_COLUMNS = frozenset(
         "source_path",
         "source_format",
         "format_version",
-        "base_uri",
         "mtime_ns",
         "size_bytes",
         "path_attrs",
@@ -455,7 +453,7 @@ RESERVED_ATTR_COLUMNS = frozenset(
         "sample_count_total",
         "coord_row",
         "def_key",
-        # fixed time/distance envelope columns on the patches table: these
+        # fixed time/distance envelope columns of the flat relation: these
         # exist for every row regardless of the patch's coords, so an attr
         # with one of these names could not be told apart from structural
         # metadata downstream (unlike other coords' envelope columns, which
@@ -518,7 +516,7 @@ SPOOL_LATE_RENAMES = MappingProxyType(
 # Explicit secondary indexes, as (name, table, columns, WHERE clause or
 # None). Every other access path is covered by a PRIMARY KEY or UNIQUE
 # autoindex above — patch_coords(patch_row, coord_name),
-# sources(base_uri, source_path), patches(source_row, source_patch_key),
+# sources(source_path), patches(source_row, source_patch_key),
 # coord_defs(def_key), coord_runs(coord_row, run)
 # — and duplicating them measured ~25% extra file size and slower writes
 # for no query gain. `idx_cdefs_grid` lists the definitions whose grid
@@ -602,7 +600,6 @@ WIDEN_TIME_SPAN = _WIDEN_SPAN.format(
     "WHERE patch_row >= ? AND patch_row < ?)"
 )
 INDEXES = (
-    ("idx_pcoords_name", "patch_coords", "coord_name", None),
     # time selections seek it, bounded by max_time_span, and time order
     # reads it; source_row lets an ordered window join sources from the
     # index alone, which is what gets SQLite to choose it

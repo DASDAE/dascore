@@ -304,15 +304,15 @@ class TestDirectorySpool:
         A store spool's second update does not re-index the store.
 
         A performance guard (rule C): re-indexing builds the same index, so the
-        time the store was indexed at is its witness.
+        patch rows, which a rescan hands out anew, are its witness.
         """
         path = tmp_path / "a.zarr"
         dc.write(zarr_patch, path, "zarr", file_version="2")
         spool = dc.spool(path).update()
-        sources = spool.indexer._backend.get_sources
-        before = sources()["last_indexed_ns"].max()
+        rows = spool.indexer._backend.query_rows
+        before = sorted(rows())
         spool.update()
-        assert sources()["last_indexed_ns"].max() == before
+        assert sorted(rows()) == before
 
     def test_rewrite_under_open_spool(self, zarr_patch, tmp_path):
         """A store rewritten under an open spool is re-indexed on update."""

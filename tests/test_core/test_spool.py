@@ -1147,6 +1147,11 @@ class TestSelectSourcePath:
         out = path_spool.select(source_path="first_1.h5")
         assert list(out.get_contents()["source_path"]) == ["first_1.h5"]
 
+    def test_regex(self, path_spool):
+        """A compiled pattern keeps only the matching file's patch."""
+        out = path_spool.select(source_path=re.compile(r"^sec.*\.h5$"))
+        assert list(out.get_contents()["source_path"]) == ["second_2.h5"]
+
     def test_no_match_is_empty(self, path_spool):
         """A pattern matching no file gives an empty spool."""
         assert len(path_spool.select(source_path="nothing*")) == 0
