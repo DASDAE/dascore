@@ -260,11 +260,12 @@ class Step:
     key
         What a chain compiled with this step is specialized to: the kernel
         and how many kernels had been registered when `key` was first read
-        (it is cached), the operation's class and id, `static`, the shape
-        and dtype of each array in `arrays` (the type of an entry which is
-        not one, and the structure of a container), the contract and what
-        it makes of the boxes, and the shape and dtype the metadata stated.
-        None when the chain is not to be reused.
+        (it is cached), the operation's class and its id without its
+        `runtime_fields`, `static`, the shape and dtype of each array in
+        `arrays` (the type of an entry which is not one, and the structure
+        of a container), the contract and what it makes of the boxes, and
+        the shape and dtype the metadata stated. None when the chain is not
+        to be reused.
     """
 
     processor: Any
@@ -309,16 +310,17 @@ class Step:
 
         The kernel, and how many kernels had been registered when it was
         resolved, since one run inside it, as a window's operation is, may
-        be another since; the operation, by its id; the plan without its
-        arrays, and the shape and dtype of each array; the contract, and
-        what it does with the boxes, which for most is where they are
-        relative to each other and not in the array, so boxes of one shape
-        cut alike along a patch share a key, and for a tiled step the boxes
-        themselves; and the shape and dtype the metadata stated. A backend adds the
-        shape and dtype of the data it is handed. None for a step whose
-        operation has no id, as one holding a patch, or whose plan holds
-        something which is not hashed by its value; its chain is not to be
-        reused.
+        be another since; the operation, by its id without the fields it
+        names in `runtime_fields`, which reach the kernel only through the
+        plan; the plan without its arrays, and the shape and dtype of each
+        array; the contract, and what it does with the boxes, which for most
+        is where they are relative to each other and not in the array, so
+        boxes of one shape cut alike along a patch share a key, and for a
+        tiled step the boxes themselves; and the shape and dtype the
+        metadata stated. A backend adds the shape and dtype of the data it
+        is handed. None for a step whose operation has no id, as one holding
+        a patch outside its `runtime_fields`, or whose plan holds something
+        which is not hashed by its value; its chain is not to be reused.
         """
         contract = self.contract or _EVERYTHING
         try:
@@ -326,7 +328,7 @@ class Step:
                 self.kernel,
                 _REGISTERED[0],
                 type(self.processor),
-                self.processor._identity(),
+                self.processor._identity(type(self.processor).runtime_fields),
                 _frozen(self.static),
                 tuple(_signature(x) for x in self.arrays),
                 _frozen(self.contract),
