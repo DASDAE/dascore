@@ -56,7 +56,7 @@ quarto render dascore/docs
 
 Use `quarto preview dascore/docs` for live editing. Generated HTML is under `dascore/docs/_site/`.
 
-`dascore/docs/_environment` sets `DASCORE_NO_PROGRESS` in the kernel of every page, so no page draws a progress bar. A bar drawn during a render has occasionally left Quarto waiting on a kernel that had already finished.
+`dascore/docs/_environment` sets `DASCORE_NO_PROGRESS` for every page, so none draws a progress bar; a bar has occasionally hung the render.
 
 Edit `scripts/_templates/_quarto.yml` for navigation; `dascore/docs/_quarto.yml` is generated and overwritten. The API sidebar intentionally lists top-level sections rather than every object; `dascore/docs/api/_metadata.yml` assigns unlisted API pages to it.
 

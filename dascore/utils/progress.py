@@ -109,8 +109,7 @@ def track(
             "basic" reduced refresh rate,
             "standard" - the normal progress bar
         can also accept a subclass of rich.progress.Progress.
-        The environment variable DASCORE_NO_PROGRESS, set to any non-empty
-        value, disables the bar whatever this is.
+        A non-empty DASCORE_NO_PROGRESS environment variable disables the bar.
     length
         The number of items, for sequences which cannot report their own.
     min_length
@@ -123,11 +122,8 @@ def track(
     # See: https://github.com/Textualize/rich/issues/1053
     # Rich progress requires a refresh thread, which WebAssembly can't start.
     no_threads = sys.platform in ("emscripten", "wasi")
-    # DASCORE_NO_PROGRESS is the switch for runs nobody watches, such as the
-    # docs build, where drawing a bar has left the renderer waiting forever.
     no_bars = os.environ.get("DASCORE_NO_PROGRESS")
-    off = get_config().debug or no_threads or no_bars
-    if off or not total or progress is None:
+    if get_config().debug or not total or progress is None or no_threads or no_bars:
         yield from sequence
         return
     update = 1.0 if isinstance(progress, str) and progress == "standard" else 5.0
