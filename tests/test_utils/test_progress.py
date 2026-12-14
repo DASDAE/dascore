@@ -80,6 +80,23 @@ class TestProgressBar:
         with config_context(debug=False):
             assert list(track([1, 2, 3], "off_tracker", False)) == [1, 2, 3]
 
+    def test_environment_variable_disables_every_bar(self, monkeypatch):
+        """DASCORE_NO_PROGRESS overrides the level a call asks for."""
+
+        class Unstartable(Progress):
+            """A bar which fails if anything starts it."""
+
+            def start(self):
+                raise AssertionError("the bar should not be drawn")
+
+        bar = Unstartable()
+        monkeypatch.delenv("DASCORE_NO_PROGRESS", raising=False)
+        with config_context(debug=False):
+            with pytest.raises(AssertionError, match="should not be drawn"):
+                list(track([1, 2, 3], "env_tracker", bar))
+            monkeypatch.setenv("DASCORE_NO_PROGRESS", "1")
+            assert list(track([1, 2, 3], "env_tracker", bar)) == [1, 2, 3]
+
     def test_false_disables_the_bar_in_map(self):
         """The off switch has to survive the trip through Spool.map."""
         spool = dc.get_example_spool()

@@ -1,0 +1,4 @@
+# Quarto hands these to the kernel of every page it runs.
+# A progress bar drawn while a page renders has, now and then, left quarto
+# waiting forever on a kernel which had already finished, so none is drawn.
+DASCORE_NO_PROGRESS=1
