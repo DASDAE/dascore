@@ -10,7 +10,7 @@ import pytest
 from rich.progress import Progress
 
 import dascore as dc
-from dascore.config import config_context
+from dascore.config import DascoreConfig, config_context
 from dascore.exceptions import ParameterError
 from dascore.utils.progress import (
     get_progress_instance,
@@ -89,19 +89,22 @@ class TestProgressBar:
         reason="the sdist omits the docs project file",
     )
     def test_docs_build_draws_no_bar(self, monkeypatch):
-        """The docs project's environment file is what turns the bars off."""
+        """A kernel started with the docs project's environment draws no bar."""
 
         def start(self):
             raise AssertionError("a bar was drawn")
 
         environment = _REPO_ROOT / "dascore" / "docs" / "_environment"
         monkeypatch.setattr(Progress, "start", start)
-        with config_context(debug=False):
+        monkeypatch.delenv("DASCORE_NO_PROGRESS", raising=False)
+        # a new config is what a new process starts with
+        with config_context(DascoreConfig()):
             with pytest.raises(AssertionError, match="a bar was drawn"):
                 list(track([1, 2, 3], "docs_tracker"))
-            for line in environment.read_text().splitlines():
-                if line and not line.startswith("#"):
-                    monkeypatch.setenv(*line.split("=", 1))
+        for line in environment.read_text().splitlines():
+            if line and not line.startswith("#"):
+                monkeypatch.setenv(*line.split("=", 1))
+        with config_context(DascoreConfig()):
             assert list(track([1, 2, 3], "docs_tracker")) == [1, 2, 3]
 
     def test_false_disables_the_bar_in_map(self):

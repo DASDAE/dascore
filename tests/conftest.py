@@ -219,11 +219,11 @@ def run_in_threads():
 
 
 @pytest.fixture(autouse=True)
-def use_test_config(monkeypatch):
+def use_test_config():
     """Run tests with debug mode enabled unless overridden locally."""
-    # a test which draws a bar should not depend on the caller's environment
-    monkeypatch.delenv("DASCORE_NO_PROGRESS", raising=False)
-    with _permanent_config(debug=True):
+    # progress is stated so a test which draws a bar does not depend on the
+    # caller's environment
+    with _permanent_config(debug=True, progress=True):
         yield
 
 

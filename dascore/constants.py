@@ -194,8 +194,7 @@ progress
     Controls the progress bar. "standard" produces the standard progress
     bar. "basic" is a simplified version with lower refresh rates, best
     for high-latency environments, and None (or False) disables the
-    progress bar. A non-empty `DASCORE_NO_PROGRESS` environment variable
-    disables every bar.
+    progress bar. `dc.set_config(progress=False)` disables every bar.
 """.strip()
 
 # Options for handling specific warnings. One spelling of "do nothing":
