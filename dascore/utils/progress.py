@@ -109,8 +109,8 @@ def track(
             "basic" reduced refresh rate,
             "standard" - the normal progress bar
         can also accept a subclass of rich.progress.Progress.
-        The environment variable DASCORE_NO_PROGRESS, set to anything,
-        disables the bar whatever this is.
+        The environment variable DASCORE_NO_PROGRESS, set to any non-empty
+        value, disables the bar whatever this is.
     length
         The number of items, for sequences which cannot report their own.
     min_length

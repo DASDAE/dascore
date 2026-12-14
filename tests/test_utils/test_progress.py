@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,6 +18,8 @@ from dascore.utils.progress import (
     track,
     validate_progress_level,
 )
+
+_DOCS = Path(__file__).resolve().parents[2] / "dascore" / "docs"
 
 
 class TestGetTrackLength:
@@ -80,22 +83,34 @@ class TestProgressBar:
         with config_context(debug=False):
             assert list(track([1, 2, 3], "off_tracker", False)) == [1, 2, 3]
 
-    def test_environment_variable_disables_every_bar(self, monkeypatch):
-        """DASCORE_NO_PROGRESS overrides the level a call asks for."""
+    @pytest.fixture()
+    def bars_fail(self, monkeypatch):
+        """Make drawing any bar an error, with debug off."""
 
-        class Unstartable(Progress):
-            """A bar which fails if anything starts it."""
+        def start(self):
+            raise AssertionError("a bar was drawn")
 
-            def start(self):
-                raise AssertionError("the bar should not be drawn")
-
-        bar = Unstartable()
-        monkeypatch.delenv("DASCORE_NO_PROGRESS", raising=False)
+        monkeypatch.setattr(Progress, "start", start)
         with config_context(debug=False):
-            with pytest.raises(AssertionError, match="should not be drawn"):
-                list(track([1, 2, 3], "env_tracker", bar))
-            monkeypatch.setenv("DASCORE_NO_PROGRESS", "1")
-            assert list(track([1, 2, 3], "env_tracker", bar)) == [1, 2, 3]
+            yield
+
+    @pytest.mark.concurrency
+    @pytest.mark.parametrize("level", ["standard", "basic"])
+    def test_environment_variable_disables_every_bar(
+        self, bars_fail, monkeypatch, level
+    ):
+        """DASCORE_NO_PROGRESS overrides the level a call asks for."""
+        with pytest.raises(AssertionError, match="a bar was drawn"):
+            list(track([1, 2, 3], "env_tracker", level))
+        monkeypatch.setenv("DASCORE_NO_PROGRESS", "1")
+        assert list(track([1, 2, 3], "env_tracker", level)) == [1, 2, 3]
+
+    def test_docs_build_draws_no_bar(self, bars_fail, monkeypatch):
+        """The docs project's environment file is what turns the bars off."""
+        for line in (_DOCS / "_environment").read_text().splitlines():
+            if line and not line.startswith("#"):
+                monkeypatch.setenv(*line.split("=", 1))
+        assert list(track([1, 2, 3], "docs_tracker")) == [1, 2, 3]
 
     def test_false_disables_the_bar_in_map(self):
         """The off switch has to survive the trip through Spool.map."""
