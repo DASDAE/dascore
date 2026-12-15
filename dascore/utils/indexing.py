@@ -10,7 +10,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from dascore.core.coords import BaseCoord, BaseNumericCoord, Grid, Labels
+from dascore.core.coords import BaseCoord, BaseNumericCoord, Grid, Labels, _onto_grid
 from dascore.exceptions import ParameterError, UnknownCoordinateError
 from dascore.utils.time import dtype_time_like, to_timedelta64
 
@@ -316,6 +316,11 @@ def label_indexer(
         if value.step == 0:
             raise ValueError("slice step cannot be zero")
         start, stop = compatible(value.start), compatible(value.stop)
+        # a float grid holds its labels within an allowance of those given
+        start, stop = (
+            None if bound is None else _onto_grid(coord, bound)
+            for bound in (start, stop)
+        )
         if (fast := _exact_slice(coord, start, stop, value.step)) is not None:
             return fast
         index, positions = _label_index(coord, (start, stop))
@@ -332,6 +337,10 @@ def label_indexer(
         labels = np.asarray(compatible(labels))
     if np.dtype(coord.dtype).kind == "f":
         labels = labels.astype(coord.dtype)
+        if method is None and tolerance is None:
+            # A float grid restates labels given within its allowance (0.3 is
+            # held as 0.30000000000000004); look up the label the grid holds.
+            labels = np.asarray(_onto_grid(coord, labels), dtype=coord.dtype)
     if tolerance is not None and hasattr(tolerance, "units"):
         # Tolerances are durations even when labels are absolute datetimes.
         if np.dtype(coord.dtype).kind in "mM":

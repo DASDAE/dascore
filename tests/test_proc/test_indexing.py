@@ -204,6 +204,29 @@ class TestSel:
         with pytest.raises(KeyError):
             patch.sel(distance=value)
 
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (0.3, 3.0),
+            ([0.3, 0.1], [3.0, 1.0]),
+            (slice(0.1, 0.3), [1.0, 2.0, 3.0]),
+        ],
+    )
+    def test_float_grid_given_labels(self, value, expected):
+        """Labels given to a float grid are found though it restates them."""
+        x = np.array([0.0, 0.1, 0.2, 0.3, 0.4])
+        patch = dc.Patch(data=np.arange(5.0), coords={"x": x}, dims=("x",))
+        assert patch.get_coord("x")._grid is not None
+        assert 0.3 not in patch.get_array("x")
+        np.testing.assert_array_equal(patch.sel(x=value).data, expected)
+
+    def test_float_grid_missing_label(self):
+        """A label between float grid samples is still not found."""
+        x = np.array([0.0, 0.1, 0.2, 0.3, 0.4])
+        patch = dc.Patch(data=np.arange(5.0), coords={"x": x}, dims=("x",))
+        with pytest.raises(KeyError):
+            patch.sel(x=0.35)
+
     @pytest.mark.parametrize("value", [1, [1, 3, 1], -1, 9])
     @pytest.mark.parametrize("tolerance", [None, 1, 2])
     def test_nearest(self, patch, value, tolerance):
