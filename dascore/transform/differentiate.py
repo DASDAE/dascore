@@ -30,8 +30,8 @@ def _grad_diff(ar, axes, dxs):
 def _findiff_diff(data, axis, order, dx):
     """Use findiff to get differences along specified dimensions."""
     findiff = optional_import("findiff")
-    if not _is_single(data.dtype):
-        # Promoted with a scalar spacing, as findiff did before 0.16.3.
+    if data.dtype.kind in "biuf" and not _is_single(data.dtype):
+        # Widened with a scalar spacing, as stated; findiff 0.16.3 keeps half.
         scalars = [x for x in dx if not is_array(x)]
         data = data.astype(_float_dtype(data.dtype, *scalars), copy=False)
     if len(axis) > 1:
