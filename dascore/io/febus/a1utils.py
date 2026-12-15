@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections import namedtuple
 from collections.abc import Iterator
 
@@ -10,6 +11,7 @@ import numpy as np
 import dascore as dc
 from dascore.core import get_coord, get_coord_manager
 from dascore.core.coordmanager import CoordManager
+from dascore.exceptions import InvalidFiberFileError
 from dascore.io.utils import (
     drop_blank_attrs,
     step_from_rate,
@@ -162,13 +164,18 @@ def _get_block_time(feb):
     return float(_maybe_unpack(np.mean(d_time)))
 
 
-def _flatten_febus_info(fi) -> tuple[_FebusSlice, ...]:
-    """
-    Given a febus file, return a tuple of named tuples with key info.
+def _is_psd(zone, data_name: str) -> bool:
+    """Identify a spectral zone before interpreting its bins as block rows."""
+    # In febus_2.h5 the Source still has the time-domain code [4, 2, 0].
+    # Check the zone itself, and accept a PSD label even without DataDomain.
+    product = data_name.partition("[")[0].strip().casefold()
+    return product == "psd" or np.array_equal(zone.attrs.get("DataDomain"), [4, 3, 13])
 
-    This flattens the iteration nesting to a single layer.
-    """
+
+def _flatten_febus_info(fi, *, warn_skipped: bool = False) -> tuple[_FebusSlice, ...]:
+    """Collect time-series zones. Only metadata reads warn about skipped spectra."""
     out = []
+    spectra = []
     for group_name, group in fi.items():
         for source_name, source in group.items():
             for zone_name, zone in source.items():
@@ -179,10 +186,19 @@ def _flatten_febus_info(fi) -> tuple[_FebusSlice, ...]:
                 possible_ds_names = list(zone.keys())
                 assert len(possible_ds_names) == 1
                 data_name = possible_ds_names[0]
+                if _is_psd(zone, data_name):
+                    spectra.append(zone.name)
+                    continue
                 zlice = _FebusSlice(
                     group, group_name, source, source_name, zone, zone_name, data_name
                 )
                 out.append(zlice)
+    if spectra:
+        msg = f"Unsupported Febus A1 PSD in {', '.join(spectra)}."
+        if not out:
+            raise InvalidFiberFileError(msg)
+        if warn_skipped:
+            warnings.warn(f"{msg} Reading only time-series zones.", stacklevel=2)
     return tuple(out)
 
 
@@ -311,7 +327,7 @@ def _get_febus_coord_manager(feb: _FebusSlice) -> CoordManager:
 
 def _yield_attrs_coords(fi) -> Iterator[tuple[dict, CoordManager, _FebusSlice]]:
     """Scan a febus file, return metadata."""
-    febuses = _flatten_febus_info(fi)
+    febuses = _flatten_febus_info(fi, warn_skipped=True)
     for febus in febuses:
         attr = _get_febus_attrs(febus)
         cm = _get_febus_coord_manager(febus)

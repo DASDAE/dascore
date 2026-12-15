@@ -176,7 +176,7 @@ COMMON_IO_READ_TESTS = {
     DASDAEV2(): (_written(_DASDAE_V2_FILE),),
     DASHDF5(): ("PoroTomo_iDAS_1.h5",),
     Febus1(): ("valencia_febus_example.h5",),
-    Febus2(): ("febus_1.h5", "febus_2.h5"),
+    Febus2(): ("febus_1.h5",),
     FebusBSLH5V1(): ("febusg1_C2_2026-06-03T17.18.13+0200.bsl.h5",),
     FebusMTXH5V1(): ("febus-g1-spectra_C2_2026-06-03T17.28.13+0200.mtx.h5",),
     FebusT1V1(): ("febus_dts.h5", "febus_dts_single_reading.h5"),
@@ -241,6 +241,7 @@ COMMON_IO_WRITE_TESTS = (
 SKIP_DATA_FILES = {
     "brady_hs_DAS_DTS_coords.csv",
     "das_vader_1.jld2",
+    "febus_2.h5",  # PSD only. TestFebusA1PSD checks the unsupported product.
 }
 
 # Vendor-specific attrs the readers add on top of the shared vocabulary

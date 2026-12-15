@@ -3,6 +3,14 @@ Read Febus DAS interrogator formats.
 
 See https://www.febus-optics.com/en/.
 
+A1 spectra
+----------
+The A1 reader handles time series. It skips power spectral density (PSD)
+zones with a warning when a file also contains time series. For a PSD-only
+file, ``read`` raises ``InvalidFiberFileError`` and ``scan`` follows its
+``on_error`` policy. To inspect the stored values, pass the absolute HDF5
+dataset path as ``key`` to ``dc.read_array``.
+
 Interrogator identity
 ---------------------
 A1 files derive ``interrogator.name`` from the source ``Hostname`` (for example,
