@@ -665,6 +665,48 @@ class _Gained(dc.PatchProcessor):
         return data * xp.asarray(unit) * gain * n + offset
 
 
+class _Matched(dc.PatchProcessor):
+    """Add a template patch's sum times a factor, both read from the plan."""
+
+    name = None
+    position_free = True
+    chunk_contract = _each_sample
+    plan_arrays: ClassVar[tuple[str, ...]] = ("factor",)
+    runtime_fields: ClassVar[tuple[str, ...]] = ("template", "factor")
+
+    template: Any = None
+    factor: float = 1.0
+
+    def get_metadata(self, meta):
+        """Return the template's data and the factor."""
+        return meta, {"template": np.asarray(self.template.data), "factor": self.factor}
+
+    def kernel(self, data, *, template, factor):
+        """Return the data plus the template's sum times the factor."""
+        xp = array_namespace(data)
+        return data + xp.sum(xp.asarray(template)) * factor
+
+
+class _KeyedTemplate(_Matched):
+    """The same, with the template a field the key holds."""
+
+    name = None
+    runtime_fields: ClassVar[tuple[str, ...]] = ("factor",)
+
+
+class _Undeclared(_Matched):
+    """The same, declaring no runtime fields."""
+
+    name = None
+    runtime_fields: ClassVar[tuple[str, ...]] = ()
+
+
+def _template(value: float, size: int = 3):
+    """Return a template patch of one value."""
+    data = np.full(size, value)
+    return dc.Patch(data=data, coords={"time": np.arange(size)}, dims=("time",))
+
+
 class _Weighted(dc.PatchProcessor):
     """Multiply by weights, as many as the channel spacing."""
 
@@ -1320,3 +1362,28 @@ class TestRunChain:
             assert second is None
         else:
             assert second is not None and (second == first) is same
+
+    @pytest.mark.parametrize(
+        "value, size, factor, compiles",
+        (
+            (2.0, 3, 1.0, 1),  # another template of the same shape
+            (1.0, 3, 2.0, 1),  # another factor
+            (1.0, 4, 1.0, 2),  # a template of another shape
+        ),
+    )
+    def test_runtime_fields_are_keyed_by_the_plan(self, value, size, factor, compiles):
+        """A field the kernel reads only from the plan is not compiled in."""
+        first = _Matched(template=_template(1.0))
+        second = _Matched(template=_template(value, size), factor=factor)
+        outs = [_values(x(_ramp()).load()) for x in (first, second)]
+        one, two = (x[0].key for x in _Compiling.sections)
+        assert None not in (one, two) and (one == two) is (compiles == 1)
+        assert len(_Compiling.compiled) == compiles
+        assert np.array_equal(outs[1], _rows() + value * size * factor)
+
+    @pytest.mark.parametrize("operation", (_KeyedTemplate, _Undeclared))
+    def test_a_patch_the_key_holds_leaves_no_key(self, operation):
+        """A patch in a field not declared runtime still leaves the step unkeyed."""
+        out = operation(template=_template(1.0))(_ramp()).load()
+        assert _Compiling.sections[0][0].key is None
+        assert np.array_equal(_values(out), _rows() + 3.0)

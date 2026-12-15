@@ -244,6 +244,11 @@ class PatchProcessor(DascoreBaseModel):
     # arrays though they are not, such as a float whose new values should
     # not mean compiling again; see `dascore._lazy.execute.Step`.
     plan_arrays: ClassVar[tuple[str, ...]] = ()
+    # Fields, a patch or anything else, which a kernel reads only from the
+    # plan, never from the processor: a step's key leaves them out, so a
+    # compiled chain is not specialized to their values. A kernel which
+    # reads one from the processor runs a chain compiled for another value.
+    runtime_fields: ClassVar[tuple[str, ...]] = ()
     # How a call is written into history: "full", "method_name" or None.
     history: ClassVar[str | None] = "full"
     # The fields a call may give positionally, in order; None for all.
@@ -354,8 +359,8 @@ class PatchProcessor(DascoreBaseModel):
             return tag
         return _class_name(cls)
 
-    def _inputs(self) -> tuple[dict, list]:
-        """Return the non-default fields, and the patches found among them."""
+    def _inputs(self, without: Sequence[str] = ()) -> tuple[dict, list]:
+        """Return the non-default fields but `without`, and their patches."""
         fields = type(self).model_fields
         # A field which only restates its default is left out, so a field
         # added later does not change the id of every operation before it.
@@ -368,11 +373,13 @@ class PatchProcessor(DascoreBaseModel):
             or fields[name].is_required()
             or (name in self.model_fields_set and not is_default(value, fields[name]))
         }
+        for name in without:
+            given.pop(name, None)
         return extract_patches(given)
 
-    def _operation(self) -> tuple[str, list]:
+    def _operation(self, without: Sequence[str] = ()) -> tuple[str, list]:
         """Return this operation's id, and the patches among its fields."""
-        params, patches = self._inputs()
+        params, patches = self._inputs(without)
         found = _memoized_operation_id(type(self), self.tag, params, self.__version__)
         return found, patches
 
@@ -381,15 +388,23 @@ class PatchProcessor(DascoreBaseModel):
         """Return the id of the tag, version and non-default fields."""
         return self._operation()[0]
 
-    def _identity(self) -> tuple[str, str]:
+    def _identity(self, without: Sequence[str] = ()) -> tuple[str, str]:
         """Return the id this operation has as another's parameter."""
-        found, patches = self._operation()
+        found, patches = self._operation(without)
         if patches:
             # Its id does not say which patches it holds, so an operation
             # given it could not tell two of them apart.
             msg = f"{type(self).__name__} holds a patch, so it has no id of its own."
             raise ParameterError(msg)
         return "operation", found
+
+    def _compared(self) -> tuple[str, tuple[str, ...]]:
+        """Return the operation id and the data ids of the patches it holds."""
+        found, patches = self._operation()
+        ids = tuple(x.attrs.data_id for x in patches)
+        if not all(ids):
+            raise ParameterError("A patch this operation holds has no data_id.")
+        return found, ids
 
     def __eq__(self, other) -> bool:
         """Two processors are equal if they are the same operation."""
@@ -398,15 +413,16 @@ class PatchProcessor(DascoreBaseModel):
         if type(self) is not type(other):
             return False
         try:
-            return self.operation_id == other.operation_id
+            return self._compared() == other._compared()
         except Exception:
-            # A field with no faithful spelling: only itself is surely equal.
+            # A field with no faithful spelling, or a patch with no id:
+            # only itself is surely equal.
             return self is other
 
     def __hash__(self) -> int:
         """Hash a processor the way it compares."""
         try:
-            return hash(self.operation_id)
+            return hash(self._compared())
         except Exception:
             return object.__hash__(self)
 

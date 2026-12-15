@@ -946,6 +946,18 @@ class TestOperationId:
         assert Normalize("x") == Normalize("x", norm="l2")
         assert Normalize("x") != "normalize"
 
+    def test_held_patches_are_compared(self, patch):
+        """Holding other patches, processors differ; one without an id is itself."""
+        first = dc.proc.Correlate(other=patch)
+        assert first == dc.proc.Correlate(other=patch)
+        assert hash(first) == hash(dc.proc.Correlate(other=patch))
+        assert first != dc.proc.Correlate(other=patch * 2)
+        assert hash(first) != hash(dc.proc.Correlate(other=patch * 2))
+        with config_context(patch_provenance="disabled"):
+            unnamed = dc.proc.Correlate(other=patch.abs())
+        assert unnamed == unnamed
+        assert unnamed != dc.proc.Correlate(other=unnamed.other)
+
     def test_another_class_is_another_operation(self):
         """Even one with the same fields."""
 
