@@ -86,7 +86,7 @@ def tau_p(
     Parameters
     ----------
     patch
-        Patch to transform. Has to have dimensions of time and distance.
+        Patch to transform. Has to have dimensions of time and increasing distance.
     velocities
         NumPY array of velocities, in m/s if units are not attached,
         for which to compute slowness (p).
@@ -121,6 +121,9 @@ def tau_p(
         "distance", "time"
     )
     dist = patch_cop.get_coord("distance")
+    if dist.reverse_sorted:
+        msg = 'Distance must be increasing. Use sort_coords("distance") first.'
+        raise ParameterError(msg)
     time = patch_cop.get_coord("time", require_evenly_sampled=True)
     dt = to_float(time.step)
 

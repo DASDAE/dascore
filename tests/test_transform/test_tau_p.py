@@ -84,6 +84,17 @@ class TestTauP:
             p_vals[n_p_vals : 2 * n_p_vals], 1.0 / np.linspace(1500, 5000, 100)
         )
 
+    @pytest.mark.parametrize("distance", [[30.0, 20, 10, 0], [30.0, 19, 10, 0]])
+    def test_decreasing_distance_raises(self, distance):
+        """Uniform and nonuniform kernels both require increasing distance."""
+        patch = dc.Patch(
+            data=np.ones((4, 64)),
+            coords={"distance": distance, "time": np.arange(64) * 0.01},
+            dims=("distance", "time"),
+        )
+        with pytest.raises(ParameterError, match="Distance must be increasing"):
+            patch.tau_p(np.array([100.0, 200.0]))
+
     def test_negative_vel_raises(self, random_patch):
         """Ensures negative velocities raise an error"""
         msg = "Input velocities must be positive."
