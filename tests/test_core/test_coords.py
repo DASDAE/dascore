@@ -1485,6 +1485,17 @@ class TestPartialCoord:
         with pytest.raises(UnitError):
             coord.convert_units("s")
 
+    def test_convert_units_offset_step(self):
+        """A step converts as a difference, without the unit offset."""
+        coord = get_coord(shape=10, step=10, units="degC")
+        assert isinstance(coord, CoordPartial)
+        assert np.isclose(coord.convert_units("degF").step, 18)
+
+    def test_convert_units_time_limits(self):
+        """Time limits keep their units, as on other coordinates."""
+        coord = get_coord(shape=3, start=np.datetime64("2020-01-01"))
+        assert coord.convert_units("ms") == coord
+
     def test_non_coord_eq_self(self, basic_non_coord):
         """Ensure non coords are equal to themselves."""
         assert basic_non_coord == basic_non_coord
