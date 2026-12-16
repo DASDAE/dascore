@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import pytest
 from rich.progress import Progress
 
 import dascore as dc
-from dascore.config import config_context
+from dascore.config import DascoreConfig, config_context
 from dascore.exceptions import ParameterError
 from dascore.utils.progress import (
     get_progress_instance,
@@ -17,6 +18,8 @@ from dascore.utils.progress import (
     track,
     validate_progress_level,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestGetTrackLength:
@@ -79,6 +82,30 @@ class TestProgressBar:
         """False is the other off switch, and iteration is unaffected."""
         with config_context(debug=False):
             assert list(track([1, 2, 3], "off_tracker", False)) == [1, 2, 3]
+
+    @pytest.mark.concurrency
+    @pytest.mark.skipif(
+        not (_REPO_ROOT / "scripts").is_dir(),
+        reason="the sdist omits the docs project file",
+    )
+    def test_docs_build_draws_no_bar(self, monkeypatch):
+        """A kernel started with the docs project's environment draws no bar."""
+
+        def start(self):
+            raise AssertionError("a bar was drawn")
+
+        environment = _REPO_ROOT / "dascore" / "docs" / "_environment"
+        monkeypatch.setattr(Progress, "start", start)
+        monkeypatch.delenv("DASCORE_NO_PROGRESS", raising=False)
+        # a new config is what a new process starts with
+        with config_context(DascoreConfig()):
+            with pytest.raises(AssertionError, match="a bar was drawn"):
+                list(track([1, 2, 3], "docs_tracker"))
+        for line in environment.read_text().splitlines():
+            if line and not line.startswith("#"):
+                monkeypatch.setenv(*line.split("=", 1))
+        with config_context(DascoreConfig()):
+            assert list(track([1, 2, 3], "docs_tracker")) == [1, 2, 3]
 
     def test_false_disables_the_bar_in_map(self):
         """The off switch has to survive the trip through Spool.map."""

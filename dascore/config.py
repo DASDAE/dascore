@@ -171,6 +171,14 @@ class DascoreConfig(BaseModel):
     )
 
     # Progress display.
+    progress: bool = Field(
+        default_factory=lambda: not os.environ.get("DASCORE_NO_PROGRESS"),
+        description=(
+            "Whether progress bars are drawn; False turns every bar off, "
+            "whatever a call asks for. It starts False when the environment "
+            "variable DASCORE_NO_PROGRESS is set, for runs nobody watches."
+        ),
+    )
     progress_basic_refresh_per_second: float = Field(
         default=0.25,
         description="Refresh rate for basic progress display updates.",

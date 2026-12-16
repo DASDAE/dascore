@@ -108,6 +108,7 @@ def track(
             "basic" reduced refresh rate,
             "standard" - the normal progress bar
         can also accept a subclass of rich.progress.Progress.
+        The `progress` config, when False, disables the bar.
     length
         The number of items, for sequences which cannot report their own.
     min_length
@@ -120,7 +121,9 @@ def track(
     # See: https://github.com/Textualize/rich/issues/1053
     # Rich progress requires a refresh thread, which WebAssembly can't start.
     no_threads = sys.platform in ("emscripten", "wasi")
-    if get_config().debug or not total or progress is None or no_threads:
+    config = get_config()
+    off = config.debug or not config.progress or no_threads
+    if off or not total or progress is None:
         yield from sequence
         return
     update = 1.0 if isinstance(progress, str) and progress == "standard" else 5.0

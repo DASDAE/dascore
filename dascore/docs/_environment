@@ -1,0 +1,3 @@
+# Quarto sets these in every page's kernel. A progress bar has, now and
+# then, left quarto waiting on a finished kernel, so none is drawn.
+DASCORE_NO_PROGRESS=1

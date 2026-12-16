@@ -42,6 +42,7 @@ Concurrent contexts do not overwrite one another. `Spool.map` captures the activ
 - `display_max_patches` disables expensive spool summaries above a threshold.
 - `display_html` switches notebook output to text.
 - `display_html_open_lines` sets when HTML sections start folded; `0` folds all sections.
+- `progress=False` turns off every progress bar. It starts off when the environment variable `DASCORE_NO_PROGRESS` is set.
 
 `patch_kind_attrs` affects operators and spool partitioning. Conflicting values prevent combination; missing values act as wildcards for operators but form their own partition in spool operations.
 
