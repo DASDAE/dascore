@@ -3663,12 +3663,11 @@ def save_annotation_set(
         write_document(document, directory / f"{stem}{json_suffix}", "json")
     for stem, payload in tables.items():
         _write_spelled(payload, directory / f"{stem}{suffix}")
-    for stale in superseded:
-        # On a case-insensitive filesystem a shouted name is the file just
-        # written, and unlinking it would take the part with it.
-        if any(_one_file(stale, x) for x in writing):
-            continue
-        stale.unlink(missing_ok=True)
+    # On a case-insensitive filesystem a shouted name is the file just
+    # written, and unlinking it would take the part with it.
+    stale = [x for x in superseded if not any(_one_file(x, y) for y in writing)]
+    for path in stale:
+        path.unlink(missing_ok=True)
     return directory
 
 
