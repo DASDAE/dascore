@@ -1470,6 +1470,13 @@ class TestPartialCoord:
         assert len(out) == 2
         assert isinstance(out, CoordPartial)
 
+    @pytest.mark.parametrize("method", ["set_units", "convert_units"])
+    def test_units_positional(self, basic_non_coord, method):
+        """Units can be given positionally, as on other coordinates."""
+        out = getattr(basic_non_coord, method)("m")
+        assert isinstance(out, CoordPartial)
+        assert out.units == get_quantity("m")
+
     def test_non_coord_eq_self(self, basic_non_coord):
         """Ensure non coords are equal to themselves."""
         assert basic_non_coord == basic_non_coord
