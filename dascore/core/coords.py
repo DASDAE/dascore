@@ -2626,7 +2626,9 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         ends = grid.labels([0, grid.count - 1], self.dtype)
         first, last, step = float(ends[0]), float(ends[1]), grid.step(self.dtype)
         simple = (grid.k0, grid.stride, grid.parent_count) == (0, 1, None)
-        simple = simple and self.dtype == np.float64  # labels python can compute
+        # labels python can compute: float64 terms on a float64 coordinate
+        wide = np.result_type(grid.origin, grid.step_num, 0.0)
+        simple = simple and self.dtype == wide == np.float64
         spacing = (last - first) / max(grid.count - 1, 1) if simple else 0.0
         slack = 2 * _float_allowance(ends, step, self.dtype)
         return first, float(step), slack, spacing, last

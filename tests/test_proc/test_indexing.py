@@ -319,6 +319,15 @@ class TestSel:
             assert np.ravel(patch.sel(x=value).data).tolist() == [19]
         assert patch.select(x=(label, label)).data.tolist() == [19]
 
+    def test_float32_grid_on_float64_coord(self):
+        """A float64 coordinate on a float32 grid finds its own labels."""
+        grid = get_coord(start=np.float32(0), step=np.float32(0.1), shape=(5,))
+        coord = get_coord(runs=grid.runs, dtype="float64")
+        patch = dc.Patch(data=np.arange(5), coords={"x": coord}, dims=("x",))
+        label = patch.get_array("x")[3]
+        for value in (label, [label], slice(label, label)):
+            assert np.ravel(patch.sel(x=value).data).tolist() == [3]
+
     @pytest.mark.parametrize("value", [0.35, [0.1, 0.35]])
     def test_float_grid_missing(self, value):
         """A label between float grid samples is still missing."""
