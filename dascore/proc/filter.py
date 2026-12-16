@@ -778,8 +778,9 @@ class SlopeFilter(PatchProcessor):
         units = getattr(filt, "units", None)
         try:
             # Bound to a new name so the except branch still sees the original
-            # ragged sequence rather than a half-assigned filt.
-            array = np.array(filt)
+            # ragged sequence rather than a half-assigned filt. A quantity's
+            # magnitudes, as numpy would strip its units with warnings.
+            array = np.array(getattr(filt, "magnitude", filt))
         except ValueError:
             array = quant_sequence_to_quant_array(filt)
         filt = array
