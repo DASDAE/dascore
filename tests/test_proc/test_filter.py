@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -792,6 +793,13 @@ class TestSlopeFilter:
 
         assert np.allclose(out1.data, out2.data)
         assert np.allclose(out2.data, out3.data)
+
+    def test_units_without_warnings(self, example_patch):
+        """A quantity filter's units are read, not stripped with warnings."""
+        filt = np.array([1e3, 1.5e3, 5e3, 10e3]) * get_unit("m/s")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            example_patch.slope_filter(filt=filt)
 
     def test_inverted_units(self, example_patch):
         """Ensure units are automatically inverted (eg slowness should work)"""
