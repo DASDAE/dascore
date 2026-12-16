@@ -1058,10 +1058,21 @@ class CoordPartial(BaseCoord):
         """No values to change so update can just call new."""
         return self.new(**kwargs)
 
+    def convert_units(self, units) -> Self:
+        """Convert any known limits, or set units if none exist."""
+        limits = {x: getattr(self, x) for x in ("start", "stop", "step")}
+        if any(dtype_time_like(np.asarray(x)) for x in limits.values()):
+            return self  # time values keep their units, as on other coordinates
+
+        def _convert(value):
+            return convert_units(value, to_units=units, from_units=self.units)
+
+        out = {i: _convert(v) for i, v in limits.items()}
+        out["step"] -= _convert(0)  # a step is a difference; offsets cancel
+        return self.update(units=units, **out)
+
     # Other operations that normally modify data do not in this case.
     update_limits = update
-    set_units = update
-    convert_units = update
 
     def sort(self, reverse=False):
         """Sort dummy array. Does nothing."""

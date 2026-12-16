@@ -26,7 +26,7 @@ from dascore.core.coords import (
     CoordSummary,
     get_coord,
 )
-from dascore.exceptions import CoordError, ParameterError
+from dascore.exceptions import CoordError, ParameterError, UnitError
 from dascore.units import get_quantity, percent
 from dascore.utils.misc import all_close, register_func
 from dascore.utils.time import dtype_time_like, is_datetime64, is_timedelta64, to_float
@@ -1469,6 +1469,32 @@ class TestPartialCoord:
         out = basic_non_coord.update(shape=2)
         assert len(out) == 2
         assert isinstance(out, CoordPartial)
+
+    @pytest.mark.parametrize("method", ["set_units", "convert_units"])
+    def test_units_positional(self, basic_non_coord, method):
+        """Units can be given positionally, as on other coordinates."""
+        out = getattr(basic_non_coord, method)("m")
+        assert isinstance(out, CoordPartial)
+        assert out.units == get_quantity("m")
+
+    def test_convert_units_known_limits(self):
+        """Known limits are converted, and incompatible units are refused."""
+        coord = get_coord(shape=10, start=1000, units="m")
+        out = coord.convert_units("km")
+        assert out.start == 1 and out.units == get_quantity("km")
+        with pytest.raises(UnitError):
+            coord.convert_units("s")
+
+    def test_convert_units_offset_step(self):
+        """A step converts as a difference, without the unit offset."""
+        coord = get_coord(shape=10, step=10, units="degC")
+        assert isinstance(coord, CoordPartial)
+        assert np.isclose(coord.convert_units("degF").step, 18)
+
+    def test_convert_units_time_limits(self):
+        """Time limits keep their units, as on other coordinates."""
+        coord = get_coord(shape=3, start=np.datetime64("2020-01-01"))
+        assert coord.convert_units("ms") == coord
 
     def test_non_coord_eq_self(self, basic_non_coord):
         """Ensure non coords are equal to themselves."""

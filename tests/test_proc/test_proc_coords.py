@@ -238,6 +238,13 @@ class TestCoordsFromDf:
             coord = out.get_coord(char)
             assert coord.units == get_quantity("m")
 
+    def test_units_on_all_nan_column(self, random_patch):
+        """An all-NaN column still gets its units."""
+        dist = random_patch.get_array("distance")
+        df = pd.DataFrame({"distance": dist, "latitude": np.nan})
+        out = random_patch.coords_from_df(df, units={"latitude": "degree"})
+        assert out.get_coord("latitude").units == get_quantity("degree")
+
     def test_no_dim_column_raises(self, random_patch, coord_df):
         """Ensure when no columns overlap with coords an error is raised."""
         bad_df = coord_df.drop(columns="distance")
