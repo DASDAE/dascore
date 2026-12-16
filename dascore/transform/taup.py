@@ -84,8 +84,9 @@ class TauP(PatchProcessor):
         coords = coords.update(distance=slowness).rename_coord(distance="slowness")
         out = meta.new(coords=coords, attrs=attrs)
         out, _ = SetUnits(data_units=None, slowness="s/m", time="s").get_metadata(out)
-        # The uniform loops need distance increasing; others take the labels.
-        uniform = dist.evenly_sampled and dist.step > 0
+        # Chooses code version based on whether distance between channels
+        # is uniform or not
+        uniform = dist.evenly_sampled
         return out, {
             "axes": transpose.get("axes"),
             "uniform": uniform,
@@ -105,6 +106,8 @@ class TauP(PatchProcessor):
         )
 
         data = data if axes is None else np.permute_dims(data, axes)
+        if uniform and distance < 0:  # the uniform loops count from the nearest
+            data, distance = data[::-1], -distance
         func = _jit_taup_uniform if uniform else _jit_taup_general
         # Summed in double, as many channels add up.
         out = func(data, distance, dt, p_vals)[1]

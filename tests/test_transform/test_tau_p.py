@@ -214,6 +214,15 @@ class TestTauP:
             out = patch.isel(distance=order).tau_p(velocities).data
             assert np.allclose(out, expected)
 
+    def test_reversed_grid(self):
+        """A reversed even gather gives the same sums, at the last sample too."""
+        pytest.importorskip("numba")
+        coords = {"distance": np.arange(4) * 0.3, "time": np.arange(16) * 0.01}
+        patch = dc.Patch(data=np.ones((4, 16)), coords=coords, dims=tuple(coords))
+        expected = patch.tau_p(np.array([1.0, 2.0])).data
+        out = patch.isel(distance=[3, 2, 1, 0]).tau_p(np.array([1.0, 2.0])).data
+        assert np.array_equal(out, expected)
+
     def test_time_distance_dim_order(self):
         """Patches ordered (time, distance) transform like their transpose."""
         pytest.importorskip("numba")
