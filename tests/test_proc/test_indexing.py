@@ -310,6 +310,15 @@ class TestSel:
         assert patch.get_coord("x").evenly_sampled
         np.testing.assert_array_equal(patch.sel(x=value).data, expected)
 
+    def test_coarse_float32_grid(self):
+        """Labels a float32 grid rounds to their own sample, not a neighbour."""
+        coord = get_coord(start=np.float32(1e4), step=np.float32(1e-3), shape=(37,))
+        patch = dc.Patch(data=np.arange(37), coords={"x": coord}, dims=("x",))
+        label = patch.get_array("x")[19]
+        for value in (label, [label], slice(label, label)):
+            assert np.ravel(patch.sel(x=value).data).tolist() == [19]
+        assert patch.select(x=(label, label)).data.tolist() == [19]
+
     @pytest.mark.parametrize("value", [0.35, [0.1, 0.35]])
     def test_float_grid_missing(self, value):
         """A label between float grid samples is still missing."""
