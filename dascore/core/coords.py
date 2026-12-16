@@ -1059,12 +1059,15 @@ class CoordPartial(BaseCoord):
         return self.new(**kwargs)
 
     def convert_units(self, units) -> Self:
-        """No values to convert, so just set the units."""
-        return self.update(units=units)
+        """Convert any known limits, or set units if none exist."""
+        limits = {
+            x: convert_units(getattr(self, x), to_units=units, from_units=self.units)
+            for x in ("start", "stop", "step")
+        }
+        return self.update(units=units, **limits)
 
     # Other operations that normally modify data do not in this case.
     update_limits = update
-    set_units = convert_units
 
     def sort(self, reverse=False):
         """Sort dummy array. Does nothing."""

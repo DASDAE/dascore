@@ -26,7 +26,7 @@ from dascore.core.coords import (
     CoordSummary,
     get_coord,
 )
-from dascore.exceptions import CoordError, ParameterError
+from dascore.exceptions import CoordError, ParameterError, UnitError
 from dascore.units import get_quantity, percent
 from dascore.utils.misc import all_close, register_func
 from dascore.utils.time import dtype_time_like, is_datetime64, is_timedelta64, to_float
@@ -1476,6 +1476,14 @@ class TestPartialCoord:
         out = getattr(basic_non_coord, method)("m")
         assert isinstance(out, CoordPartial)
         assert out.units == get_quantity("m")
+
+    def test_convert_units_known_limits(self):
+        """Known limits are converted, and incompatible units are refused."""
+        coord = get_coord(shape=10, start=1000, units="m")
+        out = coord.convert_units("km")
+        assert out.start == 1 and out.units == get_quantity("km")
+        with pytest.raises(UnitError):
+            coord.convert_units("s")
 
     def test_non_coord_eq_self(self, basic_non_coord):
         """Ensure non coords are equal to themselves."""
