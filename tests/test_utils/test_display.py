@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import textwrap
 import time
 import unicodedata
 from decimal import Decimal
@@ -171,6 +172,13 @@ class TestArrayFormatting:
         with config_context(display_array_threshold=3):
             txt = array_to_text(data)
         assert "..." in str(txt)
+
+    @pytest.mark.parametrize("library", ["array_api_strict", "torch"])
+    def test_other_libraries_print_their_own(self, library):
+        """Another library's data print as that library prints them."""
+        data = pytest.importorskip(library).asarray(np.arange(10.0))
+        rendered = str(array_to_text(data))
+        assert rendered.endswith(textwrap.indent(str(data), "   "))
 
     def test_patch_history_threshold_config(self):
         """Patch history formatting should use the configured threshold."""
