@@ -30,7 +30,7 @@ from dascore.config import get_config
 from dascore.constants import dascore_styles
 from dascore.core.interfaces import BaseLazyArray
 from dascore.units import get_quantity, get_quantity_str
-from dascore.utils.array_api import LAZY_BACKEND, backend_name
+from dascore.utils.array_api import LAZY_BACKEND, backend_name, is_numpy
 from dascore.utils.time import to_float
 
 # What a container holds, whatever that is: `_limit_items` takes any of
@@ -1580,11 +1580,14 @@ def array_to_text(data, units=None) -> Text:
         header += Text(", ") + Text(size, dascore_styles["keys"])
     header += Text(")")
     config = get_config()
-    np_str = np.array2string(
-        data,
-        precision=config.display_float_precision,
-        threshold=config.display_array_threshold,
-    )
+    if is_numpy(data):
+        np_str = np.array2string(
+            data,
+            precision=config.display_float_precision,
+            threshold=config.display_array_threshold,
+        )
+    else:  # as its library prints it; numpy's printer would copy it all
+        np_str = str(data)
     numpy_format = textwrap.indent(np_str, "   ")
     return header + Text("\n") + Text(numpy_format)
 

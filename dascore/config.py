@@ -41,11 +41,14 @@ class DascoreConfig(BaseModel):
     # Display and history rendering.
     display_float_precision: int = Field(
         default=3,
-        description="Number of decimal places to show in numeric displays.",
+        description=(
+            "Number of decimal places to show in numeric displays; arrays from "
+            "libraries other than NumPy print as those libraries print them."
+        ),
     )
     display_array_threshold: int = Field(
         default=100,
-        description="Maximum array size to display before summarizing values.",
+        description="Maximum NumPy array size to display before summarizing values.",
     )
     display_patch_history_array_threshold: int = Field(
         default=10,

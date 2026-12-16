@@ -37,7 +37,7 @@ Concurrent contexts do not overwrite one another. `Spool.map` captures the activ
 - `patch_history="disabled"` preserves existing history but stops appending entries.
 - `patch_kind_attrs` selects metadata fields that determine whether patches are compatible; see [Patch compatibility](../notes/patch_compatibility.qmd).
 - `display_float_precision` controls displayed decimals.
-- `display_array_threshold` limits printed array values.
+- `display_array_threshold` limits printed NumPy array values; arrays from other libraries print as those libraries print them.
 - `display_max_items` limits children shown at each representation level.
 - `display_max_patches` disables expensive spool summaries above a threshold.
 - `display_html` switches notebook output to text.
