@@ -98,7 +98,7 @@ These are the only thresholds.
 | `tolerance` warning | 1.5 steps | The released default: a wider seam joined by `tolerance` warns (rule 6). |
 | `dascore.config.sampling_group_tolerance` | 5% | How far the steps of patches in one stretch may differ (rule 6). |
 | `dascore.config.max_index_runs` | 256 | Runs stored per coordinate in the index, and segments that removing samples, a stated step, or a NetCDF or Zarr read may make; past it the labels are one list with no step, with a warning (rules 1, 2). |
-| Float exactness (the float allowance) | max(`_GRID_RTOL` × \|step\|, 4 ulp) | In the stored dtype; float64 holding float32 values counts as float32. Float labels within twice this of a grid are held as it, and a looked-up value within twice this of a grid label is that label. |
+| Float exactness (the float allowance) | max(`_GRID_RTOL` × \|step\|, 4 ulp) | In the stored dtype; float64 holding float32 values counts as float32. Float labels within twice this of a grid are held as it, and a looked-up value within twice this of a grid label is that label, unless twice this reaches half the step, where lookups match exactly. |
 | Fractional steps | ≥ 100 ticks | So an integer array missing one value isn't read as a fractional grid. |
 
 ## Methods that change coordinates
