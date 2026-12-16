@@ -45,7 +45,7 @@ class DascoreConfig(BaseModel):
     )
     display_array_threshold: int = Field(
         default=100,
-        description="Maximum array size to display before summarizing values.",
+        description="Maximum NumPy array size to display before summarizing values.",
     )
     display_patch_history_array_threshold: int = Field(
         default=10,
