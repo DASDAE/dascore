@@ -223,6 +223,13 @@ class TestTauP:
         out = patch.isel(distance=[3, 2, 1, 0]).tau_p(np.array([1.0, 2.0])).data
         assert np.array_equal(out, expected)
 
+    def test_increasing_offsets_unchanged(self):
+        """Uneven increasing distances round as before, at the last sample too."""
+        pytest.importorskip("numba")
+        coords = {"distance": np.array([0.1, 0.2, 0.5]), "time": np.arange(4) * 0.1}
+        patch = dc.Patch(data=np.ones((3, 4)), coords=coords, dims=tuple(coords))
+        assert patch.tau_p(np.array([1.0])).data[0, 0] == 1.0
+
     def test_time_distance_dim_order(self):
         """Patches ordered (time, distance) transform like their transpose."""
         pytest.importorskip("numba")

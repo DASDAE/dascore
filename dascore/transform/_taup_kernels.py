@@ -54,7 +54,7 @@ def _jit_taup_general(data, distance, dt, p_vals):
     taup = np.zeros(shape=(2 * n_slo, nt))
     # Offsets from the nearest and farthest channels, in any channel order.
     ahead = distance - distance.min()
-    behind = distance.max() - distance
+    behind = ahead.max() - ahead
 
     for ip in numba.prange(n_slo):  # noqa  # ty: ignore[unresolved-reference]
         p = p_vals[ip]
