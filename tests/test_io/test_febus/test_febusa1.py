@@ -10,7 +10,12 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import ParameterError, PatchAttributeError
+from dascore.exceptions import (
+    InvalidFiberFileError,
+    ParameterError,
+    PatchAttributeError,
+    ScanError,
+)
 from dascore.io.febus import Febus2
 from dascore.io.febus.a1utils import (
     _flatten_febus_info,
@@ -66,9 +71,7 @@ class TestFebus:
         sampling_rate = np.timedelta64(1, "s") / time.step
         assert np.isclose(sampling_rate, 250)
 
-    @pytest.mark.parametrize(
-        "name", ["valencia_febus_example.h5", "febus_1.h5", "febus_2.h5"]
-    )
+    @pytest.mark.parametrize("name", ["valencia_febus_example.h5", "febus_1.h5"])
     def test_data_type_is_strain_rate(self, name):
         """Scans and reads of both versions spell strain rate as dascore does."""
         path = fetch(name)
@@ -220,10 +223,59 @@ class TestFebus:
             Febus2().read_array(febus_path, (slice(0, 10, 2),), key=key)
 
 
+class TestFebusA1PSD:
+    """Spectral bins must never be trimmed and labelled as time samples."""
+
+    def test_psd_file(self):
+        """The PSD in the registry is detectable but has no time series."""
+        path = fetch("febus_2.h5")
+        assert dc.get_format(path) == ("febus", "2")
+        with pytest.warns(UserWarning, match="Febus A1 PSD"):
+            assert not dc.scan(path)
+        with pytest.raises(ScanError, match="Febus A1 PSD"):
+            dc.scan(path, on_error="raise")
+        with pytest.raises(InvalidFiberFileError, match="Febus A1 PSD"):
+            dc.read(path)
+        with pytest.raises(InvalidFiberFileError, match="Febus A1 PSD"):
+            dc.read_array(path, windows=((0, 5),))
+
+    def test_raw_psd(self):
+        """A dataset path still gives access to all the stored bins."""
+        path = fetch("febus_2.h5")
+        with h5py.File(path) as h5:
+            zone = next(iter(h5.values()))["Source1/Zone1"]
+            data = next(iter(zone.values()))
+            actual = dc.read_array(path, key=data.name)
+            np.testing.assert_array_equal(actual, data[()], strict=True)
+
+    @pytest.mark.parametrize("marker", ["name", "domain"])
+    def test_mixed_zones(self, tmp_path, marker):
+        """Either PSD marker excludes just the spectral zone."""
+        path = tmp_path / "mixed.h5"
+        shutil.copyfile(fetch("febus_1.h5"), path)
+        with h5py.File(path, "r+") as h5, h5py.File(fetch("febus_2.h5")) as psd:
+            source = next(iter(h5.values()))["Source1"]
+            original = next(iter(psd.values()))["Source1/Zone1"]
+            psd.copy(original, source, name="Zone2")
+            zone = source["Zone2"]
+            if marker == "name":
+                del zone.attrs["DataDomain"]
+            else:
+                zone.move(next(iter(zone)), "renamed")
+        with pytest.warns(UserWarning, match="Febus A1 PSD.*Zone2"):
+            summaries = dc.scan(path)
+        with pytest.warns(UserWarning, match="Febus A1 PSD.*Zone2"):
+            patches = dc.read(path)
+        assert len(summaries) == len(patches) == 1
+        assert summaries[0].attrs.zone == patches[0].attrs.zone == "Zone1"
+        expected = dc.read(fetch("febus_1.h5"))[0]
+        np.testing.assert_array_equal(patches[0].data, expected.data)
+
+
 class TestFebusA1Interrogator:
     """A1 Source attrs name the interrogator which wrote the file."""
 
-    @pytest.fixture(scope="class", params=["febus_1.h5", "febus_2.h5"])
+    @pytest.fixture(scope="class", params=["febus_1.h5", "valencia_febus_example.h5"])
     def a1_path(self, request):
         """Paths to A1 files of both schema versions."""
         return fetch(request.param)
@@ -287,6 +339,21 @@ class TestFebusA1TimeStep:
         for coord in self._time_coords(path):
             assert coord.step_exact == Fraction(1, 1024)
 
+    def test_nonzero_extent_without_domain(self, tmp_path):
+        """A nonzero extent alone does not make a zone spectral."""
+        path = tmp_path / "time_series.h5"
+        shutil.copyfile(fetch("febus_1.h5"), path)
+        with h5py.File(path, "r+") as h5:
+            zone = next(iter(h5.values()))["Source1/Zone1"]
+            del zone.attrs["DataDomain"]
+            extent = zone.attrs["Extent"]
+            extent[2:4] += 1
+            zone.attrs["Extent"] = extent
+        expected = dc.read(fetch("febus_1.h5"))[0]
+        actual = dc.read(path)[0]
+        assert actual.get_coord("time") == expected.get_coord("time")
+        np.testing.assert_array_equal(actual.data, expected.data)
+
     def test_sampling_rate(self, tmp_path):
         """An unversioned file's SamplingRate of 1024 Hz is exactly 1/1024 s."""
         path = tmp_path / "rate_1024.h5"
@@ -319,7 +386,6 @@ class TestFebusA1TimeStep:
         """The bundled files keep the exact steps their attrs state."""
         expected = {
             "febus_1.h5": Fraction(1, 40),
-            "febus_2.h5": Fraction(1, 1050),
             "valencia_febus_example.h5": Fraction(1, 250),
         }
         for name, step in expected.items():
