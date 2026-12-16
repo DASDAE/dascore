@@ -20,6 +20,8 @@ xr = pytest.importorskip("xarray")
 # More samples than the address space can hold as labels: expanding such a
 # grid fails at once, as 7 PiB on 64-bit or 8 GiB on 32-bit WebAssembly.
 HUGE = 10**15 if np.intp(0).itemsize == 8 else 1_000_000_007
+# Float labels held as a grid, which returns 0.3 as 0.30000000000000004.
+GRID_LABELS = np.array([0.0, 0.1, 0.2, 0.3, 0.4])
 
 
 def _grid_patch(size, kind, reverse):
@@ -291,6 +293,29 @@ class TestSel:
         """String labels are exact, even when they contain glob characters."""
         with pytest.raises(KeyError):
             patch.sel(component="*")
+
+    @pytest.mark.parametrize(
+        "labels, value, expected",
+        [
+            (GRID_LABELS, 0.3, 0.3),
+            (GRID_LABELS, [0.1, 0.3], [0.1, 0.3]),
+            (GRID_LABELS, slice(0.1, 0.3), [0.1, 0.2, 0.3]),
+            (GRID_LABELS[::-1], slice(0.3, 0.1), [0.3, 0.2, 0.1]),
+            (GRID_LABELS, slice(0.15, 0.35), [0.2, 0.3]),
+        ],
+    )
+    def test_float_grid_labels(self, labels, value, expected):
+        """Labels a float grid was built from find their samples."""
+        patch = dc.Patch(data=labels, coords={"x": labels}, dims=("x",))
+        assert patch.get_coord("x").evenly_sampled
+        np.testing.assert_array_equal(patch.sel(x=value).data, expected)
+
+    @pytest.mark.parametrize("value", [0.35, [0.1, 0.35]])
+    def test_float_grid_missing(self, value):
+        """A label between float grid samples is still missing."""
+        patch = dc.Patch(data=GRID_LABELS, coords={"x": GRID_LABELS}, dims=("x",))
+        with pytest.raises(KeyError):
+            patch.sel(x=value)
 
 
 class TestIntegration:
