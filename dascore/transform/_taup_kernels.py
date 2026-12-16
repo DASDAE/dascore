@@ -52,17 +52,17 @@ def _jit_taup_general(data, distance, dt, p_vals):
     n_slo = p_vals.size
     two_sided_p_vals = np.concatenate((-np.flip(p_vals), p_vals))
     taup = np.zeros(shape=(2 * n_slo, nt))
-    mod_distance = distance - distance[0]
+    # Offsets from the nearest and farthest channels, in any channel order.
+    ahead = distance - distance.min()
+    behind = distance.max() - distance
 
     for ip in numba.prange(n_slo):  # noqa  # ty: ignore[unresolved-reference]
         p = p_vals[ip]
         for tau in range(nt):
             for ix in range(nx):
-                samp_val_pos = tau + p * mod_distance[ix] / dt
+                samp_val_pos = tau + p * ahead[ix] / dt
                 ind_pos = int(samp_val_pos)
-                samp_val_neg = (
-                    tau + p * (mod_distance[-1] - mod_distance[nx - 1 - ix]) / dt
-                )
+                samp_val_neg = tau + p * behind[nx - 1 - ix] / dt
                 ind_neg = int(samp_val_neg)
                 if ind_pos + 1 < nt:
                     taup[ip + n_slo, tau] += (1.0 + ind_pos - samp_val_pos) * data[

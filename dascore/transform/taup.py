@@ -55,7 +55,7 @@ class TauP(PatchProcessor):
     >>> _ = taup_patch.viz.waterfall(ax=ax)
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     velocities: Any
 
     required_dims = ("time", "distance")
@@ -84,9 +84,8 @@ class TauP(PatchProcessor):
         coords = coords.update(distance=slowness).rename_coord(distance="slowness")
         out = meta.new(coords=coords, attrs=attrs)
         out, _ = SetUnits(data_units=None, slowness="s/m", time="s").get_metadata(out)
-        # Chooses code version based on whether distance between channels
-        # is uniform or not
-        uniform = dist.evenly_sampled
+        # The uniform loops need distance increasing; others take the labels.
+        uniform = dist.evenly_sampled and dist.step > 0
         return out, {
             "axes": transpose.get("axes"),
             "uniform": uniform,

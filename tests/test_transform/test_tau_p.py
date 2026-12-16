@@ -197,6 +197,23 @@ class TestTauP:
         n_slo = p_vals.size
         assert np.allclose(fwd[:n_slo], rev[n_slo:][::-1])
 
+    @pytest.mark.parametrize("distance", ([0.0, 10, 20, 30], [0.0, 7, 20, 31]))
+    @pytest.mark.parametrize("order", ([3, 2, 1, 0], [2, 0, 3, 1]))
+    def test_channel_order(self, distance, order):
+        """Reordering channels, with their distances, changes nothing (#1804)."""
+        pytest.importorskip("numba")
+        rng = np.random.default_rng(0)
+        data, velocities = rng.normal(size=(4, 64)), np.array([100.0, 200.0])
+        for dt in (0.01, 0.001):
+            patch = dc.Patch(
+                data=data,
+                coords={"distance": np.array(distance), "time": np.arange(64) * dt},
+                dims=("distance", "time"),
+            )
+            expected = patch.tau_p(velocities).data
+            out = patch.isel(distance=order).tau_p(velocities).data
+            assert np.allclose(out, expected)
+
     def test_time_distance_dim_order(self):
         """Patches ordered (time, distance) transform like their transpose."""
         pytest.importorskip("numba")
