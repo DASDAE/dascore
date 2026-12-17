@@ -71,6 +71,51 @@ class TestUnitInit:
         assert not cache_path.exists()
         assert registry is fake_registry
 
+    @pytest.mark.parametrize(
+        "error", [EOFError(), UnicodeDecodeError("utf-8", b"", 0, 1, "bad")]
+    )
+    def test_damaged_pint_cache_is_rebuilt(self, monkeypatch, tmp_path, error):
+        """A damaged cache file is cleared and the cache built again."""
+        cache_path = tmp_path / "pint-cache"
+        (cache_path / "damaged").mkdir(parents=True)
+        made = []
+
+        def unit_registry(*, cache_folder):
+            """A registry which cannot load while the damaged cache is there."""
+            if cache_path.exists():
+                raise error
+            made.append(cache_folder)
+            return made
+
+        monkeypatch.setattr(units.pint, "UnitRegistry", unit_registry)
+        monkeypatch.setattr(
+            units, "user_cache_path", lambda appname, appauthor: cache_path
+        )
+        assert units._get_unit_registry() is made
+        assert made == [":auto:"]
+
+    def test_unreadable_pint_cache_is_skipped(self, monkeypatch, tmp_path):
+        """
+        A cache which cannot be loaded or even found is not used at all.
+        """
+        made = []
+
+        def no_cache_folder(appname, appauthor):
+            """A platform without a cache folder."""
+            raise OSError("no cache folder")
+
+        def unit_registry(*, cache_folder):
+            """A registry whose cache never loads."""
+            if cache_folder is not None:
+                raise EOFError
+            made.append(cache_folder)
+            return made
+
+        monkeypatch.setattr(units.pint, "UnitRegistry", unit_registry)
+        monkeypatch.setattr(units, "user_cache_path", no_cache_folder)
+        assert units._get_unit_registry() is made
+        assert made == [None]
+
     def test_time(self):
         """Tests for time units."""
         sec = dc.get_unit("s")
