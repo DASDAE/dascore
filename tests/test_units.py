@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -71,32 +74,32 @@ class TestUnitInit:
         assert not cache_path.exists()
         assert registry is fake_registry
 
-    @pytest.mark.parametrize(
-        "error", [EOFError(), UnicodeDecodeError("utf-8", b"", 0, 1, "bad")]
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="sets pint's cache folder through XDG"
     )
-    def test_damaged_pint_cache_is_rebuilt(self, monkeypatch, tmp_path, error):
-        """A damaged cache file is cleared and the cache built again."""
-        cache_path = tmp_path / "pint-cache"
-        (cache_path / "damaged").mkdir(parents=True)
-        made = []
+    def test_damaged_pint_cache_is_rebuilt(self, tmp_path):
+        """A truncated cache file neither stops the import nor the next one."""
+        env = dict(os.environ, XDG_CACHE_HOME=str(tmp_path))
+        code = 'import dascore; print(dascore.get_unit("s"))'
 
-        def unit_registry(*, cache_folder):
-            """A registry which cannot load while the damaged cache is there."""
-            if cache_path.exists():
-                raise error
-            made.append(cache_folder)
-            return made
+        def run():
+            command = [sys.executable, "-c", code]
+            return subprocess.run(command, env=env, capture_output=True, text=True)
 
-        monkeypatch.setattr(units.pint, "UnitRegistry", unit_registry)
-        monkeypatch.setattr(
-            units, "user_cache_path", lambda appname, appauthor: cache_path
-        )
-        assert units._get_unit_registry() is made
-        assert made == [":auto:"]
+        assert run().returncode == 0  # fills the cache
+        cached = max(tmp_path.rglob("*.pickle"), key=lambda x: x.stat().st_size)
+        cached.write_bytes(cached.read_bytes()[:100])
+        for _ in range(2):
+            out = run()
+            assert out.returncode == 0, out.stderr
+            assert out.stdout.strip() == "s"
 
     def test_unreadable_pint_cache_is_skipped(self, monkeypatch, tmp_path):
         """
         A cache which cannot be loaded or even found is not used at all.
+
+        Internal: a regression no public call reproduces, as it needs a cache
+        damaged again between two loads and a platform without a cache folder.
         """
         made = []
 
