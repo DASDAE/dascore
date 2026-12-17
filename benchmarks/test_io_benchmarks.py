@@ -26,6 +26,11 @@ def get_test_file_paths():
     return out
 
 
+# Registry files a read refuses on purpose: a Febus A1 file holding only
+# power spectral density, which is not a time series.
+UNREADABLE = frozenset({"febus_2.h5"})
+
+
 # Benchmarked one file at a time so a regression in a single reader is visible
 # rather than averaged away by the whole-registry benchmarks below. Chosen to
 # cover distinct reader strategies: record-framed protobuf, HDF5, SEG-Y, and a
@@ -157,8 +162,10 @@ class TestIOBenchmarks:
 
     @pytest.mark.benchmark
     def test_read(self, test_file_paths):
-        """Time for basic reading of all datafiles."""
-        for path in test_file_paths.values():
+        """Time for basic reading of all readable datafiles."""
+        for name, path in test_file_paths.items():
+            if name in UNREADABLE:
+                continue
             with suppress(DependencyError):
                 dc.read(path)[0]
 
