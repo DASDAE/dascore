@@ -579,7 +579,8 @@ class TestScopedUpdate:
         """A rename inside the scope is a move, not a rescan."""
         live = archive.path / "live"
         (live / "a.h5").rename(live / "c.h5")
-        monkeypatch.setattr(dc, "scan", lambda *a, **k: pytest.fail("rescanned"))
+        fiber_io = type(FiberIO.manager.get_fiberio(format="DASDAE", version="2"))
+        monkeypatch.setattr(fiber_io, "scan", lambda *a, **k: pytest.fail("rescanned"))
         archive.update(paths=["live"], progress=None)
         assert self._sources(archive) == {"live/c.h5", "old/a.h5"}
 

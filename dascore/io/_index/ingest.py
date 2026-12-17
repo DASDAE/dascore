@@ -664,6 +664,8 @@ def summaries_to_records(
     relative_to: str | None = None,
     mtimes_ns: dict[str, int] | None = None,
     sizes_bytes: dict[str, int] | None = None,
+    *,
+    overridden: dict[str, str] | None = None,
 ) -> list[SourceRecord]:
     """
     Group patch summaries by source and convert to SourceRecords.
@@ -678,6 +680,10 @@ def summaries_to_records(
         Optional maps of source_path -> stat values. A source with no
         value recorded is one nothing can be promised about, so a merge
         reading its windows from the index refuses to.
+    overridden
+        Optional map the file attrs hive path segments override are added
+        to (name -> one path), for a caller converting in batches to report
+        once with `warn_path_overrides`; without it this call warns.
     """
     # Group by the original (OS-native) source path so the mtimes_ns /
     # sizes_bytes maps, which the caller keys by that same path, still
@@ -695,7 +701,8 @@ def summaries_to_records(
     # headers is worth hearing about once. Only sources being scanned are
     # compared -- a detected move rewrites the stored attrs without
     # reopening the file, so what the file itself says is not on hand.
-    overridden: dict[str, str] = {}
+    collect = overridden is not None
+    overridden = {} if overridden is None else overridden
     for path, group in by_source.items():
         first = group[0]
         patches = []
@@ -743,15 +750,22 @@ def summaries_to_records(
                 patches=tuple(patches),
             )
         )
-    if overridden:
-        shown = ", ".join(f"{k!r} (e.g. {v!r})" for k, v in sorted(overridden.items()))
-        msg = (
-            f"Hive-style path segments override attrs the files themselves "
-            f"state: {shown}. The path wins, which is how a directory rename "
-            "corrects metadata; check the layout if that was not intended."
-        )
-        warnings.warn(msg, UserWarning, stacklevel=2)
+    if not collect:
+        warn_path_overrides(overridden, stacklevel=3)
     return out
+
+
+def warn_path_overrides(overridden: dict[str, str], stacklevel: int = 2) -> None:
+    """Warn once about the file attrs hive path segments override, if any."""
+    if not overridden:
+        return
+    shown = ", ".join(f"{k!r} (e.g. {v!r})" for k, v in sorted(overridden.items()))
+    msg = (
+        f"Hive-style path segments override attrs the files themselves "
+        f"state: {shown}. The path wins, which is how a directory rename "
+        "corrects metadata; check the layout if that was not intended."
+    )
+    warnings.warn(msg, UserWarning, stacklevel=stacklevel)
 
 
 # Record fields read straight off an index row of the same name. The

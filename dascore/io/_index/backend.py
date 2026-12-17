@@ -188,7 +188,12 @@ class SQLiteIndexBackend:
     result frames.
     """
 
-    def __init__(self, path: str | Path, read_only: bool = False):
+    def __init__(
+        self,
+        path: str | Path,
+        read_only: bool = False,
+        rebuild_outdated: bool = False,
+    ):
         self._path = str(path)
         self.read_only = read_only
         # On a serialized build, drop the thread affinity so the shared
@@ -216,7 +221,7 @@ class SQLiteIndexBackend:
         self._meta_state: tuple | None = None
         self._meta_cache: dict = {}
         try:
-            self._ensure_schema()
+            self._ensure_schema(rebuild_outdated and not read_only)
         except Exception:
             self._con.close()
             raise
@@ -346,10 +351,15 @@ class SQLiteIndexBackend:
 
     # --- schema ------------------------------------------------------
 
-    def _ensure_schema(self) -> None:
+    def _ensure_schema(self, rebuild_outdated: bool = False) -> None:
         tables = self._existing_tables()
         if tables:
-            self._validate_schema(tables)
+            try:
+                self._validate_schema(tables)
+            except InvalidIndexVersionError:
+                if not rebuild_outdated:
+                    raise
+                self._rebuild_outdated()
             return
         with self._transaction():
             # Another connection may have initialized the file while this
@@ -358,6 +368,64 @@ class SQLiteIndexBackend:
                 self._validate_schema(self._existing_tables())
                 return
             self._create_schema()
+
+    def _rebuild_outdated(self) -> None:
+        """Empty an index of an older version into a current one, in place."""
+        # The file is kept, not replaced, so every process holding it open or
+        # reopening it by path sees one index. Foreign keys are off while the
+        # old tables go: with them on, dropping a parent table first deletes
+        # its rows, which an old file's tables, dropped in any order, may
+        # refuse.
+        self._con.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self._transaction():
+                # Read again under the write lock: another process may have
+                # rebuilt it since, and a current one is kept as it is.
+                # Anything else _validate_schema refuses is refused here too.
+                try:
+                    self._validate_schema(self._existing_tables())
+                    return
+                except InvalidIndexVersionError:
+                    pass
+                # As clear() does, keep the first patch row never handed out,
+                # so a row pinned by a process still holding the old index
+                # never names a patch of the new one.
+                floor = self._outdated_row_floor()
+                tables = self._con.execute(
+                    "SELECT type, name FROM sqlite_master WHERE type IN "
+                    "('table', 'view') AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+                # their indexes and triggers go with them
+                for kind, name in tables:
+                    self._execute(f"DROP {kind.upper()} IF EXISTS {quote(name)}")
+                self._create_schema()
+                # marked rebuilt, as clear() marks it
+                self._execute(
+                    "UPDATE meta_data SET next_patch_row = ?, last_indexed_ns = -1",
+                    (floor,),
+                )
+        finally:
+            self._con.execute("PRAGMA foreign_keys = ON")
+
+    def _outdated_row_floor(self) -> int:
+        """
+        Return the first patch row an outdated index never handed out.
+
+        Its layout is not this version's, so each place a row may be kept
+        is read if it is there and passed over if not.
+        """
+        floor = 1
+        for sql in (
+            "SELECT max(next_patch_row) FROM meta_data",
+            # where versions before 45 kept it
+            "SELECT max(next_row) FROM patch_row_floor",
+            "SELECT max(patch_row) + 1 FROM patches",
+        ):
+            with suppress(sqlite3.Error):
+                (value,) = self._con.execute(sql).fetchone()
+                if isinstance(value, int):
+                    floor = max(floor, value)
+        return floor
 
     def _create_schema(self) -> None:
         for name, columns in TABLES.items():
@@ -455,8 +523,9 @@ class SQLiteIndexBackend:
             )
         if version != INDEX_VERSION:
             msg = (
-                f"Spool index version {version} is incompatible with supported "
-                f"version {INDEX_VERSION}; delete it and rebuild."
+                f"Spool index version {version} is older than supported version "
+                f"{INDEX_VERSION}; open its data directory with "
+                "`dc.spool(directory)` to rebuild it."
             )
             raise InvalidIndexVersionError(msg)
         if missing := set(TABLES) - tables:
@@ -713,12 +782,16 @@ class SQLiteIndexBackend:
                 (time.time_ns(),),
             )
 
-    def write_sources(self, records: list[SourceRecord]) -> None:
+    def write_sources(
+        self, records: list[SourceRecord], next_ordinal: int | None = None
+    ) -> int:
         """
         Insert or replace sources and all dependent rows, atomically.
 
         Rows are batched per table (attrs grouped by column signature)
-        rather than inserted one at a time.
+        rather than inserted one at a time. New sources take ordinals from
+        next_ordinal, or after the largest stored one when it is None;
+        returns the ordinal a next write would start from.
         """
         with self._transaction():
             paths = [record.source_path for record in records]
@@ -727,9 +800,12 @@ class SQLiteIndexBackend:
             # sources append after every existing position. Read both
             # before the delete below discards them.
             kept_ordinals = self._existing_ordinals(paths)
-            max_df = self._fetch_df("SELECT max(ordinal) AS m FROM sources")
-            max_ordinal = max_df["m"].iloc[0]
-            next_ordinal = 0 if pd.isnull(max_ordinal) else int(max_ordinal) + 1
+            # No index serves max(ordinal), so a writer in batches passes
+            # the next ordinal on instead of scanning the table each time.
+            if next_ordinal is None:
+                max_df = self._fetch_df("SELECT max(ordinal) AS m FROM sources")
+                max_ordinal = max_df["m"].iloc[0]
+                next_ordinal = 0 if pd.isnull(max_ordinal) else int(max_ordinal) + 1
             patch_row = first_row = self._patch_row_floor()
             self._delete_by_paths(paths)
             column_map, skip_units = self._ensure_attr_columns(records)
@@ -819,6 +895,7 @@ class SQLiteIndexBackend:
             # marker; only mark_initial_update_done (after renumbering
             # succeeds) may set it, or an interruption here would defeat
             # the reopen recovery path.
+        return next_ordinal
 
     # Batch size for IN (...) parameter lists; SQLite caps bound
     # variables (32766 by default) so large replacements must chunk.
@@ -1597,6 +1674,10 @@ class SQLiteIndexBackend:
                 "UPDATE meta_data SET last_indexed_ns = -1, max_time_span = 0"
             )
 
+    def holds_sources(self) -> bool:
+        """Whether the index holds any source."""
+        return not self._fetch_df("SELECT 1 FROM sources LIMIT 1").empty
+
     def holds_runs(self) -> bool:
         """Whether any coordinate the index holds is several runs."""
         return not self._fetch_df(_SEVERAL_RUNS + " LIMIT 1").empty
@@ -1702,11 +1783,17 @@ class SQLiteIndexBackend:
 _SEVERAL_RUNS = "SELECT 1 FROM coord_defs WHERE run_count > 1"
 
 
-def get_backend(path: str | Path, read_only: bool = False) -> SQLiteIndexBackend:
+def get_backend(
+    path: str | Path, read_only: bool = False, *, rebuild_outdated: bool = False
+) -> SQLiteIndexBackend:
     """
     Create the spool-index backend at path, or open an existing one read-only.
 
     The seam a second engine would reopen: everything above the backend
-    asks for one through this rather than naming a class.
+    asks for one through this rather than naming a class. rebuild_outdated
+    empties an index of an older version in place, marked rebuilt, rather
+    than raising; it does nothing to a read-only open.
     """
-    return SQLiteIndexBackend(path, read_only=read_only)
+    return SQLiteIndexBackend(
+        path, read_only=read_only, rebuild_outdated=rebuild_outdated
+    )

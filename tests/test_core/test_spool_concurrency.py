@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from rich.progress import Progress
 
 import dascore as dc
 from dascore.config import config_context, get_config
@@ -459,6 +460,103 @@ class TestUpdateBatches:
             assert closed.is_set()
         finally:
             root.indexer.close()
+
+    def test_interrupted_update_keeps_batches(self, directory):
+        """
+        Each batch is written once scanned, so an update interrupted part
+        way keeps the batches before it and the next scans only the rest.
+        """
+
+        class Client(_RecordingClient):
+            """Interrupts before its fourth batch."""
+
+            def map(self, func, iterable):
+                for batch in super().map(func, iterable):
+                    if len(self.batches) == 4:
+                        raise KeyboardInterrupt
+                    yield batch
+
+        client = Client()
+        root = dc.spool(directory)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                root.update(progress=False, client=client)
+            done = {path for batch in client.batches[:3] for path in batch}
+            resumed = _RecordingClient()
+            assert len(root.update(progress=False, client=resumed)) == 12
+            rest = {path for batch in resumed.batches for path in batch}
+            assert len(done) == 6
+            assert rest == set(directory.glob("*.h5")) - done
+        finally:
+            root.indexer.close()
+
+    @pytest.mark.skipif(
+        sys.platform in ("emscripten", "wasi"), reason="draws no progress display"
+    )
+    def test_interrupt_ends_progress(self, directory):
+        """An interrupted update ends the batch progress display it started."""
+        events = []
+
+        class Recorder(Progress):
+            """Records the display starting and stopping, drawing nothing."""
+
+            def start(self):
+                events.append("start")
+
+            def stop(self):
+                events.append("stop")
+
+        class Client(_RecordingClient):
+            """Interrupts before its second batch."""
+
+            def map(self, func, iterable):
+                for batch in super().map(func, iterable):
+                    if len(self.batches) == 2:
+                        raise KeyboardInterrupt
+                    yield batch
+
+        root = dc.spool(directory)
+        # tests run in debug mode, which draws no progress display
+        try:
+            with config_context(debug=False), pytest.raises(KeyboardInterrupt):
+                root.update(progress=Recorder(), client=Client())
+        finally:
+            root.indexer.close()
+        assert events == ["start", "stop"]
+
+    @pytest.mark.skipif(
+        sys.platform in ("emscripten", "wasi"), reason="draws no progress display"
+    )
+    def test_failed_write_ends_progress(self, directory):
+        """
+        A failed write ends the batch scan and its progress display, though
+        the error's traceback keeps the scan's frame alive.
+
+        Internal: no public call fails a write between batches on demand.
+        """
+        events = []
+
+        class Recorder(Progress):
+            """Records the display starting and stopping, drawing nothing."""
+
+            def start(self):
+                events.append("start")
+
+            def stop(self):
+                events.append("stop")
+
+        paths = sorted(directory.glob("*.h5"))
+        batches = indexer_module._scan_with_client(
+            paths, _RecordingClient(), Recorder()
+        )
+        # tests run in debug mode, which draws no progress display
+        with config_context(debug=False):
+            next(batches)
+            assert events == ["start"]
+            with pytest.raises(OSError, match="disk full") as info:
+                batches.throw(OSError("disk full"))
+        assert info.traceback
+        assert events == ["start", "stop"]
 
     def test_derived_refused(self, directory):
         """An executor does not permit updating a derived spool."""

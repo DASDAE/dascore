@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import os
+import pickle
 import shutil
 import sqlite3
 import time
@@ -15,6 +17,7 @@ import pytest
 
 import dascore as dc
 import dascore.io.silixah5.utils as silixa_utils
+from dascore.constants import INDEX_NAME
 from dascore.exceptions import InvalidIndexError, InvalidIndexVersionError
 from dascore.io._index.backend import get_backend
 from dascore.io._index.schema import INDEX_VERSION, TABLES, TYPE_MAP
@@ -195,7 +198,7 @@ class TestSchemaValidation:
         backend = get_backend(path)
         backend._execute("UPDATE meta_data SET index_version = ?", (INDEX_VERSION - 1,))
         backend.close()
-        with pytest.raises(InvalidIndexVersionError, match="delete it and rebuild"):
+        with pytest.raises(InvalidIndexVersionError, match="older than supported"):
             get_backend(path)
 
     def test_version_41_rejected(self, tmp_path):
@@ -204,7 +207,7 @@ class TestSchemaValidation:
         backend = get_backend(path)
         backend._execute("UPDATE meta_data SET index_version = 41")
         backend.close()
-        with pytest.raises(InvalidIndexVersionError, match="delete it and rebuild"):
+        with pytest.raises(InvalidIndexVersionError, match="older than supported"):
             get_backend(path)
 
     def test_schema_has_foreign_keys_and_constraints(self, tmp_path):
@@ -279,3 +282,234 @@ class TestConcurrentInitialization:
         backend = get_backend(path)
         assert len(backend._fetch_df("SELECT * FROM meta_data")) == 1
         backend.close()
+
+
+class TestOutdatedRebuild:
+    """An index of an older version is emptied in place, under the write lock."""
+
+    @staticmethod
+    def _make_older(index_path):
+        """Stamp a closed index a version older."""
+        with contextlib.closing(sqlite3.connect(index_path)) as con:
+            con.execute("UPDATE meta_data SET index_version = ?", (INDEX_VERSION - 1,))
+            con.commit()
+
+    @pytest.fixture()
+    def indexed(self, tmp_path):
+        """A directory spool whose index holds one patch."""
+        dc.write(dc.get_example_patch(), tmp_path / "a.h5", "dasdae")
+        spool = dc.spool(tmp_path).update(progress=None)
+        yield spool
+        spool.indexer.close()
+
+    @pytest.fixture()
+    def outdated(self, indexed):
+        """A directory whose index, of one patch, is stamped a version older."""
+        index_path = indexed.indexer.index_path
+        indexed.indexer.close()
+        self._make_older(index_path)
+        return index_path
+
+    def test_rebuild_walks_everything(self, outdated):
+        """A rebuilt index is marked so, and a scoped update walks it whole."""
+        dc.write(dc.get_example_patch(), outdated.parent / "b.h5", "dasdae")
+        with pytest.warns(UserWarning, match="ignoring paths"):
+            spool = dc.spool(outdated.parent).update(paths="a.h5", progress=None)
+        try:
+            assert len(spool) == 2
+        finally:
+            spool.indexer.close()
+
+    @pytest.mark.concurrency
+    def test_late_opener_keeps_rebuild(self, outdated):
+        """
+        An opener which read the old version before another process rebuilt
+        the index uses the rebuilt one; it neither empties nor replaces it.
+
+        The gate stands for the other process: it holds the write lock while
+        the opener reads the old version, then commits its rebuild, here the
+        current version on the populated index.
+        """
+        gate = sqlite3.connect(outdated, isolation_level=None)
+        gate.execute("BEGIN IMMEDIATE")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(dc.spool, outdated.parent)
+            # time to read the old version and queue for the lock
+            time.sleep(0.2)
+            assert not future.done()
+            gate.execute("UPDATE meta_data SET index_version = ?", (INDEX_VERSION,))
+            gate.execute("COMMIT")
+            gate.close()
+            spool = future.result()
+        try:
+            with contextlib.closing(sqlite3.connect(outdated)) as con:
+                (patches,) = con.execute("SELECT count(*) FROM patches").fetchone()
+            assert patches == 1
+            assert spool.indexer.index_path == outdated
+        finally:
+            spool.indexer.close()
+
+    @pytest.mark.concurrency
+    def test_openers_rebuild_once(self, outdated):
+        """
+        Openers which all found the index outdated rebuild it once, in the
+        same file, and each update lands in it.
+
+        The gate holds the write lock while both open, so both read the old
+        version before either can rebuild; replacing the file instead, the
+        later opener deleted what the earlier one had built.
+        """
+        inode = os.stat(outdated).st_ino
+        gate = sqlite3.connect(outdated, isolation_level=None)
+        gate.execute("BEGIN IMMEDIATE")
+
+        def open_and_update():
+            spool = dc.spool(outdated.parent)
+            try:
+                return len(spool.update(progress=None))
+            finally:
+                spool.indexer.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(open_and_update) for _ in range(2)]
+            time.sleep(0.5)
+            # Opening a current index takes no lock, so only openers which
+            # found it outdated wait for the gate.
+            assert not any(future.done() for future in futures)
+            gate.execute("ROLLBACK")
+            gate.close()
+            assert [future.result() for future in futures] == [1, 1]
+        assert os.stat(outdated).st_ino == inode
+        with contextlib.closing(sqlite3.connect(outdated)) as con:
+            (version,) = con.execute("SELECT index_version FROM meta_data").fetchone()
+            (patches,) = con.execute("SELECT count(*) FROM patches").fetchone()
+        assert (version, patches) == (INDEX_VERSION, 1)
+
+    @pytest.mark.concurrency
+    def test_newer_under_lock_untouched(self, outdated):
+        """
+        An index another DASCore made newer while the opener waited for the
+        lock is left as that one wrote it, and the opener raises.
+        """
+        gate = sqlite3.connect(outdated, isolation_level=None)
+        gate.execute("BEGIN IMMEDIATE")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(dc.spool, outdated.parent)
+            time.sleep(0.5)
+            assert not future.done()
+            gate.execute("UPDATE meta_data SET index_version = ?", (INDEX_VERSION + 1,))
+            gate.execute("COMMIT")
+            gate.close()
+            before = outdated.read_bytes()
+            with pytest.raises(InvalidIndexError, match="newer") as info:
+                future.result()
+        assert not isinstance(info.value, InvalidIndexVersionError)
+        assert outdated.read_bytes() == before
+
+    @pytest.mark.parametrize("layout", ["meta_data", "side_table", "patches"])
+    def test_patch_rows_not_reused(self, outdated, layout):
+        """
+        The rebuilt index hands out no patch row the old one did, wherever
+        the old one kept its high-water mark: in meta_data, in the side
+        table of versions before 45, or only in its patches.
+        """
+        with contextlib.closing(sqlite3.connect(outdated)) as con:
+            (old_max,) = con.execute("SELECT max(patch_row) FROM patches").fetchone()
+            # rows past the last patch were handed out to patches now gone
+            mark = old_max + 1 if layout == "patches" else old_max + 5
+            if layout == "meta_data":
+                con.execute("UPDATE meta_data SET next_patch_row = ?", (mark,))
+            else:
+                con.execute("ALTER TABLE meta_data DROP COLUMN next_patch_row")
+            if layout == "side_table":
+                con.execute("CREATE TABLE patch_row_floor (next_row INTEGER)")
+                con.execute("INSERT INTO patch_row_floor VALUES (?)", (mark,))
+            con.commit()
+        spool = dc.spool(outdated.parent).update(progress=None)
+        spool.indexer.close()
+        with contextlib.closing(sqlite3.connect(outdated)) as con:
+            (new_min,) = con.execute("SELECT min(patch_row) FROM patches").fetchone()
+        assert new_min >= mark
+
+    def test_unpickled_spool_rebuilds(self, indexed):
+        """
+        A directory spool unpickled over an index of an older version, as a
+        worker running another DASCore may, rebuilds it in the same file and
+        scans it on first use.
+        """
+        blob = pickle.dumps(indexed)
+        index_path = indexed.indexer.index_path
+        indexed.indexer.close()
+        self._make_older(index_path)
+        inode = os.stat(index_path).st_ino
+        spool = pickle.loads(blob)
+        try:
+            assert len(spool) == 1
+        finally:
+            spool.indexer.close()
+        assert os.stat(index_path).st_ino == inode
+        with contextlib.closing(sqlite3.connect(index_path)) as con:
+            (version,) = con.execute("SELECT index_version FROM meta_data").fetchone()
+        assert version == INDEX_VERSION
+
+    def test_foreign_keys_back_on(self, outdated):
+        """
+        A rebuild turns foreign keys off to drop the old tables, and back on
+        after, whether it rebuilt or raised.
+
+        An engine test: the setting belongs to the connection.
+        """
+        backend = get_backend(outdated, rebuild_outdated=True)
+        try:
+            assert backend._con.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            with contextlib.closing(sqlite3.connect(outdated)) as con:
+                stamp = "UPDATE meta_data SET index_version = ?"
+                con.execute(stamp, (INDEX_VERSION + 1,))
+                con.commit()
+            with pytest.raises(InvalidIndexError, match="newer"):
+                backend._rebuild_outdated()
+            assert backend._con.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        finally:
+            backend.close()
+
+
+class TestUnusableIndexUntouched:
+    """A directory spool never repairs an index file it cannot use."""
+
+    @staticmethod
+    def _other_app(con):
+        con.execute("CREATE TABLE other_app (value TEXT)")
+
+    @staticmethod
+    def _foreign_meta(con):
+        # another application's table of the same name, at an old version
+        con.execute("CREATE TABLE meta_data (what_is_this TEXT, index_version INT)")
+        con.execute("INSERT INTO meta_data VALUES ('something else', 1)")
+
+    @staticmethod
+    def _incomplete(con):
+        con.execute("DROP TABLE coord_variants")
+
+    @staticmethod
+    def _newer(con):
+        con.execute("UPDATE meta_data SET index_version = ?", (INDEX_VERSION + 1,))
+
+    @pytest.mark.parametrize(
+        "spoil",
+        ["_other_app", "_foreign_meta", "_incomplete", "_newer"],
+    )
+    def test_raises_and_keeps_bytes(self, tmp_path, spoil):
+        """It raises, and the file is byte for byte as it was."""
+        dc.write(dc.get_example_patch(), tmp_path / "a.h5", "dasdae")
+        index_path = tmp_path / INDEX_NAME
+        if spoil not in {"_other_app", "_foreign_meta"}:
+            spool = dc.spool(tmp_path).update(progress=None)
+            spool.indexer.close()
+        with contextlib.closing(sqlite3.connect(index_path)) as con:
+            getattr(self, spoil)(con)
+            con.commit()
+        before = index_path.read_bytes()
+        with pytest.raises(InvalidIndexError) as info:
+            dc.spool(tmp_path)
+        assert not isinstance(info.value, InvalidIndexVersionError)
+        assert index_path.read_bytes() == before
