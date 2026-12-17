@@ -490,6 +490,9 @@ class TestUpdateBatches:
         finally:
             root.indexer.close()
 
+    @pytest.mark.skipif(
+        sys.platform in ("emscripten", "wasi"), reason="draws no progress display"
+    )
     def test_interrupt_ends_progress(self, directory):
         """An interrupted update ends the batch progress display it started."""
         events = []
@@ -521,6 +524,9 @@ class TestUpdateBatches:
             root.indexer.close()
         assert events == ["start", "stop"]
 
+    @pytest.mark.skipif(
+        sys.platform in ("emscripten", "wasi"), reason="draws no progress display"
+    )
     def test_failed_write_ends_progress(self, directory):
         """
         A failed write ends the batch scan and its progress display, though

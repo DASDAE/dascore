@@ -312,10 +312,11 @@ class TestOutdatedRebuild:
 
     def test_rebuild_walks_everything(self, outdated):
         """A rebuilt index is marked so, and a scoped update walks it whole."""
+        dc.write(dc.get_example_patch(), outdated.parent / "b.h5", "dasdae")
         with pytest.warns(UserWarning, match="ignoring paths"):
             spool = dc.spool(outdated.parent).update(paths="a.h5", progress=None)
         try:
-            assert len(spool) == 1
+            assert len(spool) == 2
         finally:
             spool.indexer.close()
 

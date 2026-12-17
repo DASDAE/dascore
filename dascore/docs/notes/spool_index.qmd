@@ -77,7 +77,7 @@ The index checks its schema version before writing anything:
 
 ### Concurrency
 
-Many processes can read the index at once; writes take turns. Setup, a rebuild, and each batch of an update hold the write lock for their transaction and wait up to 30 seconds for it. Between batches other processes may write, and readers see the batches written so far. This relies on the filesystem's locking working correctly, so network filesystems with weak locking are not supported.
+Many processes can read the index at once; writes take turns. Setup, a rebuild, and each batch of an update hold the write lock for their transaction and wait up to 30 seconds for it. Open no other spool on the directory while one updates it: a reader may hold a partial or mixed view until the update ends. This relies on the filesystem's locking working correctly, so network filesystems with weak locking are not supported.
 
 ## Path attributes
 

@@ -3910,8 +3910,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Missing optional dependencies are handled per batch, so an unreadable
         batch can raise even if other batches contain readable files. The
         caller is responsible for executor support and initialization.
-        Use one writer while updating a directory spool; readers may read
-        meanwhile and see the batches written so far.
+        Use one writer and no concurrent readers while updating a directory
+        spool.
         """
         from dascore.io._index.catalog import LiveResolver  # noqa: PLC0415
 
