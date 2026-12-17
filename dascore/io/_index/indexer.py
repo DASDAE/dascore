@@ -18,7 +18,7 @@ import stat
 import sys
 import tempfile
 import warnings
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Self
@@ -29,6 +29,7 @@ import dascore as dc
 from dascore.compat import UPath
 from dascore.config import config_attr, config_context, get_config
 from dascore.constants import INDEX_NAME, PROGRESS_LEVELS, WARN_LEVELS, ExecutorType
+from dascore.exceptions import MissingOptionalDependencyError
 from dascore.io._index.backend import get_backend
 from dascore.io._index.ingest import (
     SourceRecord,
@@ -163,15 +164,20 @@ def snap_text(snap) -> str:
     return json.dumps(None if snap is None else _snap_names(snap))
 
 
-def _scan_in_batches(paths, progress, snap=None, on_error="warn"):
-    """Yield (paths, summaries) per run of `_UPDATE_BATCH` paths, in order."""
+def _scan_in_batches(paths, progress, snap=None, on_error="warn", resumed=False):
+    """
+    Yield (paths, summaries) per run of `_UPDATE_BATCH` paths, in order.
+
+    `resumed` says earlier batches of the same first update already found
+    patches, so the scan counts as having found some.
+    """
     position = {str(path): num for num, path in enumerate(paths)}
-    start, num, summaries, found = 0, 0, [], False
+    start, num, summaries, found = 0, 0, [], resumed
     # One scan, not one a batch, keeps one progress display and one report
     # of files an optional dependency is missing for. It marks each input
     # it reaches, so a run is yielded once scanned, patches or not.
     results = _iter_scan_steps(paths, progress=progress, snap=snap, on_error=on_error)
-    with closing(results):
+    with closing(results), _found_before(resumed):
         for patch, source in results:
             if patch is None:
                 # The inputs are the paths, except that a directory no format
@@ -187,6 +193,20 @@ def _scan_in_batches(paths, progress, snap=None, on_error="warn"):
             if patch is not None:
                 summaries.append(patch.summary)
     yield paths[start:], summaries
+
+
+@contextmanager
+def _found_before(resumed):
+    """
+    Turn a missing-dependency error into its warning where earlier batches
+    found patches, as one uninterrupted update gives it.
+    """
+    try:
+        yield
+    except MissingOptionalDependencyError as error:
+        if not resumed:
+            raise
+        warnings.warn(str(error), UserWarning, stacklevel=4)
 
 
 def _scan_with_client(paths, client, progress, snap=None, on_error="warn"):
@@ -619,7 +639,9 @@ class DBDirectoryIndexer:
             ]
         return stale
 
-    def _scan_changed(self, changed, files, progress, client, on_error) -> None:
+    def _scan_changed(
+        self, changed, files, progress, client, on_error, resumed=False
+    ) -> None:
         """
         Scan the changed sources and write them, one batch per transaction.
 
@@ -641,7 +663,7 @@ class DBDirectoryIndexer:
         # scanned under the decode the index records, as reads are
         with config_context(max_shift=self.max_shift):
             batches = (
-                _scan_in_batches(scan_paths, progress, self.snap, on_error)
+                _scan_in_batches(scan_paths, progress, self.snap, on_error, resumed)
                 if client is None
                 else _scan_with_client(
                     scan_paths, client, progress, self.snap, on_error
@@ -778,7 +800,10 @@ class DBDirectoryIndexer:
         if stale:
             self._backend.delete_sources(stale)
         if changed:
-            self._scan_changed(changed, files, progress, client, on_error)
+            # a first update interrupted after a batch with patches resumes
+            # as one scan of the whole directory would end
+            resumed = unfinished and bool(stored)
+            self._scan_changed(changed, files, progress, client, on_error, resumed)
         if stale or changed or moves or not self._initial_update_done:
             # Directory archives present in time order; ingest assigns
             # walk-order ordinals, so each sync renumbers to keep the

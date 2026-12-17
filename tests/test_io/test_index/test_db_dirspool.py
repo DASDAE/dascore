@@ -416,6 +416,46 @@ class TestBatchedUpdate:
         finally:
             spool.indexer.close()
 
+    def test_missing_dependency_after_interrupt(self, tmp_path, small, dasdae_scan):
+        """
+        A first update interrupted after its readable files were written,
+        resumed over files an optional dependency is missing for, warns and
+        finishes, as one uninterrupted update does.
+        """
+        patch, step = small
+        start = patch.get_coord("time").min()
+        patches = [patch.update_coords(time_min=start + n * step) for n in range(4)]
+        data = tmp_path / "data"
+        data.mkdir()
+        walked = _write_in_walk_order(data, patches, tmp_path / "staging")
+        set_scan, real = dasdae_scan
+
+        def scan_then(error):
+            def scan(self, resource, **kwargs):
+                if Path(resource.filename).name in walked[2:]:
+                    raise error
+                return real(self, resource, **kwargs)
+
+            return scan
+
+        with mock.patch.object(indexer_mod, "_UPDATE_BATCH", 1):
+            set_scan(scan_then(KeyboardInterrupt))
+            first = dc.spool(data)
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    first.update(progress=None)
+            finally:
+                first.indexer.close()
+            set_scan(scan_then(MissingOptionalDependencyError("x is not installed")))
+            with pytest.warns(UserWarning, match="additional packages"):
+                spool = dc.spool(data).update(progress=None)
+            try:
+                assert len(spool) == 2
+                set_scan(real)
+                assert len(spool.update(progress=None, retry_unreadable=True)) == 4
+            finally:
+                spool.indexer.close()
+
     def test_missing_dependency_in_written_batch(self, tmp_path, small, dasdae_scan):
         """
         A file skipped for a missing optional dependency, in a batch written
