@@ -7,6 +7,7 @@ import re
 import shutil
 import warnings
 from collections.abc import Sequence
+from contextlib import suppress
 from functools import cache
 from pathlib import Path
 from threading import RLock
@@ -56,13 +57,22 @@ def _has_bracketed_factor(text: str) -> bool:
 
 
 def _get_unit_registry():
-    """Create a Pint registry, clearing stale automatic cache if needed."""
+    """Create a Pint registry, recovering from a stale or damaged disk cache."""
+    # Pint's cache can be stale, damaged, or half written by another process
+    # importing at the same moment (hgrecco/flexcache#6); loading it then
+    # raises almost anything. Clear it and build it again, and if that fails
+    # too, build this registry without one.
     try:
         return pint.UnitRegistry(cache_folder=":auto:")
-    except FileNotFoundError:
-        path = user_cache_path(appname="pint", appauthor=False)
-        shutil.rmtree(path, ignore_errors=True)
+    except Exception:
+        # Finding the cache folder can fail too, e.g. on Windows without one.
+        with suppress(Exception):
+            path = user_cache_path(appname="pint", appauthor=False)
+            shutil.rmtree(path, ignore_errors=True)
+    try:
         return pint.UnitRegistry(cache_folder=":auto:")
+    except Exception:
+        return pint.UnitRegistry(cache_folder=None)
 
 
 # Protect pint's mutable caches; cached helpers acquire the lock only on misses.
