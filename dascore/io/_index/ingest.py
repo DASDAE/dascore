@@ -112,8 +112,8 @@ def stored_runs(records, kind: str, absolute: bool = True) -> tuple[tuple, ...]:
             ends += (_to_ns(convert(record.max)),)
             ends += (None if step is None else _to_ns(to_timedelta64(step)),)
         else:
-            ends = (float(record.min), float(record.max))
-            ends += (None if step is None else float(step), None, None, None)
+            ends = (_plain_float(record.min), _plain_float(record.max))
+            ends += (None if step is None else _plain_float(step), None, None, None)
         out.append((int(record.count), *ends))
     return tuple(out)
 
@@ -268,6 +268,18 @@ def _to_ns(value) -> int:
     if isinstance(value, np.timedelta64):
         return int(to_timedelta64(value).view(np.int64))
     return int(to_int(value))
+
+
+def _plain_float(value) -> float:
+    """
+    Return a number as a plain float, with -0.0 as 0.0.
+
+    The index stores -0.0 as 0.0 (see `adapt_params`), and
+    CoordRecord.def_key hashes these reprs, so a -0.0 here would give a
+    coord one summary key on a fresh scan and another when the same coord
+    is read back out of an index.
+    """
+    return float(value) + 0.0
 
 
 def typed_value(value) -> TypedValue | None:
@@ -571,9 +583,9 @@ def _coord_record(name: str, summary) -> CoordRecord | None:
         step = summary.step
         return CoordRecord(
             value_kind="num",
-            min_float=float(summary.min),
-            max_float=float(summary.max),
-            step_float=None if pd.isnull(step) else float(step),
+            min_float=_plain_float(summary.min),
+            max_float=_plain_float(summary.max),
+            step_float=None if pd.isnull(step) else _plain_float(step),
             runs=stored_runs(runs, "num"),
             **exact,
             run_count=run_count,

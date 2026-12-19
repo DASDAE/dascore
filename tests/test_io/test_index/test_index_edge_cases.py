@@ -77,6 +77,7 @@ from dascore.io.febus.core import FebusPatchAttrs
 from dascore.units import get_quantity, m, s
 from dascore.units import get_quantity as _gq
 from dascore.utils.downloader import fetch
+from dascore.utils.gaps import RunRecord
 from dascore.utils.misc import _canonical_range
 
 
@@ -1390,6 +1391,44 @@ class TestCoordDeduplication:
         back.close()
         (coord,) = exported[0].patches[0].coords
         assert coord.def_key == fresh.def_key
+
+    def test_negative_zero_key_stable_through_export(self, tmp_path):
+        """
+        A summary-keyed coord whose bound and last run end at -0.0 keeps
+        its key through export, so ingesting the export adds no definition.
+        """
+        runs = (RunRecord(6, -10.0, -5.0, 1.0), RunRecord(3, -2.0, -0.0, 1.0))
+        distance = {
+            "dtype": "float64",
+            "min": -10.0,
+            "max": -0.0,
+            "units": "m",
+            "dims": ("distance",),
+            "len": 9,
+            "run_count": 2,
+            "runs": runs,
+        }
+        summary = PatchSummary(
+            coords={"distance": distance},
+            dims=("distance",),
+            shape=(9,),
+            dtype="float32",
+            source_path="sum/zero.h5",
+            source_format="DASDAE",
+            source_version="1",
+        )
+        fresh = _coord_record("distance", summary.coords["distance"])
+        assert fresh is not None
+        assert fresh.def_key.startswith("sum:")
+        back = get_backend(tmp_path / "zero.sqlite3")
+        back.write_sources(summaries_to_records([summary]))
+        exported = back.export_records()
+        back.write_sources(exported)
+        defs = back._fetch_df("SELECT def_key FROM coord_defs")
+        back.close()
+        (coord,) = exported[0].patches[0].coords
+        assert coord.def_key == fresh.def_key
+        assert defs["def_key"].tolist() == [fresh.def_key]
 
     def test_orphan_defs_tolerated(self, tmp_path):
         """Deleting sources leaves defs behind without breaking queries."""
