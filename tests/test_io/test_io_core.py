@@ -50,6 +50,7 @@ from dascore.io.core import (
     _get_missing_install_name,
     _get_reloadable_source_path,
     _handle_missing_optionals,
+    _iter_scan_steps,
     _reinit_manager_lock,
     _resolve_read_spool,
     _select_patch_from_spool,
@@ -2489,6 +2490,54 @@ class TestMissingInstallName:
         with pytest.raises(MissingOptionalDependencyError) as exc_info:
             _handle_missing_optionals(0, {"": 2})
         assert "pip install" not in str(exc_info.value)
+
+
+class TestCallerCountedMissingOptionals:
+    """
+    Tests for a scan in parts reporting missing packages once.
+
+    An engine's own interface: an engine which scans a directory in
+    batches passes one dict to every batch's scan and reports the totals.
+    """
+
+    @pytest.fixture
+    def missing_paths(self, tmp_path):
+        """Two files a missing optional package keeps unread."""
+        paths = [tmp_path / name / "missing_optional.opt" for name in ("a", "b")]
+        for path in paths:
+            path.parent.mkdir()
+            path.write_text("placeholder")
+        return paths
+
+    def test_shared_dict_accumulates_silently(self, missing_paths):
+        """Scans sharing a dict add up their counts and report nothing."""
+        counts = {}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for path in missing_paths:
+                steps = _iter_scan_steps(
+                    path, progress=None, missing_optional_deps=counts
+                )
+                assert not [patch for patch, _ in steps if patch is not None]
+        assert counts == {"not_optional_pkg": 2}
+
+    def test_totals_report_as_one_scan(self, missing_paths):
+        """Reporting the summed counts once matches one scan of every file."""
+        counts = {}
+        for path in missing_paths:
+            list(_iter_scan_steps(path, progress=None, missing_optional_deps=counts))
+        with pytest.raises(MissingOptionalDependencyError) as one_scan:
+            dc.scan(missing_paths)
+        with pytest.raises(MissingOptionalDependencyError) as batched:
+            _handle_missing_optionals(0, counts)
+        assert str(batched.value) == str(one_scan.value)
+        assert "not_optional_pkg (2 files)" in str(batched.value)
+
+    def test_scan_without_dict_reports(self, missing_paths):
+        """Without a dict, each scan reports its own counts at its end."""
+        for path in missing_paths:
+            with pytest.raises(MissingOptionalDependencyError, match=r"\(1 files\)"):
+                list(_iter_scan_steps(path, progress=None))
 
 
 class TestIOCoreCoverageEdges:

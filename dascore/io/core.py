@@ -9,7 +9,6 @@ import inspect
 import os
 import re
 import warnings
-from collections import defaultdict
 from collections.abc import (
     Callable,
     Generator,
@@ -2342,16 +2341,23 @@ def _iter_scan_steps(
     *,
     snap: snap_type | None = None,
     on_error: WARN_LEVELS = "warn",
+    missing_optional_deps: dict[str, int] | None = None,
 ) -> Generator[tuple[dc.PatchMeta, int] | tuple[None, Any], None, None]:
     """
     Yield `_iter_scan_results`' results, and (None, input) as the scan
     reaches each input, whether it gives patches or not.
+
+    Files an optional dependency is missing for are counted by package and
+    reported once the scan ends. A caller scanning in parts passes its own
+    `missing_optional_deps` dict instead: each scan adds its counts to it
+    and reports nothing, and the caller reports the totals once with
+    `_handle_missing_optionals`.
     """
     output_count = 0
     input_index = -1
     fiber_io_hint: dict[str, FiberIO] = {}
     # A dict for keeping track of missing optional dependencies.
-    missing_optional_deps = defaultdict(lambda: 0)
+    missing = {} if missing_optional_deps is None else missing_optional_deps
     # We want to avoid printing long object str reprs, so only print paths.
     resource_str = path if isinstance(path, str | Path | UPath) else ""
     try:
@@ -2416,7 +2422,8 @@ def _iter_scan_steps(
                     try:
                         source = fiber_io.scan(resource, **scan_kwargs)
                     except MissingOptionalDependencyError as ex:
-                        missing_optional_deps[_get_missing_install_name(ex)] += 1
+                        name = _get_missing_install_name(ex)
+                        missing[name] = missing.get(name, 0) + 1
                         continue
                     # scan() is best-effort across many resources, so surface
                     # dependency/compatibility problems as warnings and keep
@@ -2481,8 +2488,8 @@ def _iter_scan_steps(
     except KeyboardInterrupt:
         getattr(progress, "stop", lambda: None)()
         raise
-    if missing_optional_deps:
-        _handle_missing_optionals(output_count, missing_optional_deps)
+    if missing_optional_deps is None and missing:
+        _handle_missing_optionals(output_count, missing)
 
 
 def scan_payloads(
