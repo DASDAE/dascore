@@ -170,7 +170,9 @@ def _classic_dtypes(df: pd.DataFrame) -> pd.DataFrame:
             if not col.isna().any():
                 df[name] = col.to_numpy(dtype="int64")
         elif dtype.kind == "f":
-            df[name] = col.to_numpy(dtype="float64", na_value=np.nan)
+            # An index written on SQLite 3.55 before adapt_params dropped the
+            # sign may hold -0.0; adding 0.0 reads it as a new index holds it.
+            df[name] = col.to_numpy(dtype="float64", na_value=np.nan) + 0.0
         else:  # string/boolean/... -> classic object with None for missing
             df[name] = col.to_numpy(dtype=object, na_value=None)
     return df

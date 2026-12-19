@@ -571,6 +571,23 @@ class TestAdaptAndBackendBasics:
         assert pd.api.types.is_timedelta64_dtype(df["window"])
 
 
+def _keeps_negative_zero() -> bool:
+    """Whether this SQLite stores -0.0 in a REAL column with its sign."""
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE t (x REAL)")
+    con.execute("INSERT INTO t VALUES (-0.0)")
+    (value,) = con.execute("SELECT x FROM t").fetchone()
+    con.close()
+    return bool(np.signbit(value))
+
+
+# Only a SQLite keeping the sign could have written the -0.0 an index made
+# before #1834 may hold; an earlier one stores 0.
+needs_signed_zero = pytest.mark.skipif(
+    not _keeps_negative_zero(), reason="this SQLite stores -0.0 as 0"
+)
+
+
 class TestNegativeZeroBound:
     """
     A -0.0 bound reads back as 0.0 whichever SQLite Python links (#1834).
@@ -591,14 +608,30 @@ class TestNegativeZeroBound:
             for start, n in ((0.0, 11), (11.0, 8))
         ]
 
-    @pytest.fixture(params=["memory", "directory"])
+    @pytest.fixture(
+        params=["memory", "directory", pytest.param("legacy", marks=needs_signed_zero)]
+    )
     def spool(self, request, patches, tmp_path):
-        """The patches in a memory spool or in a directory of DASDAE files."""
+        """
+        The patches in a memory spool or in a directory of DASDAE files;
+        for "legacy", the directory's index holds -0.0, as one written
+        before #1834 could, and its files have been rescanned since.
+        """
         if request.param == "memory":
             return dc.spool(patches)
         for number, patch in enumerate(patches):
             patch.io.write(tmp_path / f"patch_{number}.h5", "dasdae")
-        return dc.spool(tmp_path).update(progress=None)
+        spool = dc.spool(tmp_path).update(progress=None)
+        if request.param == "legacy":
+            con = sqlite3.connect(tmp_path / ".dascore_index.sqlite3")
+            con.execute("UPDATE coord_defs SET max_float = -0.0 WHERE max_float = 0")
+            con.commit()
+            con.close()
+            for path in tmp_path.glob("*.h5"):
+                stamp = path.stat().st_mtime_ns + 10**9
+                os.utime(path, ns=(stamp, stamp))
+            spool = dc.spool(tmp_path).update(progress=None)
+        return spool
 
     def test_contents_bound(self, spool):
         """The zero bound in the contents has no sign bit."""
@@ -1429,6 +1462,46 @@ class TestCoordDeduplication:
         (coord,) = exported[0].patches[0].coords
         assert coord.def_key == fresh.def_key
         assert defs["def_key"].tolist() == [fresh.def_key]
+
+    @needs_signed_zero
+    def test_legacy_negative_zero_copies_once(self, tmp_path):
+        """
+        A summary-keyed definition stored with -0.0, as an index written
+        before #1834 could, copies into another index as one definition,
+        which that index's own export keeps.
+        """
+        distance = {
+            "dtype": "float64",
+            "min": -10.0,
+            "max": -0.0,
+            "units": "m",
+            "dims": ("distance",),
+            "len": 11,
+        }
+        summary = PatchSummary(
+            coords={"distance": distance},
+            dims=("distance",),
+            shape=(11,),
+            dtype="float32",
+            source_path="sum/legacy.h5",
+            source_format="DASDAE",
+            source_version="1",
+        )
+        record = _coord_record("distance", summary.coords["distance"])
+        assert record is not None
+        legacy_key = dataclasses.replace(record, max_float=-0.0).def_key
+        source = get_backend(tmp_path / "legacy.sqlite3")
+        source.write_sources(summaries_to_records([summary]))
+        source._execute(
+            "UPDATE coord_defs SET max_float = -0.0, def_key = ?", (legacy_key,)
+        )
+        copy = get_backend(tmp_path / "copy.sqlite3")
+        copy.write_sources(source.export_records())
+        copy.write_sources(copy.export_records())
+        defs = copy._fetch_df("SELECT def_key FROM coord_defs")
+        source.close()
+        copy.close()
+        assert defs["def_key"].tolist() == [record.def_key]
 
     def test_orphan_defs_tolerated(self, tmp_path):
         """Deleting sources leaves defs behind without breaking queries."""
