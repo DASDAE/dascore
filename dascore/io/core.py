@@ -2331,6 +2331,14 @@ def _iter_scan_results(
                 yield patch, tag
 
 
+def _close_tracker(tracker):
+    """Close a scan's tracker, its display's errors not replacing the scan's."""
+    # Closing draws the bar once more, which an output of few characters may
+    # fail to encode; rich exits where the output is a closed pipe.
+    with suppress(Exception, SystemExit):
+        tracker.close()
+
+
 def _iter_scan_steps(
     path: ScanInput,
     file_format: str | None = None,
@@ -2374,7 +2382,7 @@ def _iter_scan_steps(
                 length=len(candidates),
                 min_length=20,
             )
-            stack.enter_context(closing(tracker))
+            stack.callback(_close_tracker, tracker)
             for patch_source, (format_, version) in tracker:
                 yield None, patch_source
                 input_index += 1
