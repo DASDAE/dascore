@@ -355,13 +355,20 @@ def _overlapping_spools(root, folders, file_format="DASDAE", extension="hdf5"):
     """
     Two overlapping files in each folder: their directory spool, and a
     memory spool of the patches it loads.
+
+    The folders start apart. Outputs which start together come in the order
+    the files are listed in, which is the file system's to say.
     """
     patches = dc.get_example_spool("random_das", length=2, time_gap=-2)
     if file_format == "segy":  # the one other dimension it writes
         patches = dc.spool([x.rename_coords(distance="channel") for x in patches])
-    for folder in folders:
+    for num, folder in enumerate(folders):
         (root / folder).mkdir()
-        spool_to_directory(patches, root / folder, file_format, extension)
+        shift = dc.to_timedelta64(num)  # SEG-Y keeps whole seconds
+        moved = [
+            x.update_coords(time_min=x.get_coord("time").min() + shift) for x in patches
+        ]
+        spool_to_directory(dc.spool(moved), root / folder, file_format, extension)
     directory = dc.spool(root).update(progress=None)
     return directory, dc.spool(list(directory))
 
@@ -508,6 +515,7 @@ class TestHiveIds:
             pytest.importorskip("zarr")
             patch.io.write(path / "a.zarr", "zarr")
         elif kind == "own-read":
+            pytest.importorskip("google.protobuf")
             shutil.copy(fetch("sintela_protobuf_1.pb"), path)
         else:
             time = patch.get_array("time").copy()
@@ -595,6 +603,7 @@ class TestHiveIds:
         SEG-Y's rows do not hold every attr its patches state, so a merge
         reads each member from its file, the cut one as its window.
         """
+        pytest.importorskip("segyio")
         directory, memory = _overlapping_spools(
             tmp_path, _LAYOUTS[layout], "segy", "segy"
         )
