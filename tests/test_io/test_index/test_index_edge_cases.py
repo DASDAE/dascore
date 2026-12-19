@@ -570,6 +570,47 @@ class TestAdaptAndBackendBasics:
         assert pd.api.types.is_timedelta64_dtype(df["window"])
 
 
+class TestNegativeZeroBound:
+    """
+    A -0.0 bound reads back as 0.0 whichever SQLite Python links (#1834).
+
+    SQLite 3.55 keeps the sign of a stored -0.0 and earlier versions drop
+    it, so a merge's labels and ids would otherwise differ by build.
+    """
+
+    @pytest.fixture
+    def patches(self):
+        """Two patches of descending distances, the first starting at -0.0."""
+        return [
+            dc.Patch(
+                data=np.zeros(n),
+                coords={"distance": -(start + np.arange(n))},
+                dims=("distance",),
+            )
+            for start, n in ((0.0, 11), (11.0, 8))
+        ]
+
+    @pytest.fixture(params=["memory", "directory"])
+    def spool(self, request, patches, tmp_path):
+        """The patches in a memory spool or in a directory of DASDAE files."""
+        if request.param == "memory":
+            return dc.spool(patches)
+        for number, patch in enumerate(patches):
+            patch.io.write(tmp_path / f"patch_{number}.h5", "dasdae")
+        return dc.spool(tmp_path).update(progress=None)
+
+    def test_contents_bound(self, spool):
+        """The zero bound in the contents has no sign bit."""
+        bounds = spool.get_contents()["distance_max"]
+        (zero,) = bounds[bounds == 0]
+        assert not np.signbit(zero)
+
+    def test_merged_first_label(self, spool):
+        """The merged coordinate starts at 0.0."""
+        (merged,) = spool.chunk(distance=None)
+        assert not np.signbit(merged.get_coord("distance").values[0])
+
+
 class TestResolveQueryErrors:
     """Explicit-namespace validation."""
 

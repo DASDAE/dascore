@@ -117,8 +117,11 @@ def adapt_params(params) -> list:
     for p in params:
         if hasattr(p, "item"):  # numpy scalar
             p = p.item()
-        if isinstance(p, float) and np.isnan(p):
-            p = None
+        if isinstance(p, float):
+            # NaN binds as NULL, and -0.0 as 0.0 (adding 0.0 drops the
+            # sign): SQLite before 3.55 stores -0.0 as 0 and later versions
+            # keep the sign, so the index reads alike on every build.
+            p = None if np.isnan(p) else p + 0.0
         out.append(p)
     return out
 
