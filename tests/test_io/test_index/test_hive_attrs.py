@@ -9,8 +9,10 @@ the last path segment -- is never parsed.
 
 from __future__ import annotations
 
+import copy
 import os
 import pickle
+import shutil
 import sqlite3
 import warnings
 
@@ -22,6 +24,10 @@ from dascore.examples import inventory_patch_pair, spool_to_directory
 from dascore.io._index import indexer as indexer_mod
 from dascore.io._index import ingest
 from dascore.io._index.schema import INDEX_VERSION
+from dascore.io.core import FiberIO
+from dascore.io.utils import slice_dataset
+from dascore.utils.downloader import fetch
+from dascore.utils.io import BinaryReader
 from dascore.utils.paths import parse_hive_path_attrs
 from tests.test_io.test_xml_binary.test_xml_binary import metadata
 
@@ -341,6 +347,265 @@ class TestPatchStamping:
         assert loaded[0].attrs.station == "A"
 
 
+# Two hive folders, and one plain folder whose rows state no path attrs.
+_LAYOUTS = {"hive": ("station=A", "station=B"), "plain": ("plain",)}
+
+
+def _overlapping_spools(root, folders, file_format="DASDAE", extension="hdf5"):
+    """
+    Two overlapping files in each folder: their directory spool, and a
+    memory spool of the patches it loads.
+    """
+    patches = dc.get_example_spool("random_das", length=2, time_gap=-2)
+    if file_format == "segy":  # the one other dimension it writes
+        patches = dc.spool([x.rename_coords(distance="channel") for x in patches])
+    for folder in folders:
+        (root / folder).mkdir()
+        spool_to_directory(patches, root / folder, file_format, extension)
+    directory = dc.spool(root).update(progress=None)
+    return directory, dc.spool(list(directory))
+
+
+def _assert_same_patches(directory, memory):
+    """Both spools load the same patches, ids and all, and compare equal."""
+    for got, want in zip(directory, memory, strict=True):
+        np.testing.assert_array_equal(got.data, want.data)
+        assert got.attrs.data_id == want.attrs.data_id
+        assert got.attrs.origin_id == want.attrs.origin_id
+    assert directory == memory
+
+
+@pytest.fixture()
+def reads_another(monkeypatch, tmp_path_factory):
+    """
+    Return a function which puts a file in a folder whose reader reads another.
+
+    It gives that other file's patch, and a list of the ids it is read with.
+    With `defer` the reader answers with a spool of the other file.
+    """
+    monkeypatch.setattr(FiberIO, "manager", copy.deepcopy(FiberIO.manager))
+    path = tmp_path_factory.mktemp("another") / "other.h5"
+    dc.get_example_patch().io.write(path, "dasdae")
+    seen = []
+
+    class _ReadsAnother(FiberIO):
+        """Its file is a name; its patch is that of another file."""
+
+        name = "_TEST_READS_ANOTHER"
+        version = "1"
+
+        def get_version(self, resource: BinaryReader, **kwargs):
+            return "1" if resource.read(7) == b"another" else None
+
+        def get_metadata(self, resource, *, snap=True):
+            patch = dc.read(path)[0]
+            seen.append(patch.attrs.data_id)
+            return [dc.get_example_patch().drop_data()]
+
+        def read_array(self, resource, windows=(), key=""):
+            return slice_dataset(dc.get_example_patch().data, windows)
+
+    class _DefersToAnother(_ReadsAnother):
+        """Likewise, and it leaves the reading to a spool."""
+
+        name = "_TEST_DEFERS_TO_ANOTHER"
+
+        def get_version(self, resource: BinaryReader, **kwargs):
+            return "1" if resource.read(7) == b"defers." else None
+
+        def read(self, resource, **kwargs):
+            return dc.spool(path)
+
+    def put(folder, defer):
+        folder.mkdir()
+        (folder / "a.txt").write_bytes(b"defers." if defer else b"another")
+        return dc.read(path)[0], seen
+
+    return put
+
+
+@pytest.mark.wasm_skip
+class TestHiveIds:
+    """
+    A file under hive folders has one id, however its patch is reached.
+
+    The folders restate the patch, so its id is not the file's. The index's
+    rows, the loaded patch, its cuts and its merges all name that patch, and
+    a directory spool gives what a memory spool of its patches gives.
+    """
+
+    @pytest.fixture(scope="class", params=list(_LAYOUTS))
+    @classmethod
+    def spools(cls, request, tmp_path_factory):
+        """The two spools of a layout's DASDAE files."""
+        root = tmp_path_factory.mktemp(request.param)
+        directory, memory = _overlapping_spools(root, _LAYOUTS[request.param])
+        yield directory, memory
+        directory.indexer.close()
+
+    def test_contents_name_the_loaded_patches(self, spools):
+        """Each row states its patch's id, and that id finds the patch."""
+        directory, memory = spools
+        _assert_same_patches(directory, memory)
+        ids = [x.attrs.data_id for x in directory]
+        assert directory.get_contents()["data_id"].tolist() == ids
+        for num, data_id in enumerate(ids):
+            (found,) = directory.select(data_id=data_id)
+            assert found == directory[num]
+        assert len(directory.select(data_id=ids[:2])) == 2
+
+    def test_rows_sort_by_the_id_they_state(self, spools):
+        """Sorting by id orders the rows by the ids they show."""
+        ids = spools[0].sort("data_id").get_contents()["data_id"].tolist()
+        assert ids == sorted(ids)
+
+    def test_a_folder_names_its_files_apart(self, tmp_path):
+        """One stored patch under two folders is two patches."""
+        patch = dc.get_example_patch()
+        for folder in _LAYOUTS["hive"]:
+            (tmp_path / folder).mkdir()
+            patch.io.write(tmp_path / folder / "file.h5", "dasdae")
+        spool = dc.spool(tmp_path).update(progress=None)
+        ids = [x.attrs.data_id for x in spool]
+        # named as the same change made by hand
+        stated = [patch.update_attrs(station=x).attrs.data_id for x in "AB"]
+        assert ids == stated and len({*ids, patch.attrs.data_id}) == 3
+        # where the data came from is the file's to say
+        assert {x.attrs.origin_id for x in spool} == {patch.attrs.origin_id}
+        spool.indexer.close()
+
+    def test_a_restated_value_is_named_alike(self, tmp_path):
+        """
+        A folder which repeats what its file says still names the patch.
+
+        The row holds the folder's value over the file's, so it cannot tell
+        the two cases apart, and must still name the patch it loads.
+        """
+        (tmp_path / "station=A").mkdir()
+        patch = dc.get_example_patch().update_attrs(station="A")
+        patch.io.write(tmp_path / "station=A" / "file.h5", "dasdae")
+        spool = dc.spool(tmp_path).update(progress=None)
+        (stated,) = spool.get_contents()["data_id"]
+        assert spool[0].attrs.data_id == stated != patch.attrs.data_id
+        # nor does it matter whether ids are kept track of as it loads
+        with dc.config_context(patch_provenance="disabled"):
+            assert spool[0].attrs.data_id == stated
+        spool.indexer.close()
+
+    @pytest.mark.parametrize("folder", [x[0] for x in _LAYOUTS.values()])
+    @pytest.mark.parametrize("kind", ["store", "own-read", "repeated-label"])
+    def test_a_cut_no_source_describes(self, tmp_path, kind, folder):
+        """
+        A cut is one of the restated patch though its source names no window.
+
+        A directory-format store's source describes none, nor does that of a
+        reader which reads for itself, and samples chosen by labels which
+        repeat are not known to be one run.
+        """
+        path, patch = tmp_path / folder, dc.get_example_patch()
+        path.mkdir()
+        if kind == "store":
+            pytest.importorskip("zarr")
+            patch.io.write(path / "a.zarr", "zarr")
+        elif kind == "own-read":
+            shutil.copy(fetch("sintela_protobuf_1.pb"), path)
+        else:
+            time = patch.get_array("time").copy()
+            time[1000] = time[999]
+            patch.update_coords(time=time).io.write(path / "a.h5", "dasdae")
+        directory = dc.spool(tmp_path).update(progress=None)
+        memory = dc.spool(list(directory))
+        time = memory[0].get_array("time")
+        window = (time[len(time) // 10], time[len(time) // 2])
+        _assert_same_patches(directory.select(time=window), memory.select(time=window))
+        directory.indexer.close()
+
+    def test_only_the_row_s_own_file_is_restated(self, tmp_path, reads_another):
+        """Another file which a reader reads on its way keeps its own id."""
+        other, seen = reads_another(tmp_path / "station=A", defer=False)
+        spool = dc.spool(tmp_path).update(progress=None)
+        seen.clear()
+        patch = spool[0]
+        assert patch.attrs.station == "A"
+        assert seen == [other.attrs.data_id]
+        assert patch.attrs.data_id == spool.get_contents()["data_id"][0]
+        spool.indexer.close()
+
+    def test_a_patch_the_read_did_not_name(self, tmp_path, reads_another):
+        """A reader which answers with a spool of its own is restated after."""
+        other, _ = reads_another(tmp_path / "station=A", defer=True)
+        spool = dc.spool(tmp_path).update(progress=None)
+        stated = other.update_attrs(station="A")
+        assert spool[0].attrs.data_id == stated.attrs.data_id != other.attrs.data_id
+        spool.indexer.close()
+
+    def test_a_union_keeps_the_ids(self, spools, random_patch):
+        """Rows copied to another index name the same patches."""
+        directory = spools[0]
+        union = directory + dc.spool(random_patch)
+        ids = [x.attrs.data_id for x in union]
+        assert ids[:-1] == [x.attrs.data_id for x in directory]
+        assert union.get_contents()["data_id"].tolist() == ids
+
+    def test_a_selection_reads_its_window(self, spools, monkeypatch):
+        """
+        A selection reads only its window of each file, named as in memory.
+
+        A performance guard: reading the whole file and cutting it after
+        gives the same patch, only slower, so the bounds each read is given
+        are its only witness.
+        """
+        directory, memory = spools
+        start = directory.get_contents()["time_min"].min()
+        window = (start + dc.to_timedelta64(1), start + dc.to_timedelta64(3))
+        read, bounds = dc.read, []
+
+        def recording_read(*args, **kwargs):
+            bounds.append(kwargs.get("time"))
+            return read(*args, **kwargs)
+
+        selected = directory.select(time=window)
+        with monkeypatch.context() as patched:
+            patched.setattr("dascore.io._index.catalog.dc.read", recording_read)
+            assert len(list(selected)) == len(bounds) > 0
+        assert all(x is not None for x in bounds)
+        _assert_same_patches(selected, memory.select(time=window))
+
+    @pytest.mark.parametrize(
+        "view",
+        [
+            lambda x: x.chunk(time=2),
+            lambda x: x.chunk(time=None),
+            lambda x: x.chunk(time=3).chunk(time=1),
+            lambda x: x.select(distance=(10, 50)).chunk(time=None),
+            lambda x: x.select(distance=(2, 9), samples=True),
+        ],
+        ids=["pieces", "merge", "twice", "select-then-merge", "samples"],
+    )
+    def test_views(self, spools, view):
+        """Each view gives the same patches from either spool."""
+        directory, memory = spools
+        _assert_same_patches(view(directory), view(memory))
+
+    @pytest.mark.parametrize("layout", list(_LAYOUTS))
+    def test_a_merge_of_files_read_as_patches(self, tmp_path, layout):
+        """
+        A merge cuts the later of two overlapping files, named as in memory.
+
+        SEG-Y's rows do not hold every attr its patches state, so a merge
+        reads each member from its file, the cut one as its window.
+        """
+        directory, memory = _overlapping_spools(
+            tmp_path, _LAYOUTS[layout], "segy", "segy"
+        )
+        try:
+            merged = directory.chunk(time=None)
+            assert len(merged) == len(_LAYOUTS[layout])
+            _assert_same_patches(merged, memory.chunk(time=None))
+        finally:
+            directory.indexer.close()
+
+
 class TestMoveDetection:
     """Renames rewrite the index without content rescans."""
 
@@ -360,6 +625,8 @@ class TestMoveDetection:
         df = updated.get_contents()
         assert df["station"].iloc[0] == "Q"
         assert df["source_path"].iloc[0].startswith("network=XX/station=Q/")
+        # the moved file's id is unknown until it is read again
+        assert not df["data_id"].iloc[0]
         # patch/coord rows survived: same patch identity
         assert list(updated._df["_patch_row"]) == ids_before
         _overwrite_head(hive_dir / "network=XX" / "station=Q" / name, head)
