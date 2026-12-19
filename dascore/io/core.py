@@ -2331,6 +2331,14 @@ def _iter_scan_results(
                 yield patch, tag
 
 
+def _close_tracker(tracker):
+    """Close a scan's tracker, its display's errors not replacing the scan's."""
+    # Closing draws the bar once more, which an output of few characters may
+    # fail to encode; rich exits where the output is a closed pipe.
+    with suppress(Exception, SystemExit):
+        tracker.close()
+
+
 def _iter_scan_steps(
     path: ScanInput,
     file_format: str | None = None,
@@ -2361,7 +2369,9 @@ def _iter_scan_steps(
     # We want to avoid printing long object str reprs, so only print paths.
     resource_str = path if isinstance(path, str | Path | UPath) else ""
     try:
-        with remote_cache_scope("metadata"):
+        # An error in the loop leaves the tracker suspended with its display
+        # running, which can hang the interpreter's exit; the stack closes it.
+        with remote_cache_scope("metadata"), ExitStack() as stack:
             candidates = _scan_candidates(
                 path, file_format, file_version, ext, timestamp, fiber_io_hint, on_error
             )
@@ -2372,6 +2382,7 @@ def _iter_scan_steps(
                 length=len(candidates),
                 min_length=20,
             )
+            stack.callback(_close_tracker, tracker)
             for patch_source, (format_, version) in tracker:
                 yield None, patch_source
                 input_index += 1
