@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import rich.progress as prog
+from rich.console import Console
 from upath import UPath
 
 import dascore as dc
@@ -1780,6 +1781,29 @@ class TestScanOnError:
         with pytest.raises(ScanError, match=r"truncated\.h5") as info:
             func(truncated_dir, progress=None, on_error="raise")
         assert info.value.__cause__ is not None
+
+    @pytest.mark.concurrency
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda path, bar: dc.scan(path, progress=bar, on_error="raise"),
+            lambda path, bar: dc.spool(path).update(progress=bar, on_error="raise"),
+        ],
+        ids=["scan", "update"],
+    )
+    def test_raise_stops_bar(self, tmp_path, call):
+        """An error in a tracked scan stops the bar, its traceback still held."""
+        for num in range(20):
+            damaged = b"\x89HDF\r\n\x1a\n" + bytes(2_000)
+            (tmp_path / f"damaged_{num}.h5").write_bytes(damaged)
+        console = Console(file=io.StringIO())
+        bar = prog.Progress(console=console, auto_refresh=False)
+        with config_context(debug=False):
+            with pytest.raises(ScanError, match="damaged_") as info:
+                call(tmp_path, bar)
+        assert info.value.__traceback__ is not None
+        assert bar.tasks, "the scan drew no bar"
+        assert not bar.live.is_started
 
     def test_ignore_damaged(self, truncated_dir):
         """A damaged file is skipped without a warning."""

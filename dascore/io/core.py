@@ -2361,7 +2361,9 @@ def _iter_scan_steps(
     # We want to avoid printing long object str reprs, so only print paths.
     resource_str = path if isinstance(path, str | Path | UPath) else ""
     try:
-        with remote_cache_scope("metadata"):
+        # An error in the loop leaves the tracker suspended with its display
+        # running, which can hang the interpreter's exit; the stack closes it.
+        with remote_cache_scope("metadata"), ExitStack() as stack:
             candidates = _scan_candidates(
                 path, file_format, file_version, ext, timestamp, fiber_io_hint, on_error
             )
@@ -2372,6 +2374,7 @@ def _iter_scan_steps(
                 length=len(candidates),
                 min_length=20,
             )
+            stack.enter_context(closing(tracker))
             for patch_source, (format_, version) in tracker:
                 yield None, patch_source
                 input_index += 1
