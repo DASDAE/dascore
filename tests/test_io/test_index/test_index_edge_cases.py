@@ -77,6 +77,7 @@ from dascore.io.febus.core import FebusPatchAttrs
 from dascore.units import get_quantity, m, s
 from dascore.units import get_quantity as _gq
 from dascore.utils.downloader import fetch
+from dascore.utils.gaps import RunRecord
 from dascore.utils.misc import _canonical_range
 
 
@@ -568,6 +569,80 @@ class TestAdaptAndBackendBasics:
         df = backend.query(Query(attrs={"window": np.timedelta64(10, "s")}))
         assert len(df) == 1
         assert pd.api.types.is_timedelta64_dtype(df["window"])
+
+
+def _keeps_negative_zero() -> bool:
+    """Whether this SQLite stores -0.0 in a REAL column with its sign."""
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE t (x REAL)")
+    con.execute("INSERT INTO t VALUES (-0.0)")
+    (value,) = con.execute("SELECT x FROM t").fetchone()
+    con.close()
+    return bool(np.signbit(value))
+
+
+# Only a SQLite keeping the sign could have written the -0.0 an index made
+# before #1834 may hold; an earlier one stores 0.
+needs_signed_zero = pytest.mark.skipif(
+    not _keeps_negative_zero(), reason="this SQLite stores -0.0 as 0"
+)
+
+
+class TestNegativeZeroBound:
+    """
+    A -0.0 bound reads back as 0.0 whichever SQLite Python links (#1834).
+
+    SQLite 3.55 keeps the sign of a stored -0.0 and earlier versions drop
+    it, so a merge's labels and ids would otherwise differ by build.
+    """
+
+    @pytest.fixture
+    def patches(self):
+        """Two patches of descending distances, the first starting at -0.0."""
+        return [
+            dc.Patch(
+                data=np.zeros(n),
+                coords={"distance": -(start + np.arange(n))},
+                dims=("distance",),
+            )
+            for start, n in ((0.0, 11), (11.0, 8))
+        ]
+
+    @pytest.fixture(
+        params=["memory", "directory", pytest.param("legacy", marks=needs_signed_zero)]
+    )
+    def spool(self, request, patches, tmp_path):
+        """
+        The patches in a memory spool or in a directory of DASDAE files;
+        for "legacy", the directory's index holds -0.0, as one written
+        before #1834 could, and its files have been rescanned since.
+        """
+        if request.param == "memory":
+            return dc.spool(patches)
+        for number, patch in enumerate(patches):
+            patch.io.write(tmp_path / f"patch_{number}.h5", "dasdae")
+        spool = dc.spool(tmp_path).update(progress=None)
+        if request.param == "legacy":
+            con = sqlite3.connect(tmp_path / ".dascore_index.sqlite3")
+            con.execute("UPDATE coord_defs SET max_float = -0.0 WHERE max_float = 0")
+            con.commit()
+            con.close()
+            for path in tmp_path.glob("*.h5"):
+                stamp = path.stat().st_mtime_ns + 10**9
+                os.utime(path, ns=(stamp, stamp))
+            spool = dc.spool(tmp_path).update(progress=None)
+        return spool
+
+    def test_contents_bound(self, spool):
+        """The zero bound in the contents has no sign bit."""
+        bounds = spool.get_contents()["distance_max"]
+        (zero,) = bounds[bounds == 0]
+        assert not np.signbit(zero)
+
+    def test_merged_first_label(self, spool):
+        """The merged coordinate starts at 0.0."""
+        (merged,) = spool.chunk(distance=None)
+        assert not np.signbit(merged.get_coord("distance").values[0])
 
 
 class TestResolveQueryErrors:
@@ -1349,6 +1424,84 @@ class TestCoordDeduplication:
         back.close()
         (coord,) = exported[0].patches[0].coords
         assert coord.def_key == fresh.def_key
+
+    def test_negative_zero_key_stable_through_export(self, tmp_path):
+        """
+        A summary-keyed coord whose bound and last run end at -0.0 keeps
+        its key through export, so ingesting the export adds no definition.
+        """
+        runs = (RunRecord(6, -10.0, -5.0, 1.0), RunRecord(3, -2.0, -0.0, 1.0))
+        distance = {
+            "dtype": "float64",
+            "min": -10.0,
+            "max": -0.0,
+            "units": "m",
+            "dims": ("distance",),
+            "len": 9,
+            "run_count": 2,
+            "runs": runs,
+        }
+        summary = PatchSummary(
+            coords={"distance": distance},
+            dims=("distance",),
+            shape=(9,),
+            dtype="float32",
+            source_path="sum/zero.h5",
+            source_format="DASDAE",
+            source_version="1",
+        )
+        fresh = _coord_record("distance", summary.coords["distance"])
+        assert fresh is not None
+        assert fresh.def_key.startswith("sum:")
+        back = get_backend(tmp_path / "zero.sqlite3")
+        back.write_sources(summaries_to_records([summary]))
+        exported = back.export_records()
+        back.write_sources(exported)
+        defs = back._fetch_df("SELECT def_key FROM coord_defs")
+        back.close()
+        (coord,) = exported[0].patches[0].coords
+        assert coord.def_key == fresh.def_key
+        assert defs["def_key"].tolist() == [fresh.def_key]
+
+    @needs_signed_zero
+    def test_legacy_negative_zero_copies_once(self, tmp_path):
+        """
+        A summary-keyed definition stored with -0.0, as an index written
+        before #1834 could, copies into another index as one definition,
+        which that index's own export keeps.
+        """
+        distance = {
+            "dtype": "float64",
+            "min": -10.0,
+            "max": -0.0,
+            "units": "m",
+            "dims": ("distance",),
+            "len": 11,
+        }
+        summary = PatchSummary(
+            coords={"distance": distance},
+            dims=("distance",),
+            shape=(11,),
+            dtype="float32",
+            source_path="sum/legacy.h5",
+            source_format="DASDAE",
+            source_version="1",
+        )
+        record = _coord_record("distance", summary.coords["distance"])
+        assert record is not None
+        legacy_key = dataclasses.replace(record, max_float=-0.0).def_key
+        source = get_backend(tmp_path / "legacy.sqlite3")
+        source.write_sources(summaries_to_records([summary]))
+        source._execute(
+            "UPDATE coord_defs SET max_float = -0.0, def_key = ?", (legacy_key,)
+        )
+        copy = get_backend(tmp_path / "copy.sqlite3")
+        copy.write_sources(source.export_records())
+        copy.write_sources(copy.export_records())
+        defs = copy._fetch_df("SELECT def_key FROM coord_defs")
+        source.close()
+        copy.close()
+        assert defs["def_key"].tolist() == [record.def_key]
 
     def test_orphan_defs_tolerated(self, tmp_path):
         """Deleting sources leaves defs behind without breaking queries."""
