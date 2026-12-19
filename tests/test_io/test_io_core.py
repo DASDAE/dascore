@@ -1814,7 +1814,7 @@ class TestScanOnError:
     def test_raise_outlives_bar_error(self, damaged_dir):
         """A bar its output can't encode leaves the scan's error to be raised."""
         output = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
-        console = Console(file=output)
+        console = Console(file=output, force_terminal=False)
         bar = prog.Progress(prog.SpinnerColumn(), console=console, auto_refresh=False)
         with config_context(debug=False):
             with pytest.raises(ScanError, match="damaged_"):
