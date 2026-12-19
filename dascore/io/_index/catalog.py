@@ -56,7 +56,12 @@ from dascore.io._index.query import (
 )
 from dascore.io._index.schema import SPOOL_LATE_RENAMES
 from dascore.io.core import FiberIO, _resolve_read_spool, _resolve_snap
-from dascore.utils.identity import _snap_names
+from dascore.utils.identity import (
+    _PathAttrs,
+    _snap_names,
+    hive_data_id,
+    operation_context,
+)
 from dascore.utils.misc import (
     _canonical_range,
     express_range_for_coord,
@@ -149,6 +154,23 @@ def _reject_string_coords(backend, coords: dict) -> None:
 def _row_source_patch_key(row: Mapping) -> str:
     """Return the row's source_patch_key as a normalized string."""
     return normalize_source_patch_key(row.get("source_patch_key"))
+
+
+def _row_path_attrs(row: Mapping) -> _PathAttrs | None:
+    """Return what the folders above a row's file state, if they state any."""
+    stated = row.get("_path_attrs")
+    return _PathAttrs(stated) if isinstance(stated, str) and stated else None
+
+
+def _state_path_attrs(patch: dc.Patch, path_attrs: _PathAttrs) -> dc.Patch:
+    """Return a patch as the folders above its file restate it."""
+    stated = json.loads(path_attrs.stated)
+    if path_attrs.named:
+        with operation_context():  # the read gave it the id this makes
+            return patch.update_attrs(**stated)
+    # The read gave no id: it keeps none, or the reader reads for itself.
+    data_id = hive_data_id(patch.attrs.data_id, path_attrs.stated)
+    return patch.update_attrs(**stated, data_id=data_id)
 
 
 def apply_exact_residuals(patch: dc.Patch, residuals) -> dc.Patch:
@@ -337,7 +359,7 @@ class FileResolver(PatchResolver):
                 )
                 raise ParameterError(msg)
 
-    def _read(self, path, row: Mapping, trim: dict, source_patch_key: str):
+    def _read(self, path, row: Mapping, trim: dict, source_patch_key, path_attrs=None):
         """
         Read one row's patch through dc.read.
 
@@ -355,6 +377,8 @@ class FileResolver(PatchResolver):
         snap, shift = self.decode(str(row.get("source_path")))
         if snap is not None:
             kwargs["snap"] = snap
+        if path_attrs is not None:
+            kwargs["_path_attrs"] = path_attrs
         with config_context(max_shift=shift):
             return dc.read(**kwargs, **id_kwargs, **trim)
 
@@ -373,14 +397,14 @@ class FileResolver(PatchResolver):
             # trimmed read would shift or drop patches and bind the wrong
             # one, so these rows read the whole source.
             trim = {}
-        spool = self._read(path, row, trim, source_patch_key)
+        path_attrs = _row_path_attrs(row)
+        spool = self._read(path, row, trim, source_patch_key, path_attrs)
         patch = _resolve_read_spool(spool, source_patch_key)
         # Hive-style path attrs override what the file recorded (renaming
         # a path is the user's way of correcting metadata), so loaded
         # patches agree with the index contents.
-        raw_path_attrs = row.get("_path_attrs")
-        if isinstance(raw_path_attrs, str) and raw_path_attrs:
-            patch = patch.update_attrs(**json.loads(raw_path_attrs))
+        if path_attrs is not None:
+            patch = _state_path_attrs(patch, path_attrs)
         return patch
 
 
@@ -646,8 +670,8 @@ def _forget_what_a_trim_invalidates(df: pd.DataFrame, residuals=()) -> pd.DataFr
     A trimmed row describes fewer samples than its source patch holds,
     and how many is known only once the trim is applied, so it states no
     size rather than the source's. `data_id` goes the same way: the
-    loaded patch names the window it read, and the stored id names the
-    whole patch on disk. Attribute queries still match the stored source id;
+    loaded patch names the window it read, and the row's id names the
+    whole patch. Attribute queries still match the whole patch's id;
     clearing this presented value does not change SQL candidacy.
 
     `origin_id` stays. A trim does not change which stored data this came

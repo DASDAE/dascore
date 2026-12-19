@@ -4087,6 +4087,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 "source_patch_key",
                 "source_format",
                 "source_version",
+                # what hive folders state is in the attrs' own columns
+                "_path_attrs",
                 "_modified",
                 "_patch_local_empty",
                 # A plan states no size until its outputs are assembled,

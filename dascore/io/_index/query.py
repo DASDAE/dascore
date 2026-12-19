@@ -116,6 +116,21 @@ _FROM = (
 )
 
 
+def _attr_expr(name: str, column: str) -> str:
+    """
+    The SQL of one attr's typed column, as the loaded patch states it.
+
+    The attrs table holds a `data_id` as its file states it. Folders which
+    state attrs give the patch another, which `hive_data_id` (registered on
+    the connection) derives, so rows show and answer to the loaded one.
+    """
+    stored = f"a.{quote(column)}"
+    if name != "data_id":
+        return stored
+    hive = f"hive_data_id({stored}, s.path_attrs)"
+    return f"(CASE WHEN s.path_attrs IS NULL THEN {stored} ELSE {hive} END)"
+
+
 def _as_query_list(query: Query | Sequence[Query]) -> list[Query]:
     """Normalize a single Query or a sequence of them to a list."""
     return [query] if isinstance(query, Query) else list(query)
@@ -347,7 +362,8 @@ def build_attr_clause(
             raise InvalidSpoolQueryError(msg)
         kinds = set(rows["value_kind"])
         columns = {
-            k: f"a.{quote(c)}" for k, c in zip(rows["value_kind"], rows["column_name"])
+            k: _attr_expr(name, c)
+            for k, c in zip(rows["value_kind"], rows["column_name"])
         }
         units = {
             kind: _normalize_unit(unit)
@@ -793,9 +809,8 @@ def _order_clause(
         ]
     else:
         rows = attr_meta.named(name)
-        columns = [quote(c) for c in rows["column_name"]]
         # an attr observed under several kinds orders by its first column
-        keys = [(f"a.{columns[0]}", params)]
+        keys = [(_attr_expr(name, rows["column_name"][0]), params)]
     # rows without a value sort last regardless of direction (matching
     # the ordinal renumberer's missing-time-last rule); NULLS LAST rather
     # than an IS NULL key, so time order can read idx_patches_time
@@ -857,8 +872,9 @@ def build_sql(
         return sql, params, residuals
     # attr columns selected explicitly: `a.*` would duplicate patch_row,
     # and the duplicate's spelling in the result is not worth relying on.
+    names = dict(zip(attr_meta.all["column_name"], attr_meta.all["attr_name"]))
     attr_cols = "".join(
-        f", a.{quote(col)}" for col in dict.fromkeys(attr_meta.all["column_name"])
+        f", {_attr_expr(name, col)} AS {quote(col)}" for col, name in names.items()
     )
     sql = (
         "SELECT s.source_path, s.source_format, s.format_version, "

@@ -212,6 +212,7 @@ class SintelaProtobufV1(FiberIO):
                     source,
                     snap=snap,
                     default_snap=_default_snap(type(self)),
+                    path_attrs=kwargs.get("_path_attrs"),
                 )
                 if selectors:
                     # This reader never describes a loadable source, so a
