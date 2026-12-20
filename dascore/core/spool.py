@@ -2759,6 +2759,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             collapse_working_df,
             with_untrimmed_origins,
         )
+        from dascore.utils._cut_coords import with_cut_coords  # noqa: PLC0415
 
         resolver = self._catalog.resolver
         same_dim = isinstance(resolver, PlanResolver) and resolver.dim == dim
@@ -2782,15 +2783,19 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # the index holds only the ends of a coordinate with no step, so a
         # plan needing its labels reads them
         key = "_index_row" if "_index_row" in working.columns else "_patch_row"
-        files, names = {}, set()
+        files, names, held = {}, set(), {}
 
         def read(row, name):
             names.add(name)
-            return self._read_coord(row, name, key, files)
+            held[row[key], name] = coord = self._read_coord(row, name, key, files)
+            return coord
 
         # a member a selection emptied holds nothing to plan
         selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
         working = _drop_emptied(working, selected, read)
+        if dim is not None:  # patches group by what they load, not by their sources
+            args = (dim, self._catalog, key, held, files)
+            base, working = with_cut_coords(base.loc[working.index], working, *args)
         # a sample or relative selection resolves against the whole patch at
         # load, so its runs cannot be planned apart
         local = any(s or r for _, s, r in self._catalog.residuals)
@@ -2923,21 +2928,24 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         )
         return plan
 
-    def _report_relation(self) -> pd.DataFrame:
+    def _report_relation(self, dim: str) -> pd.DataFrame:
         """
-        Return the relation a gap report reads: the rows the spool presents.
+        Return the relation a gap report on ``dim`` reads: the rows presented.
 
         Unlike [`_plan_frames`](`dascore.core.spool.Spool._plan_frames`)
         a plan-backed spool is never collapsed to its members. Chunk
         collapses because re-planning a dimension replaces the plan; a
         report describes the patches the spool actually holds, so it
         reads the plan's outputs. The catalog has already replayed residual
-        selections into those envelopes. No dimension is needed: the whole
-        relation is returned and the caller picks its columns.
+        selections into those envelopes, and the coordinates they cut off
+        ``dim`` are stated as chunk states them.
         """
+        from dascore.utils._cut_coords import with_cut_coords  # noqa: PLC0415
+
         base = _ensure_patch_row(self._df.reset_index(drop=True))
         working = base.drop(columns=list(self._drop_columns), errors="ignore")
-        return _drop_patch_local_empty(working)
+        working = _drop_patch_local_empty(working)
+        return with_cut_coords(working, working, dim, self._catalog)[1]
 
     def get_gaps(
         self,
@@ -3033,7 +3041,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert late.get_gaps(tolerance=1.5).empty
         """
         out = build_gap_frame(
-            self._with_runs(self._report_relation(), dim),
+            self._with_runs(self._report_relation(dim), dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3115,7 +3123,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert (random_spool().get_coverage()["coverage"] == 1).all()
         """
         out = build_coverage_frame(
-            self._with_runs(self._report_relation(), dim),
+            self._with_runs(self._report_relation(dim), dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3650,8 +3658,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         Patches are partitioned using the compatibility rules from ``chunk``, then
         joined in coordinate order, or spool order when no ordering is available.
-        Incompatible patches form separate outputs. Conflicting attributes follow
-        ``conflict``; irreconcilable coordinates raise when an output loads.
+        Incompatible patches form separate outputs. A selection counts: patches
+        join where planning can tell that the coordinates they will load are equal.
+        Conflicting attributes follow ``conflict``; irreconcilable coordinates
+        raise when an output loads.
 
         Parameters
         ----------
