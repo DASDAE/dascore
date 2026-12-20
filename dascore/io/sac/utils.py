@@ -8,10 +8,11 @@ from fractions import Fraction
 import numpy as np
 
 import dascore as dc
-from dascore.constants import ONE_BILLION, snap_type
+from dascore.constants import ONE_BILLION
 from dascore.core import get_coord, get_coord_manager
 from dascore.exceptions import InvalidFiberFileError
-from dascore.io.utils import _resource_name, stored_coord, windows_to_slices
+from dascore.io.mseed.utils import _get_source_coords
+from dascore.io.utils import _resource_name, windows_to_slices
 from dascore.utils.io import BinaryReader, read_exactly
 from dascore.utils.time import to_exact_fraction
 
@@ -46,12 +47,18 @@ class _Header:
     network: str
     station: str
     location: str
-    seed_channel: str
+    channel: str
 
     @property
     def dtype(self) -> np.dtype:
         """Return the stored sample dtype."""
         return np.dtype(f"{self.byte_order}f4")
+
+    @property
+    def source_id(self) -> str:
+        """Return the FDSN source ID, splitting a three-letter channel code."""
+        channel = "_".join(self.channel) if len(self.channel) == 3 else self.channel
+        return f"FDSN:{self.network}_{self.station}_{self.location}_{channel}"
 
 
 def _text(head: bytes, index: int) -> str:
@@ -105,7 +112,7 @@ def _read_header(resource: BinaryReader) -> _Header | None:
         network=_text(head, _KNETWK),
         station=_text(head, _KSTNM),
         location=_text(head, _KHOLE),
-        seed_channel=_text(head, _KCMPNM),
+        channel=_text(head, _KCMPNM),
     )
 
 
@@ -158,32 +165,14 @@ def _get_start(header: _Header) -> np.datetime64 | np.timedelta64:
     return np.timedelta64(ns, "ns") if relative else np.datetime64(ns, "ns")
 
 
-def _source_id(header: _Header) -> str:
-    """Return the FDSN source ID, splitting a three-letter channel code."""
-    channel = header.seed_channel
-    channel = "_".join(channel) if len(channel) == 3 else channel
-    return f"FDSN:{header.network}_{header.station}_{header.location}_{channel}"
-
-
-def _get_metadata(header: _Header, snap: snap_type = ()) -> dc.PatchMeta:
-    """Return the metadata of a SAC trace as a one-channel patch."""
-    codes = (header.network, header.station, header.location, header.seed_channel)
-    coords = {
-        "channel": stored_coord(np.asarray([0]), snap, name="channel"),
-        "time": get_coord(
-            start=_get_start(header),
-            step=_exact(header.delta),
-            shape=(header.npts,),
-        ),
-        "source_id": (("channel",), (_source_id(header),)),
-        "network": (("channel",), (header.network,)),
-        "station": (("channel",), (header.station,)),
-        "location": (("channel",), (header.location,)),
-        "seed_channel": (("channel",), (header.seed_channel,)),
-    }
+def _get_metadata(header: _Header) -> dc.PatchMeta:
+    """Return the metadata of a SAC trace as a patch of one row."""
+    time = get_coord(
+        start=_get_start(header), step=_exact(header.delta), shape=(header.npts,)
+    )
+    coords = _get_source_coords([header]) | {"time": time}
     return dc.PatchMeta(
-        attrs={"tag": ".".join(codes)},
-        coords=get_coord_manager(coords, dims=("channel", "time")),
+        coords=get_coord_manager(coords, dims=("seed_id", "time")),
         dtype="float32",
     )
 

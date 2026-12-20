@@ -1,29 +1,51 @@
 """IO support for MiniSEED files.
 
-DASCore maps MiniSEED source IDs into 2D ``("channel", "time")`` patches.
-MiniSEED source identity is preserved as per-channel coordinates instead of
-scalar attrs because one DASCore patch can contain many MiniSEED sources.
-The preserved source coordinates are ``source_id``, ``network``, ``station``,
-``location``, and ``seed_channel``.
+DASCore maps MiniSEED sources into 2D ``("seed_id", "time")`` patches with one
+row per source. The label of a row is its network, station, location and
+channel codes joined by dots, such as ``UU.AR.01.HHZ``, with blank codes left
+blank (``UU.AR..HHZ``). Coordinates along ``seed_id`` hold each code
+(``network``, ``station``, ``location`` and ``channel``) and the file's own
+identifier (``source_id``).
 
 Compatible MiniSEED sources are merged into one patch when they share the same
-format version, network, location, SEED channel, start time, sample rate, and
-sample count. Sources with different sample rates, start times, or sample
-counts are returned as separate patches. When sources split across multiple
-patches, DASCore keeps stable integer ``channel`` coordinate values so
-selections still refer to the same source.
+format version, network, location, channel, start time, sample rate, and
+sample count. Sources with different channels, sample rates, start times, or
+sample counts are returned as separate patches. Since the labels tell sources
+apart, ``chunk`` along time joins each source's files and never mixes sources.
+``concatenate`` then stacks channels such as HHZ and HNZ in one patch where
+their times agree:
+
+```python
+import dascore as dc
+
+spool = dc.spool("path/to/mseed_directory")
+merged = spool.chunk(time=None).sort("seed_id")
+patch = merged.concatenate(seed_id=None)[0]
+vertical = patch.select(channel="HHZ")
+```
+
+The record length is kept as an attribute (``mseed_record_length``), and in
+version 3 files it varies, even with the length of the station code. Where it
+differs, joining raises unless given ``conflict="drop"``.
+
+Two separate traces of one source, such as those either side of a gap, have
+the same label.
+
+The codes follow the FDSN source identifier convention, where a SEED NSLC
+code maps to ``FDSN:<network>_<station>_<location>_<band>_<source>_<subsource>``.
+Band, source or subsource codes which are not one letter each keep their
+underscores in ``channel``, as in ``UU.AR.01.HH_HY_ZZ``. An identifier which
+is not an FDSN one is kept whole as the station, so ``my-sensor`` reads as
+``.my-sensor..``. A dot inside a network, station or channel code is written
+``%2E`` in the label, so two sources never share one. See
+https://docs.fdsn.org/projects/source-identifiers/en/latest/definition.html.
 
 Legacy MiniSEED 2 channel codes may be right-padded with spaces or blank.
 Detection accepts those codes without accepting internally spaced codes.
 
-The MiniSEED ``channel`` coordinate is an integer source index, not optical
-distance. Optical distance is usually stored in companion DAS metadata rather
-than MiniSEED record headers and should be attached from that metadata when
-available.
-
-The mapping follows the FDSN source identifier convention, where a SEED NSLC
-code maps to ``FDSN:<network>_<station>_<location>_<band>_<source>_<subsource>``.
-See https://docs.fdsn.org/projects/source-identifiers/en/latest/definition.html.
+MiniSEED holds no optical distance. It is usually stored in companion DAS
+metadata rather than MiniSEED record headers and should be attached from that
+metadata when available.
 
 For DAS MiniSEED, GEOFON recommends representing each fiber sampling point as
 a station because each sampling point has its own position; the channel code
@@ -109,7 +131,7 @@ class MSeedV2(FiberIO):
     ) -> list[dc.PatchMeta]:
         """Scan a MiniSEED file."""
         pymseed = optional_import("pymseed")
-        return _scan_patches(resource, pymseed, snap)
+        return _scan_patches(resource, pymseed)
 
     def _prepare_read(self, manager, snap, keys=frozenset()):
         """Share one header scan across every logical patch in this read."""
@@ -120,7 +142,7 @@ class MSeedV2(FiberIO):
         def load(requests):
             return self._read_arrays(resource, pymseed, headers, groups, requests)
 
-        return _metadata_from_summaries(summaries, snap), load
+        return _metadata_from_summaries(summaries), load
 
     def read_array(
         self,
@@ -128,7 +150,7 @@ class MSeedV2(FiberIO):
         windows: windows_type = (),
         key: str = "",
     ) -> np.ndarray:
-        """Decode one compatible MiniSEED group in channel/time order."""
+        """Decode one compatible MiniSEED group in seed_id/time order."""
         pymseed = optional_import("pymseed")
         headers, _, groups = _scan_read_records(resource, pymseed)
         (array,) = self._read_arrays(

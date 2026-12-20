@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from weakref import WeakKeyDictionary
 
-from dascore.constants import snap_type
 from dascore.exceptions import InvalidFiberFileError
 from dascore.io.mseed.utils import (
     _get_group_key,
@@ -53,7 +52,7 @@ def _parse_name(name: str) -> tuple[str, list[str], str]:
 
 def _parse_trace(name: str, dataset) -> _AsdfTrace:
     """Read a waveform's identity from its name and timing from its attrs."""
-    source_id, (network, station, location, seed_channel), tag = _parse_name(name)
+    source_id, (network, station, location, channel), tag = _parse_name(name)
     attrs = dataset.attrs
     if "starttime" not in attrs or "sampling_rate" not in attrs:
         msg = f"ASDF waveform {name!r} lacks starttime or sampling_rate"
@@ -63,7 +62,7 @@ def _parse_trace(name: str, dataset) -> _AsdfTrace:
         network=network,
         station=station,
         location=location,
-        seed_channel=seed_channel,
+        channel=channel,
         format_version=VERSION,
         start_ns=int(attrs["starttime"]),
         sample_rate=float(attrs["sampling_rate"]),
@@ -81,16 +80,15 @@ def _group_key(trace: _AsdfTrace):
 
 def _scan(h5, keys=frozenset()):
     """
-    Return each logical key's attrs and traces, and the file's channel map.
+    Return each logical key's attrs and traces, in order of source.
 
-    Every name is read, so channel indices span the file, but only the
-    waveforms `keys` could name are opened; their samples never are. Empty
-    waveforms are skipped, as MiniSEED skips empty records. Parse errors
-    name the file.
+    Every name is read, but only the waveforms `keys` could name are opened;
+    their samples never are. Empty waveforms are skipped, as MiniSEED skips
+    empty records. Parse errors name the file.
     """
     # A key is "<tag>:v<version>:<NET.LOC.CHA>:<start>:<rate>:<count>".
     wanted = {tuple(key.split(":")[0:3:2]) for key in keys}
-    sources, traces, paths = set(), [], []
+    traces, paths = [], []
     waveforms = h5["Waveforms"]
     waveforms.visit(paths.append)  # names only, without opening groups
     try:
@@ -98,10 +96,8 @@ def _scan(h5, keys=frozenset()):
             _, inside, name = path.partition("/")
             if not inside or name == "StationXML":
                 continue
-            source_id, codes, tag = _parse_name(name)
-            sources.add((codes[1], source_id))
-            network, _, location, seed_channel = codes
-            if not wanted or (tag, f"{network}.{location}.{seed_channel}") in wanted:
+            _, (network, _, location, channel), tag = _parse_name(name)
+            if not wanted or (tag, f"{network}.{location}.{channel}") in wanted:
                 traces.append(_parse_trace(name, waveforms[path]))
     except InvalidFiberFileError as exc:
         raise InvalidFiberFileError(f"{h5.filename}: {exc}") from exc
@@ -111,12 +107,11 @@ def _scan(h5, keys=frozenset()):
     ):
         attrs = {
             "data_type": "",
-            "tag": f"{key.network}.{key.location}.{key.seed_channel}.{tag}",
+            "tag": tag,
             "sample_rate": key.sample_rate,
         }
         groups[f"{tag}:{_source_patch_key(key)}"] = (attrs, group)
-    channel_map = {x: i for i, (_, x) in enumerate(sorted(sources))}
-    return groups, channel_map
+    return groups
 
 
 def scan_groups(h5):
@@ -126,10 +121,6 @@ def scan_groups(h5):
     return out
 
 
-def get_metadata(groups, channel_map, snap: snap_type = ()):
-    """Return each scanned group's metadata, ordered by channel."""
-    metas = [
-        _patch_meta(group, attrs, key, channel_map, snap)
-        for key, (attrs, group) in groups.items()
-    ]
-    return sorted(metas, key=lambda x: x.coords.get_coord("channel").min())
+def get_metadata(groups):
+    """Return each scanned group's metadata."""
+    return [_patch_meta(group, attrs, key) for key, (attrs, group) in groups.items()]

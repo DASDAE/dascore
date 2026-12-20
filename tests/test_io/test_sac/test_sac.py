@@ -133,27 +133,28 @@ class TestGetFormat:
 
 
 class TestRead:
-    """A SAC trace reads as a one-channel patch."""
+    """A SAC trace reads as a patch of one row."""
 
     def test_mapping(self, sac_path):
-        """The trace's codes are per-channel coordinates and the tag."""
+        """The trace's codes are its label and the coordinates along it."""
         (patch,) = dc.read(sac_path)
-        assert patch.dims == ("channel", "time")
+        assert patch.dims == ("seed_id", "time")
         assert patch.dtype == np.float32
         np.testing.assert_array_equal(patch.data, np.arange(10.0)[None])
-        assert patch.get_coord("channel").values.tolist() == [0]
         coords = {
             name: patch.coords.get_array(name).tolist()
-            for name in ("source_id", "network", "station", "location", "seed_channel")
+            for name in patch.coords.coord_map
+            if name != "time"
         }
         assert coords == {
+            "seed_id": ["XX.STA.00.HHZ"],
             "source_id": ["FDSN:XX_STA_00_H_H_Z"],
             "network": ["XX"],
             "station": ["STA"],
             "location": ["00"],
-            "seed_channel": ["HHZ"],
+            "channel": ["HHZ"],
         }
-        assert patch.attrs.tag == "XX.STA.00.HHZ"
+        assert patch.attrs.tag == ""
         time = patch.get_coord("time")
         assert time.min() == _START
         assert time.step == np.timedelta64(10, "ms")
@@ -192,7 +193,7 @@ class TestRead:
         (patch,) = dc.read(path)
         assert patch.coords.get_array("source_id").tolist() == ["FDSN:___"]
         assert patch.coords.get_array("station").tolist() == [""]
-        assert patch.attrs.tag == "..."
+        assert patch.get_array("seed_id").tolist() == ["..."]
         assert patch.get_coord("time").min() == _START
 
     def test_undefined_reference(self, tmp_path):
@@ -313,27 +314,26 @@ class TestDirectory:
         out = spool.chunk(time=None)
         stations = sorted((x.coords.get_array("station")[0], x.shape[1]) for x in out)
         assert stations == [("A", 200), ("B", 200), ("D", 100)]
-        assert len(spool.chunk(channel=None)) == len(spool)
 
-    def test_join_channels(self, spool):
-        """The docstring's recipe joins traces along channel where times agree."""
-        patches = list(spool)
-        sources = sorted({x.coords.get_array("source_id")[0] for x in patches})
-
-        def numbered(patch):
-            channel = sources.index(patch.coords.get_array("source_id")[0])
-            return patch.replace(coords=patch.coords.update(channel=[channel]))
-
-        joined = dc.spool([numbered(x) for x in patches]).concatenate(
-            channel=None, group=(), conflict="drop"
-        )
-        out = sorted(joined.chunk(time=None), key=lambda x: x.shape[0])
-        assert [x.coords.get_array("station").tolist() for x in out] == [
-            ["D"],
-            ["A", "B"],
-        ]
-        assert [x.get_coord("channel").values.tolist() for x in out] == [[2], [0, 1]]
+    def test_stack_traces(self, spool):
+        """The docstring's recipe stacks traces whose times agree."""
+        merged = spool.chunk(time=None).sort("seed_id")
+        out = sorted(merged.concatenate(seed_id=None), key=lambda x: x.shape[0])
+        labels = [x.get_array("seed_id").tolist() for x in out]
+        assert labels == [["XX.D.00.HHZ"], ["XX.A.00.HHZ", "XX.B.00.HHZ"]]
         assert out[1].shape == (2, 200)
+        assert out[1].select(channel="HHZ").shape == (2, 200)
+
+    def test_files_without_codes(self, tmp_path):
+        """Files stating no codes share the label "...", so they read as one trace."""
+        names = ("knetwk", "kstnm", "khole", "kcmpnm")
+        for num in range(3):
+            fields = dict.fromkeys(names) | {"nzsec": 6 + num}
+            write_sac(tmp_path / f"{num}.sac", np.full(100, num), **fields)
+        spool = dc.spool(tmp_path).update()
+        assert [x.get_array("seed_id").tolist() for x in spool] == [["..."]] * 3
+        (merged,) = spool.chunk(time=None)
+        assert merged.data[0, ::100].tolist() == [0, 1, 2]
 
 
 class TestObspy:
@@ -358,5 +358,5 @@ class TestObspy:
         time = patch.get_coord("time")
         assert time.min() == np.datetime64(expected.stats.starttime.ns, "ns")
         assert time.step == np.timedelta64(25, "ms")
-        assert patch.coords.get_array("seed_channel").tolist() == ["HHZ"]
+        assert patch.coords.get_array("channel").tolist() == ["HHZ"]
         np.testing.assert_array_equal(patch.data[0], expected.data)

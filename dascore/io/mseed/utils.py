@@ -8,15 +8,15 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import groupby
 from struct import unpack
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 import numpy as np
 
 import dascore as dc
-from dascore.constants import ONE_BILLION, snap_type
+from dascore.constants import ONE_BILLION
 from dascore.core import get_coord, get_coord_manager
 from dascore.core.source import ArraySource
-from dascore.io.utils import stored_coord, windows_to_slices
+from dascore.io.utils import windows_to_slices
 from dascore.utils.io import BinaryReader, LocalPath, read_exactly
 
 _T = TypeVar("_T", bound="_TraceSummary")
@@ -57,7 +57,7 @@ class _SourceTrace:
     network: str
     station: str
     location: str
-    seed_channel: str
+    channel: str
     format_version: str
     start_ns: int
     sample_rate: float
@@ -97,7 +97,7 @@ class _TraceGroupKey:
     format_version: str
     network: str
     location: str
-    seed_channel: str
+    channel: str
     start_ns: int
     sample_rate: float
     sample_count: int
@@ -142,12 +142,12 @@ def _source_id_to_nslc(pymseed, source_id: str) -> tuple[str, str, str, str]:
         nslc = pymseed.sourceid2nslc(source_id)
     except parse_errors:
         return "", source_id, "", ""
-    network, station, location, seed_channel = nslc
+    network, station, location, channel = nslc
     return (
         "" if network is None else str(network),
         "" if station is None else str(station),
         "" if location is None else str(location),
-        "" if seed_channel is None else str(seed_channel),
+        "" if channel is None else str(channel),
     )
 
 
@@ -161,7 +161,7 @@ def _record_dtype(record) -> str:
 
 def _record_to_summary(record, pymseed) -> _TraceSummary:
     """Convert a PyMseed record header without unpacking samples."""
-    network, station, location, seed_channel = _source_id_to_nslc(
+    network, station, location, channel = _source_id_to_nslc(
         pymseed, str(record.sourceid)
     )
     dtype = _record_dtype(record)
@@ -170,7 +170,7 @@ def _record_to_summary(record, pymseed) -> _TraceSummary:
         network=network,
         station=station,
         location=location,
-        seed_channel=seed_channel,
+        channel=channel,
         format_version=str(record.formatversion),
         start_ns=int(record.starttime),
         sample_rate=float(record.samprate),
@@ -247,13 +247,18 @@ def _scan_segments(path: LocalPath, pymseed) -> list[_TraceSummary]:
     return _coalesce_source_summaries(summaries)
 
 
+def _row_order(trace: _SourceTrace) -> tuple[str, str]:
+    """Sort a patch's rows by station, then source ID."""
+    return trace.station, trace.source_id
+
+
 def _get_group_key(segment: _SourceTrace) -> _TraceGroupKey:
     """Return the compatibility key used to merge traces into a patch."""
     return _TraceGroupKey(
         format_version=segment.format_version,
         network=segment.network,
         location=segment.location,
-        seed_channel=segment.seed_channel,
+        channel=segment.channel,
         start_ns=segment.start_ns,
         sample_rate=segment.sample_rate,
         sample_count=segment.sample_count,
@@ -263,10 +268,10 @@ def _get_group_key(segment: _SourceTrace) -> _TraceGroupKey:
 def _group_segments(
     segments: Sequence[_SourceTrace], get_key: Callable = _get_group_key
 ):
-    """Yield compatible segment groups, each in channel order."""
-    segments = sorted(segments, key=lambda x: (get_key(x), x.station, x.source_id))
-    for key, group in groupby(segments, key=get_key):
-        yield key, list(group)
+    """Return compatible segment groups, rows and groups in order of source."""
+    segments = sorted(segments, key=lambda x: (get_key(x), *_row_order(x)))
+    groups = [(key, list(group)) for key, group in groupby(segments, key=get_key)]
+    return sorted(groups, key=lambda x: _row_order(x[1][0]))
 
 
 def _allocate_rows(
@@ -279,19 +284,9 @@ def _allocate_rows(
     return selected, time, np.empty((len(selected), time.stop - time.start), dtype)
 
 
-def _get_channel_map(segments: Sequence[_SourceTrace]) -> dict[str, int]:
-    """Return stable channel indices for MiniSEED sources."""
-    source_ids = dict.fromkeys(
-        x.source_id for x in sorted(segments, key=lambda y: (y.station, y.source_id))
-    )
-    return {source_id: ind for ind, source_id in enumerate(source_ids)}
-
-
 def _source_patch_key(group_key: _TraceGroupKey) -> str:
     """Return a stable source patch ID for a MiniSEED group."""
-    source_key = ".".join(
-        (group_key.network, group_key.location, group_key.seed_channel)
-    )
+    source_key = ".".join((group_key.network, group_key.location, group_key.channel))
     rate_key = format(group_key.sample_rate, ".17g")
     return (
         f"v{group_key.format_version}:{source_key}:"
@@ -299,68 +294,63 @@ def _source_patch_key(group_key: _TraceGroupKey) -> str:
     )
 
 
-def _get_coords(
-    segments: Sequence[_SourceTrace],
-    channel_map: dict[str, int] | None = None,
-    snap: snap_type = (),
-):
-    """Return DASCore coordinates from compatible MiniSEED segments."""
-    segments = sorted(segments, key=lambda x: (x.station, x.source_id))
-    first = segments[0]
-    sample_count = first.sample_count
-    source_ids = tuple(x.source_id for x in segments)
-    channel_values = (
-        tuple(channel_map[x.source_id] for x in segments)
-        if channel_map is not None
-        else tuple(range(len(segments)))
+def _seed_id(network: str, station: str, location: str, channel: str) -> str:
+    """
+    Return NET.STA.LOC.CHA, which no other four codes give.
+
+    The location may hold dots, as some ASDF files' do. In another code a
+    dot would let two sources share an id, so it is written as %2E.
+    """
+    network, station, channel = (
+        x.replace("%", "%25").replace(".", "%2E") for x in (network, station, channel)
     )
-    start = np.datetime64(first.start_ns, "ns")
-    return {
-        "channel": stored_coord(np.asarray(channel_values), snap, name="channel"),
-        "time": get_coord(
-            start=start,
-            step=first.sample_step,
-            shape=(sample_count,),
-        ),
-        "source_id": (("channel",), source_ids),
-        "network": (("channel",), tuple(x.network for x in segments)),
-        "station": (("channel",), tuple(x.station for x in segments)),
-        "location": (("channel",), tuple(x.location for x in segments)),
-        "seed_channel": (("channel",), tuple(x.seed_channel for x in segments)),
-    }
+    return f"{network}.{station}.{location}.{channel}"
+
+
+def _get_source_coords(sources: Sequence) -> dict[str, Any]:
+    """Return the seed_id dimension and the codes along it, a row per source."""
+    names = ("source_id", "network", "station", "location", "channel")
+    codes = {name: [getattr(x, name) for x in sources] for name in names}
+    seed_ids = [_seed_id(*x) for x in zip(*(codes[name] for name in names[1:]))]
+    return {"seed_id": seed_ids} | {x: ("seed_id", codes[x]) for x in names}
+
+
+def _get_coords(segments: Sequence[_SourceTrace]):
+    """Return DASCore coordinates from compatible MiniSEED segments."""
+    segments = sorted(segments, key=_row_order)
+    first = segments[0]
+    time = get_coord(
+        start=np.datetime64(first.start_ns, "ns"),
+        step=first.sample_step,
+        shape=(first.sample_count,),
+    )
+    return _get_source_coords(segments) | {"time": time}
 
 
 def _metadata_from_segments(
     group_key,
     segments: list[_TraceSummary],
-    channel_map: dict[str, int] | None = None,
-    snap: snap_type = (),
 ) -> dc.PatchMeta:
     """Create the metadata of compatible MiniSEED record summaries."""
-    first = min(segments, key=lambda item: (item.station, item.source_id))
+    first = min(segments, key=_row_order)
     attrs = {
         "data_type": "",
-        "tag": ".".join((first.network, first.location, first.seed_channel)),
         "sample_rate": first.sample_rate,
         "sample_type": first.sample_type,
         "mseed_encoding": first.encoding,
         "mseed_publication_version": first.publication_version,
         "mseed_record_length": first.record_length,
     }
-    return _patch_meta(segments, attrs, _source_patch_key(group_key), channel_map, snap)
+    return _patch_meta(segments, attrs, _source_patch_key(group_key))
 
 
 def _patch_meta(
     segments: Sequence[_SourceTrace],
     attrs: dict,
     key: str,
-    channel_map: dict[str, int] | None = None,
-    snap: snap_type = (),
 ) -> dc.PatchMeta:
     """Create the metadata of one group of compatible traces."""
-    coords = get_coord_manager(
-        _get_coords(segments, channel_map, snap), dims=("channel", "time")
-    )
+    coords = get_coord_manager(_get_coords(segments), dims=("seed_id", "time"))
     return dc.PatchMeta(
         attrs=attrs,
         coords=coords,
@@ -369,19 +359,15 @@ def _patch_meta(
     )
 
 
-def _scan_patches(path, pymseed, snap: snap_type = ()) -> list[dc.PatchMeta]:
+def _scan_patches(path, pymseed) -> list[dc.PatchMeta]:
     """Return the metadata of each patch in a MiniSEED file."""
-    return _metadata_from_summaries(_scan_segments(path, pymseed), snap)
+    return _metadata_from_summaries(_scan_segments(path, pymseed))
 
 
-def _metadata_from_summaries(all_segments, snap: snap_type = ()):
+def _metadata_from_summaries(all_segments) -> list[dc.PatchMeta]:
     """Build metadata without repeating the record scan."""
-    payloads = []
-    channel_map = _get_channel_map(all_segments)
-    for group_key, segments in _group_segments(all_segments):
-        payload = _metadata_from_segments(group_key, segments, channel_map, snap)
-        payloads.append(payload)
-    return sorted(payloads, key=lambda x: x.coords.get_coord("channel").min())
+    groups = _group_segments(all_segments)
+    return [_metadata_from_segments(key, segments) for key, segments in groups]
 
 
 def _is_seed_code(value: bytes, *, allow_space: bool = True) -> bool:
