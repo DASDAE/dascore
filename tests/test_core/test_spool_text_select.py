@@ -589,11 +589,14 @@ class TestFilesRead:
             with pytest.raises(PatchError):
                 view[0]
 
-    def test_cut_members(self):
+    def test_cut_members(self, tmp_path):
         """A range which cut a plan's members may have dropped their end labels."""
-        spool = dc.spool(_traces("A.HHE", "B.HHZ")).select(depth=(0, 1))
-        for value in ("B.*", "B.HHZ"):
-            assert len(spool.chunk(time=None).select(trace=value)) == 0
+        patch = _traces("A.HHE", "B.HHZ")
+        for spool in (dc.spool(patch), _write([patch], tmp_path / "a")):
+            plan = spool.select(depth=(0, 1)).chunk(time=None)
+            with suppress_warnings(DASCoreWarning):
+                for value in ("B.*", "B.HHZ"):
+                    assert len(plan.select(trace=value)) == 0
 
     def test_update(self, tmp_path):
         """A view of an updated directory follows its new files."""
