@@ -65,7 +65,7 @@ Attribute filters, including on `data_id`, always match what the index says of e
 
 ## Selecting by label
 
-A text coordinate takes a label, a list or array of labels, a glob, or a compiled regular expression. They match as in `Patch.select`, which makes the cut, so a spool gives the patches each of its own patches would, less the empty ones. Tuples and slices stay ranges, which text coordinates don't support. Patches without the coordinate, or holding numbers under its name, are left out. `samples` and `relative` don't apply.
+A text coordinate takes a label, a list or array of labels, a glob, or a compiled regular expression. They match as in `Patch.select`, which makes the cut, so a spool gives the patches each of its own patches would, less the empty ones. Tuples and slices stay ranges, which text coordinates don't support. Patches without the coordinate, or holding numbers under its name, are left out. `samples=True` and `relative=True` refuse labels.
 
 The index holds each text coordinate's first and last label and how many it has, which decides most patches without opening a file:
 
