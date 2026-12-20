@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import tracemalloc
 from fractions import Fraction
 from pathlib import Path
@@ -256,6 +257,8 @@ class TestReadWork:
             sample_rates=[rate],
             data_samples=[np.arange(100, 110, dtype=np.int32)],
         )
+        # A coarse clock can give both files one time, and their sizes are equal.
+        os.utime(other, ns=(10**18, 10**18))
 
         def from_file(name, **kwargs):
             passes.append(name)

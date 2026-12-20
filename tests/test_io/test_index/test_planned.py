@@ -4,6 +4,7 @@ Tests for derived catalogs (plan-as-catalog) and coverage of their edges.
 
 from __future__ import annotations
 
+import os
 import pickle
 import re
 from contextlib import contextmanager
@@ -1018,6 +1019,8 @@ class TestWindowedReads:
         # Other sensors at the same times, whose array has the same shape.
         other = tmp_path / "other"
         self._part(0, 0).io.write(other, "DASDAE")
+        # A coarse clock can give both files one time, and their sizes may be equal.
+        os.utime(other, ns=(10**18, 10**18))
         open_reader = io_core._open_array_reader
 
         @contextmanager
