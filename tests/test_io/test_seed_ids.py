@@ -20,7 +20,7 @@ _COORDS = {"seed_id", "source_id", "network", "station", "location", "channel", 
 
 
 def _mseed_trace(path, seed_id, ms, value):
-    """Write a MiniSEED file of one trace."""
+    """Write a MiniSEED 3 file of one trace."""
     pytest.importorskip("pymseed")
     *codes, channel = seed_id.split(".")
     _write_mseed(
@@ -29,6 +29,22 @@ def _mseed_trace(path, seed_id, ms, value):
         starts=[1_704_067_200_000_000_000 + ms * 1_000_000],
         data_samples=[np.full(10, value, np.int32)],
     )
+
+
+def _mseed2_trace(path, seed_id, ms, value):
+    """Write a MiniSEED 2 file of one trace, its channel code padded by hand."""
+    pytest.importorskip("pymseed")
+    *codes, channel = seed_id.split(".")
+    _write_mseed(
+        path,
+        format_version=2,
+        source_ids=[f"FDSN:{'_'.join(codes)}_H_H_Z"],
+        starts=[1_704_067_200_000_000_000 + ms * 1_000_000],
+        data_samples=[np.full(10, value, np.int32)],
+    )
+    with path.open("r+b") as stream:
+        stream.seek(15)
+        stream.write(channel.ljust(3).encode())
 
 
 def _sac_trace(path, seed_id, ms, value):
@@ -49,6 +65,7 @@ def _asdf_trace(path, seed_id, ms, value):
 # Each writes ten samples at 10 Hz, all of one value, starting `ms` in.
 _WRITERS = {
     "mseed": (_mseed_trace, "mseed"),
+    "mseed2": (_mseed2_trace, "mseed"),
     "sac": (_sac_trace, "sac"),
     "asdf": (_asdf_trace, "h5"),
 }
@@ -76,6 +93,22 @@ def open_spool(request, tmp_path):
         return spool if request.param == "directory" else dc.spool(list(spool))
 
     return _open
+
+
+class TestLabels:
+    """One source has one label, whatever the format."""
+
+    @pytest.mark.parametrize("channel", ["HHZ", "HZ", "Z", ""])
+    def test_short_channel_codes(self, tmp_path, channel):
+        """A short or blank code reads the same from every format."""
+        seed_id = f"XX.STA.00.{channel}"
+        for name in ("mseed2", "sac", "asdf"):
+            func, extension = _WRITERS[name]
+            path = tmp_path / f"{name}.{extension}"
+            func(path, seed_id, 0, 1)
+            (patch,) = dc.read(path)
+            assert patch.get_array("seed_id").tolist() == [seed_id]
+            assert patch.get_array("channel").tolist() == [channel]
 
 
 class TestJoins:
@@ -112,6 +145,39 @@ class TestJoins:
         vertical = patch.select(channel="HHZ")
         assert vertical.get_array("seed_id").tolist() == ["UU.AR.01.HHZ"]
         assert np.all(vertical.data == 3)
+
+    def test_storage_does_not_stop_a_join(self, tmp_path, open_spool):
+        """How a file stores its records is no reason to keep its traces apart."""
+        pymseed = pytest.importorskip("pymseed")
+        encodings = (pymseed.DataEncoding.STEIM1, pymseed.DataEncoding.STEIM2)
+        # The length of a MiniSEED 3 record depends on that of its station code.
+        for station in ("A", "BCD"):
+            for num, encoding in enumerate(encodings):
+                _write_mseed(
+                    tmp_path / f"{station}{num}.mseed",
+                    source_ids=[f"FDSN:UU_{station}_01_H_H_Z"],
+                    starts=[1_704_067_200_000_000_000 + num * 1_000_000_000],
+                    encoding=encoding,
+                )
+        merged = open_spool().chunk(time=None).sort("seed_id")
+        (patch,) = merged.concatenate(seed_id=None)
+        assert patch.shape == (2, 20)
+        assert patch.get_array("station").tolist() == ["A", "BCD"]
+
+    def test_merged_traces_have_names(self, write, open_spool, tmp_path_factory):
+        """Merged traces of one time span go to files of their own."""
+        seed_ids = ["UU.A.01.HHE", "UU.A.01.HHZ", "UU.B.01.HHZ"]
+        for seed_id in seed_ids:
+            for hour in (0, 1):
+                write(seed_id, hour * 1000, 1)
+        merged = open_spool().chunk(time=None)
+        out = dc.examples.spool_to_directory(merged, tmp_path_factory.mktemp("out"))
+        assert len(list(out.iterdir())) == 3
+        names = merged.get_patch_names().tolist()
+        assert names == [x.get_patch_name() for x in merged]
+        assert sorted(y for x in names for y in x.split("__") if y in seed_ids) == (
+            seed_ids
+        )
 
 
 class TestScan:
@@ -166,7 +232,8 @@ class TestScan:
             )
         contents = dc.spool(path.parent).get_contents()
         assert set(contents["dims"]) == {"seed_id,time"}
-        assert contents["seed_id_min"].str.contains(".", regex=False).all()
+        read = [str(x.get_coord("seed_id").min()) for x in dc.read(path)]
+        assert sorted(contents["seed_id_min"]) == sorted(read)
 
 
 class TestRoundTrip:

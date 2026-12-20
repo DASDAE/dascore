@@ -24,10 +24,6 @@ patch = merged.concatenate(seed_id=None)[0]
 vertical = patch.select(channel="HHZ")
 ```
 
-The record length is kept as an attribute (``mseed_record_length``), and in
-version 3 files it varies, even with the length of the station code. Where it
-differs, joining raises unless given ``conflict="drop"``.
-
 Two separate traces of one source, such as those either side of a gap, have
 the same label.
 
@@ -35,13 +31,14 @@ The codes follow the FDSN source identifier convention, where a SEED NSLC
 code maps to ``FDSN:<network>_<station>_<location>_<band>_<source>_<subsource>``.
 Band, source or subsource codes which are not one letter each keep their
 underscores in ``channel``, as in ``UU.AR.01.HH_HY_ZZ``. An identifier which
-is not an FDSN one is kept whole as the station, so ``my-sensor`` reads as
-``.my-sensor..``. A dot inside a network, station or channel code is written
-``%2E`` in the label, so two sources never share one. See
+is not an FDSN one is the label and the station, as in ``my-sensor``. A dot
+inside a network, station or channel code is written ``%2E`` in the label, so
+two sources never share one. See
 https://docs.fdsn.org/projects/source-identifiers/en/latest/definition.html.
 
 Legacy MiniSEED 2 channel codes may be right-padded with spaces or blank.
-Detection accepts those codes without accepting internally spaced codes.
+Detection accepts those codes without accepting internally spaced codes, and
+they are read without the padding: ``HZ`` gives ``UU.AR.01.HZ``.
 
 MiniSEED holds no optical distance. It is usually stored in companion DAS
 metadata rather than MiniSEED record headers and should be attached from that

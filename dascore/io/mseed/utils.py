@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -87,7 +88,6 @@ class _TraceSummary(_SourceTrace):
     sample_type: str
     encoding: str
     publication_version: int
-    record_length: int
 
 
 @dataclass(frozen=True, order=True)
@@ -133,8 +133,12 @@ def _duration_ns(sample_rate: float, sample_count: int = 1) -> int:
     return round(_duration_seconds(sample_rate, sample_count) * ONE_BILLION)
 
 
+# The underscores pymseed leaves for padding: "H_Z_" for a code of "HZ".
+_PADDED_CHANNEL = re.compile("(?:[^_]_[^_]?|_)_")
+
+
 def _source_id_to_nslc(pymseed, source_id: str) -> tuple[str, str, str, str]:
-    """Return NSLC codes from a MiniSEED source ID."""
+    """Return a MiniSEED source ID's NSLC codes; one not FDSN is the station."""
     parse_errors = (ValueError, TypeError)
     if source_id_error := getattr(pymseed, "SourceIDError", None):
         parse_errors = (*parse_errors, source_id_error)
@@ -142,13 +146,10 @@ def _source_id_to_nslc(pymseed, source_id: str) -> tuple[str, str, str, str]:
         nslc = pymseed.sourceid2nslc(source_id)
     except parse_errors:
         return "", source_id, "", ""
-    network, station, location, channel = nslc
-    return (
-        "" if network is None else str(network),
-        "" if station is None else str(station),
-        "" if location is None else str(location),
-        "" if channel is None else str(channel),
-    )
+    network, station, location, channel = ("" if x is None else str(x) for x in nslc)
+    if _PADDED_CHANNEL.fullmatch(channel):
+        channel = channel.replace("_", "")
+    return network, station, location, channel
 
 
 def _record_dtype(record) -> str:
@@ -184,7 +185,6 @@ def _record_to_summary(record, pymseed) -> _TraceSummary:
         ),
         encoding=str(record.encoding),
         publication_version=int(getattr(record, "pubversion", 0) or 0),
-        record_length=int(getattr(record, "reclen", 0) or 0),
     )
 
 
@@ -225,11 +225,7 @@ def _can_merge_summaries(pending: _TraceSummary, summary: _TraceSummary) -> bool
 
 def _merge_summaries(pending: _T, summary: _T) -> _T:
     """Combine contiguous header counts while keeping the original grid."""
-    return replace(
-        pending,
-        sample_count=pending.sample_count + summary.sample_count,
-        record_length=max(pending.record_length, summary.record_length),
-    )
+    return replace(pending, sample_count=pending.sample_count + summary.sample_count)
 
 
 def _coalesce_source_summaries(summaries: list[_TraceSummary]) -> list[_TraceSummary]:
@@ -294,25 +290,28 @@ def _source_patch_key(group_key: _TraceGroupKey) -> str:
     )
 
 
-def _seed_id(network: str, station: str, location: str, channel: str) -> str:
+def _seed_id(source) -> str:
     """
-    Return NET.STA.LOC.CHA, which no other four codes give.
+    Return a source's NET.STA.LOC.CHA, which no other source's codes give.
 
     The location may hold dots, as some ASDF files' do. In another code a
-    dot would let two sources share an id, so it is written as %2E.
+    dot would let two sources share an id, so it is written as %2E. A source
+    whose ID is not an FDSN one has no codes to join, and is its own label.
     """
     network, station, channel = (
-        x.replace("%", "%25").replace(".", "%2E") for x in (network, station, channel)
+        x.replace("%", "%25").replace(".", "%2E")
+        for x in (source.network, source.station, source.channel)
     )
-    return f"{network}.{station}.{location}.{channel}"
+    if source.station == source.source_id:
+        return station
+    return f"{network}.{station}.{source.location}.{channel}"
 
 
 def _get_source_coords(sources: Sequence) -> dict[str, Any]:
     """Return the seed_id dimension and the codes along it, a row per source."""
     names = ("source_id", "network", "station", "location", "channel")
-    codes = {name: [getattr(x, name) for x in sources] for name in names}
-    seed_ids = [_seed_id(*x) for x in zip(*(codes[name] for name in names[1:]))]
-    return {"seed_id": seed_ids} | {x: ("seed_id", codes[x]) for x in names}
+    codes = {x: ("seed_id", [getattr(y, x) for y in sources]) for x in names}
+    return {"seed_id": [_seed_id(x) for x in sources]} | codes
 
 
 def _get_coords(segments: Sequence[_SourceTrace]):
@@ -337,9 +336,7 @@ def _metadata_from_segments(
         "data_type": "",
         "sample_rate": first.sample_rate,
         "sample_type": first.sample_type,
-        "mseed_encoding": first.encoding,
         "mseed_publication_version": first.publication_version,
-        "mseed_record_length": first.record_length,
     }
     return _patch_meta(segments, attrs, _source_patch_key(group_key))
 

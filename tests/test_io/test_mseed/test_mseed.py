@@ -102,7 +102,6 @@ def _trace_summary(**kwargs):
         sample_type="i",
         encoding="11",
         publication_version=0,
-        record_length=256,
     )
     defaults.update(kwargs)
     return mseed_utils._TraceSummary(**defaults)
@@ -666,8 +665,12 @@ class TestSeedIds:
             ("FDSN:UU_AR_01_H__Z", "UU.AR.01.H__Z", "H__Z"),
             ("FDSN:UU_AR_0.1_H_H_Z", "UU.AR.0.1.HHZ", "HHZ"),
             ("FDSN:UU_A.R_01_H_H_Z", "UU.A%2ER.01.HHZ", "HHZ"),
-            ("my-sensor", ".my-sensor..", ""),
-            ("UU.AR.01.HHZ", ".UU%2EAR%2E01%2EHHZ..", ""),
+            # Padding goes, as a code of "HZ" is stored; other blanks stay.
+            ("FDSN:UU_AR_01_H_Z_", "UU.AR.01.HZ", "HZ"),
+            ("FDSN:UU_AR_01_H_Z_Z", "UU.AR.01.HZZ", "HZZ"),
+            ("FDSN:UU_AR_01__H_Z", "UU.AR.01._H_Z", "_H_Z"),
+            ("my-sensor", "my-sensor", ""),
+            ("UU.AR.01.HHZ", "UU%2EAR%2E01%2EHHZ", ""),
         ],
     )
     def test_labels(self, tmp_path, source_id, seed_id, channel):
@@ -678,10 +681,22 @@ class TestSeedIds:
         assert patch.get_array("channel").tolist() == [channel]
         assert patch.get_array("source_id").tolist() == [source_id]
 
-    def test_dots_in_codes_do_not_collide(self, tmp_path):
-        """Two sources whose codes join to the same text keep two labels."""
-        ids = ["FDSN:UU.AR_01_02_H_H_Z", "FDSN:UU_AR.01_02_H_H_Z"]
-        ids += ["FDSN:UU_AR_01.02_H_H_Z", "FDSN:UU%2EAR_01_02_H_H_Z"]
+    @pytest.mark.parametrize(
+        "ids",
+        [
+            [
+                "FDSN:UU.AR_01_02_H_H_Z",
+                "FDSN:UU_AR.01_02_H_H_Z",
+                "FDSN:UU_AR_01.02_H_H_Z",
+                "FDSN:UU%2EAR_01_02_H_H_Z",
+            ],
+            ["FDSN:_AR____", "AR", "FDSN:_AR__A__"],
+            [f"FDSN:UU_AR_01_{x}" for x in ("H_Z_", "H__Z", "_H_Z", "__Z", "Z__")],
+        ],
+        ids=["dots", "not_fdsn", "blanks"],
+    )
+    def test_sources_do_not_collide(self, tmp_path, ids):
+        """Two sources whose codes look alike keep two labels."""
         path = _write_mseed(tmp_path / "x.mseed", source_ids=ids)
         labels = [y for x in dc.read(path) for y in x.get_array("seed_id")]
         assert len(labels) == len(set(labels)) == len(ids)
@@ -960,11 +975,10 @@ class TestMiniSeedUtils:
     def test_contiguous_source_summaries_are_coalesced(self):
         """Contiguous scan summaries from one source are merged."""
         first = _trace_summary()
-        second = _trace_summary(start_ns=first.next_start_ns, record_length=512)
+        second = _trace_summary(start_ns=first.next_start_ns)
         out = mseed_utils._coalesce_source_summaries([second, first])
         assert len(out) == 1
         assert out[0].sample_count == first.sample_count + second.sample_count
-        assert out[0].record_length == 512
 
     def test_discontinuous_source_summaries_are_not_coalesced(self):
         """Discontinuous scan summaries from one source stay separate."""
@@ -985,7 +999,7 @@ class TestMiniSeedUtils:
         assert len(metadata) == len(patches) == 2
         for description, patch in zip(metadata, patches, strict=True):
             assert description.coords == patch.coords
-            assert description.attrs.mseed_encoding == patch.attrs.mseed_encoding
+            assert description.attrs.sample_type == patch.attrs.sample_type
             np.testing.assert_array_equal(patch.data, np.arange(3)[None, :])
 
     def test_groups_arrive_in_station_order(self):
@@ -1033,6 +1047,9 @@ class TestMiniSeedUtils:
         assert dc.get_format(path) == ("MSEED", "2")
         patch = dc.read(path)[0]
         assert np.array_equal(patch.data, np.arange(10)[None, :])
+        code = channel.decode().strip()
+        assert patch.get_array("channel").tolist() == [code]
+        assert patch.get_array("seed_id").tolist() == [f"BP.D0000..{code}"]
 
     def test_blank_channel(self, tmp_path):
         """A blank channel code detects, scans and reads."""
@@ -1048,6 +1065,8 @@ class TestMiniSeedUtils:
         assert len(dc.scan(path)) == 1
         patch = dc.read(path)[0]
         assert np.array_equal(patch.data, np.arange(10)[None, :])
+        assert patch.get_array("channel").tolist() == [""]
+        assert patch.get_array("seed_id").tolist() == ["BP.D0000.."]
 
     @pytest.mark.parametrize(
         "field,value",
