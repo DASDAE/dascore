@@ -99,7 +99,7 @@ These are the only thresholds.
 
 | Name | Value | Use |
 |---|---|---|
-| `dascore.config.max_shift` | 0.2 steps | The seam test and grid fit (rules 5, 6), the fit to a shared grid (rule 10) and the reader check (rule 3): above measured jitter (0.17), well short of a missing sample; always under 0.5. `snap_coords` has no default limit. |
+| `dascore.config.max_shift` | 0.2 steps | The seam test and grid fit (rules 5, 6), the fit to a shared grid (rule 10) and the reader check (rule 3): above measured jitter (0.17), well short of a missing sample; always under 0.5. `snap_coords` has no default limit on moves otherwise. |
 | `tolerance` warning | 1.5 steps | The released default: a wider seam joined by `tolerance` warns (rule 6). |
 | `dascore.config.sampling_group_tolerance` | 5% | How far the steps of patches in one stretch may differ (rule 6). |
 | `dascore.config.max_index_runs` | 256 | Runs stored per coordinate in the index, and segments that removing samples, a stated step, or a NetCDF or Zarr read may make; past it the labels are one list with no step, with a warning (rules 1, 2). |
