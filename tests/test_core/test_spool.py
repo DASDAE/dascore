@@ -4533,7 +4533,8 @@ class TestSelectionBesideLabels:
             merged = spool.select(**cut).chunk(time=None)
         else:
             merged = spool.chunk(time=None).select(**cut)
-        (patch,) = merged.concatenate(seed_id=None)
+        # files are listed in any order, which patches of equal times keep
+        (patch,) = merged.sort("seed_id").concatenate(seed_id=None)
         assert tuple(patch.get_array("seed_id")) == self.labels
         first = window[0] or 0
         numbers = np.arange(first, window[1] + 1)
