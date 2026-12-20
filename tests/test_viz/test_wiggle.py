@@ -361,3 +361,38 @@ class TestWiggleOrientation:
         # Waterfall puts the patch's first dimension on the y axis.
         water_ax = small_patch.transpose(trace_dim, connected_dim).viz.waterfall()
         assert wiggle_ax.yaxis_inverted() == water_ax.yaxis_inverted()
+
+
+class TestTextDimension:
+    """Traces and samples named by text are evenly spaced, in order."""
+
+    @pytest.mark.parametrize("rows", [3, 40, 500])
+    @pytest.mark.parametrize("transpose", [False, True])
+    def test_traces_are_named(self, make_text_patch, rows, transpose):
+        """Each shown label sits at its own trace, first trace lowest."""
+        patch = make_text_patch(rows)
+        ax = (patch.transpose() if transpose else patch).viz.wiggle()
+        ax.figure.canvas.draw()
+        shown = [x.get_text() for x in ax.get_yticklabels()]
+        assert min(rows, 3) <= len(shown) <= 10
+        traces, labels = _get_traces(ax), patch.get_array("sensor")
+        rows_shown = [labels.tolist().index(x) for x in shown]
+        assert np.allclose(ax.get_yticks(), [traces[x][0, 1] for x in rows_shown])
+        assert _trace_display_y(ax, 0) < _trace_display_y(ax, rows - 1)
+
+    def test_descending_names_do_not_flip(self, make_text_patch):
+        """The patch's order decides, not the alphabet."""
+        patch = make_text_patch(3).update_coords(sensor=["c", "b", "a"])
+        assert not patch.viz.wiggle().yaxis_inverted()
+
+    @pytest.mark.parametrize("rows", [3, 40, 500])
+    def test_connected_along_text(self, make_text_patch, rows):
+        """Samples along a text dimension are one apart, with few labels."""
+        patch = make_text_patch(rows).update_coords(
+            sensor=np.array(["b", "a"] * rows)[:rows]
+        )
+        ax = patch.viz.wiggle(dim="sensor")
+        ax.figure.canvas.draw()
+        assert _get_traces(ax)[0][:, 0].tolist() == list(range(rows))
+        shown = [x.get_text() for x in ax.get_xticklabels() if x.get_text()]
+        assert min(rows, 3) <= len(shown) <= 10

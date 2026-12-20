@@ -7,6 +7,7 @@ import string
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib import ticker
 
 from dascore.exceptions import ParameterError
 from dascore.units import (
@@ -156,11 +157,37 @@ def _get_cmap(cmap):
     return cmap
 
 
-def _get_ax(ax):
-    """Get an axis if ax is None."""
+def _get_ax(ax, **kwargs):
+    """Get an axis if ax is None, passing kwargs on to the new figure."""
     if ax is None:
-        _, ax = plt.subplots(1)
+        _, ax = plt.subplots(1, **kwargs)
     return ax
+
+
+def _is_text(values) -> bool:
+    """Whether a coordinate, or an array, holds text."""
+    return np.dtype(values.dtype).kind in "US"
+
+
+def _text_layout(patch) -> dict:
+    """What a new figure needs so the labels of text dimensions fit on it."""
+    text = any(_is_text(patch.get_coord(dim)) for dim in patch.dims)
+    return {"layout": "constrained"} if text else {}
+
+
+def _label_text_axis(axis, labels):
+    """Name evenly spaced rows by their text, as many as fit at any zoom."""
+
+    def name(position, _=None):
+        row = round(position)
+        return str(labels[row]) if 0 <= row < len(labels) else ""
+
+    locator = ticker.MaxNLocator("auto", integer=True, min_n_ticks=1)
+    axis.set_major_locator(locator)
+    axis.set_major_formatter(ticker.FuncFormatter(name))
+    # Matplotlib spaces x ticks for labels of about five characters.
+    if axis.axis_name == "x" and max(map(len, labels), default=0) > 5:
+        axis.set_tick_params(rotation=90)
 
 
 def _maybe_invert_yaxis(ax, patch, dim, ascending=True):

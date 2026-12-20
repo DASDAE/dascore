@@ -13,6 +13,7 @@ from matplotlib.patches import Rectangle
 
 from dascore.constants import DEFAULT_COLORMAPS, PatchType
 from dascore.core.coordmanager import _cell_edge_names
+from dascore.core.coords import get_coord
 from dascore.exceptions import ParameterError
 from dascore.utils.array_api import refuse_lazy
 from dascore.utils.gaps import GapTolerance, get_gap_edges, is_monotonic_and_finite
@@ -27,7 +28,10 @@ from dascore.utils.plotting import (
     _get_extents,
     _get_plot_values,
     _get_scale,
+    _is_text,
+    _label_text_axis,
     _maybe_invert_yaxis,
+    _text_layout,
 )
 from dascore.utils.time import is_datetime64
 from dascore.viz._labels import (
@@ -44,6 +48,16 @@ def _validate_gap_factor(gap_factor):
     if not np.isfinite(gap_factor) or gap_factor <= 1:
         msg = "gap_factor must be a finite number greater than 1"
         raise ParameterError(msg)
+
+
+def _number_text_dims(patch):
+    """Put the rows of each text dimension at 0, 1, 2...; also return its labels."""
+    text = {d: patch.get_array(d) for d in patch.dims if _is_text(patch.get_coord(d))}
+    for dim, labels in text.items():
+        rows = get_coord(start=0, step=1, shape=(len(labels),))
+        edges = dict.fromkeys(_cell_edge_names(dim, patch.coords))
+        patch = patch.update_coords(**{dim: rows}, **edges)
+    return patch, text
 
 
 def _validate_patch_dims(patch):
@@ -68,9 +82,9 @@ def _validate_patch_dims(patch):
     return patch
 
 
-def _format_axis_labels(ax, patch, dims_r):
+def _format_axis_labels(ax, patch, dims_r, text):
     """
-    Format axis labels and handle time-like axes.
+    Format axis labels and handle time-like and text axes.
     """
     for dim, x in zip(dims_r, ["x", "y"], strict=True):
         getattr(ax, f"set_{x}label")(_get_dim_label(patch, dim))
@@ -78,6 +92,8 @@ def _format_axis_labels(ax, patch, dims_r):
         dtype = patch.get_coord(dim).dtype
         if is_datetime64(dtype):
             _format_time_axis(ax, dim, x)
+        elif dim in text:
+            _label_text_axis(getattr(ax, f"{x}axis"), text[dim])
         if x == "y":
             _maybe_invert_yaxis(ax, patch, dim)
 
@@ -244,7 +260,8 @@ def waterfall(
     incomplete coordinates fall back to ``imshow``. Explicit cell bounds
     take precedence; cells that cannot form uniform image pixels are drawn
     individually, including overlapping cells and gaps. Nonmonotonic
-    coordinates raise `ParameterError`.
+    coordinates raise `ParameterError`. The rows of a text dimension are
+    evenly spaced in the patch's order, with as many labels as fit.
 
     Parameters
     ----------
@@ -335,6 +352,8 @@ def waterfall(
         msg = "Cannot plot a Patch with an empty dimension."
         raise ParameterError(msg)
     # Validate inputs
+    layout = _text_layout(patch)
+    patch, text = _number_text_dims(patch)
     patch = _validate_patch_dims(patch)
     _validate_gap_factor(gap_factor)
     # a gap is a spacing past gap_factor steps, measured against the
@@ -352,7 +371,7 @@ def waterfall(
     # Setup axes and data. A figure this call built is one whose room a
     # legend may take; any other belongs to the caller.
     owned = ax is None
-    ax = _get_ax(ax)
+    ax = _get_ax(ax, **layout)
     if log:
         data = np.log10(np.abs(patch.data) + np.finfo(np.float64).eps)
     else:
@@ -410,7 +429,7 @@ def waterfall(
     if scale is not None and len(scale) == 2 and np.all(np.isfinite(scale)):
         im.set_clim(np.asarray(scale))
     # Format axis labels and handle time-like dimensions
-    _format_axis_labels(ax, patch, dims_r)
+    _format_axis_labels(ax, patch, dims_r, text)
     # Add colorbar if requested
     if cbar:
         label = _get_data_label(patch)

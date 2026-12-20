@@ -17,7 +17,10 @@ from dascore.utils.plotting import (
     _get_ax,
     _get_data_label,
     _get_dim_label,
+    _is_text,
+    _label_text_axis,
     _maybe_invert_yaxis,
+    _text_layout,
 )
 from dascore.utils.time import dtype_time_like
 
@@ -47,9 +50,12 @@ def _get_plot_values(ax, patch, dim):
     datetimes become date numbers (which xaxis_date, set up later by
     _format_time_axis, expects) and anything else with a registered
     converter is handled the same way. Floats can then share arrays with
-    the trace data.
+    the trace data. Text is spaced evenly instead, in the patch's order.
     """
     values = patch.coords.get_array(dim)
+    if _is_text(values):
+        _label_text_axis(ax.xaxis, values)
+        return np.arange(len(values), dtype=float)
     ax.xaxis.update_units(values)
     return np.asarray(ax.xaxis.convert_units(values), dtype=float)
 
@@ -121,7 +127,7 @@ def _shade(ax, x, offsets, data_scaled, color):
 def _format_y_axis_ticks(ax, offsets, other_axis_ticks, max_ticks=10):
     """Put at most max_ticks trace labels on the Y axis."""
     # make sure not printing too many digits on the figure
-    if not dtype_time_like(other_axis_ticks):
+    if not (dtype_time_like(other_axis_ticks) or _is_text(other_axis_ticks)):
         other_axis_ticks = np.around(other_axis_ticks, decimals=2)
     # Only create the ticks which will be shown; matplotlib builds a Tick
     # for every location passed to set_yticks, which dominates the run time
@@ -174,7 +180,8 @@ def _wiggle_2d(patch, ax, dim, scale, alpha, color, shade):
     # The offsets follow the array, so a reverse sorted coordinate already
     # runs the other way and the axis must be flipped back.
     other_coord = patch.get_coord(other_dim)
-    _maybe_invert_yaxis(ax, patch, other_dim, ascending=not other_coord.reverse_sorted)
+    ascending = _is_text(other_coord) or not other_coord.reverse_sorted
+    _maybe_invert_yaxis(ax, patch, other_dim, ascending=ascending)
     return ax
 
 
@@ -196,7 +203,8 @@ def wiggle(
     dimension (e.g., an OTDR trace stored as ``(time: 1, distance: N)``) is
     drawn as one line against that dimension, with the data type and units
     (or "amplitude" if the patch has neither) on the y axis. A patch left with
-    two dimensions is drawn as one wiggle per trace.
+    two dimensions is drawn as one wiggle per trace. Text coordinates are
+    evenly spaced in the patch's order, with as many labels as fit.
 
     Parameters
     ----------
@@ -269,7 +277,7 @@ def wiggle(
         raise ParameterError(msg)
     # Create the axis only once the patch is known to be plottable so a
     # rejected call doesn't leak an empty figure.
-    ax = _get_ax(ax)
+    ax = _get_ax(ax, **_text_layout(patch))
     # An empty dimension has nothing to draw; the offsets can't be computed
     # from zero samples so just hand back the empty axis.
     if 0 in patch.shape:

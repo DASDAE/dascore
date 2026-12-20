@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import matplotlib.pyplot as plt
+import numpy as np
 import pytest
+
+import dascore as dc
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -28,3 +31,22 @@ def shown(monkeypatch) -> list:
     calls = []
     monkeypatch.setattr(plt, "show", lambda *args, **kwargs: calls.append(kwargs))
     return calls
+
+
+@pytest.fixture(scope="session")
+def make_text_patch():
+    """Return a function making a patch of text rows, none in sorted order."""
+
+    def make(rows: int, samples: int = 20) -> dc.Patch:
+        numbers = np.roll(np.arange(rows), rows // 2)
+        time = dc.get_coord(start=0.0, step=0.1, shape=(samples,))
+        coords = {
+            "sensor": np.array([f"UU.S{x:03d}.HHZ" for x in numbers], dtype="U12"),
+            "time": time,
+            "kind": ("sensor", np.array(["odd" if x % 2 else "even" for x in numbers])),
+            "x": ("sensor", np.arange(rows, dtype=float)),
+        }
+        data = np.outer(np.arange(1, rows + 1), np.sin(time.values))
+        return dc.Patch(data=data, coords=coords, dims=("sensor", "time"))
+
+    return make

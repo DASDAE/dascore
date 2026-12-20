@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import weakref
 from fractions import Fraction
+from itertools import pairwise
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -18,7 +19,7 @@ from matplotlib.lines import Line2D
 
 import dascore as dc
 from dascore.examples import inventory_patch_pair
-from dascore.exceptions import ParameterError
+from dascore.exceptions import CoordError, ParameterError
 from dascore.units import get_quantity_str, percent
 from dascore.utils.gaps import GapTolerance, get_gap_edges
 from dascore.utils.misc import suppress_warnings
@@ -1515,6 +1516,95 @@ class TestReviewedCellRendering:
         ax = patch.viz.waterfall(cbar=False, label_coord="zone")
         bars = [line for line in ax.lines if str(line.get_gid()).startswith(BAR_GID)]
         assert bars[0].get_ydata().tolist() == [2.0 + width, 1.0]
+
+
+class TestTextDimension:
+    """Rows named by text are evenly spaced, in the patch's order."""
+
+    def test_rows_keep_the_patch_order(self, make_text_patch):
+        """Each label sits on its own row, first row lowest, data unmoved."""
+        patch = make_text_patch(5)
+        ax = patch.viz.waterfall()
+        ax.figure.canvas.draw()
+        named = {
+            x.get_text(): y
+            for x, y in zip(ax.get_yticklabels(), ax.get_yticks(), strict=True)
+            if x.get_text()
+        }
+        assert named == {x: i for i, x in enumerate(patch.get_array("sensor"))}
+        assert ax.get_ylim() == (-0.5, 4.5)
+        assert np.array_equal(ax.images[0].get_array(), patch.data)
+        assert ax.get_ylabel() == "Sensor"
+
+    @pytest.mark.parametrize("rows", [1, 3, 40, 500])
+    @pytest.mark.parametrize("transpose", [False, True])
+    def test_labels_are_a_readable_subset(self, make_text_patch, rows, transpose):
+        """Any number of rows shows at most ten labels, all on the figure."""
+        patch = make_text_patch(rows)
+        patch = patch.transpose() if transpose else patch
+        ax = patch.viz.waterfall()
+        ax.figure.canvas.draw()
+        axis = ax.xaxis if transpose else ax.yaxis
+        ticks = [x for x in axis.get_major_ticks() if x.label1.get_text()]
+        shown = [x.label1.get_text() for x in ticks]
+        assert min(rows, 3) <= len(shown) <= 10
+        assert len(set(shown)) == len(shown)
+        assert set(shown) <= set(patch.get_array("sensor"))
+        boxes = [x.label1.get_window_extent() for x in ticks]
+        assert not any(a.overlaps(b) for a, b in pairwise(boxes))
+        page = ax.figure.bbox
+        assert all(x.x0 >= page.x0 and x.y0 >= page.y0 for x in boxes)
+
+    def test_zoom_names_more_rows(self, make_text_patch):
+        """Labels follow the limits, and a hover names the nearest row."""
+        patch = make_text_patch(500)
+        ax = patch.viz.waterfall()
+        ax.set_ylim(99.5, 103.5)
+        ax.figure.canvas.draw()
+        ticks = zip(ax.get_yticks(), ax.get_yticklabels(), strict=True)
+        shown = [x.get_text() for y, x in ticks if 99.5 < y < 103.5]
+        assert shown == patch.get_array("sensor")[100:104].tolist()
+        assert ax.format_ydata(100.4) == patch.get_array("sensor")[100]
+
+    def test_repeated_labels(self, make_text_patch):
+        """Rows of one name stay apart."""
+        patch = make_text_patch(3).update_coords(sensor=["a", "b", "a"])
+        ax = patch.viz.waterfall()
+        ax.figure.canvas.draw()
+        assert [x.get_text() for x in ax.get_yticklabels() if x.get_text()] == [
+            "a",
+            "b",
+            "a",
+        ]
+
+    def test_irregular_other_dimension(self, make_text_patch):
+        """Text rows are cells one row high beside an irregular coordinate."""
+        patch = make_text_patch(3, samples=4).update_coords(time=[0.0, 1.0, 5.0, 6.0])
+        ax = patch.viz.waterfall(cbar=False)
+        assert isinstance(ax.collections[0], QuadMesh)
+        assert ax.get_ylim() == (-0.5, 2.5)
+
+    def test_label_coord(self, make_text_patch):
+        """A label coordinate marks its rows."""
+        ax = make_text_patch(3).viz.waterfall(label_coord="kind")
+        bars = [x for x in ax.lines if str(x.get_gid()).startswith(BAR_GID)]
+        assert {tuple(x.get_ydata()) for x in bars} == {(-0.5, 1.5), (1.5, 2.5)}
+
+    def test_specplot(self, make_text_patch):
+        """A spectrum along the other dimension keeps the names of its rows."""
+        patch = make_text_patch(3).dft("time", real=True).abs()
+        ax = patch.viz.specplot(log=True)
+        ax.figure.canvas.draw()
+        shown = [x.get_text() for x in ax.get_yticklabels() if x.get_text()]
+        assert shown == patch.get_array("sensor").tolist()
+
+    def test_spectrum_along_text_raises(self, make_text_patch):
+        """Text has no spacing, and the message says that is the trouble."""
+        patch = make_text_patch(3)
+        with pytest.raises(CoordError, match=r"sensor .* it holds text"):
+            patch.viz.spectrogram(dim="sensor")
+        with pytest.raises(CoordError, match=r"sensor .* it holds text"):
+            patch.dft("sensor")
 
 
 class TestDimLabel:
