@@ -1,17 +1,19 @@
 """
 Select patches by the labels of their text coordinates.
 
-The index states a text coordinate's first and last label and how many it
-holds, which often tells what a selection keeps: equal ends are its only label,
-two labels are its ends, and none lies outside them. Where that can't tell, the
-labels are read from the patch's source, without its data.
+The index states the smallest and largest label of a text coordinate, in text
+order, and how many it holds, which often tell what a selection keeps. Where
+they can't, the labels are read from one patch's source, without its data, for
+all the patches stating the same coordinates.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from bisect import bisect_left, bisect_right
-from itertools import product
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import NamedTuple
 
 import numpy as np
@@ -19,12 +21,11 @@ import pandas as pd
 
 from dascore.utils._explicit_ranges import _select_manager, _source_manager
 
-# sorts after every label, in SQLite as in Python
-_LAST = chr(0x10FFFF)
-# in place of a number of labels, where a selection may have dropped any of them
-_FEWER = -1
-# what a selection does to a row: from _CUT on, it may drop some of its labels
-_GONE, _WHOLE, _CUT, _UNKNOWN = range(4)
+# what a selection does to a coordinate: it keeps none of its labels, all, or
+# some, or the index can't tell
+GONE, WHOLE, CUT, UNKNOWN = range(4)
+# starts the identity of a dimension labels cut, alike for rows left alike
+_CUT_KEY = "cut:"
 
 
 def as_labels(value) -> str | list[str] | re.Pattern | None:
@@ -36,123 +37,81 @@ def as_labels(value) -> str | list[str] | re.Pattern | None:
     return value if isinstance(value, str | re.Pattern) else None
 
 
-def label_bounds(value) -> tuple[str, str]:
-    """The least and greatest text a label selector can match."""
-    if isinstance(value, str):
-        fixed = re.split(r"[*?[]", value, maxsplit=1)[0]
-        return fixed, value if fixed == value else fixed + _LAST
-    return (value[0], value[-1]) if isinstance(value, list) and value else ("", _LAST)
-
-
 def split_labels(residuals) -> tuple[tuple, tuple]:
     """Divide a view's residual selections into those by label and the others."""
     out: tuple[list, list] = [], []
     for coords, samples, relative in residuals:
-        labels = {k: v for k, v in coords.items() if as_labels(v) is not None}
-        others = {k: v for k, v in coords.items() if k not in labels}
-        for part, mine in zip(out, (labels, others), strict=True):
-            part.extend([(mine, samples, relative)] if mine else [])
+        # a view holds its ranges as tuples
+        labels = {
+            k for k, v in coords.items() if isinstance(v, str | list | re.Pattern)
+        }
+        for part, names in zip(out, (labels, coords.keys() - labels), strict=True):
+            if mine := {k: v for k, v in coords.items() if k in names}:
+                part.append((mine, samples, relative))
     return tuple(out[0]), tuple(out[1])
 
 
-class _Held(NamedTuple):
-    """The labels a patch surely holds, and the ranges any others lie in."""
+def judge_labels(stated: Iterable[Sequence], value) -> list[tuple[int, list]]:
+    """
+    What selecting ``value`` does to each coordinate, and which ends it keeps.
 
-    labels: frozenset[str]
-    spans: frozenset[tuple[str, str]]
-
-
-def _stated(low, high, count) -> _Held:
-    """What its ends and number of labels, if known, say a coordinate holds."""
-    if pd.isnull(low):  # a cut left them unknown, or a patch lacks it
-        low, high, count = "", _LAST, _FEWER
-    if count == 0:
-        return _Held(frozenset(), frozenset())
-    # the ends of no labels at all are stored as "None"
-    if low == high and (count > 0 or low != "None"):
-        return _Held(frozenset([low]), frozenset())
-    # the ends of fewer labels may be none of them
-    ends = frozenset([low, high] if count > 0 else [])
-    return _Held(ends, frozenset() if count == 2 else frozenset([(low, high)]))
-
-
-def _held_labels(rows: pd.DataFrame, name: str, resolver) -> list[_Held]:
-    """What each row's patch holds of a coordinate, a plan's as its members state."""
-    columns = [rows[f"{name}_min"], rows[f"{name}_max"], rows[f"_{name}_count"]]
-    memo: dict[tuple, _Held] = {}
-    out = []
-    for ends in zip(*(x.tolist() for x in columns), strict=True):
-        if (held := memo.get(ends)) is None:
-            held = memo[ends] = _stated(*ends)
-        out.append(held)
-    paths, unsure = rows["source_path"].astype(str), columns[-1].isna()
-    for prefix, plan in getattr(resolver, "plan_entries", dict)().items():
-        mine = np.flatnonzero(unsure & paths.str.startswith(prefix))
-        mine = [x for x in mine if out[x].spans]
-        outputs = _output_labels(plan, name) if mine else {}
-        for index in mine:
-            out[index] = outputs[int(paths.iloc[index].removeprefix(prefix))]
-    return out
-
-
-def _output_labels(plan, name: str) -> dict[int, _Held]:
-    """What each of a plan's outputs holds of a coordinate, from its members' rows."""
-    rows = plan.member_rows
-    dims = rows[f"_{name}_dims"].fillna("").str.split(",")
-    joined = [plan.dim in x for x in dims]
-    out: dict[int, _Held] = {}
-    held = _held_labels(rows, name, plan.loader)
-    for output, join, mine in zip(rows["output_id"], joined, held, strict=True):
-        had = out.setdefault(output, mine)
-        if join:  # else its members are alike, or the first one's is kept
-            out[output] = _Held(had.labels | mine.labels, had.spans | mine.spans)
-    return out
-
-
-def _judge(held: _Held, value) -> tuple[int, str | None, str | None]:
-    """What selecting ``value`` does to a coordinate, and the ends it surely leaves."""
+    Coordinates are ``stated`` as the smallest label, the largest, and the
+    number of labels. Where the number is null, so may the ends be, and they
+    only bound the labels.
+    """
     # Circular import: coordinates are defined on top of the index's helpers.
     from dascore.core.coords import CoordString  # noqa: PLC0415
 
-    labels, spans = sorted(held.labels), held.spans
+    stated = list(stated)
+    ends = sorted({x for row in stated for x in row[:2] if isinstance(x, str)})
     # matched by the coordinate's own rules, as the patch will be
-    kept = CoordString(values=labels).select(value)[0].values.tolist() if labels else []
-    low, high = label_bounds(value)
-    ends = {*labels, *(x for span in spans for x in span)}
-    # only a beginning, which matches all between its bounds
-    if value == f"{low}*" and ends and all(low <= x <= high for x in ends):
-        return _WHOLE, None, None
-    if isinstance(value, list) or low == high:
-        names = value if isinstance(value, list) else [value]
-        inside = (
-            names[bisect_left(names, x) : bisect_right(names, y)] for x, y in spans
-        )
-        unsure = any(not held.labels.issuperset(x) for x in inside)
-    else:
-        unsure = any(x <= high and low <= y for x, y in spans)
-    if unsure:
-        return _UNKNOWN, None, None
-    if not kept:
-        return _GONE, None, None
-    if spans or len(kept) < len(labels):
-        return _CUT, kept[0], kept[-1]
-    return _WHOLE, *((kept[0], kept[0]) if len(kept) == 1 else (None, None))
+    matched = set(CoordString(values=ends).select(value)[0].values) if ends else ()
+    start = re.split(r"[*?[]", value, maxsplit=1)[0] if isinstance(value, str) else ""
+    names = [value] if value == start else value if isinstance(value, list) else None
+
+    def judge(low, high, count):
+        """Judge one coordinate."""
+        if not isinstance(low, str):
+            return UNKNOWN, []
+        labels = [low] if low == high else [low, high]
+        kept = [x for x in labels if x in matched]
+        if names is None:
+            near, known = (
+                high >= start and (low <= start or low.startswith(start)),
+                False,
+            )
+        else:
+            inside = names[bisect_left(names, low) : bisect_right(names, high)]
+            near, known = bool(inside), pd.notna(count) and {*inside} <= {*labels}
+        if not near:
+            return GONE, []
+        # all between two labels of one beginning share it, and no labels at
+        # all are stated as "None"
+        alike = value == f"{start}*" and kept == labels
+        if alike or count == len(labels) or low == high != "None":
+            return WHOLE if kept == labels else CUT if kept else GONE, kept
+        return (CUT, kept) if known else (UNKNOWN, [])
+
+    return [judge(*x) for x in stated]
 
 
 class LabelCuts(NamedTuple):
-    """What a view's selections by label keep of each of its rows."""
+    """What a view's selections by label leave of its rows."""
 
-    # the rows keeping a label of each, and those which may lose one
+    # each row's group, of rows which state the same coordinates
+    groups: pd.Series
+    # whether each group keeps a sample
     kept: np.ndarray
-    cut: np.ndarray
-    # by coordinate, the first and last label each row keeps, None if unsure
-    ends: dict[str, np.ndarray]
+    # the coordinates each group has cut: the ends left of each, None if unknown
+    left: list[dict[str, tuple | None]]
+    # what identifies the dimensions each group has cut
+    keys: np.ndarray
 
-
-def _dims_of(rows: pd.DataFrame, name: str) -> pd.Series:
-    """The dimensions of a coordinate in each row, null where a patch lacks it."""
-    blank = pd.Series(None, index=rows.index, dtype=object)
-    return rows.get(f"_{name}_dims", blank).astype(object)
+    @property
+    def lost(self) -> set[str]:
+        """The coordinates cut in any group left with a sample."""
+        held = zip(self.left, self.kept, strict=True)
+        return {x for left, kept in held if kept for x in left}
 
 
 def _stating(rows: pd.DataFrame, what: str) -> list[str]:
@@ -162,15 +121,15 @@ def _stating(rows: pd.DataFrame, what: str) -> list[str]:
     return [x[1 : -len(end)] for x in columns if x.endswith(end)]
 
 
-def _share_dim(rows: pd.DataFrame, one: str, two: str) -> np.ndarray:
-    """Whether two coordinates lie along a common dimension, in each row."""
-    cells = [_dims_of(rows, x).fillna("").tolist() for x in (one, two)]
-    pairs = list(zip(*cells, strict=True))
-    told = {x: {*x[0].split(",")} & {*x[1].split(",")} - {""} for x in set(pairs)}
-    return np.array([bool(told[x]) for x in pairs], dtype=bool)
+def _along(rows: pd.DataFrame, names: Iterable[str]) -> list[str]:
+    """The coordinates sharing a dimension with one of ``names``, in any row."""
+    spans = {x: rows[f"_{x}_dims"].dropna().unique() for x in _stating(rows, "dims")}
+    spans = {x: {z for y in ys for z in y.split(",")} for x, ys in spans.items()}
+    held = {y for x in names for y in spans.get(x, ())}
+    return [x for x, dims in spans.items() if dims & held]
 
 
-def _labels_left(source, residuals, names) -> dict:
+def _labels_left(source, residuals, names: Iterable[str]) -> dict:
     """The coordinates ``names`` of a source after its selections, in order."""
     held = [x for x in names if x in source.coord_map]
     dims = {y for x in held for y in source.dim_map[x]}
@@ -186,101 +145,142 @@ def label_cuts(rows: pd.DataFrame, residuals, resolver, files: dict) -> LabelCut
     """
     Judge what the selections by label among ``residuals`` keep of each row.
 
-    ``rows`` state their patches before any selection. The sources of those
-    the index can't tell are read into ``files``.
+    ``rows`` state their patches before any selection. Those the index can't
+    tell are read into ``files``, one for all stating the same coordinates.
     """
+    # Circular import: chunk planning uses the catalog.
+    from dascore.utils._chunk_plan import _alike  # noqa: PLC0415
+
     by_label, by_range = split_labels(residuals)
+    ranges = [x for coords, _, _ in by_range for x in coords]
     chosen = [(k, v) for coords, _, _ in by_label for k, v in coords.items()]
-    others = {x for coords, _, _ in by_range for x in coords}
-    ends = {x: np.full((len(rows), 2), None, dtype=object) for x, _ in chosen}
-    kinds = np.full((len(chosen), len(rows)), _WHOLE)
-    # whether the patch can be selected by label: `Patch.select` refuses a
-    # coordinate with missing labels, or not on one dimension
-    able = np.ones(len(rows), dtype=bool)
-    for index, (name, value) in enumerate(chosen):
-        dims = _dims_of(rows, name)
-        # a patch without the coordinate loads as it is
-        if not len(held := np.flatnonzero(dims.notna())):
+    along = _along(rows, dict(chosen))
+    stated = [f"_{x}_{y}" for x in along for y in ("dims", "coord_dtype", "def_key")]
+    known = np.ones(len(rows), dtype=bool)
+    for name in along:  # only some identities tell every label
+        told = rows[f"_{name}_def_key"].astype(str).str.startswith("fp:")
+        known &= (told | rows[f"_{name}_dims"].isna()).to_numpy()
+    paths = rows["source_path"].astype(str) + "#" + rows["source_patch_key"].astype(str)
+    sources = paths.where(~known, "").tolist()
+    groups, firsts = _alike([np.array(sources), *(rows[x] for x in stated)])
+    table = rows.iloc[firsts].to_dict("records")
+    judged = []
+    for name, value in chosen:
+        ends = [f"{name}_min", f"{name}_max", f"_{name}_count"]
+        judged.append(judge_labels(([x.get(y) for y in ends] for x in table), value))
+    kept, left = np.ones(len(table), dtype=bool), [{} for _ in table]
+    keys = np.full(len(table), None, dtype=object)
+    for group, row in enumerate(table):
+        shape = {x: y for x in along if isinstance(y := row[f"_{x}_dims"], str)}
+        ends, cutting = {}, [shape[x] for x in ranges if x in shape]
+        for (name, _), answers in zip(chosen, judged, strict=True):
+            kind, labels = answers[group]
+            if name not in shape:  # a patch without it loads as it is
+                continue
+            refused = "," in shape[name] or row[f"_{name}_coord_dtype"] == "object"
+            if refused or not shape[name]:  # or no sample goes with its labels
+                left[group] |= {name: None} if refused or kind != WHOLE else {}
+            elif kind == GONE:
+                kept[group] = False
+            elif kind != WHOLE:
+                cutting.append(shape[name])
+                ends[name] = (labels[0], labels[-1]) if kind == CUT else None
+        if not (kept[group] and ends):
             continue
-        mine = rows.iloc[held]
-        able[held] &= (mine[f"_{name}_coord_dtype"] != "object").to_numpy()
-        able[held] &= [x != "" and "," not in x for x in dims.iloc[held]]
-        memo: dict[_Held, tuple] = {}
-        for row, labels in zip(held, _held_labels(mine, name, resolver), strict=True):
-            if (told := memo.get(labels)) is None:
-                told = memo[labels] = _judge(labels, value)
-            kinds[index, row] = told[0]
-            if told[1] is not None:
-                ends[name][row] = told[1:]
-    kept, cutting = (kinds != _GONE).all(axis=0), (kinds >= _CUT) | ~able
-    unsure = (kinds == _UNKNOWN).any(axis=0)
-    # two cuts along one dimension may leave no row in common
-    for index, (name, _) in enumerate(chosen):
-        for other in others:
-            unsure |= cutting[index] & _share_dim(rows, name, other)
-        for second, (other, _) in enumerate(chosen[:index]):
-            both = cutting[index] & cutting[second]
-            unsure |= both & _share_dim(rows, name, other)
-    cut = cutting.any(axis=0)
-    for row in np.flatnonzero(unsure & kept & able):
-        source = _source_manager(resolver, rows.iloc[row].to_dict(), files)
-        if source is None:  # loading says what its source lacks
-            continue
-        found = _labels_left(source, residuals, ends)
-        kept[row] = all(len(x) for x in found.values())
-        cut[row] = _select_manager(source, by_label).shape != source.shape
-        for name, coord in found.items() if kept[row] else ():
-            ends[name][row] = str(coord.min()), str(coord.max())
-    return LabelCuts(kept, cut, ends)
+        # two cuts along one dimension may leave no sample in common
+        count = Counter(y for x in cutting for y in x.split(","))
+        if None in ends.values() or any(count[shape[x]] > 1 for x in ends):
+            # loading says what a source it can't find lacks
+            if (source := _source_manager(resolver, row, files)) is not None:
+                found = _labels_left(source, residuals, ends)
+                kept[group] = all(len(x) for x in found.values())
+                if not kept[group] or (
+                    _select_manager(source, by_label).shape == source.shape
+                ):
+                    continue
+                ends = {x: (str(y.min()), str(y.max())) for x, y in found.items()}
+        dims = {shape[x] for x in ends}
+        for name in (x for x in shape if dims & {*shape[x].split(",")}):
+            low, high = row.get(f"{name}_min"), row.get(f"{name}_max")
+            only = (low, high) if isinstance(low, str) and low == high else None
+            left[group][name] = ends.get(name) or only
+        said = repr(([row[x] for x in stated], sources[firsts[group]], residuals))
+        keys[group] = f"{_CUT_KEY}{hashlib.sha256(said.encode()).hexdigest()[:32]}"
+    return LabelCuts(pd.Series(groups, index=rows.index), kept, left, keys)
 
 
 def with_label_cuts(rows: pd.DataFrame, cuts: LabelCuts) -> pd.DataFrame:
     """
-    State the labels left in the rows selections by label cut.
+    State what is left of the coordinates selections by label cut.
 
-    Their other coordinates along the same dimension are cut too, where only
-    the patch can say. One of a single label keeps it; any other is unknown,
-    and a dimension keeps its ends, which bound what is left of it.
+    Those whose ends only the patch can say are unknown, but a dimension
+    keeps its own, which bound what is left of it.
     """
     # Circular import: chunk planning uses the catalog.
     from dascore.utils._chunk_plan import _forget  # noqa: PLC0415
 
-    at = rows.index.to_numpy()
-    cut = cuts.cut[at]
+    groups = cuts.groups[rows.index].to_numpy()
+    cut = np.array([bool(x) for x in cuts.left], dtype=bool)[groups]
     rows = rows.assign(_modified=rows.get("_modified", False) | cut)
-    for name in _stating(rows, "dims"):
-        low, high = f"{name}_min", f"{name}_max"
-        mine = cut & np.any([_share_dim(rows, name, x) for x in cuts.ends], axis=0)
-        if name in cuts.ends:
-            ends = cuts.ends[name][at]
-            told = pd.notna(ends[:, 0])
-            rows.loc[told, [low, high]] = ends[told]
-            rows.loc[mine, f"_{name}_def_key"] = None
+    for name in {x for left in cuts.left for x in left}:
+        mine = np.array([name in x for x in cuts.left], dtype=bool)[groups]
+        ends = np.array([x.get(name) or (None, None) for x in cuts.left], dtype=object)
+        ends, dims = ends[groups], (rows[f"_{name}_dims"] == name).to_numpy()
+        told, key = mine & pd.notna(ends[:, 0]), f"_{name}_def_key"
+        rows.loc[told, [f"{name}_min", f"{name}_max"]] = ends[told]
+        _forget(rows, name, rows.index[mine & ~told & ~dims])
+        keys = np.where(dims, cuts.keys[groups], None)
+        rows[key] = np.where(mine, keys, rows[key].astype(object))
+        rows.loc[mine & dims, [f"{name}_step", f"_{name}_grid"]] = None
+    return rows
+
+
+def labels_cut(rows: pd.DataFrame, dim: str) -> np.ndarray:
+    """Whether selections by label cut each row along ``dim``."""
+    keys = rows.get(f"_{dim}_def_key", pd.Series("", index=rows.index))
+    return keys.astype(str).str.startswith(_CUT_KEY).to_numpy(dtype=bool)
+
+
+def with_cut_dims(
+    rows: pd.DataFrame, planned: Collection[str], read: Callable
+) -> tuple[pd.DataFrame, list[str]]:
+    """
+    The relation with the dimensions labels cut stated as they load, and those read.
+
+    Rows may join where the same labels are left of them. ``read(row)`` gives
+    a row's coordinates to tell, once for all cut alike, and not at all if
+    every row is, or along the dimensions ``planned``.
+    """
+    # Circular import: chunk planning uses the catalog.
+    from dascore.utils._chunk_plan import _grid_terms, _set_column  # noqa: PLC0415
+
+    told = []
+    for dim in sorted({*_stating(rows, "def_key")} - {*planned}):
+        keys, cut = rows[f"_{dim}_def_key"], labels_cut(rows, dim)
+        if not cut.any() or keys.nunique() < 2:
             continue
-        rides = mine & (rows[f"_{name}_dims"] != name).to_numpy()
-        alone = (rows[low] == rows[high]).to_numpy() & (f"_{name}_count" in rows)
-        _forget(rows, name, rows.index[rides & ~alone])
-        rows.loc[rides & alone, f"_{name}_def_key"] = None
-        rows.loc[mine & ~rides, [f"{name}_step", f"_{name}_grid"]] = None
-    return rows
+        told.append(dim)
+        cells: dict[str, dict] = {}
+        for index, key in keys[cut].drop_duplicates().items():
+            coords = read(rows.loc[index])
+            for name, coord in () if coords is None else coords.coord_map.items():
+                if dim not in coords.dim_map[name]:
+                    continue
+                ends = {"min": coord.min(), "max": coord.max(), "step": coord.step}
+                grid = _grid_terms(coord) if coord.evenly_sampled else None
+                private = {"def_key": f"fp:{coord.data_id}", "grid": grid}
+                said = {f"{name}_{x}": y for x, y in ends.items()}
+                said |= {f"_{name}_{x}": y for x, y in private.items()}
+                for column, value in said.items():
+                    cells.setdefault(column, {})[key] = value
+        like, rows = rows, rows.copy(deep=False)
+        for column, said in cells.items():
+            old = like[column].astype(object)
+            new = [said.get(x, y) for x, y in zip(keys, old, strict=True)]
+            _set_column(rows, column, new, like)
+    return rows, told
 
 
-def cut_along(rows: pd.DataFrame, residuals, dim: str) -> np.ndarray:
-    """Whether selections by label may have cut each row along a numeric dimension."""
-    out = np.zeros(len(rows), dtype=bool)
-    for name in {x for coords, _, _ in split_labels(residuals)[0] for x in coords}:
-        out |= _share_dim(rows, name, dim) & rows["_modified"].to_numpy(dtype=bool)
-    return out & (f"_{dim}_count" not in rows)
-
-
-def forget_counts(rows: pd.DataFrame, residuals) -> pd.DataFrame:
-    """Say which rows may hold fewer labels than their patch, after a selection."""
-    names = {x for coords, _, _ in residuals for x in coords}
-    # samples do not mark the rows they cut
-    unmarked = any(samples for _, samples, _ in residuals)
-    cut = rows.get("_modified", False) | unmarked
-    for text, name in product(_stating(rows, "count"), names):
-        column = f"_{text}_count"
-        along = cut & _share_dim(rows, text, name)
-        rows = rows.assign(**{column: rows[column].mask(along, _FEWER)})
-    return rows
+def without_counts(rows: pd.DataFrame) -> pd.DataFrame:
+    """The relation without the number of labels, which only judging them needs."""
+    return rows.drop(columns=[f"_{x}_count" for x in _stating(rows, "count")])

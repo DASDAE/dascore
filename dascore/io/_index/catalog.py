@@ -53,16 +53,18 @@ from dascore.io._index.query import (
     CoordExists,
     InvalidSpoolQueryError,
     Query,
+    UndecidedLabels,
     resolve_query,
 )
 from dascore.io._index.schema import SPOOL_LATE_RENAMES
 from dascore.io.core import FiberIO, _resolve_read_spool, _resolve_snap
 from dascore.utils._text_labels import (
     LabelCuts,
-    forget_counts,
+    as_labels,
     label_cuts,
     split_labels,
     with_label_cuts,
+    without_counts,
 )
 from dascore.utils.identity import (
     _PathAttrs,
@@ -918,6 +920,7 @@ class PatchCatalog:
         self._syncer = syncer
         self._queries = tuple(queries)
         self._residuals = tuple(residuals)
+        self._by_label, self.range_residuals = split_labels(self._residuals)
         # presentation specs (D2): an order override ("attr"|"coord",
         # name, ascending) and/or an ordered patch-id membership
         self._order = order
@@ -934,7 +937,7 @@ class PatchCatalog:
         self._load_cache = _RevisionCache()
         self._item_read_revision = -1
         self._live_cache = _RevisionCache()
-        # the residuals which cut some row (see `residuals`)
+        # whether labels cut some row (see `residuals`)
         self._cutting = _RevisionCache()
         # Source records for rebuilding an in-memory backend (set by
         # __getstate__ so pickled catalogs survive losing the connection).
@@ -1304,13 +1307,22 @@ class PatchCatalog:
         label are left out where none of them cuts a row, so a view of whole
         patches is just those patches; telling that realizes the relation.
         """
-        if not self._selects_labels:
-            return self._residuals
+        return self._residuals if self.cuts_labels else self.range_residuals
+
+    @property
+    def cuts_labels(self) -> bool:
+        """Whether a selection by label takes samples from some row."""
+        if not self._by_label:
+            return False
         with self._revision.lock:
-            if (out := self._cutting.get(self._revision.value)) is None:
+            if self._cutting.get(self._revision.value) is None:
                 self._load_df()
-                out = self._cutting.get(self._revision.value)
-        return out
+            return self._cutting.get(self._revision.value)
+
+    @property
+    def files(self) -> dict:
+        """Where to keep the files read for their coordinates, which labels share."""
+        return self._revision.files if self._by_label else {}
 
     @property
     def syncer(self):
@@ -1482,11 +1494,18 @@ class PatchCatalog:
         query = resolve_query(
             self.backend.attr_names() | SOURCE_ATTRS,
             self.backend.coord_names(),
-            () if samples or relative else self.backend.text_coord_names(),
+            self.backend.text_coord_names(),
             _attrs=_attrs,
             _coords=_coords,
             **kwargs,
         )
+        labels = [k for k, v in query.coords.items() if as_labels(v) is not None]
+        if labels and (samples or relative):
+            msg = (
+                f"Coordinates {labels} are selected by label, which takes "
+                "neither samples nor relative."
+            )
+            raise InvalidSpoolQueryError(msg)
         if samples:
             if query.attrs:
                 msg = (
@@ -1585,26 +1604,26 @@ class PatchCatalog:
                     if str(c).startswith("_") and str(c).endswith(_SOURCE_SUFFIX)
                 ]
             )
-            cuts = self._label_cuts(df)
-            residuals = ranges = self._residuals
-            if cuts is not None:
-                ranges = split_labels(residuals)[1]
-                df = df[cuts.kept]
-                residuals = residuals if cuts.cut[cuts.kept].any() else ranges
-            if sources := _source_envelopes(df, residuals):
-                df = df.assign(**sources)
+            cuts = self._label_cuts(df) if self._by_label else None
+            lost = cuts.lost if cuts else set()
+            df = df[cuts.kept[cuts.groups]] if cuts else df
+            # labels leave any of a coordinate's samples, which its source's
+            # range can't place
+            sources = _source_envelopes(df, self.range_residuals)
+            unplaced = [_source_column(x) for x in lost]
+            df = df.assign(**sources).drop(columns=unplaced, errors="ignore")
             # Circular import: chunk planning also uses the catalog.
             from dascore.utils._chunk_plan import (  # noqa: PLC0415
                 patch_local_adjusted_envelopes,
             )
 
             df = patch_local_adjusted_envelopes(
-                df, ranges, drop_empty=False, riders=riders
+                df, self.range_residuals, drop_empty=False, riders=riders
             )
             df = self._clipped_to_runs(df)
-            df = df if cuts is None else with_label_cuts(df, cuts)
-            df = forget_counts(df, residuals)
-            df = _forget_what_a_trim_invalidates(df, ranges).reset_index(drop=True)
+            df = with_label_cuts(df, cuts) if cuts else df
+            df = _forget_what_a_trim_invalidates(df, self.range_residuals)
+            df = without_counts(df).reset_index(drop=True)
             # after every step which drops rows, so it follows the rows kept
             df = _without_unstated_attrs(df, self.backend)
             # the index drops blanks, so a stamp's column may be partial or absent
@@ -1614,35 +1633,48 @@ class PatchCatalog:
                 df[name] = filled.astype(dtype)
             # Re-read the revision: bootstrapping the backend above can
             # bump it, and this frame reflects the state after that.
-            self._cutting.set(residuals, self._revision.value)
+            self._cutting.set(bool(lost), self._revision.value)
             return cache.set(df, self._revision.value)
 
-    @property
-    def _selects_labels(self) -> bool:
-        """Whether any selection is by label, which only rows can judge."""
-        return bool(split_labels(self._residuals)[0])
-
-    def _label_cuts(self, df: pd.DataFrame) -> LabelCuts | None:
+    def _label_cuts(self, df: pd.DataFrame) -> LabelCuts:
         """What selections by label keep of the rows, read where none can tell."""
-        if not self._selects_labels:
-            return None
-        files = self._revision.files
-        known = len(files)
-        cuts = label_cuts(df, self._residuals, self.resolver, files)
-        if count := len(files) - known:
+        known = len(self.files)
+        cuts = label_cuts(df, self._residuals, self.resolver, self.files)
+        if count := len(self.files) - known:
+            names = sorted({repr(x) for coords, _, _ in self._by_label for x in coords})
             msg = (
-                f"Selecting {', '.join(map(repr, sorted(cuts.ends)))} read the "
-                f"labels of {count} file(s), since the index holds only the first "
-                "and last label of each patch."
+                f"Selecting {', '.join(names)} read the labels of {count} file(s), "
+                "since the index holds only the smallest and largest label of each "
+                "patch, in text order."
             )
             warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
         return cuts
+
+    def _labels_may_empty(self) -> bool:
+        """
+        Whether labels may leave a row SQL kept holding no sample.
+
+        The index can't tell labels it doesn't hold, nor which samples two
+        selections along one dimension share.
+        """
+        chosen = [(k, v) for coords, _, _ in self._by_label for k, v in coords.items()]
+        names = [x for coords, _, _ in self._residuals for x in coords]
+        if chosen and len(names) > 1:
+            dims = self.backend.coord_spans()
+            count = Counter(y for x in names for y in dims[x])
+            if any(count[y] > 1 for x, _ in chosen for y in dims[x]):
+                return True
+        undecided = (Query(coords={k: UndecidedLabels(v)}) for k, v in chosen)
+        return any(
+            self.backend.count([*self._queries, x], patch_rows=self._ids)
+            for x in undecided
+        )
 
     def _trimmed_names(self) -> set[str]:
         """The coordinates a value range trims, which may end in a hole."""
         return {
             name
-            for coords, samples, relative in split_labels(self._residuals)[1]
+            for coords, samples, relative in self.range_residuals
             if not (samples or relative)
             for name in coords
         }
@@ -1684,7 +1716,7 @@ class PatchCatalog:
         another's dimension in any patch may share one.
         """
         ranges: dict[str, list] = {}
-        for coords, samples, relative in split_labels(self._residuals)[1]:
+        for coords, samples, relative in self.range_residuals:
             for name, value in () if samples or relative else coords.items():
                 ranges.setdefault(name, []).append(value)
         if len(ranges) > 1 and set(ranges) & self.backend.associated_coord_names():
@@ -1719,7 +1751,7 @@ class PatchCatalog:
     def _drops_sql_rows(self) -> bool:
         """Whether the relation can drop rows SQL kept, so positions need it."""
         relative = any(rel and not samples for _, samples, rel in self._residuals)
-        return relative or self._selects_labels or self._ranges_may_empty()
+        return relative or self._labels_may_empty() or self._ranges_may_empty()
 
     def _requires_full_relation(self) -> bool:
         """Keep exact positional filtering for regex and complex coordinate trims."""
@@ -1729,9 +1761,7 @@ class PatchCatalog:
             for value in query.attrs.values()
         ):
             return True
-        if self._selects_labels:
-            return True
-        for coords, samples, relative in self._residuals:
+        for coords, samples, relative in self.range_residuals:
             if (
                 samples
                 or relative
@@ -1741,7 +1771,11 @@ class PatchCatalog:
                 )
             ):
                 return True
-        return self._runs_may_trim() or self._ranges_may_empty()
+        return (
+            self._runs_may_trim()
+            or self._labels_may_empty()
+            or self._ranges_may_empty()
+        )
 
     def __len__(self) -> int:
         with self._revision.lock:
@@ -1765,8 +1799,8 @@ class PatchCatalog:
             # A range landing in a hole, or holding no sample, drops a row SQL
             # kept, and so do labels none of which a patch holds.
             if (
-                self._selects_labels
-                or self._runs_may_trim()
+                self._runs_may_trim()
+                or self._labels_may_empty()
                 or self._ranges_may_empty()
             ):
                 return len(self._load_df())

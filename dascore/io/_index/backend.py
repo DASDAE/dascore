@@ -579,6 +579,14 @@ class SQLiteIndexBackend:
             sql = "SELECT max_time_span FROM meta_data"
             return self._con.execute(sql).fetchone()[0]
 
+    def _text_defs(self) -> list[tuple]:
+        """Each text definition's row, smallest and largest label, and length."""
+        sql = "SELECT coord_row, min_str, max_str, length FROM coord_defs "
+        sql += "WHERE value_kind = 'str'"
+        return self._cached(
+            ("text_defs",), lambda: [tuple(x) for x in self._con.execute(sql)]
+        )
+
     def _attr_meta(self) -> pd.DataFrame:
         # a frame of its own, copied under the lock: a shared frame is not
         # safe for pandas to work on from several threads at once
@@ -1125,6 +1133,7 @@ class SQLiteIndexBackend:
                 order_by=order_by,
                 patch_rows=patch_rows,
                 time_span=self._time_span(),
+                texts=self._text_defs,
             )
             df = self._fetch_df(sql, params)
         df, attr_columns = self._flatten(df, attr_meta)
@@ -1160,6 +1169,7 @@ class SQLiteIndexBackend:
                 patch_rows=patch_rows,
                 ids_only=True,
                 time_span=self._time_span(),
+                texts=self._text_defs,
             )
             if not residuals:
                 if limit is not None or offset:
@@ -1185,6 +1195,7 @@ class SQLiteIndexBackend:
                 count=True,
                 patch_rows=patch_rows,
                 time_span=self._time_span(),
+                texts=self._text_defs,
             )
             if not residuals:  # one integer: no frame needed
                 return int(self._con.execute(sql, _adapt(params)).fetchone()[0])
@@ -1783,16 +1794,23 @@ class SQLiteIndexBackend:
 
     def coord_dims_map(self) -> dict[str, str]:
         """Return each coord name's dims string (first observed wins)."""
-        return dict(self._cached(("coord_dims_map",), self._coord_dims_map))
-
-    def _coord_dims_map(self) -> dict[str, str]:
-        # `+` as in associated_coord_names: one table scan
-        sql = "SELECT DISTINCT +coord_name AS coord_name, coord_dims FROM patch_coords"
-        df = self._fetch_df(sql)
         out: dict[str, str] = {}
-        for name, dims in zip(df["coord_name"], df["coord_dims"]):
-            out.setdefault(str(name), str(dims))
+        for name, dims in self._coord_dims():
+            out.setdefault(name, dims)
         return out
+
+    def coord_spans(self) -> dict[str, set[str]]:
+        """Return every dimension each coord name lies along in some patch."""
+        out: dict[str, set[str]] = {}
+        for name, dims in self._coord_dims():
+            out.setdefault(name, set()).update(x for x in dims.split(",") if x)
+        return out
+
+    def _coord_dims(self) -> list[tuple[str, str]]:
+        """Return each distinct pair of a coord name and its dims (cached)."""
+        # `+` as in associated_coord_names: one table scan
+        sql = "SELECT DISTINCT +coord_name, coord_dims FROM patch_coords"
+        return self._cached(("coord_dims",), lambda: list(self._con.execute(sql)))
 
 
 # The definitions holding several runs, which a partial index lists.

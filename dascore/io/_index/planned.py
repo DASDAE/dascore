@@ -77,7 +77,6 @@ from dascore.utils._chunk_plan import (
     stretch_coordinate,
     unknown_riders,
 )
-from dascore.utils._text_labels import split_labels
 from dascore.utils.attrs import _is_missing
 from dascore.utils.gaps import RunRecord
 from dascore.utils.misc import is_range
@@ -1787,7 +1786,7 @@ def collapse_working_df(catalog: PatchCatalog) -> pd.DataFrame | None:
     if any(samples or relative for _, samples, relative in catalog.residuals):
         return None
     # nor do they follow labels, which may keep any of their samples
-    if split_labels(catalog.residuals)[0]:
+    if catalog.cuts_labels:
         return None
     # A selection on a coordinate riding the dimension, in any member,
     # trims the dimension as each output loads, which its members'

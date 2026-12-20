@@ -151,7 +151,7 @@ from dascore.utils._explicit_ranges import (
     explicit_windows,
     looks_explicit,
 )
-from dascore.utils._text_labels import as_labels, cut_along, split_labels
+from dascore.utils._text_labels import as_labels, labels_cut, with_cut_dims
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
@@ -664,13 +664,13 @@ def _same_rows(one: Spool, two: Spool) -> bool:
     return True
 
 
-def _warn_read(names, files: dict) -> None:
-    """Warn that planning read ``names``' labels from ``files``, if it read any."""
-    if not files:
+def _warn_read(names, count: int) -> None:
+    """Warn that planning read ``names``' labels from ``count`` files, if any."""
+    if not count:
         return
     msg = (
         f"Planning read the {', '.join(map(repr, sorted(names)))} labels "
-        f"of {len(files)} file(s), since the index holds only the ends "
+        f"of {count} file(s), since the index holds only the ends "
         "of a coordinate with no step. To plan from the index alone, "
         "write the data on a grid, eg snapped with Spool.snap_coords."
     )
@@ -895,7 +895,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             msg = f"Coordinates {sorted(missing)} are not in this spool."
             raise CoordError(msg)
         df = self._df.reset_index(drop=True)
-        files, read = {}, {}
+        files, read = self._catalog.files, {}
+        known = len(files)
         for name in names or self.unresolved_coords:
             for index in np.flatnonzero(unknown_riders(df, name)):
                 row = df.iloc[index].to_dict()
@@ -903,7 +904,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                     read.setdefault(int(index), {})[name] = coord
         if not read:
             return self
-        _warn_read({x for y in read.values() for x in y}, files)
+        _warn_read({x for y in read.values() for x in y}, len(files) - known)
         return self._new_from_catalog(self._materialize_lossy(snapped=read))
 
     def get_unread_sources(self) -> list[Path | UPath]:
@@ -2804,24 +2805,26 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # the index holds only the ends of a coordinate with no step, so a
         # plan needing its labels reads them
         key = "_index_row" if "_index_row" in working.columns else "_patch_row"
-        files, names = {}, set()
+        files, names = self._catalog.files, set()
+        known = len(files)
 
         def read(row, name):
             names.add(name)
             return self._read_coord(row, name, key, files)
 
         # a member a selection emptied holds nothing to plan
-        _, ranges = split_labels(self._catalog.residuals)
-        selected = {x for coords, _, _ in ranges for x in coords}
+        selected = {x for coords, _, _ in self._catalog.range_residuals for x in coords}
         working = _drop_emptied(working, selected, read)
         # a sample or relative selection resolves against the whole patch at
         # load, so its runs cannot be planned apart
         local = any(s or r for _, s, r in self._catalog.residuals)
         for name in (dim, *cut_dims) if cut and dim is not None and not local else ():
             working = self._with_runs(working, name, modified=True)
+        if dim is not None:
+            working = self._with_cut_dims(working, dim, *cut_dims)
         if labels and dim is not None:
             working = with_labels(working, dim, partial(read, name=dim))
-        _warn_read(names, files)
+        _warn_read(names, len(files) - known)
         base = base[base["_patch_row"].isin(working["_patch_row"])]
         return base.reset_index(drop=True), working.reset_index(drop=True)
 
@@ -2835,29 +2838,46 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         """
         if df.empty or "_patch_row" not in df.columns:
             return df
-        catalog, files = self._catalog, {}
-        residuals, key = catalog.residuals, "_index_row"
+        catalog, files = self._catalog, self._catalog.files
+        residuals, key, known = catalog.residuals, "_index_row", len(files)
         key = key if key in df.columns else "_patch_row"
         indexed = catalog.backend.coord_runs(dim, df[key].dropna().unique())
         if any(samples or relative for _, samples, relative in residuals):
             # a sample or relative selection resolves against the loaded
             # coordinate, which the stored runs do not know, so it is read
             indexed = dict.fromkeys(indexed)
-        # nor does any row know which samples a selection by label left
-        restated = set(df[key][cut_along(df, residuals, dim)])
+        # nor does any row know which samples a selection by label left; text
+        # has no runs
+        text = df[f"{dim}_min"].map(lambda x: isinstance(x, str))
+        restated = set(df[key][labels_cut(df, dim) & ~text])
         indexed |= dict.fromkeys(restated)
         read = partial(self._read_coord, name=dim, key=key, files=files)
         out = with_runs(df, dim, indexed, read, modified, key, restated)
         if restated:
-            _warn_read([dim], files)
+            _warn_read([dim], len(files) - known)
+        return out
+
+    def _with_cut_dims(self, df: pd.DataFrame, *planned: str) -> pd.DataFrame:
+        """The relation, stating the labels a selection left on its other dimensions."""
+        files = self._catalog.files
+        key, known = "_index_row" if "_index_row" in df else "_patch_row", len(files)
+        read = partial(self._read_coords, key=key, files=files)
+        out, cut = with_cut_dims(df, planned, read)
+        _warn_read(cut, len(files) - known)
         return out
 
     def _read_coord(self, row, name: str, key: str | None, files: dict):
+        """The row's coordinate ``name``, read as `_read_coords` reads them."""
+        coords = self._read_coords(row, key, files, name)
+        return None if coords is None else coords.coord_map.get(name)
+
+    def _read_coords(self, row, key: str | None, files: dict, name=None):
         """
-        The row's coordinate, read from its source and selected as it loads.
+        The row's coordinates, read from its source and selected as they load.
 
         ``key`` names the column holding the row's place in this spool's
-        relation, None where the row is one of its own.
+        relation, None where the row is one of its own. Only ``name`` is
+        read, if given and alone selected.
         """
         catalog = self._catalog
         residuals, source = catalog.residuals, row
@@ -2868,9 +2888,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         whole = any(set(x) - {name} for x, _, _ in residuals)
         projection = None if whole else name
         coords = _source_manager(catalog.resolver, source, files, projection)
-        if coords is None:
-            return None
-        return _select_manager(coords, residuals).coord_map.get(name)
+        return None if coords is None else _select_manager(coords, residuals)
 
     def _build_chunk_plan(self, dim_kwargs, **params):
         """Build one plan from this spool's current source rows."""
@@ -3062,7 +3080,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert late.get_gaps(tolerance=1.5).empty
         """
         out = build_gap_frame(
-            self._with_runs(self._report_relation(), dim),
+            self._with_runs(self._with_cut_dims(self._report_relation(), dim), dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3144,7 +3162,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert (random_spool().get_coverage()["coverage"] == 1).all()
         """
         out = build_coverage_frame(
-            self._with_runs(self._report_relation(), dim),
+            self._with_runs(self._with_cut_dims(self._report_relation(), dim), dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3418,7 +3436,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> snapped = spool.snap_coords("time")
         >>> assert snapped[0].get_coord("time").evenly_sampled
         """
-        rows, files = self._df.reset_index(drop=True), {}
+        rows, files = self._df.reset_index(drop=True), self._catalog.files
         resolver, residuals = self._catalog.resolver, self._catalog.residuals
         kwargs = dict(reverse=reverse, step=step, max_shift=max_shift)
         dims = rows["dims"].fillna("").astype(str).str.split(",")
@@ -4130,7 +4148,6 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 # a plan's outputs state a placeholder coordinate dtype
                 # for the same reason they state no def key
                 *[c for c in df.columns if _private(c, "_coord_dtype")],
-                *[c for c in df.columns if _private(c, "_count")],
                 # Direction is planning metadata; the loaded coordinates
                 # are compared by `_same_loads` below.
                 *[c for c in df.columns if _private(c, "_direction")],
