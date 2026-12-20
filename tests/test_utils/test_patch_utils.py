@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal, get_type_hints
 
 import numpy as np
@@ -1088,6 +1089,23 @@ class TestGetPatchName:
         names = get_patch_names(df, coords=("time", "distance"))
         assert len(names) == len(df)
         assert names.str.len().gt(0).all()
+
+    @pytest.mark.parametrize(
+        ("flavour", "path"),
+        [
+            (PureWindowsPath, r"C:\data\some.file.h5"),
+            (PureWindowsPath, "C:/data/some.file.h5"),
+            (PureWindowsPath, "s3://bucket/data/some.file.h5"),
+            (PurePosixPath, "/data/some.file.h5"),
+            (PurePosixPath, "s3://bucket/data/some.file.h5"),
+        ],
+    )
+    def test_name_from_path(self, random_patch, monkeypatch, flavour, path):
+        """A patch is named for its file alone, however the system spells paths."""
+        monkeypatch.setattr("dascore.utils.patch.PurePath", flavour)
+        df = dc.scan_to_df(random_patch, exclude=()).assign(source_path=path)
+        assert get_patch_names(df).tolist() == ["some.file"]
+        assert get_patch_names(df, strip_extension=False).tolist() == ["some.file.h5"]
 
 
 class TestTextDimNames:

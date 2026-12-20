@@ -11,6 +11,7 @@ from collections import namedtuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from itertools import accumulate
+from pathlib import PurePath
 from typing import Any, Literal, Protocol, cast, overload
 from urllib.parse import quote
 
@@ -891,15 +892,13 @@ def get_patch_names(
 
     def _get_filename(path_ser, strip_extension):
         """Get the file name from a path series."""
-        ser = path_ser.astype(str)
-        split_ser = ser.str.split("/")
+        # PurePath also splits on the backslashes of Windows paths, only there.
+        file_names = [PurePath(x).name for x in path_ser.astype(str)]
         if strip_extension:
             # Only the extension: an acquisition_key puts dots in the name
             # itself, and splitting on the first one would collide every
             # patch of one source onto a single truncated name.
-            file_names = [x[-1].rsplit(".", 1)[0] for x in split_ser]
-        else:
-            file_names = [x[-1] for x in split_ser]
+            file_names = [x.rsplit(".", 1)[0] for x in file_names]
         return pd.Series(file_names)
 
     # Validate inputs. Note we cannot use the validation decorator or
