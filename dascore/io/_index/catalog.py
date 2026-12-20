@@ -24,7 +24,7 @@ import re
 import sys
 import warnings
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import RLock
@@ -34,6 +34,13 @@ import numpy as np
 import pandas as pd
 
 import dascore as dc
+from dascore.backends import (
+    LazyBackend,
+    NumpyBackend,
+    read_backend,
+    reading_onto,
+    spool_backend,
+)
 from dascore.compat import UPath
 from dascore.config import config_context, get_config
 from dascore.constants import (
@@ -44,7 +51,12 @@ from dascore.constants import (
     namespace_select_type,
 )
 from dascore.core.summary import normalize_source_patch_key
-from dascore.exceptions import InvalidIndexError, MissingPatchError, ParameterError
+from dascore.exceptions import (
+    InvalidFiberIOError,
+    InvalidIndexError,
+    MissingPatchError,
+    ParameterError,
+)
 from dascore.io._index.backend import _LINEAGE_ATTRS, get_backend
 from dascore.io._index.indexer import DBDirectoryIndexer, scan_unit_stats, snap_text
 from dascore.io._index.ingest import SourceRecord, patch_record, summaries_to_records
@@ -199,6 +211,42 @@ def apply_exact_residuals(patch: dc.Patch, residuals) -> dc.Patch:
                 called["relative"] = True
             patch = patch.select(**called)
     return patch
+
+
+def read_what_is_kept(
+    make: Callable[[], dc.Patch], unchanged: Callable[[], bool]
+) -> dc.Patch:
+    """
+    Return the patch ``make`` cuts from a larger one, reading only the cut.
+
+    The larger patch is put together unread, so its labels, attrs and ids
+    are those it has when read whole, and the cut takes its own from them.
+    What cannot wait for the cut (samples a step computes on) is read as
+    ``make`` asks for it, so ``make`` must load only what files hold.
+
+    This describes a file and reads it apart, and one replaced in between can
+    give its samples under the labels of the old one. So what was read is
+    returned only if all files are ``unchanged`` afterwards.
+    """
+    backend = spool_backend()
+    if read_backend() is not None or not isinstance(backend, NumpyBackend | None):
+        # Unread already, or of a library whose conversions are asked about.
+        return make()
+    lazy = LazyBackend(compute=backend or NumpyBackend())
+    try:
+        with reading_onto(lazy), config_context(numpy_fallback="ignore"):
+            patch = make()
+        # Unlike `Patch.load`, this keeps where the samples are stored.
+        patch = patch._with_backend(lazy.compute)
+    except (InvalidFiberIOError, ParameterError):
+        # A file does not hold the array its index row describes, which
+        # reading its members as patches finds out, or says.
+        return make()
+    except Exception:
+        if unchanged():
+            raise
+        return make()
+    return patch._with_backend(backend) if unchanged() else make()
 
 
 class PatchResolver(abc.ABC):
@@ -1777,8 +1825,21 @@ class PatchCatalog:
             # A coordinate the row cannot describe cannot say what a
             # reader did to it; it replays on the loaded patch instead.
             trim_hint = {k: v for k, v in trim_hint.items() if k in coords}
-        patch = self.resolver.resolve(row, **trim_hint)
-        return apply_exact_residuals(patch, exact)
+
+        def cut() -> dc.Patch:
+            patch = self.resolver.resolve(row, **trim_hint)
+            return apply_exact_residuals(patch, exact)
+
+        if exact and (plan := self._plan_cut_unread(row)) is not None:
+            return read_what_is_kept(cut, lambda: plan.output_unchanged(row))
+        return cut()
+
+    def _plan_cut_unread(self, row: Mapping):
+        """The plan whose output the row is, if it can be cut before it is read."""
+        path = str(row.get("source_path", ""))
+        plans = getattr(self.resolver, "plan_entries", dict)()
+        plan = next((y for x, y in plans.items() if path.startswith(x)), None)
+        return plan if getattr(plan, "cuts_unread", lambda _: False)(row) else None
 
     def _samples_as_values(self, row: Mapping) -> tuple[tuple, tuple]:
         """

@@ -71,9 +71,9 @@ from .utils import (
     _coalesce_source_traces,
     _detect_format,
     _group_segments,
+    _header_fields,
     _merge_summaries,
     _metadata_from_summaries,
-    _record_to_summary,
     _scan_patches,
     _source_patch_key,
     _TraceSummary,
@@ -90,7 +90,7 @@ class _ReadSummary(_TraceSummary):
 def _scan_read_records(resource, pymseed):
     """Keep record membership while applying the scanner's grouping rules."""
     headers = [
-        _ReadSummary(**_record_to_summary(record, pymseed).__dict__, records=[index])
+        _ReadSummary(**_header_fields(record, pymseed), records=[index])
         for index, record in enumerate(
             pymseed.MS3Record.from_file(str(resource), unpack_data=False)
         )
