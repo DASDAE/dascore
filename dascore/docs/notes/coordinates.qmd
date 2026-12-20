@@ -64,7 +64,7 @@ The sampling rules apply to one-dimensional, monotonic, numeric or time-like (da
 7. **`concatenate` joins exactly**, in order, into one patch, keeping every label; it never moves or splits, and fills only under `join="outer"`. Each patch it joins stays its own segment unless it continues the one before exactly (rule 1), so every gap is kept as a boundary. Overlapping labels give an unordered coordinate and a warning; text labels have no order to warn about.
    - Patches join only where their other dimensions are equal (`join="exact"`, the default). Under `join="outer"`, another dimension may also differ in range where every patch is one segment of the same grid: the same step, and a whole number of steps apart, judged on the exact grid and not on rounded labels. Each patch is padded with `fill_value` (NaN) to the range of them all, along every dimension that differs; empty patches add no range. Dimensions with no step or several segments must still be equal, so no gap is filled.
    - Coordinates along a padded dimension follow `fill_gaps`: NaN or NaT at padded positions, and dropped with a warning where their dtype has neither. Where two patches both have a value, the values must agree, or it raises.
-   - A dtype that can't hold `fill_value` raises when `concatenate` is called. Contents and index state the padded patch before any data are read.
+   - Where an outer join has to pad and the dtype can't hold `fill_value`, it raises when `concatenate` is called. Contents and index state the padded patch before any data are read.
 
 ### Selecting and windows
 
