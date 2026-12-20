@@ -122,7 +122,7 @@ def _exact(run) -> bool:
     """Whether a run record's step, if any, is not rounded off its true spacing."""
     span = run.max - run.min
     rounds = run.step is not None and not isinstance(span, float)
-    return not rounds or (run.count - 1) * run.step == span
+    return not rounds or (run.count - 1) * abs(run.step) == span
 
 
 def _places(run) -> bool:
@@ -167,7 +167,9 @@ def unseen_cuts(df, dim: str, residuals, indexed, key, planned=()) -> set:
         blind |= stepless & df[key].isin(planned).to_numpy()
     for coords, samples, relative in residuals:
         local = samples or relative  # marks no row it trims
-        for name in coords:
+        for name, value in coords.items():
+            if local and type(value[0]) in (int, float) and value == (0, None):
+                continue  # it keeps every label
             if name == dim and local:
                 blind |= stepless
             elif name == dim:
@@ -180,6 +182,8 @@ def unseen_cuts(df, dim: str, residuals, indexed, key, planned=()) -> set:
     out = set()
     for num in np.flatnonzero((ranged | blind) & usable):
         row = df.iloc[num]
+        if isinstance(row[lo], str):
+            continue  # text has no runs to place
         runs = None if blind[num] else indexed.get(row[key])
         kept = [x for x in runs or () if x.max >= row[lo] and x.min <= row[hi]]
         cut = [x for x in kept if x.min < row[lo] or x.max > row[hi]]
@@ -296,8 +300,8 @@ def with_labels(df: pd.DataFrame, dim: str, read) -> pd.DataFrame:
     gives a row's coordinate as it loads, or None where its source can't
     say. The row's labels inside its envelope ride as stored (the dtype
     and order selecting them infers a step in) as ``_{dim}_labels``, its
-    envelope narrows to them, and a row holding none, as a selection on
-    another coordinate along ``dim`` may leave it, is dropped.
+    envelope narrows to them, and a row holding none, as where its file was
+    replaced since the index saw it, is dropped.
     """
     lo, hi, step = (f"{dim}_{x}" for x in ("min", "max", "step"))
     if df.empty or not {lo, hi, step} <= set(df.columns):

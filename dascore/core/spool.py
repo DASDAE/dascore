@@ -2784,14 +2784,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # the index holds only the ends of a coordinate with no step, so a
         # plan needing its labels reads them
         key = "_index_row" if "_index_row" in working.columns else "_patch_row"
-        files, names, held = {}, set(), {}
-
-        def read(row, name):
-            names.add(name)
-            if (place := (row[key], name)) not in held:
-                held[place] = self._read_coord(row, name, key, files)
-            return held[place]
-
+        files, held = {}, {}
+        read = self._label_reader(key, files, held)
         # a member a selection emptied holds nothing to plan
         selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
         working = _drop_emptied(working, selected, read)
@@ -2802,7 +2796,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             working = self._with_runs(working, name, read, modified=True, whole=not cut)
         if labels and dim is not None:
             working = with_labels(working, dim, partial(read, name=dim))
-        _warn_read(names, files)
+        _warn_read({name for _, name in held}, files)
         base = base[base["_patch_row"].isin(working["_patch_row"])]
         return base.reset_index(drop=True), working.reset_index(drop=True)
 
@@ -2831,7 +2825,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             cut = set(df.loc[cut.astype(bool), key])
             indexed = {x: y for x, y in indexed.items() if x in cut}
         indexed |= dict.fromkeys(unseen)
-        read = read or partial(self._read_coord, key=key, files=files)
+        read = read or self._label_reader(key, files)
 
         def held(row):
             if row[key] not in unseen:
@@ -2847,6 +2841,29 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         out = with_runs(df, dim, indexed, held, modified, key, whole)
         _warn_read([dim], files)
         return out
+
+    def _label_reader(self, key: str, files: dict, held: dict | None = None):
+        """
+        What reads a row's coordinate as `_read_coord` does, once for equal ones.
+
+        ``held`` takes each coordinate it gives, by the row's ``key`` and name.
+        """
+        from dascore.utils._cut_coords import cut_source  # noqa: PLC0415
+
+        held, alike = {} if held is None else held, {}
+        selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
+        # a planned row may state a member's identity, not that of what it loads
+        plain = not getattr(self._catalog.resolver, "plan_entries", dict)()
+
+        def read(row, name):
+            if (place := (row[key], name)) not in held:
+                source = (plain and cut_source(row, name, selected)) or place
+                if source not in alike:
+                    alike[source] = self._read_coord(row, name, key, files)
+                held[place] = alike[source]
+            return held[place]
+
+        return read
 
     def _read_coord(self, row, name: str, key: str | None, files: dict):
         """

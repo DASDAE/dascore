@@ -9,18 +9,21 @@ knows to give the same patches.
 from __future__ import annotations
 
 import warnings
+from itertools import count
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import MissingPatchError
+from dascore.exceptions import CoordMergeError, MissingPatchError, ParameterError
 from dascore.warnings import DASCoreWarning
 
 # planning over labels in files reads them, and says so (`TestReads`)
 pytestmark = pytest.mark.filterwarnings("ignore:Planning read")
 
 START = np.datetime64("2024-01-01", "ns")
+SOURCES = count()
 UNEVEN = [[0, 1, 3, 4, 7, 9, 10], [4, 7, 8, 9, 12, 13, 17], [13, 15, 16, 20, 21, 25]]
 SELECTIONS = {
     "samples": [dict(x=(1, 5), samples=True)],
@@ -44,11 +47,10 @@ def _seconds(first, *labels):
 
 
 def _patch(x, **coords):
-    """A patch at these labels, each sample worked out from its own."""
-    x, y = np.asarray(x), np.arange(2)
-    numbers = (x - START) / np.timedelta64(1, "s") if x.dtype.kind == "M" else x
-    data = np.add.outer(numbers * 10.0, y)
-    return dc.Patch(data, coords={"x": x, "y": y} | coords, dims=("x", "y"))
+    """A patch at these labels, whose samples no other patch holds."""
+    data = np.arange(2.0 * len(x)).reshape(-1, 2) + 1000 * next(SOURCES)
+    coords = {"x": np.asarray(x), "y": np.arange(2)} | coords
+    return dc.Patch(data, coords=coords, dims=("x", "y"))
 
 
 def _segments(*runs):
@@ -81,15 +83,15 @@ def _labels(spool):
 
 
 def _content(spool):
-    """Everything each patch holds, in an order of its own."""
+    """Everything each patch holds, in order."""
     out = []
     for patch in spool:
         coords = {
             name: (patch.coords.dim_map[name], x.dtype, x.units, x.values.tolist())
-            for name, x in patch.coords.coord_map.items()
+            for name, x in sorted(patch.coords.coord_map.items())
         }
         out.append(repr((patch.dims, coords, patch.data.tolist())))
-    return sorted(out)
+    return out
 
 
 def _loaded(view):
@@ -103,6 +105,19 @@ def _assert_as_loaded(view, verb):
     out = verb(view)
     assert _content(out) == _content(wanted)
     assert len(out) == len(wanted) > 0
+
+
+@pytest.fixture()
+def scanned(monkeypatch):
+    """The name of each file whose labels are read, as often as it is."""
+    names, scan = [], dc.scan_payloads
+
+    def _scan(path, **kwargs):
+        names.append(Path(path).name)
+        return scan(path, **kwargs)
+
+    monkeypatch.setattr(dc, "scan_payloads", _scan)
+    return names
 
 
 VERBS = {
@@ -210,13 +225,21 @@ class TestPlans:
         merged = dc.spool([_patch([0, 1, 3, 4]), _patch([3, 4, 6, 7])]).chunk(x=None)
         assert _labels(merged.chunk(x=None)) == [[0, 1, 3, 4, 6, 7]]
 
-    def test_concatenated_seams(self, tmp_path):
+    def test_concatenated_seams(self, scanned, tmp_path):
         """Uneven patches joined whole split where they were joined, unread."""
         spool = _spool([_patch([0, 1, 3]), _patch([7, 8, 10])], "folder", tmp_path)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DASCoreWarning)
-            out = spool.concatenate(x=None).chunk(x=None)
-        assert sorted(_labels(out)) == [[0, 1, 3], [7, 8, 10]]
+        out = spool.concatenate(x=None).chunk(x=None)
+        assert not scanned
+        assert _labels(out) == [[0, 1, 3], [7, 8, 10]]
+
+    def test_concatenations_beginning_alike(self):
+        """Outputs whose first members are equal are still read apart."""
+        pairs = (UNEVEN[0], UNEVEN[2]), (UNEVEN[0], [14, 18, 19, 25])
+        patches = [
+            _patch(x, y=[num, num + 5]) for num, pair in enumerate(pairs) for x in pair
+        ]
+        joined = dc.spool(patches).concatenate(x=None)
+        _assert_as_loaded(joined, VERBS["windows"])
 
     @pytest.mark.parametrize("store", ["memory", "folder"])
     @pytest.mark.parametrize("selections", ["samples", "range between labels"])
@@ -267,18 +290,19 @@ class TestSegments:
         (first, *_) = spool.select(x=(2.75, 12.25)).chunk(x=None)
         assert first.get_array("x").tolist() == [3, 4, 5]
 
-    def test_reports_place_whole_ticks(self, tmp_path):
+    @pytest.mark.parametrize("falling", [False, True])
+    def test_reports_place_whole_ticks(self, falling, scanned, tmp_path):
         """A report reads no file for segments the index places in a range."""
         runs = [_seconds(*np.arange(a, b) / 4) for a, b in ((0, 20), (30, 50))]
+        if falling:
+            runs = [x[::-1] for x in runs[::-1]]
         later = [x + np.timedelta64(20, "s") for x in runs]
         patches = [_segments(*runs), _segments(*later)]
         view = _spool(patches, "folder", tmp_path).select(
             x=(_seconds(1.1)[0], _seconds(30.1)[0])
         )
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DASCoreWarning)
-            gaps = view.get_gaps("x")
-            coverage = view.get_coverage("x")
+        gaps, coverage = view.get_gaps("x"), view.get_coverage("x")
+        assert not scanned
         assert coverage["x_min"].tolist() == [_seconds(1.25)[0]]
         assert coverage["x_max"].tolist() == [_seconds(30)[0]]
         out = view.chunk(x=None)
@@ -295,7 +319,7 @@ class TestSegments:
     )
     def test_fractional_step(self, selection):
         """Third-of-a-second samples keep their nanoseconds."""
-        thirds = (np.arange(14) * 10**9 // 3).astype("timedelta64[ns]")
+        thirds = (np.arange(14, dtype=np.int64) * 10**9 // 3).astype("timedelta64[ns]")
         patch = _segments(START + thirds[:6], START + thirds[10:])
         later = _patch(START + np.timedelta64(4, "s") + thirds[:5])
         for patches in ([patch], [patch, later]):
@@ -377,41 +401,90 @@ class TestFill:
 class TestReads:
     """What planning opens, and what it does where it can't."""
 
-    def test_warns_once_with_count(self, tmp_path):
-        """Each file the selection may have cut is read once."""
+    def test_warns_once_with_count(self, scanned, tmp_path):
+        """Each file the selection may have cut is read once, and counted."""
         view = _spool([_patch(x) for x in UNEVEN], "folder", tmp_path)
         view = view.select(x=(1, 5), samples=True)
         for verb in (VERBS["windows"], lambda s: s.get_gaps("x")):
+            scanned.clear()
             with pytest.warns(DASCoreWarning, match=r"of 3 file\(s\)") as record:
                 verb(view)
             assert len(record) == 1
+            assert sorted(scanned) == ["0.h5", "1.h5", "2.h5"]
 
-    def test_only_cut_patches_are_read(self, tmp_path):
+    @pytest.mark.parametrize(
+        "selection, depths, reads",
+        [
+            (dict(x=(1, 5), samples=True), [], 1),
+            (dict(x=(1.5, 8)), [], 1),
+            (dict(x=(1.5, 8), y=(0, 100)), [], 1),
+            (dict(depth=(5, 8)), [[4, 5, 7, 8, 9, 11, 12]], 1),
+            (dict(depth=(5, 8)), [[4, 5, 7, 8, 9, 11, 12], UNEVEN[1]], 2),
+        ],
+    )
+    def test_equal_labels_are_read_once(
+        self, selection, depths, reads, scanned, tmp_path
+    ):
+        """One file tells for all whose coordinates a selection cuts are equal."""
+        patches = []
+        for num in range(5):
+            coords = {"y": [2 * num, 2 * num + 1]}
+            if depths:
+                coords["depth"] = ("x", depths[num % len(depths)])
+            patches.append(_patch(UNEVEN[0], **coords))
+        view = _spool(patches, "folder", tmp_path).select(**selection)
+        for verb in (VERBS[x] for x in ("merge", "windows", "concatenate")):
+            scanned.clear()
+            out = verb(view)
+            assert len(scanned) == reads
+            # patches apart only in y come as the folder lists them
+            assert sorted(_content(out)) == sorted(_content(verb(_loaded(view))))
+        for report in (view.get_gaps, view.get_coverage):
+            scanned.clear()
+            report("x")
+            assert len(scanned) == reads
+
+    def test_equal_labels_under_others(self, tmp_path):
+        """Reading equal labels once hides no conflict of coordinates beside them."""
+        patches = [_patch(UNEVEN[0], depth=("x", x)) for x in UNEVEN[:2]]
+        view = _spool(patches, "folder", tmp_path).select(x=(1.5, 8))
+        for spool in (view, _loaded(view)):
+            with pytest.raises(CoordMergeError):
+                spool.chunk(y=None)
+
+    def test_only_cut_patches_are_read(self, scanned, tmp_path):
         """A range reads the patches it ends in, not those it holds whole."""
         view = _spool([_patch(x) for x in UNEVEN], "folder", tmp_path)
-        with pytest.warns(DASCoreWarning, match=r"of 1 file\(s\)"):
-            view.select(x=(0, 12.5)).chunk(x=None)
+        view.select(x=(0, 12.5)).chunk(x=None)
+        assert scanned == ["1.h5"]
 
     @pytest.mark.parametrize("selections", ["samples", "range between labels"])
-    def test_even_labels_are_not_read(self, selections, tmp_path):
+    def test_even_labels_are_not_read(self, selections, scanned, tmp_path):
         """The index knows every label on a grid."""
         patches = [_patch(np.arange(12)), _patch(np.arange(8, 20))]
         spool = _spool(patches, "folder", tmp_path)
         view = _selected(spool, SELECTIONS[selections])
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DASCoreWarning)
-            out = view.chunk(x=None)
-            view.get_gaps("x")
+        out = view.chunk(x=None)
+        view.get_gaps("x")
+        assert not scanned
         assert _content(out) == _content(_loaded(view).chunk(x=None))
 
-    def test_another_dimension_is_not_read(self, tmp_path):
+    @pytest.mark.parametrize(
+        "selection",
+        [
+            dict(y=(0, 1), samples=True),
+            dict(x=(0, None), samples=True),
+            dict(x=(0, None), relative=True),
+        ],
+    )
+    def test_uncut_labels_are_not_read(self, selection, scanned, tmp_path):
         """Uneven labels no selection cut keep the ends the index states."""
         view = _spool([_patch(x) for x in UNEVEN], "folder", tmp_path)
-        view = view.select(y=(0, 1), samples=True)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DASCoreWarning)
-            view.get_gaps("x")
-            assert len(view.chunk(x=None)) == 1
+        view = view.select(**selection)
+        view.get_gaps("x")
+        out = view.chunk(x=None)
+        assert not scanned
+        assert _content(out) == _content(_loaded(view).chunk(x=None))
 
     def test_uncut_segments_past_the_cap(self, tmp_path):
         """Segments the index doesn't store are read without a word, as before."""
@@ -422,6 +495,15 @@ class TestReads:
             warnings.simplefilter("error", DASCoreWarning)
             assert len(spool.get_gaps("x")) == 2
             assert len(spool.chunk(x=None)) == 3
+
+    def test_windows_skip_a_file_replaced(self, tmp_path):
+        """A file now holding none of the labels indexed has no windows there."""
+        spool = _spool([_patch(x) for x in UNEVEN[::2]], "folder", tmp_path)
+        assert len(spool) == 2
+        (tmp_path / "0.h5").unlink()
+        _patch([50, 51, 53, 57]).io.write(tmp_path / "0.h5", "DASDAE")
+        out = spool.chunk(x=4, keep_partial=True)
+        assert _labels(out) == [[13, 15, 16], [20], [21], [25]]
 
     @pytest.mark.parametrize("verb", ["merge", "concatenate"])
     def test_lost_labels_raise(self, verb, tmp_path):
@@ -434,3 +516,29 @@ class TestReads:
         _patch(UNEVEN[0]).update_attrs(tag="other").io.write(path, "DASDAE")
         with pytest.raises(MissingPatchError):
             VERBS[verb](view)
+
+
+class TestText:
+    """Views cut along a dimension of text, which has no runs to place."""
+
+    @pytest.mark.parametrize("store", ["memory", "folder"])
+    @pytest.mark.parametrize(
+        "selection",
+        [
+            dict(depth=(1, 4)),
+            dict(depth=(1, None), relative=True),
+            dict(seed_id=(1, None), samples=True),
+        ],
+    )
+    def test_cut_by_number(self, selection, store, tmp_path):
+        """Channels cut by their depths join as once loaded, and aren't measured."""
+        patches = []
+        for station, depth in (("AR", [0, 1, 3]), ("BR", [1, 2, 7])):
+            names = [f"UU.{station}..{x}" for x in ("HHE", "HHN", "HHZ")]
+            patch = _patch(depth, depth=("x", depth)).rename_coords(x="seed_id")
+            patches.append(patch.update_coords(seed_id=names))
+        view = _spool(patches, store, tmp_path).select(**selection)
+        _assert_as_loaded(view, lambda s: s.concatenate(seed_id=None))
+        for report in (view.get_gaps, view.get_coverage):
+            with pytest.raises(ParameterError, match="holds text"):
+                report("seed_id")

@@ -161,7 +161,9 @@ assert rejoined[0].get_coord("time") == joined.get_coord("time")
 
 ## Chunking a view
 
-A view plans as the patches it loads would: an overlap is trimmed, and a stretch starts and ends, at the labels a selection keeps, not at its bounds or at the labels it removed. The index places those labels for evenly sampled patches, but not after a selection on a coordinate with no step (a patch with holes has none either). Planning then reads the coordinate from each patch the selection may have cut, without its data, and warns how many files it read; it raises where a file no longer holds the patch. The same holds for `cut`, `fill_gaps`, `concatenate`, and the reports `get_gaps` and `get_coverage`, which read nothing for a range over segments the index places, such as times a whole number of nanoseconds apart.
+After a selection, a spool plans as the patches it loads would: an overlap is trimmed, and a stretch starts and ends, at the labels the selection keeps, not at its bounds or at the labels it removed. A `concatenate` of overlapping patches is the exception: it loads every sample, but a chunk along the dimension it joined plans from its members, and keeps a label they share once.
+
+The index places the labels a selection keeps on an evenly sampled coordinate, but not on one with no step (a patch with holes has none either). Planning then reads the coordinate from each patch the selection may have cut, without its data, and warns how many files it read. Evenly sampled patches are read too where the selection is on a coordinate with no step riding the dimension. One read serves all patches stating equal coordinates on the dimensions cut, unless the spool was planned before. Planning raises where a file no longer holds the patch. The same holds for `cut`, `fill_gaps`, `concatenate`, and the reports `get_gaps` and `get_coverage`, which read nothing for a range over segments the index places, such as times a whole number of nanoseconds apart.
 
 ## Regular windows
 
