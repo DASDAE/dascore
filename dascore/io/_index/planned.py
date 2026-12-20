@@ -1151,11 +1151,22 @@ class PlanResolver(PatchResolver):
 
     def resolve(self, row: Mapping, **trim) -> dc.Patch:
         """Assemble the output patch a plan row describes."""
-        output_id = int(_row_source_patch_key(row))
-        members = self.member_rows[self.member_rows["output_id"] == output_id]
+        members = self._members_of(row)
         if self._cuts_outputs(members) and self.cuts_unread(row):
-            return read_what_is_kept(lambda: self._assemble(row, members, **trim))
+            return read_what_is_kept(
+                lambda: self._assemble(row, members, **trim),
+                lambda: self.output_unchanged(row),
+            )
         return self._assemble(row, members, **trim)
+
+    def _members_of(self, row: Mapping) -> pd.DataFrame:
+        """The member rows of the output a plan row describes."""
+        output_id = int(_row_source_patch_key(row))
+        return self.member_rows[self.member_rows["output_id"] == output_id]
+
+    def output_unchanged(self, row: Mapping) -> bool:
+        """Whether no file an output is made of changed since it was indexed."""
+        return self._sources_unchanged(self._members_of(row), strict=False)
 
     def cuts_unread(self, row: Mapping) -> bool:
         """
@@ -1190,6 +1201,9 @@ class PlanResolver(PatchResolver):
         formats = self.member_rows["source_format"].map(_row_str)
         decoded = [x for x in formats[held].unique() if _decoded_to_open(x)]
         held &= ~formats.isin(decoded)
+        for name in SOURCE_STAT_COLUMNS:
+            # `output_unchanged` passes over a file the index didn't measure
+            held &= self._source_stats.get(name, NO_STAT) != NO_STAT
         if self.merge_kwargs.get("fill_value") is not None:
             # a fill loads what states no step, and then forgets its file
             held &= self.member_rows[f"{self.dim}_step"].notna()

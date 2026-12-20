@@ -971,25 +971,66 @@ class TestWindowedReads:
         )
         self._assert_same(out, expected)
 
-    def test_refused_read_loads_patches(self, files, monkeypatch):
+    @pytest.mark.parametrize("error", [InvalidFiberIOError, OSError])
+    def test_failed_read(self, files, monkeypatch, error):
         """
         A file which does not hold the array its row states is read as a patch.
 
-        Fault injection (rule B): the stat check stops any file the index
-        would not still describe, so the reader's refusal is injected.
+        Any other error of a file which did not change is raised. Fault
+        injection (rule B): the stat check stops any file the index would
+        not still describe, so the reader's error is injected.
         """
         view = files.chunk(time=None).select(time=(_at(45), _at(55)))
         expected = view[0]
 
-        def refuse(window):
-            raise InvalidFiberIOError("not the array which was declared")
+        def fail(window):
+            raise error("not the array which was declared")
 
         @contextmanager
         def opened(source):
-            yield refuse
+            yield fail
 
         monkeypatch.setattr(io_core, "_open_array_reader", opened)
-        self._assert_same(view[0], expected)
+        if error is InvalidFiberIOError:
+            self._assert_same(view[0], expected)
+        else:
+            with pytest.raises(error, match="not the array"):
+                view[0]
+
+    @pytest.mark.parametrize(
+        "cut",
+        [
+            lambda x: x.select(time=(_at(10), _at(19))),
+            lambda x: x.chunk(time=_at(10) - _at(0)),
+        ],
+        ids=["select", "chunk"],
+    )
+    def test_file_replaced_before_it_is_read(self, tmp_path, monkeypatch, cut):
+        """
+        A new file's samples never come under the labels of the old one.
+
+        Fault injection (rule B): nothing else replaces a file between the
+        steps which describe it and read it.
+        """
+        files = self._in_files([self._part(1, 0), self._part(2, 0)], tmp_path)
+        view = cut(self._cube(files))
+        assert len(view)
+        # Other sensors at the same times, whose array has the same shape.
+        other = tmp_path / "other"
+        self._part(0, 0).io.write(other, "DASDAE")
+        open_reader = io_core._open_array_reader
+
+        @contextmanager
+        def opened(source):
+            if other.exists():
+                other.replace(tmp_path / "00.h5")
+            with open_reader(source) as load:
+                yield load
+
+        monkeypatch.setattr(io_core, "_open_array_reader", opened)
+        out = view[0]
+        assert not other.exists()
+        self._assert_same(out, cut(self._cube(files.update(progress=None)))[0])
 
     def test_filled_without_a_step(self, tmp_path):
         """

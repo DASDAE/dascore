@@ -213,7 +213,9 @@ def apply_exact_residuals(patch: dc.Patch, residuals) -> dc.Patch:
     return patch
 
 
-def read_what_is_kept(make: Callable[[], dc.Patch]) -> dc.Patch:
+def read_what_is_kept(
+    make: Callable[[], dc.Patch], unchanged: Callable[[], bool]
+) -> dc.Patch:
     """
     Return the patch ``make`` cuts from a larger one, reading only the cut.
 
@@ -221,22 +223,30 @@ def read_what_is_kept(make: Callable[[], dc.Patch]) -> dc.Patch:
     are those it has when read whole, and the cut takes its own from them.
     What cannot wait for the cut (samples a step computes on) is read as
     ``make`` asks for it, so ``make`` must load only what files hold.
+
+    This describes a file and reads it apart, and one replaced in between can
+    give its samples under the labels of the old one. So what was read is
+    returned only if all files are ``unchanged`` afterwards.
     """
     backend = spool_backend()
     if read_backend() is not None or not isinstance(backend, NumpyBackend | None):
         # Unread already, or of a library whose conversions are asked about.
         return make()
     lazy = LazyBackend(compute=backend or NumpyBackend())
-    with reading_onto(lazy), config_context(numpy_fallback="ignore"):
-        patch = make()
     try:
+        with reading_onto(lazy), config_context(numpy_fallback="ignore"):
+            patch = make()
         # Unlike `Patch.load`, this keeps where the samples are stored.
         patch = patch._with_backend(lazy.compute)
     except (InvalidFiberIOError, ParameterError):
         # A file does not hold the array its index row describes, which
         # reading its members as patches finds out, or says.
         return make()
-    return patch._with_backend(backend)
+    except Exception:
+        if unchanged():
+            raise
+        return make()
+    return patch._with_backend(backend) if unchanged() else make()
 
 
 class PatchResolver(abc.ABC):
@@ -1820,16 +1830,16 @@ class PatchCatalog:
             patch = self.resolver.resolve(row, **trim_hint)
             return apply_exact_residuals(patch, exact)
 
-        if exact and self._cuts_unread(row):
-            return read_what_is_kept(cut)
+        if exact and (plan := self._plan_cut_unread(row)) is not None:
+            return read_what_is_kept(cut, lambda: plan.output_unchanged(row))
         return cut()
 
-    def _cuts_unread(self, row: Mapping) -> bool:
-        """Whether the row is a plan's output which can be cut before it is read."""
+    def _plan_cut_unread(self, row: Mapping):
+        """The plan whose output the row is, if it can be cut before it is read."""
         path = str(row.get("source_path", ""))
         plans = getattr(self.resolver, "plan_entries", dict)()
         plan = next((y for x, y in plans.items() if path.startswith(x)), None)
-        return getattr(plan, "cuts_unread", lambda _: False)(row)
+        return plan if getattr(plan, "cuts_unread", lambda _: False)(row) else None
 
     def _samples_as_values(self, row: Mapping) -> tuple[tuple, tuple]:
         """
