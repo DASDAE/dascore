@@ -4009,6 +4009,12 @@ def _fill_limit(coord: BaseNumericCoord, step: Grid, limit, samples: bool):
     return max(whole - tolerance.seam, 0)  # a seam's width includes its step
 
 
+_TEXT_SELECTORS = (
+    "Pass a label, a pattern such as 'HH*', or an array of labels; "
+    "samples=True selects by position"
+)
+
+
 def _raise_string_coord_error(operation: str) -> NoReturn:
     """Raise a consistent error for unsupported string coord operations."""
     msg = f"String coordinates do not support {operation}."
@@ -4083,14 +4089,15 @@ class CoordString(_CoordModel, BaseStringCoord):
         """Select by exact values, wildcard patterns, regexes, samples, or masks."""
         if relative:
             _raise_string_coord_error("relative selection")
-        if args is None:
+        is_range = args is Ellipsis or isinstance(args, slice | tuple)
+        if args is None or (is_range and sanitize_range_param(args) == (None, None)):
             return self, slice(None)
         if is_array(args):
             return self._select_by_array(args, samples=samples)
         if samples:
             return self._select_by_samples(args)
-        if isinstance(args, slice | tuple):
-            _raise_string_coord_error("range selection")
+        if is_range:
+            _raise_string_coord_error(f"range selection. {_TEXT_SELECTORS}")
         labels = self.values.ravel()  # patterns match labels, whatever the shape
         if isinstance(args, re.Pattern):
             mask = np.array([bool(args.search(value)) for value in labels], bool)
@@ -4101,6 +4108,13 @@ class CoordString(_CoordModel, BaseStringCoord):
             return self._select_by_value_array(labels[mask])
         values = np.asarray([args])
         return self._select_by_value_array(values)
+
+    def _select_by_value_array(self, array):
+        """Select by labels; a number equals none, so it raises."""
+        array = np.asarray(array)
+        if array.size and array.dtype.kind in "biufcmM":
+            _raise_string_coord_error(f"selection by number. {_TEXT_SELECTORS}")
+        return super()._select_by_value_array(array)
 
     def coord_range(self, extend: bool = True):
         """String coordinates do not support range calculations."""

@@ -3335,6 +3335,29 @@ class TestStringCoords:
         assert out is string_coord
         assert indexer == slice(None)
 
+    @pytest.mark.parametrize("value", [..., (None, None), (None, ...), slice(None)])
+    def test_open_range_is_noop(self, string_coord, value):
+        """A range open at both ends keeps every label."""
+        out, indexer = string_coord.select(value)
+        assert out is string_coord
+        assert indexer == slice(None)
+
+    @pytest.mark.parametrize("value", [("alpha", "beta"), (1, None), slice("a", None)])
+    def test_range_raises(self, string_coord, value):
+        """A bounded range says what to pass instead."""
+        with pytest.raises(CoordError, match=r"range selection\. Pass a label"):
+            string_coord.select(value)
+
+    @pytest.mark.parametrize("value", [1, 1.5, np.array([0, 1]), np.datetime64(1, "s")])
+    def test_number_raises(self, string_coord, value):
+        """A number equals no label, so it raises rather than select nothing."""
+        with pytest.raises(CoordError, match=r"selection by number\. Pass a label"):
+            string_coord.select(value)
+
+    def test_empty_array_selects_nothing(self, string_coord):
+        """An empty array of labels, whatever its dtype, selects no label."""
+        assert not string_coord.select(np.array([]))[0].size
+
     def test_sample_select(self, string_coord):
         """Sample-based selection should still work."""
         out, indexer = string_coord.select(np.array([1, 3]), samples=True)

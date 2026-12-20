@@ -167,7 +167,7 @@ selected_in_feet, _ = regular.select((3 * ft, 20 * ft))
 
 ## String coordinates
 
-String coordinates support exact matches, `*` and `?` wildcards, compiled regular expressions, boolean masks, and sorting. They do not support units, relative selection, or numeric ranges.
+String coordinates support exact matches, `*` and `?` wildcards, compiled regular expressions, boolean masks, and sorting. They do not support units, relative selection, or ranges, and selecting by a number raises.
 
 ```{python}
 labels = get_coord(data=np.array(["ch_a", "ch_b", "aux_1", "aux_2"]))
