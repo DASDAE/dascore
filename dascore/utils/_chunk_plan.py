@@ -118,7 +118,7 @@ class _NoOutputError(ChunkError):
     """No stretch is long enough to give one output."""
 
 
-def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
+def _stretches(df, dim: str, indexed, read, key="_patch_row", restated=()):
     """
     The rows cut between their segments, and each segment clipped to its row.
 
@@ -137,7 +137,7 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
         stretches = indexed[row[key]]
         if stretches is None and (coord := read(row)) is not None:
             stretches = coord._run_records()
-        if len(stretches or ()) < 2:
+        if len(stretches or ()) < (1 if row[key] in restated else 2):
             continue
         cut.append(index)
         for stretch in stretches:
@@ -150,7 +150,9 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
     return cut, out
 
 
-def with_runs(df, dim: str, indexed, read, modified=False, key="_patch_row"):
+def with_runs(
+    df, dim: str, indexed, read, modified=False, key="_patch_row", restated=()
+):
     """
     The relation with each row cut into its coordinate's segments.
 
@@ -162,9 +164,10 @@ def with_runs(df, dim: str, indexed, read, modified=False, key="_patch_row"):
     lies in a gap and is dropped. ``modified`` marks the
     stretches to load as selections of their patch, and `coalesce_runs`
     reads the stretches landing in one output back as one member. ``key``
-    names the column ``indexed`` is keyed by.
+    names the column ``indexed`` is keyed by. Rows ``restated`` names there
+    take the envelope and step of their segments, even of one.
     """
-    cut, stretches = _stretches(df, dim, indexed, read, key)
+    cut, stretches = _stretches(df, dim, indexed, read, key, restated)
     if not cut:
         return df
     split = df.iloc[[x[0] for x in stretches]].copy()

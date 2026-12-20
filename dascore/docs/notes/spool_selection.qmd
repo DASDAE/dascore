@@ -27,7 +27,7 @@ An attribute named for units, such as `data_units` or any other name ending in `
 
 Coordinates are selected by range: a `(start, stop)` tuple or slice, with `None` or `...` for an open end. A range open at both ends means no filter, like `None`, so it keeps patches that lack the coordinate.
 
-Scalars, value lists, and boolean sample masks have no exact meaning across a whole spool, so they raise. Apply them per patch with `spool.map(lambda p: p.select(...))`. A boolean array over patches, `spool[mask]`, still picks patches.
+A text coordinate is selected by its labels instead; see [Selecting by label](#selecting-by-label). Other scalars and value lists, and boolean sample masks, have no exact meaning across a whole spool, so they raise. Apply them per patch with `spool.map(lambda p: p.select(...))`. A boolean array over patches, `spool[mask]`, still picks patches.
 
 **Units.** The index stores each coordinate in the units its file used, so bare numbers mean the coordinate's own units, just as in `Patch.select`. Quantities convert to whatever units each patch uses. In an archive where files state different units for one coordinate, a bare range therefore picks a different physical interval per file; pass a quantity to mean one interval. Archives mixing patches with and without units work in one selection, because the exact trim is worked out per patch.
 
@@ -62,6 +62,40 @@ A single range in native units can be pushed into the reader on even or uneven c
 The spool's contents follow such a trim before anything loads: selecting on one coordinate narrows the advertised range of every evenly sampled coordinate on its dimension, so `get_contents`, `get_coverage` and `chunk` see what the patch will hold. Times and integers are advertised exactly, and so are float labels on a grid the index records, short of its precision, and float grids whose labels need no rounding. Other float ends between a patch's first and last labels are rebuilt from its start and step, which can differ in the last places from the labels a patch cut from a longer grid counts from that grid's start, so they are moved out by 4 ulp of the patch's largest label, or a tenth of a step where that is less, as are `chunk`'s. Spools compare float ends within twice the float allowance of the [coordinate contract](coordinates.qmd), within which a looked-up value is that label, so a view equals the spool of the patches it loads. A coordinate on several dimensions keeps its whole range; one riding the dimension with no step states an unknown one (see [Riders](#riders)).
 
 Attribute filters, including on `data_id`, always match what the index says of each whole patch, not ids generated when a selected patch loads.
+
+## Selecting by label
+
+A text coordinate takes a label, a list or array of labels, a glob, or a compiled regular expression. They match as in `Patch.select`, which makes the cut, so a spool gives the patches each of its own patches would, less the empty ones. Tuples and slices stay ranges, which text coordinates don't support. Patches without the coordinate, or holding numbers under its name, are left out. `samples` and `relative` don't apply.
+
+The index holds each text coordinate's first and last label and how many it has, which decides most patches without opening a file:
+
+- equal ends are the only label, as for the files of most seismic networks, which hold one channel each;
+- a patch of two labels holds its two ends;
+- no label lies outside the ends.
+
+That leaves a label or pattern that could match between the ends of a patch holding three labels or more. Its labels are then read from its file, without its data, when the view is first used, and a warning says how many files were read. Views of the same spool share what was read until it is updated. The same holds where a range and a label both cut a patch along one dimension, since no sample may be in both. A patch made by `chunk` or `concatenate` is decided from its members in the same way.
+
+A view which leaves its patches whole, as where each holds one channel, has their contents, ids and plans. Where it cuts one, the selected coordinate states the labels left, the others along that dimension are unknown, as [riders](#riders) with no step are (one with a single label keeps it), and the dimension states its whole range, without a step. Planning along a numeric dimension cut this way reads the labels first.
+
+```{python}
+import numpy as np
+
+import dascore as dc
+
+def traces(*names):
+    """A patch of traces named by station and channel."""
+    coords = {
+        "trace": np.array(names),
+        "channel": ("trace", np.array([x.split(".")[1] for x in names])),
+        "time": np.arange(10),
+    }
+    return dc.Patch(np.zeros((len(names), 10)), coords=coords, dims=("trace", "time"))
+
+spool = dc.spool([traces("A.HHE", "B.HHE"), traces("A.HHN", "A.HHZ"), traces("B.HHZ")])
+view = spool.select(channel="HHZ")
+assert [x.get_array("trace").tolist() for x in view] == [["A.HHZ"], ["B.HHZ"]]
+assert view.get_contents()["channel_min"].tolist() == ["HHZ", "HHZ"]
+```
 
 ## Riders
 

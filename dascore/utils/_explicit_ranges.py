@@ -225,7 +225,9 @@ def _planned_manager(plan, row, files=None, projection=None):
         for dim in [x for x in planned if x in coords.coord_map]:
             native = coords.coord_map[dim].units
             unit = member.get(f"_{dim}_units") if dim == plan.dim else None
-            if member.get("_modified"):
+            # no range cuts a text dimension
+            text = isinstance(member.get(f"{dim}_min"), str)
+            if member.get("_modified") and not text:
                 low, high = member.get(f"{dim}_min"), member.get(f"{dim}_max")
                 if native is not None and unit is not None and not pd.isnull(unit):
                     if str(native) != str(unit):

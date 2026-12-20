@@ -1461,7 +1461,7 @@ class SQLiteIndexBackend:
             "cd.value_kind, pc.dtype, cd.is_relative, cd.units, cd.is_exact, "
             "cd.min_float, cd.max_float, cd.step_float, "
             "cd.min_int, cd.max_int, cd.step_int, cd.min_str, cd.max_str, "
-            "cd.direction FROM patch_coords pc "
+            "cd.direction, cd.length FROM patch_coords pc "
             "JOIN coord_defs cd ON cd.coord_row = pc.coord_row"
         )
         most = len(ids) * 4 >= self._patch_count()
@@ -1527,6 +1527,10 @@ class SQLiteIndexBackend:
             stated = out["patch_row"].map(units).astype(object)
             out[f"_{name}_units"] = stated.where(stated.notna(), None)
             kinds = set(group["value_kind"])
+            if "str" in kinds:  # with the ends, it often tells the labels
+                counts = group["length"].to_numpy(float, na_value=np.nan)
+                counts = dict(zip(pids, counts))
+                out[f"_{name}_count"] = out["patch_row"].map(counts)
             # the patch rows state the ends of an absolute time...
             if name == "time":
                 # ...but relative-time and numeric-time patches leave them
@@ -1640,6 +1644,11 @@ class SQLiteIndexBackend:
         )
         params = [json.dumps([int(x) for x in patch_rows]), name]
         return {int(x) for x in self._fetch_df(sql, params)["value"]}
+
+    def text_coord_names(self) -> set[str]:
+        """Return every coord name some patch holds as text."""
+        rows = self._coord_rows()
+        return {str(x) for x, y in rows.items() if "str" in y["value_kind"]}
 
     def associated_coord_names(self) -> set[str]:
         """Return every coord name some patch holds on a dimension not its own.

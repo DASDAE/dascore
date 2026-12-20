@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import operator
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import NamedTuple
@@ -31,6 +31,7 @@ from dascore.exceptions import (
 from dascore.io._index.ingest import TypedValue, typed_value
 from dascore.io._index.schema import PatchRow, glob_expr, quote
 from dascore.units import convert_units, get_quantity
+from dascore.utils._text_labels import as_labels, label_bounds
 from dascore.utils.misc import glob_to_regex, is_range
 from dascore.utils.misc import stated_units as _normalize_unit
 from dascore.utils.pd import resolve_selector_namespaces
@@ -640,6 +641,16 @@ def build_coord_clause(
     if isinstance(value, tuple) and len(value) != 2:
         msg = f"Coordinate range for {name!r} must be a length 2 sequence."
         raise ParameterError(msg)
+    if (labels := as_labels(value)) is not None:
+        low, high = label_bounds(labels)
+        where.add(
+            "p.patch_row IN (SELECT pc.patch_row FROM patch_coords pc "
+            "JOIN coord_defs cd ON cd.coord_row = pc.coord_row "
+            "WHERE pc.coord_name = ? AND cd.value_kind = 'str' "
+            "AND cd.max_str >= ? AND cd.min_str <= ?)",
+            *(name, low, high),
+        )
+        return
     kinds = set(rows["value_kind"]) or {"time", "num", "str"}
     typed_values = []
     if is_range(value):
@@ -647,7 +658,7 @@ def build_coord_clause(
         takes = kinds | {"num"} if "time" in kinds else kinds
         kind, lo, hi, typed_values = _range_bounds(value, takes)
     else:
-        # Scalars, value membership, and boolean masks have no exact
+        # Numbers, their membership, and boolean masks have no exact
         # patch-level meaning spool-wide; resolve_query rejects them
         # before SQL composition, so only a hand-built Query can reach
         # this.
@@ -913,6 +924,7 @@ def apply_residuals(
 def resolve_query(
     attr_names: set[str],
     coord_names: set[str],
+    text_names: Collection[str] = (),
     /,
     _attrs=None,
     _coords=None,
@@ -922,7 +934,8 @@ def resolve_query(
     Resolve bare kwargs into a Query: attrs first, then coords.
 
     Implements section 1 of the selector spec; raises on unknown names or
-    names supplied in more than one namespace. The name sets are
+    names supplied in more than one namespace. ``text_names`` are the
+    coordinates which labels and patterns may select. The name sets are
     positional-only because every remaining keyword is a user's selector,
     and an attr happening to be called `coord_names` is theirs to select on.
     """
@@ -937,12 +950,15 @@ def resolve_query(
 
         Coordinates select by range — a (start, stop) tuple or slice
         with None/... open ends (a 2-element list is the legacy range
-        form) — or by a patch-local boolean mask. Scalars and value
-        membership have no exact patch-level meaning and raise here,
-        eagerly, rather than failing when a patch is materialized.
+        form) — and text ones by label, list of labels, or pattern. Other
+        scalars and value membership have no exact patch-level meaning and
+        raise here, eagerly, rather than failing when a patch is
+        materialized.
         """
         if value is None or value is Ellipsis:
             return value
+        if name in text_names and (labels := as_labels(value)) is not None:
+            return labels
         is_bool_array = (isinstance(value, np.ndarray) and value.dtype == np.bool_) or (
             isinstance(value, list)
             and value
@@ -973,7 +989,9 @@ def resolve_query(
         msg = (
             f"Coordinate {name!r} accepts range selectors (a (start, stop) "
             "tuple or slice, None/... for open ends); scalar, membership, "
-            f"and boolean-mask values are not supported. Got {value!r}."
+            f"and boolean-mask values are not supported. Got {value!r}. "
+            "Labels and patterns select text coordinates only, and neither "
+            "samples nor relative."
         )
         raise InvalidSpoolQueryError(msg)
 
