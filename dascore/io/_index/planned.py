@@ -1155,7 +1155,7 @@ class PlanResolver(PatchResolver):
         if self._cuts_outputs(members) and self.cuts_unread(row):
             return read_what_is_kept(
                 lambda: self._assemble(row, members, **trim),
-                lambda: self.output_unchanged(row),
+                lambda: self._sources_unchanged(members, strict=False),
             )
         return self._assemble(row, members, **trim)
 
