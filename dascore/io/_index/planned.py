@@ -88,6 +88,7 @@ from dascore.utils.patch import concatenate_planned
 from dascore.utils.patch_assembly import (
     SOURCE_RANGE_ENDS,
     PatchAssembler,
+    _on_stretch_grid,
     fill_on_grid,
     source_range_column,
 )
@@ -1173,7 +1174,9 @@ class PlanResolver(PatchResolver):
 
         Not a fill's, which places its window's members itself.
         """
-        if self.mode == "identity" or self.merge_kwargs.get("fill_value") is not None:
+        if self.merge_kwargs.get("fill_value") is not None:
+            return False
+        if self.mode == "identity" and "shared" not in self.merge_kwargs:
             return False
         return int(_row_source_patch_key(row)) in self._outputs_in_files
 
@@ -1220,7 +1223,10 @@ class PlanResolver(PatchResolver):
         if self.mode == "identity":
             # one untouched member per output; residuals apply at load
             assert len(members) == 1
-            patch = self._load_member(members.iloc[0].to_dict())
+            member = members.iloc[0].to_dict()
+            patch = self._load_member(member)
+            if (shared := merge.get("shared")) is not None:
+                patch = _on_stretch_grid(patch, shared, member)
             if (snap := merge.get("snap")) is not None:
                 patch = patch.snap_coords(*snap[0], **snap[1])
         elif self.mode == "concat":

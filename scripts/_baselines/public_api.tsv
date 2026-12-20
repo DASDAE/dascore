@@ -206,7 +206,7 @@ dascore.Spool.map	(self, func, *, client=None, size=None, progress='standard', *
 dascore.Spool.remove_inventory	(self)
 dascore.Spool.select	(self, *, _attrs=None, _coords=None, samples=False, relative=False, **kwargs)
 dascore.Spool.set_backend	(self, backend)
-dascore.Spool.snap_coords	(self, *coords, reverse=False, step=None, max_shift=None)
+dascore.Spool.snap_coords	(self, *coords, reverse=False, step=None, max_shift=None, shared=False)
 dascore.Spool.sort	(self, attribute)
 dascore.Spool.split	(self, size=None, count=None)
 dascore.Spool.spool_path	attribute
