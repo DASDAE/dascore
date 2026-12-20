@@ -78,6 +78,15 @@ Labels are drawn on both spines of their associated dimension, with faint lines 
 zoned.enrich(zone_inventory).viz.waterfall(label_coord="noisy", show=True);
 ```
 
+A dimension of text, such as station names, has no spacing, so its rows are evenly spaced in the patch's order. The axis shows as many of the names as fit, and more when zoomed in. With only a few rows, `interpolation="nearest"` keeps neighbouring rows from blending.
+
+```{python}
+stations = dc.get_example_patch().select(distance=(0, 4), samples=True)
+stations = stations.rename_coords(distance="station")
+stations = stations.update_coords(station=np.array(["AR", "BZ", "CT", "DK"]))
+stations.viz.waterfall(interpolation="nearest", show=True);
+```
+
 ## Wiggle
 
 [`Patch.viz.wiggle`](`dascore.viz.wiggle`) draws offset traces. Time-like stacking axes are inverted; other axes retain their normal direction.

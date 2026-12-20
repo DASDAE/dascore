@@ -13,17 +13,27 @@ from dascore.exceptions import ParameterError
 from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch import patch_function
 from dascore.utils.plotting import (
+    _DRAWN,
     _format_time_axis,
     _get_ax,
     _get_data_label,
     _get_dim_label,
+    _is_text,
     _maybe_invert_yaxis,
+    _place_rows,
+    _refuse_mixed_axes,
+    _text_layout,
 )
 from dascore.utils.time import dtype_time_like
 
 
-def _get_offsets_factor(patch, dim, scale, other_labels):
-    """Get the offsets and scale the data."""
+def _get_offsets_factor(patch, dim, scale, other_labels, rows=None):
+    """
+    Get the offsets and scale the data.
+
+    Named traces stand on their rows of the axis, so it is the data which are
+    scaled to fit between them.
+    """
     dim_axis = patch.get_axis(dim)
     # get and apply scale_factor. This controls how far apart the wiggles are.
     # NaN samples are skipped so one gap doesn't blank the whole plot.
@@ -31,8 +41,12 @@ def _get_offsets_factor(patch, dim, scale, other_labels):
         mx = np.nanmax(patch.data, axis=dim_axis)
         mn = np.nanmin(patch.data, axis=dim_axis)
         separation = np.nanmedian(mx - mn) * scale
+        widest = np.nanmax(mx - mn) * scale
     if not np.isfinite(separation):  # no trace has a finite range
         separation = 0.0
+    if rows is not None:
+        # Most traces can be flat, which leaves the widest to go by.
+        return rows, rows[None, :] + patch.data / (separation or widest or 1.0)
     offsets = separation * np.arange(len(other_labels))
     # add scale factor to data
     data_scaled = offsets[None, :] + patch.data
@@ -47,9 +61,11 @@ def _get_plot_values(ax, patch, dim):
     datetimes become date numbers (which xaxis_date, set up later by
     _format_time_axis, expects) and anything else with a registered
     converter is handled the same way. Floats can then share arrays with
-    the trace data.
+    the trace data. Text goes to the rows of that name.
     """
     values = patch.coords.get_array(dim)
+    if _is_text(values):
+        return _place_rows(ax.xaxis, values)
     ax.xaxis.update_units(values)
     return np.asarray(ax.xaxis.convert_units(values), dtype=float)
 
@@ -71,6 +87,7 @@ def _plot_traces(ax, x, data_scaled, color, alpha):
     # A (n_traces, n_samples, 2) array is a valid segment sequence.
     collection = LineCollection(segments, colors=color, alpha=alpha)  # ty: ignore[invalid-argument-type]
     ax.add_collection(collection)
+    _DRAWN.add(collection)
     # Collections don't update the view limits on their own.
     ax.autoscale_view()
 
@@ -134,8 +151,9 @@ def _format_y_axis_ticks(ax, offsets, other_axis_ticks, max_ticks=10):
 def _wiggle_1d(patch, ax, alpha, color, shade):
     """Plot a 1D patch as a single trace against its only coordinate."""
     dim = patch.dims[0]
+    _refuse_mixed_axes(ax, patch.get_coord(dim), patch.data)
     x_values = _get_plot_values(ax, patch, dim)
-    ax.plot(x_values, patch.data, color=color, alpha=alpha)
+    _DRAWN.update(ax.plot(x_values, patch.data, color=color, alpha=alpha))
     if shade:
         _shade(ax, x_values, np.array([0.0]), patch.data[:, None], color)
     ax.set_xlabel(_get_dim_label(patch, dim))
@@ -150,17 +168,23 @@ def _wiggle_2d(patch, ax, dim, scale, alpha, color, shade):
     # After transpose selected dim must be axis 0 and other axis 1
     patch = patch.transpose(dim, ...)
     other_dim = next(iter(set(patch.dims) - {dim}))
+    _refuse_mixed_axes(ax, patch.get_coord(dim), patch.get_coord(other_dim))
     # values for axis which is connected
     connect_axis_values = _get_plot_values(ax, patch, dim)
     # values for y axis (not connected)
     other_axis_ticks = patch.coords.get_array(other_dim)
-    offsets, data_scaled = _get_offsets_factor(patch, dim, scale, other_axis_ticks)
+    named = _is_text(other_axis_ticks)
+    rows = _place_rows(ax.yaxis, other_axis_ticks) if named else None
+    offsets, data_scaled = _get_offsets_factor(
+        patch, dim, scale, other_axis_ticks, rows
+    )
     # now plot, add labels, etc.
     _plot_traces(ax, connect_axis_values, data_scaled, color, alpha)
     # shade the part of each wiggle above its offset if desired
     if shade:
         _shade(ax, connect_axis_values, offsets, data_scaled, color)
-    _format_y_axis_ticks(ax, offsets, other_axis_ticks)
+    if not named:
+        _format_y_axis_ticks(ax, offsets, other_axis_ticks)
     for name, x in zip(patch.dims, ["x", "y"], strict=True):
         is_time = np.issubdtype(patch.get_coord(name).dtype, np.datetime64)
         label = string.capwords(name) if is_time else _get_dim_label(patch, name)
@@ -173,8 +197,8 @@ def _wiggle_2d(patch, ax, dim, scale, alpha, color, shade):
     # The y axis holds the trace offsets, so it is other_dim which decides.
     # The offsets follow the array, so a reverse sorted coordinate already
     # runs the other way and the axis must be flipped back.
-    other_coord = patch.get_coord(other_dim)
-    _maybe_invert_yaxis(ax, patch, other_dim, ascending=not other_coord.reverse_sorted)
+    ascending = named or not patch.get_coord(other_dim).reverse_sorted
+    _maybe_invert_yaxis(ax, patch, other_dim, ascending=ascending)
     return ax
 
 
@@ -196,7 +220,9 @@ def wiggle(
     dimension (e.g., an OTDR trace stored as ``(time: 1, distance: N)``) is
     drawn as one line against that dimension, with the data type and units
     (or "amplitude" if the patch has neither) on the y axis. A patch left with
-    two dimensions is drawn as one wiggle per trace.
+    two dimensions is drawn as one wiggle per trace. Text coordinates are
+    evenly spaced in the patch's order, with as many labels as fit. On an ``ax``
+    which already shows names, they join the rows of those names.
 
     Parameters
     ----------
@@ -269,7 +295,7 @@ def wiggle(
         raise ParameterError(msg)
     # Create the axis only once the patch is known to be plottable so a
     # rejected call doesn't leak an empty figure.
-    ax = _get_ax(ax)
+    ax = _get_ax(ax, **_text_layout(patch))
     # An empty dimension has nothing to draw; the offsets can't be computed
     # from zero samples so just hand back the empty axis.
     if 0 in patch.shape:

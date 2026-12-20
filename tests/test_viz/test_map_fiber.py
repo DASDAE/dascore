@@ -282,3 +282,16 @@ class TestMapFiberErrors:
             random_patch.viz.map_fiber(scale=(1, 2, 3))
         with pytest.raises(ParameterError, match="scale must be"):
             random_patch.viz.map_fiber(scale=(1, 2, 3), scale_type="absolute")
+
+    def test_text_color(self, make_text_patch):
+        """Text has no place on a color scale; no empty figure is left behind."""
+        with pytest.raises(ParameterError, match="'kind' coordinate holds text"):
+            make_text_patch(3).viz.map_fiber("x", "x", "kind")
+        assert not plt.get_fignums()
+
+    def test_color_names(self, make_text_patch):
+        """Text naming colors still colors the points."""
+        patch = make_text_patch(2).update_coords(ink=("sensor", ["red", "blue"]))
+        ax = patch.viz.map_fiber("x", "x", "ink")
+        red, blue = ax.collections[0].get_facecolors()
+        assert red.tolist() == [1, 0, 0, 1] and blue.tolist() == [0, 0, 1, 1]

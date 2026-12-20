@@ -3401,6 +3401,13 @@ def _report_preamble(df, name, group, on_missing_dim):
     group_attrs = _resolve_group_attrs(group, set(df.columns))
     names = _report_dim_columns(df, name, group_attrs)
     df = _prepare_relation(df, name, on_missing_dim, "dimension", "gap reporting")
+    low = df[names[0]]
+    if low.dtype.kind == "O" and any(isinstance(x, str) for x in low):
+        msg = (
+            f"Gaps and coverage are measured between numbers or times, but the "
+            f"dimension {name!r} holds text."
+        )
+        raise ParameterError(msg)
     return df, group_attrs, _gap_carried_columns(df, name, group_attrs), names
 
 

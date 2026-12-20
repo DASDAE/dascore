@@ -7,6 +7,7 @@ from typing import Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.colors import is_color_like
 
 from dascore.constants import PatchType
 from dascore.exceptions import ParameterError
@@ -19,6 +20,7 @@ from dascore.utils.plotting import (
     _get_dim_label,
     _get_label,
     _get_scale,
+    _is_text,
 )
 
 
@@ -63,7 +65,14 @@ def _get_color(patch, color, x):
         return np.asanyarray(color), ""
     if color in patch.coords:
         units = patch.coords.coord_map[color].units
-        return patch.coords.get_array(color), _get_label(color, units)
+        values = patch.coords.get_array(color)
+        # Text can still name the colors themselves, such as "red".
+        if _is_text(values) and not all(map(is_color_like, values.flat)):
+            msg = (
+                f"map_fiber colors by numbers, but the {color!r} coordinate holds text."
+            )
+            raise ParameterError(msg)
+        return values, _get_label(color, units)
     if color == "data":
         return _get_data_to_color(patch, x), _get_data_label(patch)
     msg = (
