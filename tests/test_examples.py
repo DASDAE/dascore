@@ -17,6 +17,7 @@ import dascore.examples as dc_examples
 from dascore.examples import EXAMPLE_INVENTORIES, EXAMPLE_PATCHES
 from dascore.exceptions import (
     DASDAEUnpickleError,
+    InvalidSpoolError,
     PickleFormatDisabledError,
     UnknownExampleError,
 )
@@ -181,6 +182,17 @@ class TestSpoolToDirectory:
         spool = dc.get_example_spool("random_das")
         dc.examples.spool_to_directory(spool, str(tmp_path))
         assert len(list(tmp_path.iterdir())) == len(spool)
+
+    def test_equal_names_raise(self, random_patch, tmp_path):
+        """A file just written is never replaced; one of an earlier call is."""
+        spool = dc.spool([random_patch, random_patch + 1])
+        with pytest.raises(InvalidSpoolError, match=r"Patches 0 and 1 .* both named"):
+            dc.examples.spool_to_directory(spool, tmp_path)
+        (path,) = tmp_path.iterdir()
+        assert dc.read(path)[0].equals(random_patch)
+        dc.examples.spool_to_directory(dc.spool(random_patch + 2), tmp_path)
+        (path,) = tmp_path.iterdir()
+        assert np.array_equal(dc.read(path)[0].data, random_patch.data + 2)
 
 
 class TestRandomSpool:

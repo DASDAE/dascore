@@ -27,7 +27,7 @@ from dascore.core.inventory import (
     OpticalPath,
     OpticalPathLabel,
 )
-from dascore.exceptions import UnknownExampleError
+from dascore.exceptions import InvalidSpoolError, UnknownExampleError
 from dascore.utils.docs import compose_docstring, experimental_note
 from dascore.utils.downloader import (
     _fetch_cached,
@@ -759,6 +759,9 @@ def spool_to_directory(spool, path=None, file_format="DASDAE", extension="hdf5")
     """
     Write out each patch in a spool to a directory.
 
+    Each file is named by [`get_patch_names`](`dascore.utils.patch.get_patch_names`).
+    Two patches of one name raise an `InvalidSpoolError`.
+
     Parameters
     ----------
     spool
@@ -772,10 +775,23 @@ def spool_to_directory(spool, path=None, file_format="DASDAE", extension="hdf5")
         The file extension given to each saved file.
     """
     path = Path(tempfile.mkdtemp() if path is None else path)
-    for patch in spool:
+    written = []
+    for num, patch in enumerate(spool):
         name = get_patch_names(patch).iloc[0]
         out_path = path / (f"{name}.{extension}")
+        # A file from an earlier call may be replaced, one from this call not;
+        # some file systems ignore case, so the file is asked, not its name.
+        if out_path.exists():
+            for other, earlier in enumerate(written):
+                if out_path.samefile(earlier):
+                    msg = (
+                        f"Patches {other} and {num} of the spool are both named "
+                        f"{name!r}, so writing each to a file of its own would "
+                        "lose one. dc.write puts the whole spool in one file."
+                    )
+                    raise InvalidSpoolError(msg)
         patch.io.write(out_path, file_format=file_format)
+        written.append(out_path)
     return path
 
 

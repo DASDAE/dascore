@@ -1090,6 +1090,81 @@ class TestGetPatchName:
         assert names.str.len().gt(0).all()
 
 
+class TestTextDimNames:
+    """Names of patches with a dimension of text."""
+
+    _ENDS = "2024_01_01T00_00_00__2024_01_01T00_00_02"
+    # Text which a name could lose, or which a file system refuses.
+    _LABELS = (
+        *("a", "A", "", " ", "a.", "a_", "_a", "a__b", "a~b", "a,b", "a%2Fb", "a/b"),
+        *("a\\b", 'a:*?"<>|', "a\x01", "\xe9", "e\u0301", "x" * 300, "x" * 299 + "y"),
+    )
+
+    def _patch(self, *dims, **attrs):
+        """Return a patch of three seconds with a text dimension per argument."""
+        coords = {f"dim_{num}": np.array(x) for num, x in enumerate(dims)}
+        start, second = np.datetime64("2024-01-01", "ns"), np.timedelta64(1, "s")
+        coords["time"] = start + np.arange(3) * second
+        shape = tuple(len(x) for x in coords.values())
+        return dc.Patch(np.zeros(shape), coords=coords, dims=tuple(coords), attrs=attrs)
+
+    @pytest.mark.parametrize(
+        ("dims", "attrs", "expected"),
+        [
+            ([["UU.AR.01.HHZ"]], {}, "UU.AR.01.HHZ"),
+            ([["c", "a", "b"]], {}, "a~c"),
+            ([["s1", "s2"], ["HHZ"]], {}, "s1~s2,HHZ"),
+            ([["a"]], {"tag": "raw"}, "raw__a"),
+            ([["a/b"]], {}, "a%2Fb"),
+        ],
+    )
+    def test_name(self, dims, attrs, expected):
+        """The first and last label in the order of text join the name."""
+        name = self._patch(*dims, **attrs).get_patch_name()
+        assert name == f"DAS__{expected}__{self._ENDS}"
+
+    def test_names_are_distinct_file_names(self):
+        """Every label, and pair of labels, has a name any file system takes."""
+        groups = [[x] for x in self._LABELS]
+        groups += [[x, y] for x in self._LABELS for y in self._LABELS if x < y]
+        names = [self._patch(x).get_patch_name() for x in groups]
+        assert len(set(names)) == len(groups)
+        assert all(x.isascii() and x.isprintable() for x in names)
+        assert not any(set(x) & set('<>:"/\\|?*') for x in names)
+        assert max(len(x) for x in names) < 200
+
+    def test_spool_and_patch_agree(self, tmp_path):
+        """An index, a planned spool and the patches they load name alike."""
+        second = np.timedelta64(1, "s")
+        labels = [x for x in self._LABELS if x]  # a planned row holds no "" label
+        for num, label in enumerate(labels):
+            for part in (0, 1):
+                patch = self._patch([label])
+                times = patch.get_array("time") + part * 3 * second
+                patch = patch.update_coords(time=times)
+                patch.io.write(tmp_path / f"{num}_{part}.h5", "dasdae")
+        spool = dc.spool(tmp_path).update(progress=None)
+        merged = spool.chunk(time=None)
+        assert len(merged) == len(labels)
+        loaded = dc.spool(list(merged))
+        cut = merged.select(time=(None, np.datetime64("2024-01-01T00:00:04")))
+        for this in (spool, merged, loaded, cut):
+            names = get_patch_names(this).tolist()
+            assert names == [x.get_patch_name() for x in this]
+        assert len(set(names)) == len(labels)
+
+    def test_other_patches_keep_their_names(self, random_patch):
+        """A patch without a text dimension is named as before beside one with."""
+        text = self._patch(["a"])
+        before, _ = get_patch_names([random_patch, random_patch])
+        beside, _ = get_patch_names([random_patch, text])
+        assert beside == before
+        coded = random_patch.update_coords(
+            code=("distance", np.full(random_patch.shape[0], "HHZ"))
+        )
+        assert coded.get_patch_name() == random_patch.get_patch_name()
+
+
 class TestUniquePatchNames:
     """Repeated patch names are suffixed so no two are equal."""
 
