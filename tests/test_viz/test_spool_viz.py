@@ -230,6 +230,11 @@ class TestCoverage:
             whole.viz.coverage("depth")
         assert "time" in str(info.value)
 
+    def test_a_text_dimension(self, make_text_patch):
+        """Names have no extent to cover, and the message says so."""
+        with pytest.raises(ParameterError, match="'sensor' holds text"):
+            dc.spool([make_text_patch(3)]).viz.coverage("sensor")
+
     def test_every_group_gets_a_lane(self, diverse):
         """Groups which state the same attributes are still separate lanes."""
         ax = diverse.viz.coverage("distance")
