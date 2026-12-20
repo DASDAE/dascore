@@ -244,7 +244,7 @@ class TestReadWork:
         replaces a file between the pass which describes it and the next.
         """
         pymseed = pytest.importorskip("pymseed")
-        original = pymseed.MS3Record.from_file
+        original, passes = pymseed.MS3Record.from_file, []
         path, other = tmp_path / "data.mseed", tmp_path / "other"
         _write_mseed(path, source_ids=["FDSN:XX_00000__H_S_F"])
         _write_mseed(
@@ -255,9 +255,10 @@ class TestReadWork:
         )
 
         def from_file(name, **kwargs):
-            yield from original(name, **kwargs)
-            if other.exists():
+            passes.append(name)
+            if len(passes) == 2:  # the first pass has closed the old file
                 other.replace(path)
+            return original(name, **kwargs)
 
         window = dc.spool(path).chunk(time=None).select(time=(2, 5), samples=True)
         assert len(window) == 1
