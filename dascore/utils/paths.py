@@ -18,6 +18,8 @@ _HIVE_NULL = "__HIVE_DEFAULT_PARTITION__"
 # dascore.io._index.catalog); such paths dispatch to in-memory registries
 # and are never treated as file names.
 _MEMORY_SCHEME = "memorypatch://"
+# As above, for a patch an operation on a spool would make.
+PLAN_SCHEME = "plan://"
 # Synthetic URI scheme naming a file in the example data registry
 # (dascore/data_registry.txt); resolved to a local path by
 # dascore.utils.downloader.resolve_example_uri.
