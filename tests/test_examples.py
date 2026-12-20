@@ -17,12 +17,14 @@ import dascore.examples as dc_examples
 from dascore.examples import EXAMPLE_INVENTORIES, EXAMPLE_PATCHES
 from dascore.exceptions import (
     DASDAEUnpickleError,
+    InvalidSpoolError,
     PickleFormatDisabledError,
     UnknownExampleError,
 )
 from dascore.utils.downloader import fetch, get_fetcher
 from dascore.utils.intervals import normalize_value, value_kind
 from dascore.utils.time import to_float
+from tests.conftest import _NO_LINK
 
 
 class _Marker:
@@ -181,6 +183,31 @@ class TestSpoolToDirectory:
         spool = dc.get_example_spool("random_das")
         dc.examples.spool_to_directory(spool, str(tmp_path))
         assert len(list(tmp_path.iterdir())) == len(spool)
+
+    def test_equal_names_raise(self, random_patch, tmp_path):
+        """A file just written is never replaced; one of an earlier call is."""
+        spool = dc.spool([random_patch, random_patch + 1])
+        with pytest.raises(InvalidSpoolError, match=r"Patches 0 and 1 .* both named"):
+            dc.examples.spool_to_directory(spool, tmp_path)
+        (path,) = tmp_path.iterdir()
+        assert dc.read(path)[0].equals(random_patch)
+        dc.examples.spool_to_directory(dc.spool(random_patch + 2), tmp_path)
+        (path,) = tmp_path.iterdir()
+        assert np.array_equal(dc.read(path)[0].data, random_patch.data + 2)
+
+    def test_one_file_of_two_names_raises(self, tmp_path):
+        """Names which reach one file, as by case or a link, are one name."""
+        spool = dc.get_example_spool("random_das")
+        names = [x.get_patch_name() for x in spool]
+        first, last = (tmp_path / f"{names[x]}.hdf5" for x in (0, -1))
+        first.touch()
+        try:
+            last.hardlink_to(first)
+        except _NO_LINK:
+            pytest.skip("this file system has no hard links")
+        with pytest.raises(InvalidSpoolError, match="Patches 0 and 2 "):
+            dc.examples.spool_to_directory(spool, tmp_path)
+        assert dc.read(first)[0].equals(spool[0])
 
 
 class TestRandomSpool:

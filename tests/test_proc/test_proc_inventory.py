@@ -365,6 +365,24 @@ class TestChannelResolution:
         out = with_channel.enrich(channel_map, attrs=False, coords=("zone",))
         assert out.get_coord("zone").values[0] == "north"
 
+    def test_channel_codes_are_not_positions(self, patch, inventory):
+        """Text channels, as seismic readers give, are refused or passed over."""
+        both = DistanceMap(
+            channel=(0.0, 299.0),
+            acquisition_distance=(0.0, 299.0),
+            optical_distance=(100.0, 399.0),
+        )
+        codes = np.array([f"{x:03d}" for x in range(len(patch.get_coord("distance")))])
+        coded = patch.update_coords(channel=("distance", codes))
+        # The map reads the distances, not the codes beside them.
+        mapped = _replace_acquisition(inventory, distance_map=both)
+        expected = patch.enrich(mapped, attrs=False, coords=("zone",))
+        out = coded.enrich(mapped, attrs=False, coords=("zone",))
+        assert np.array_equal(out.get_array("zone"), expected.get_array("zone"))
+        seismic = coded.rename_coords(distance="seed_id")
+        with pytest.raises(PatchError, match=r"'channel'.*these values are text"):
+            seismic.enrich(mapped, attrs=False, coords=("zone",))
+
     def test_axis_follows_the_patch(self, patch, inventory):
         """A map written in both coordinates is read on the one present."""
         both = _replace_acquisition(

@@ -133,7 +133,7 @@ print(patch.seconds, patch.channel_count)
 print(patch.get_patch_name())
 ```
 
-`Spool.get_patch_names()` applies the same naming convention to every managed patch. Display precision, truncation, and folding are controlled by the [runtime configuration](configuration.qmd).
+`Spool.get_patch_names()` applies the same naming convention to every managed patch. A dimension of text adds its first and last label to the name, so the traces of a [seismic file](file_formats.qmd#seismic-formats) have names of their own. Display precision, truncation, and folding are controlled by the [runtime configuration](configuration.qmd).
 
 # Selecting and reshaping
 
