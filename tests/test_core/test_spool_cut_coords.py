@@ -50,16 +50,25 @@ def _patch(time, distance, **coords):
     another's labels shows (`_assert_labelled`).
     """
     time, distance = np.asarray(time), np.asarray(distance)
-    data = np.add.outer(distance * 1e5, time)
     coords = {"distance": distance, "time": _at(time)} | coords
-    return dc.Patch(data=data, coords=coords, dims=("distance", "time"))
+    shape = len(distance), len(time)
+    patch = dc.Patch(np.zeros(shape), coords=coords, dims=("distance", "time"))
+    return patch.new(data=_samples(patch))
+
+
+def _samples(patch):
+    """The sample at each of a patch's labels, in a dtype which holds them all."""
+    time = (patch.get_array("time") - START) / MS
+    return np.add.outer(patch.get_array("distance").astype(np.float64) * 1e5, time)
 
 
 def _assert_labelled(patch):
     """Each sample is the one its labels name."""
-    time = (patch.get_array("time") - START) / MS
-    expected = np.add.outer(patch.get_array("distance") * 1e5, time)
-    assert np.allclose(patch.transpose("distance", "time", ...).data, expected)
+    expected, data = _samples(patch), patch.transpose("distance", "time", ...).data
+    assert np.isfinite(data).all()
+    # any dimension beyond these two repeats the samples
+    expected = np.expand_dims(expected, tuple(range(2, data.ndim)))
+    assert np.allclose(data, expected, rtol=0, atol=1e-3)
 
 
 def _assert_as_loaded(view, verb, number, **kwargs):
@@ -257,6 +266,18 @@ class TestPlansAsLoaded:
         _assert_as_loaded(joined, "chunk", 6, time=0.5)
         _assert_as_loaded(joined.select(distance=(4, 6)), "chunk", 6, time=0.5)
 
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("step", [1, -1])
+    def test_selecting_from_a_plan(self, store, step, verb):
+        """Patches a plan made are cut as any others are, whichever way they run."""
+        fiber = np.arange(12)
+        patches = [
+            _patch(_ticks(0), fiber[:10][::step]),
+            _patch(_ticks(1000), fiber[2:][::step]),
+        ]
+        view = store(*patches).chunk(distance=None).select(distance=(3, 8))
+        _assert_as_loaded(view, verb, 1, time=None)
+
 
 class TestRiders:
     """Coordinates riding a cut dimension are policed by the labels that load."""
@@ -299,6 +320,15 @@ class TestRiders:
             with pytest.raises(CoordMergeError, match="temp"):
                 list(getattr(spool, verb)(distance=None))
 
+    def test_one_without_it(self, store):
+        """A patch without a rider whose labels nothing read conflicts in chunk."""
+        near = _patch(_ticks(0), NEAR, temp=("time", UNEVEN[:100] * 1.0))
+        view = store(near, _patch(_ticks(50), FAR)).select(time=_window(200, 700))
+        for spool in (view, dc.spool(list(view))):
+            with pytest.raises(CoordMergeError, match="temp"):
+                spool.chunk(distance=None)
+        _assert_as_loaded(view, "concatenate", 1, distance=None)
+
     def test_different_labels_dropped(self, store):
         """A chunk told to drop what conflicts drops a rider cut differently."""
         labels = UNEVEN * 1.0
@@ -309,12 +339,84 @@ class TestRiders:
         _assert_labelled(patch)
 
 
+class TestSeveralDimensions:
+    """Coordinates on several dimensions are policed by the labels that load."""
+
+    def view(self, store, *temps, starts=(0, 50), **select):
+        """Two stretches whose ``temp`` is along time and shot, cut to a window."""
+        patches = []
+        for start, distance, temp in zip(starts, (NEAR, FAR), temps, strict=True):
+            patch = _patch(_ticks(start), distance)
+            patch = patch.new(
+                data=np.repeat(patch.data[..., None], 3, axis=-1),
+                coords={**patch.coords.coord_map, "shot": np.arange(3)},
+                dims=("distance", "time", "shot"),
+            )
+            if temp is not None:
+                temp = np.add.outer(np.asarray(temp) * 1.0, np.arange(3) * 1e3)
+                patch = patch.update_coords(temp=(("time", "shot"), temp))
+            patches.append(patch)
+        return store(*patches).select(**{"time": _window(200, 700), **select})
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("select", [{}, {"shot": (1, 2)}], ids=["one", "both"])
+    def test_equal_once_cut(self, store, select, verb):
+        """Sources which differ join where the labels kept are equal."""
+        view = self.view(store, UNEVEN[:100], UNEVEN[5:105], **select)
+        _assert_as_loaded(view, verb, 1, distance=None)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_one_whole(self, store, verb):
+        """A patch the selection leaves whole joins one it cuts alike."""
+        view = self.view(
+            store, UNEVEN[20:120], UNEVEN[:100], starts=(200, 0), time=_window(200, 990)
+        )
+        assert [x.shape for x in view] == [(4, 80, 3)] * 2
+        _assert_as_loaded(view, verb, 1, distance=None)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_different_labels_conflict(self, store, verb):
+        """Labels which differ in the window conflict, as their patches do."""
+        view = self.view(store, UNEVEN[:100], UNEVEN[6:106])
+        for spool in (view, dc.spool(list(view))):
+            with pytest.raises(CoordMergeError, match="temp"):
+                list(getattr(spool, verb)(distance=None))
+
+    def test_one_without_it(self, store):
+        """A patch without the coordinate conflicts in chunk, and not once joined."""
+        view = self.view(store, UNEVEN[:100], None)
+        for spool in (view, dc.spool(list(view))):
+            with pytest.raises(CoordMergeError, match="temp"):
+                spool.chunk(distance=None)
+        _assert_as_loaded(view, "concatenate", 1, distance=None)
+
+    @pytest.mark.parametrize("offset", [5, 6], ids=["equal", "moved"])
+    def test_drop(self, store, offset):
+        """A chunk told to drop what conflicts drops only labels which differ."""
+        view = self.view(store, UNEVEN[:100], UNEVEN[offset : offset + 100])
+        kwargs = {"distance": None, "conflict": "drop"}
+        out, expected = view.chunk(**kwargs), dc.spool(list(view)).chunk(**kwargs)
+        assert ("temp" in out[0].coords.coord_map) is (offset == 5)
+        assert out[0].equals(expected[0])
+        _assert_labelled(out[0])
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_along_the_planned_dimension(self, store, verb):
+        """A coordinate partly along the planned dimension is joined along it."""
+        temp = np.add.outer(NEAR, np.arange(100.0))
+        view = store(
+            _patch(_ticks(0), NEAR, temp=(("distance", "time"), temp)),
+            _patch(_ticks(50), FAR, temp=(("distance", "time"), temp + 9)),
+        ).select(time=_window(200, 700))
+        _assert_as_loaded(view, verb, 1, distance=None)
+
+
 class TestUnreadLabels:
     """Cuts only a file's labels could settle are grouped by their sources."""
 
     @pytest.fixture
     def directory(self, tmp_path):
-        """Four files with uneven times: two of one kind, and one of another."""
+        """Files with uneven times: two of one kind, and one of another."""
         moved = UNEVEN[:200] + (np.arange(200) == 100)
         times = (UNEVEN[:200], UNEVEN[:200], moved)
         for num, time in enumerate(times):
@@ -344,6 +446,15 @@ class TestUnreadLabels:
         out, expected = (list(getattr(x, verb)(time=None)) for x in (view, loaded))
         assert len(out) == len(expected) == 1
         assert out[0].equals(expected[0])
+        _assert_labelled(out[0])
+
+    @pytest.mark.parametrize("dtype", ["float16", "float32"])
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_small_floats_of_two_sources(self, store, dtype, verb):
+        """A range cuts different small floats to equal ones."""
+        fiber = (np.arange(22) * 0.5).astype(dtype)
+        view = store(_patch(_ticks(0), fiber[:20]), _patch(_ticks(1000), fiber[2:]))
+        _assert_as_loaded(view.select(distance=(1.2, 6.2)), verb, 1, time=None)
 
 
 class TestOtherPlans:

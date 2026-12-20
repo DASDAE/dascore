@@ -24,6 +24,7 @@ from dascore.utils._chunk_plan import (
     _forget,
     _held_coord,
     _identified_coords,
+    _names_dim,
 )
 from dascore.utils._explicit_ranges import _select_manager, _source_manager
 from dascore.utils.patch_assembly import coord_at_stored_unit
@@ -44,7 +45,8 @@ def with_cut_coords(
     Coordinates along ``dim``, the planned dimension, keep their sources'
     identities, which place their samples. A dimension nothing at hand can
     cut shares an identity only with the same cut of the same source, and a
-    rider is stated unknown (`unknown_riders`). Only the planning rows
+    rider is stated unknown (`unknown_riders`), as is any coordinate on
+    several dimensions, for loading to compare. Only the planning rows
     restate riders: what a plan publishes of one is settled as before.
 
     Parameters
@@ -64,7 +66,8 @@ def with_cut_coords(
     """
     if not catalog.residuals or working.empty:
         return base, working
-    cuts = _Cuts(working, catalog, working[key].to_numpy(), read or {}, files or {})
+    ids = working[key].to_numpy()
+    cuts = _Cuts(working, dim, catalog, ids, read or {}, files or {})
     axes = sorted(cuts.axes() - {dim})
     for axis in axes:
         cuts.restate(axis)
@@ -76,6 +79,7 @@ def with_cut_coords(
         working = working.assign(**columns)
         if name in axes:
             base = base.assign(**columns)
+    working = working.copy(deep=False)
     for name, rows in cuts.unknown:
         _forget(working, name, working.index[rows])
     return base, working
@@ -84,8 +88,8 @@ def with_cut_coords(
 class _Cuts:
     """The coordinates a view's selections cut, restated one dimension at a time."""
 
-    def __init__(self, rows, catalog, ids, read, files):
-        self.rows, self.catalog, self.ids = rows, catalog, ids
+    def __init__(self, rows, dim, catalog, ids, read, files):
+        self.rows, self.dim, self.catalog, self.ids = rows, dim, catalog, ids
         self.read, self.files = read, files
         self.residuals = catalog.residuals
         # every coordinate the rows identify, and where each row holds it
@@ -113,6 +117,11 @@ class _Cuts:
         on = {x: y == axis for x, y in self.dims.items() if (y == axis).any()}
         chosen = [x for x in on if x in self.selected]
         rows = np.flatnonzero(self.cut & np.any([on[x] for x in chosen], axis=0))
+        for name, dims in self.dims.items():
+            # one riding the planned dimension differs row by row by design
+            wide = _names_dim(dims[rows], axis) & (dims[rows] != axis)
+            wide &= ~_names_dim(dims[rows], self.dim)
+            self.unknown.append((name, rows[wide]))
         # Rows of the same source coordinates load the same cut, so it is made
         # once; one whose source states no identity is like no other.
         keys = [np.where(on[x], self.keys[x], "")[rows] for x in on]

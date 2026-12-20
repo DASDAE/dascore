@@ -3659,8 +3659,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Patches are partitioned using the compatibility rules from ``chunk``, then
         joined in coordinate order, or spool order when no ordering is available.
         Incompatible patches form separate outputs. A selection counts: patches
-        join where the coordinates they will load are equal. Conflicting attributes
-        follow ``conflict``; irreconcilable coordinates raise when an output loads.
+        join where planning can tell that the coordinates they will load are equal.
+        Conflicting attributes follow ``conflict``; irreconcilable coordinates
+        raise when an output loads.
 
         Parameters
         ----------
