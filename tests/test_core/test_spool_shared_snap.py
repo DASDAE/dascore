@@ -450,3 +450,27 @@ class TestDerivedSpools:
         whole = nodes.chunk(time=None).snap_coords("time", shared=True)
         rejoined = whole.chunk(time=0.5).chunk(time=None)
         assert _labels(rejoined) == _labels(whole)
+
+
+@pytest.mark.parametrize("units", [{"data_units": "m/s"}, {"distance": "ft"}])
+def test_units_share_no_grid(tmp_path, units):
+    """Patches whose data or other dimension has other units keep their grids."""
+    patches = []
+    for late in (0, 3):
+        start = np.datetime64("2024-01-01", "ns") + np.timedelta64(late, "ms")
+        step = np.timedelta64(10, "ms")
+        coords = {
+            "distance": np.arange(2.0),
+            "time": dc.get_coord(start=start, step=step, shape=4),
+        }
+        patch = dc.Patch(np.zeros((2, 4)), coords=coords, dims=("distance", "time"))
+        patches.append(patch.set_units("m/s**2", distance="m"))
+    other = {"distance": "m", **units}
+    patches[1] = patches[1].set_units(other.pop("data_units", "m/s**2"), **other)
+    for num, patch in enumerate(patches):
+        patch.io.write(tmp_path / f"{num}.h5", "dasdae")
+    for spool in (dc.spool(patches), dc.spool(tmp_path).update(progress=None)):
+        snapped = spool.snap_coords("time", shared=True)
+        assert [x.get_coord("time").min() for x in snapped.sort("time")] == [
+            x.get_coord("time").min() for x in patches
+        ]

@@ -3542,7 +3542,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             if not len(coord):
                 continue
             coords[index] = coord
-            kinds[index] = (kind[index], dims[index], str(coord.units))
+            units = (f"_{x}_units" for x in dims[index].split(","))
+            units = [str(row.get(x) or "") for x in ("data_units", *units)]
+            kinds[index] = (kind[index], dims[index], str(coord.units), *units)
             path = str(row["source_path"] or "")
             where = f", in {path}" if path and "://" not in path else ""
             start = rows[f"{dim}_min"][index]
