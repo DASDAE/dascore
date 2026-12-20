@@ -201,6 +201,17 @@ def _source_manager(resolver, row, files=None, projection=None):
     return None if coords is None else _project_manager(coords, projection)
 
 
+def _uncut_row(row, dim):
+    """
+    A member's row stating its whole source along ``dim``.
+
+    One that doesn't hold that states no step, so that the source is read.
+    """
+    source = row.get(f"_{dim}_source_envelope")
+    held = isinstance(source, dict) and f"{dim}_max" in source
+    return row | (source if held else {f"{dim}_step": None})
+
+
 def _planned_manager(plan, row, files=None, projection=None):
     """Recover a plan's coordinates with optional single-grid projection."""
     requested_projection = projection
@@ -216,8 +227,11 @@ def _planned_manager(plan, row, files=None, projection=None):
     assert key.isdigit(), "plan source key is not an output ordinal"
     members = plan.member_rows[plan.member_rows["output_id"] == int(key)]
     rows, recovered = members.to_dict("records"), []
+    # these count from a source's ends, so they can't cut it a second time
+    local = any(s or r for _, s, r in plan.parent_residuals)
     for member in rows:
-        coords = _source_manager(plan.loader, member, files, projection=projection)
+        source = _uncut_row(member, plan.dim) if local else member
+        coords = _source_manager(plan.loader, source, files, projection=projection)
         if coords is None:
             return None
         coords = _select_manager(coords, plan.parent_residuals)
@@ -245,14 +259,19 @@ def _planned_manager(plan, row, files=None, projection=None):
         coords = recovered[0]
     else:
         from dascore.utils.patch import (  # noqa: PLC0415
+            _concatenated_coords,
             _get_merged_coord,
             _split_coord_merge_kwargs,
         )
 
-        merge_dim = recovered[0].dim_map[plan.dim][0]
-        _, kwargs = _split_coord_merge_kwargs(plan.merge_kwargs)
-        # the merge which loads the output says what its policy settled
-        coords = _get_merged_coord(merge_dim, recovered, warn=False, **kwargs)
+        # what loads the output warns of what it settled
+        if plan.mode == "concat":
+            with suppress_warnings(UserWarning):
+                coords = _concatenated_coords(recovered, plan.dim)
+        else:
+            merge_dim = recovered[0].dim_map[plan.dim][0]
+            _, kwargs = _split_coord_merge_kwargs(plan.merge_kwargs)
+            coords = _get_merged_coord(merge_dim, recovered, warn=False, **kwargs)
     coords = pa.on_stretch_grid(coords, plan.dim, rows[0])
     if (snap := plan.merge_kwargs.get("snap")) is not None:  # as the patch loads
         names = [x for x in snap[0] or coords.dims if x in coords.dims]

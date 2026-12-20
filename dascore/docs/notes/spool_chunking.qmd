@@ -159,6 +159,10 @@ rejoined = dc.spool(list(drifting.chunk(time=0.25))).chunk(time=None)
 assert rejoined[0].get_coord("time") == joined.get_coord("time")
 ```
 
+## Chunking a view
+
+A view plans as the patches it loads would: an overlap is trimmed, and a stretch starts and ends, at the labels a selection keeps, not at its bounds or at the labels it removed. The index places those labels for evenly sampled patches, but not after a selection on a coordinate with no step (a patch with holes has none either). Planning then reads the coordinate from each patch the selection may have cut, without its data, and warns how many files it read; it raises where a file no longer holds the patch. The same holds for `cut`, `fill_gaps`, `concatenate`, and the reports `get_gaps` and `get_coverage`, which read nothing for a range over segments the index places, such as times a whole number of nanoseconds apart.
+
 ## Regular windows
 
 A chunk length splits each stretch into half-open windows `[start, start + length)`, the first starting at the stretch's first label and each `length - overlap` after the previous one. A window holds exactly the samples whose labels on the stretch's grid fall inside it.
@@ -167,7 +171,7 @@ A chunk length splits each stretch into half-open windows `[start, start + lengt
 - **With overlap:** windows stop at the first one holding the group's last sample, so the last window always holds a sample the previous one doesn't.
 - **Partial windows:** a window is complete when it ends no more than one sample past the group's last sample. Only complete windows are kept unless `keep_partial=True`. A stretch with no step keeps every window, having no step to judge one by.
 
-An output's coordinate range runs from its first sample to its last when its sources are evenly sampled with known positions. The index holds only the ends of a coordinate with no step, so planning reads such a source's labels (warning how many files it read); its windows then state their first and last labels and the step those labels infer (rule 2), as selecting them does, and a window holding none is no output. Otherwise (a view trimmed by a relative selection) an output states the window's own bounds. A coordinate riding the chunked dimension states the samples each window keeps of it, and its step where the output holds one patch's window, unless that step rounds an exact fractional one (1024 Hz times, say); riders joined from several patches state none. A rider with no step states an unknown range where a window cuts it (see [Riders](spool_selection.qmd#riders)).
+An output's coordinate range runs from its first sample to its last when its sources are evenly sampled with known positions. The index holds only the ends of a coordinate with no step, so planning reads such a source's labels (warning how many files it read); its windows then state their first and last labels and the step those labels infer (rule 2), as selecting them does, and a window holding none is no output. Otherwise (evenly sampled patches trimmed by a relative selection) an output states the window's own bounds. A coordinate riding the chunked dimension states the samples each window keeps of it, and its step where the output holds one patch's window, unless that step rounds an exact fractional one (1024 Hz times, say); riders joined from several patches state none. A rider with no step states an unknown range where a window cuts it (see [Riders](spool_selection.qmd#riders)).
 
 ## Chunking by size
 

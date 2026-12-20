@@ -127,6 +127,7 @@ from dascore.utils._chunk_plan import (
     stack_plans,
     subdivision_pieces,
     unknown_riders,
+    unseen_cuts,
     window_plan,
     with_labels,
     with_runs,
@@ -2782,46 +2783,66 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # the index holds only the ends of a coordinate with no step, so a
         # plan needing its labels reads them
         key = "_index_row" if "_index_row" in working.columns else "_patch_row"
-        files, names = {}, set()
+        files, names, held = {}, set(), {}
 
         def read(row, name):
             names.add(name)
-            return self._read_coord(row, name, key, files)
+            if (place := (row[key], name)) not in held:
+                held[place] = self._read_coord(row, name, key, files)
+            return held[place]
 
         # a member a selection emptied holds nothing to plan
         selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
         working = _drop_emptied(working, selected, read)
-        # a sample or relative selection resolves against the whole patch at
-        # load, so its runs cannot be planned apart
-        local = any(s or r for _, s, r in self._catalog.residuals)
-        for name in (dim, *cut_dims) if cut and dim is not None and not local else ():
-            working = self._with_runs(working, name, modified=True)
+        for name in (dim, *cut_dims) if dim is not None else ():
+            working = self._with_runs(working, name, read, modified=True, whole=not cut)
         if labels and dim is not None:
             working = with_labels(working, dim, partial(read, name=dim))
         _warn_read(names, files)
         base = base[base["_patch_row"].isin(working["_patch_row"])]
         return base.reset_index(drop=True), working.reset_index(drop=True)
 
-    def _with_runs(self, df: pd.DataFrame, dim: str, modified=False) -> pd.DataFrame:
+    def _with_runs(self, df, dim: str, read=None, modified=False, whole=False):
         """
         The relation with each patch cut at the gaps between its segments.
 
         The index states a coordinate's runs (see
         `dascore.utils._chunk_plan.with_runs`); one stored
-        without them, past `max_index_runs`, is read from its source.
+        without them, past `max_index_runs`, or cut by a selection it can't
+        follow (`unseen_cuts`), is read from its source, by ``read`` if
+        given. ``whole`` leaves the patches in one piece, with the ends of
+        what the selections keep of them.
         """
+        from dascore.io._index.planned import cut_before_plans  # noqa: PLC0415
+
         if df.empty or "_patch_row" not in df.columns:
             return df
-        catalog, files = self._catalog, {}
-        residuals, key = catalog.residuals, "_index_row"
-        key = key if key in df.columns else "_patch_row"
+        catalog, files, capped = self._catalog, {}, {}
+        key = "_index_row" if "_index_row" in df.columns else "_patch_row"
         indexed = catalog.backend.coord_runs(dim, df[key].dropna().unique())
-        if any(samples or relative for _, samples, relative in residuals):
-            # a sample or relative selection resolves against the loaded
-            # coordinate, which the stored runs do not know, so it is read
-            indexed = dict.fromkeys(indexed)
-        read = partial(self._read_coord, name=dim, key=key, files=files)
-        return with_runs(df, dim, indexed, read, modified=modified, key=key)
+        planned = cut_before_plans(catalog, dim)
+        unseen = unseen_cuts(df, dim, catalog.residuals, indexed, key, planned)
+        if whole:  # an uncut patch states its ends already
+            cut = df.get("_modified", pd.Series(False, index=df.index)).fillna(False)
+            cut = set(df.loc[cut.astype(bool), key])
+            indexed = {x: y for x, y in indexed.items() if x in cut}
+        indexed |= dict.fromkeys(unseen)
+        read = read or partial(self._read_coord, key=key, files=files)
+
+        def held(row):
+            if row[key] not in unseen:
+                return self._read_coord(row, dim, key, capped)
+            if (coord := read(row, dim)) is None:
+                msg = (
+                    f"Cannot tell which {dim!r} labels a selection keeps: a "
+                    "patch's coordinate metadata is unavailable."
+                )
+                raise MissingPatchError(msg)
+            return coord
+
+        out = with_runs(df, dim, indexed, held, modified, key, whole)
+        _warn_read([dim], files)
+        return out
 
     def _read_coord(self, row, name: str, key: str | None, files: dict):
         """
@@ -3014,7 +3035,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         [`get_gap_edges`](`dascore.utils.gaps.get_gap_edges`) finds the
         gaps in the values of a coordinate already loaded; this method
-        reads only the index and never loads data.
+        never loads data, and reads only the index unless a selection cut a
+        coordinate whose labels it doesn't hold.
 
         Examples
         --------
@@ -3102,7 +3124,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         [`get_gap_edges`](`dascore.utils.gaps.get_gap_edges`) finds the
         gaps in the values of a coordinate already loaded; this method
-        reads only the index and never loads data.
+        never loads data, and reads only the index unless a selection cut a
+        coordinate whose labels it doesn't hold.
 
         Examples
         --------
@@ -3242,8 +3265,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         its labels as recorded. So does a stretch needing a fractional step
         under 100 ticks, the only one kept for want of a grid: time
         stretches of any practical length get a grid. The index holds only
-        the ends of a coordinate with no step, so planning windows over it
-        reads its labels from each source, with a warning.
+        the ends of a coordinate with no step, so planning windows over it,
+        or any chunk once a selection cuts it, reads its labels from each
+        source, with a warning.
 
         Data-size chunks measure only the data array and round sample counts down.
         Mixed dtypes are sized after promotion.
