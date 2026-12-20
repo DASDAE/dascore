@@ -1,8 +1,8 @@
 """
 Selecting a spool's patches by the labels of a text coordinate.
 
-The index holds only the first and last label of each, so these check that a
-spool gives what its patches do, and which files it reads to tell.
+The index holds only the smallest and largest label of each, so these check
+that a spool gives what its patches do, and which files it reads to tell.
 """
 
 from __future__ import annotations
@@ -11,12 +11,12 @@ import pickle
 import re
 
 import numpy as np
-import pandas as pd
 import pytest
 
 import dascore as dc
 from dascore.exceptions import (
     CoordError,
+    CoordMergeError,
     InvalidSpoolQueryError,
     ParameterError,
     PatchConversionError,
@@ -24,6 +24,7 @@ from dascore.exceptions import (
 )
 from dascore.utils.misc import suppress_warnings
 from dascore.warnings import DASCoreWarning
+from tests.test_io.test_mseed.test_mseed import _write_mseed
 
 READS = "read the labels of"
 
@@ -35,7 +36,7 @@ def _traces(*names, t0=0, **coords):
     labels = {"station": stations, "channel": channels, "depth": np.arange(size) * 2.0}
     coords = {k: ("trace", np.asarray(v)) for k, v in (labels | coords).items()}
     coords |= {"trace": np.array(names), "time": np.arange(4.0) + t0}
-    data = np.arange(size * 4).reshape(size, 4) + 100 * t0
+    data = np.arange(size * 4.0).reshape(size, 4) + 100 * t0
     return dc.Patch(data=data, coords=coords, dims=("trace", "time"))
 
 
@@ -45,6 +46,13 @@ def _write(patches, path):
     for num, patch in enumerate(patches):
         patch.io.write(path / f"{num}.h5", "dasdae")
     return dc.spool(path).update(progress=None)
+
+
+def _assert_same(patches, others):
+    """Each patch equals its counterpart, in data and every coordinate."""
+    for one, two in zip(patches, others, strict=True):
+        assert one.coords == two.coords
+        assert np.array_equal(one.data, two.data, equal_nan=True)
 
 
 def _channels(spool):
@@ -114,13 +122,14 @@ class TestMatchesPatches:
         return [x for x in out if x.size]
 
     @staticmethod
-    def _check_ends(spool, name, patches):
-        """The contents state the ends of a rider's labels, where they state any."""
-        coords = [x.get_coord(name) for x in patches]
-        ends = [(x.min(), x.max()) for x in coords if name != "trace"]
-        stated = spool.get_contents().reindex(columns=[f"{name}_min", f"{name}_max"])
-        for one, two in zip(stated.itertuples(index=False), ends, strict=False):
-            assert pd.isna(one[0]) or tuple(one) == two
+    def _check_ends(spool, name, patches, always):
+        """The contents state a coordinate's smallest and largest label, or none."""
+        columns = [f"{name}_min", f"{name}_max"]
+        stated = spool.get_contents().reindex(columns=columns)
+        told = stated.notna().all(axis=1).to_numpy()
+        assert told.all() if always else (told | stated.isna().all(axis=1)).all()
+        coords = [x.get_coord(name) for x, y in zip(patches, told, strict=True) if y]
+        assert stated[told].values.tolist() == [[x.min(), x.max()] for x in coords]
 
     @pytest.mark.parametrize("view", VIEWS)
     def test_select(self, spool, view):
@@ -133,10 +142,58 @@ class TestMatchesPatches:
                 expected = self._expected(patches, selection)
                 assert len(out) == len(out.get_contents()) == len(expected)
                 assert len(out.get_patch_names()) == len(expected)
-                for one, two in zip(out, expected, strict=True):
-                    assert one.coords == two.coords
-                    assert np.array_equal(one.data, two.data)
-                self._check_ends(out, next(iter(selection)), expected)
+                _assert_same(out, expected)
+                always = view == "whole" and "depth" not in selection
+                self._check_ends(out, next(iter(selection)), expected, always)
+
+    @pytest.mark.parametrize(
+        "pattern", ["a*", "a?x", "a", re.compile("^a"), ["a", "b"]]
+    )
+    def test_highest_character(self, pattern):
+        """No character sorts after every label."""
+        for labels in (["a\U0010ffffx"], ["a", "a\U0010ffffx"], ["a", "b", "c"]):
+            patch = dc.Patch(np.arange(len(labels)), {"channel": labels}, ("channel",))
+            out = dc.spool(patch).select(channel=pattern)
+            expected = self._expected([patch], {"channel": pattern})
+            assert len(out) == len(expected)
+            _assert_same(out, expected)
+
+    def test_labels_along_no_dimension(self):
+        """Labels no sample goes with leave the data, whichever match."""
+        coords = {"x": [0, 1], "label": ((), ["a", "c"])}
+        patch = dc.Patch(np.arange(2), coords=coords, dims=("x",))
+        for value in ("x", "a", "b", ["a", "c"], "*"):
+            out = dc.spool(patch).select(label=value)
+            assert len(out) == len(out.get_contents()) == 1
+            _assert_same(out, [patch.select(label=value)])
+
+    def test_patches_without_samples(self):
+        """A patch with labels but no samples is left out, as empty ones are."""
+        coords = {"channel": ["a"], "time": np.array([], dtype=float)}
+        patch = dc.Patch(np.zeros((1, 0)), coords=coords, dims=("channel", "time"))
+        for value in ("a", "*", ["a", "b"]):
+            assert list(dc.spool(patch).select(channel=value)) == []
+            assert len(dc.spool(patch).select(channel=value)) == 0
+
+    def test_miniseed(self, tmp_path):
+        """Each file's patches hold one channel code of every station."""
+        names = [f"XX_{x}__H_H_{y}" for x in ("AA", "BB", "CC") for y in "EZ"]
+        for num in range(2):
+            starts = [(1_704_067_200 + num) * 1_000_000_000] * 6
+            path, ids = tmp_path / f"{num}.mseed", [f"FDSN:{x}" for x in names]
+            _write_mseed(path, source_ids=ids, starts=starts)
+        spool = dc.spool(tmp_path).update(progress=None)
+        with suppress_warnings(DASCoreWarning):
+            patches = list(spool)
+            for selection, shapes in (
+                ({"channel": "HHZ"}, [(3, 20)]),
+                ({"seed_id": "*.BB.*"}, [(1, 20), (1, 20)]),
+                ({"station": ["AA", "CC"], "channel": "HHE"}, [(2, 20)]),
+                ({"seed_id": ["XX.AA..HHE", "XX.BB..HHZ"]}, [(1, 20), (1, 20)]),
+            ):
+                out = spool.select(**selection)
+                _assert_same(out, self._expected(patches, selection))
+                assert [x.shape for x in out.chunk(time=None)] == shapes
 
     def test_ranges_after_labels(self, spool):
         """The order of selections does not matter."""
@@ -144,8 +201,7 @@ class TestMatchesPatches:
             one = spool.select(time=(1, 5), depth=(0, 4)).select(channel="HHZ")
             two = spool.select(channel="HHZ").select(time=(1, 5), depth=(0, 4))
             assert len(one) == len(two) > 0
-            pairs = zip(one, two, strict=True)
-            assert all(x.coords == y.coords for x, y in pairs)
+            _assert_same(one, two)
 
     def test_chunk_again(self, spool):
         """Chunking a cut plan anew keeps the cut."""
@@ -235,6 +291,100 @@ class TestContents:
         assert (row["station_min"], row["station_max"]) == ("A", "B")
 
 
+class TestPlans:
+    """A view plans as its loaded patches do, by the labels left in each."""
+
+    plans = (
+        ("chunk", {"time": None}),
+        ("chunk", {"time": 3}),
+        ("concatenate", {"time": None}),
+        ("concatenate", {"trace": None}),
+        ("fill_gaps", {"time": None}),
+    )
+    # each selection, and the shapes of the patches it leaves joined in time
+    joined = (
+        ({"trace": "B.*"}, [(1, 4), (1, 8), (1, 12)]),
+        ({"trace": ["B.HHE", "B.HHZ"]}, [(1, 4), (1, 8), (1, 12)]),
+        ({"station": "B"}, [(1, 4), (1, 8), (1, 12)]),
+        ({"trace": "[AB].HHE"}, [(1, 4), (2, 8), (2, 4)]),
+        ({"station": ["A", "B"], "channel": "*Z"}, [(2, 8)]),
+        ({"channel": "HHE"}, [(3, 4), (3, 8), (3, 4)]),
+        ({"trace": "B.*", "time": (2, 17)}, [(1, 2), (1, 6), (1, 10)]),
+        ({"trace": "B.*", "depth": (0, 1)}, [(1, 4), (1, 8), (1, 12)]),
+    )
+
+    @pytest.fixture(scope="class", params=["memory", "directory"])
+    def spool(self, request, tmp_path_factory):
+        """Two channels of three stations, then one of others, and a gap."""
+        groups = {t0: ["ABC.HHE", "ABC.HHZ"] for t0 in (0, 4)}
+        groups |= {8: ["BDE.HHE"], 16: ["ABC.HHE"]}
+        patches = [
+            _traces(*(f"{x}.{name[4:]}" for x in name[:3]), t0=t0, depth=np.zeros(3))
+            for t0, names in groups.items()
+            for name in names
+        ]
+        if request.param == "memory":
+            return dc.spool(patches)
+        return _write(patches, tmp_path_factory.mktemp("plans") / "files")
+
+    @staticmethod
+    def _in_order(spool):
+        """The patches by their traces and time, as files may come in any order."""
+        ends = [(x.get_array("trace").tolist(), x.get_array("time")[0]) for x in spool]
+        return [x for _, x in sorted(zip(ends, spool), key=lambda x: x[0])]
+
+    @pytest.mark.parametrize("selection, shapes", joined)
+    def test_joined(self, spool, selection, shapes):
+        """Patches join where the labels left are equal, and only there."""
+        with suppress_warnings(DASCoreWarning):
+            out = spool.select(**selection).chunk(time=None)
+            assert len(out) == len(shapes)
+            assert sorted(x.shape for x in out) == sorted(shapes)
+
+    @pytest.mark.parametrize("verb, kwargs", plans)
+    def test_plans(self, spool, verb, kwargs):
+        """Each plan's patches are those of the loaded patches."""
+        with suppress_warnings(DASCoreWarning):
+            for selection, _ in self.joined:
+                view = spool.select(**selection)
+                loaded = dc.spool(self._in_order(view))
+                out, expected = (getattr(x, verb)(**kwargs) for x in (view, loaded))
+                assert len(out) == len(expected) > 0
+                _assert_same(self._in_order(out), self._in_order(expected))
+
+    @pytest.mark.parametrize("report", ["get_gaps", "get_coverage"])
+    def test_reports(self, spool, report):
+        """A report groups the patches as it does the loaded ones."""
+        with suppress_warnings(DASCoreWarning):
+            for selection, _ in self.joined:
+                view = spool.select(**selection)
+                loaded = dc.spool(self._in_order(view))
+                out, expected = (getattr(x, report)() for x in (view, loaded))
+                names = [x for x in expected if x in out]
+                one, two = (
+                    x[names].astype(str).sort_values(names).to_numpy().tolist()
+                    for x in (out, expected)
+                )
+                assert one == two
+                assert len(one) or report == "get_gaps"
+
+    def test_different_riders(self):
+        """Patches left with equal dimensions but different riders conflict."""
+        patches = [_traces("A.HHE", "B.HHE"), _traces("B.HHE", "C.HHE", t0=4)]
+        view = dc.spool(patches).select(trace="B.*")
+        with pytest.raises(CoordMergeError):
+            view.chunk(time=None)[0]
+        (out,) = view.chunk(time=None, conflict="drop")
+        assert out.shape == (1, 8) and "depth" not in out.coords.coord_map
+
+    def test_windows_of_a_cut(self, spool):
+        """Windows follow the samples left, not those of the file."""
+        with suppress_warnings(DASCoreWarning):
+            view = spool.select(channel="HHZ", time=(1, 7)).chunk(time=2)
+            times = [x.get_array("time").tolist() for x in view]
+        assert times == [[1, 2], [3, 4], [5, 6]]
+
+
 class TestCutNumericDimension:
     """Plans along a numeric dimension a label cut count the samples left."""
 
@@ -247,7 +397,8 @@ class TestCutNumericDimension:
             "zone": ("distance", labels),
             "time": np.arange(4),
         }
-        patch = dc.Patch(np.zeros((8, 4)), coords=coords, dims=("distance", "time"))
+        data = np.arange(32.0).reshape(8, 4)
+        patch = dc.Patch(data, coords=coords, dims=("distance", "time"))
         spool = dc.spool(patch)
         if request.param == "directory":
             spool = _write([patch], tmp_path_factory.mktemp("zones") / "files")
@@ -268,10 +419,7 @@ class TestCutNumericDimension:
             out = plan(view)
             expected = plan(dc.spool([x.load() for x in view]))
             assert len(out) == len(expected) > 0
-            for one, two in zip(out, expected, strict=True):
-                assert np.array_equal(
-                    one.get_array("distance"), two.get_array("distance")
-                )
+            _assert_same(out, expected)
 
     def test_gap(self, view):
         """The labels cut out leave a gap."""
@@ -317,7 +465,9 @@ class TestFilesRead:
         for value, size in sizes.items():
             view = spool.select(channel=value)
             assert len(view) == len(view.get_contents()) == size
-            assert len(view.chunk(time=None)) == len(view.get_patch_names()) == size
+            assert len(view.get_patch_names()) == size
+            if value != "HHE":  # one of whose patches is cut, and the other whole
+                assert len(view.chunk(time=None)) == size
         assert len(spool.select(channel=["HHE", "HHZ"])) == 2
         assert len(spool.select(channel=["HHE", "HHZ"], time=(1, 2))) == 2
 
@@ -337,6 +487,41 @@ class TestFilesRead:
         assert len(view.select(time=(0, 2))) == 1
         assert len(spool.select(channel="HH[FN]")) == 2
 
+    def test_equal_labels_are_read_once(self, tmp_path):
+        """One file is read for all which state the same coordinates."""
+        names = ["A.HHE", "A.HHN", "A.HHZ"]
+        spool = _write([_traces(*names, t0=4 * x) for x in range(5)], tmp_path / "a")
+        with pytest.warns(DASCoreWarning) as record:
+            view = spool.select(channel="HHN")
+            assert len(view) == 5
+            assert [x.shape for x in view.chunk(time=None)] == [(1, 20)]
+        assert [x for x in record if "1 file" in str(x.message)] == list(record)
+        assert len(record) == 1
+
+    def test_plans_share_what_is_read(self, tmp_path):
+        """What a selection read is not read again by any plan of its view."""
+        zones = ["a", "b", "b", "c", "a", "b", "b", "a"]
+        coords = {"distance": np.arange(8.0), "zone": ("distance", zones)}
+        patch = dc.Patch(np.arange(8.0), coords=coords, dims=("distance",))
+        spool = _write([patch], tmp_path / "a")
+        view = spool.select(zone="b")
+        with pytest.warns(DASCoreWarning, match=f"'zone' {READS} 1 file"):
+            assert len(view) == 1
+        self._without(spool, 0)
+        assert len(view.chunk(distance=None)) == 2
+        assert len(view.get_gaps("distance")) == 1
+        assert view.get_coverage("distance")["covered"].tolist() == [2.0]
+        assert len(view.load_coords()) == len(view.snap_coords("distance")) == 1
+
+    def test_comparing_what_is_left(self, tmp_path):
+        """Whether patches left alike join takes the labels of those cut."""
+        patches = [_traces("A.HHE"), _traces("A.HHE", "A.HHZ", t0=4)]
+        patches = [x.update_coords(depth=None) for x in patches]
+        spool = self._without(_write(patches, tmp_path / "a"), 0)
+        view = spool.select(channel="HHE")
+        with pytest.warns(DASCoreWarning, match="Planning read the 'channel' .* 1 fi"):
+            assert len(view.chunk(time=None)) == 1
+
     def test_labels_and_ranges(self, tmp_path):
         """Two cuts of one dimension may leave nothing, which the file tells."""
         spool = _write([_traces("A.HHE", "A.HHZ")], tmp_path / "a")
@@ -347,14 +532,18 @@ class TestFilesRead:
         assert len(spool.select(channel="HHZ", station="A")) == 0
 
     def test_plan_outputs(self, tmp_path):
-        """An output is told by its members' rows, of one label each."""
+        """An output is told by its own ends, or by reading its members."""
         patches = [_traces(f"{x}.HHZ", t0=t0) for x in "ABC" for t0 in (0, 4)]
-        spool = self._without(_write(patches, tmp_path / "a"), *range(6))
+        spool = _write(patches, tmp_path / "a")
         with suppress_warnings(UserWarning):
             joined = spool.chunk(time=None).concatenate(trace=None)
-        assert len(joined) == 1
-        assert joined.select(station="B").get_contents()["station_max"].item() == "B"
+        assert len(joined) == len(joined.select(channel="HH?")) == 1
+        with pytest.warns(DASCoreWarning, match=f"'station' {READS}"):
+            view = joined.select(station="B")
+            assert view.get_contents()["station_max"].item() == "B"
+        self._without(spool, *range(6))
         assert len(joined.select(station="BB")) == 0
+        assert len(joined.select(station="D*")) == 0
 
     def test_changed_file(self, tmp_path):
         """A file which lost the patch since it was indexed says so as it loads."""
@@ -412,6 +601,12 @@ class TestRefused:
         """Tuples stay ranges, which text has none of."""
         with pytest.raises(CoordError, match="range selection"):
             spool.select(channel=("HHE", "HHN"))[0]
+
+    def test_several_labels_with_flags(self, spool):
+        """Nor do two labels, which are no range."""
+        for flag in ("samples", "relative"):
+            with pytest.raises(InvalidSpoolQueryError, match="neither samples nor"):
+                spool.select(channel=["HHE", "HHN"], **{flag: True})
 
     def test_no_labels(self):
         """A patch without samples holds no label, whatever its name."""

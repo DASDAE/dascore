@@ -168,12 +168,10 @@ def label_cuts(rows: pd.DataFrame, residuals, resolver, files: dict) -> LabelCut
             if refused or not shape[name]:  # or no sample goes with its labels
                 if refused or kind != WHOLE:
                     left[group][name] = None, None, None
-            elif kind == GONE:
-                kept[group] = False
             elif kind != WHOLE:
                 cutting.append(shape[name])
                 ends[name] = (labels[0], labels[-1]) if kind == CUT else None
-        if not (kept[group] and ends):
+        if not ends:
             continue
         # two cuts along one dimension may leave no sample in common
         count = Counter(y for x in cutting for y in x.split(","))

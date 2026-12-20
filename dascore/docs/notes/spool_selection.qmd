@@ -67,15 +67,15 @@ Attribute filters, including on `data_id`, always match what the index says of e
 
 A text coordinate takes a label, a list or array of labels, a glob, or a compiled regular expression. They match as in `Patch.select`, which makes the cut, so a spool gives the patches each of its own patches would, less the empty ones. Tuples and slices stay ranges, which text coordinates don't support. Patches without the coordinate, or holding numbers under its name, are left out. `samples=True` and `relative=True` refuse labels.
 
-The index holds each text coordinate's first and last label and how many it has, which decides most patches without opening a file:
+The index holds each text coordinate's smallest and largest label, in text order, and how many it has, which decides most patches without opening a file:
 
 - equal ends are the only label, as for the files of most seismic networks, which hold one channel each;
-- a patch of two labels holds its two ends;
+- two labels are the two ends;
 - no label lies outside the ends.
 
-That leaves a label or pattern that could match between the ends of a patch holding three labels or more. Its labels are then read from its file, without its data, when the view is first used, and a warning says how many files were read. Views of the same spool share what was read until it is updated. The same holds where a range and a label both cut a patch along one dimension, since no sample may be in both. A patch made by `chunk` or `concatenate` is decided from its members in the same way.
+That leaves a label or pattern that could match between the ends of a patch holding three labels or more. Its labels are then read from its file, without its data, when the view is first used, and a warning says how many files were read. One file is read for all patches whose coordinates along that dimension are equal, so files of the same channels take one read however many there are. Views of the same spool, and their plans, share what was read until the spool is updated. The same holds where a range and a label both cut a patch along one dimension, since no sample may be in both. A patch made by `chunk` or `concatenate` is decided by the same rules, and read from its members' files.
 
-A view which leaves its patches whole, as where each holds one channel, has their contents, ids and plans. Where it cuts one, the selected coordinate states the labels left, the others along that dimension are unknown, as [riders](#riders) with no step are (one with a single label keeps it), and the dimension states its whole range, without a step. Planning along a numeric dimension cut this way reads the labels first.
+A view which leaves its patches whole, as where each holds one channel, has their contents, ids and plans. Where it cuts one, the selected coordinate states the labels left, the others along that dimension are unknown, as [riders](#riders) with no step are (one with a single label keeps it), and the dimension states its whole range, without a step, unless it is the one selected. Patches are then joined by the labels left in each, as they would be once loaded: those cut to the same stations join, though their files hold different ones. Planning reads labels to compare them, once for each different cut, and reads each file's when it plans along a numeric dimension cut this way, to place its samples.
 
 ```{python}
 import numpy as np

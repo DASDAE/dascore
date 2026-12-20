@@ -1389,10 +1389,11 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         can be selected; a patch spanning an acquisition change must instead
         be split by time. Patches that resolve but do not match drop silently.
 
-        The index holds the first and last label of each patch's text
-        coordinates. Where those can't tell what a selection by label keeps,
-        the patch's labels are read from its file, without its data, once the
-        spool is used, with a warning saying how many files were read.
+        The index holds the smallest and largest label, in text order, of each
+        patch's text coordinates. Where those can't tell what a selection by
+        label keeps, the labels are read from the patch's file, without its
+        data, once the spool is used, with a warning saying how many files
+        were read.
 
         Examples
         --------
