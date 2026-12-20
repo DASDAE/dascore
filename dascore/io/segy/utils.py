@@ -329,6 +329,15 @@ def _get_segy_compatible_patch(spool, round_error_max=3e-9):
         raise InvalidSpoolError(msg)
     patch = spool[0]
     dims = set(patch.dims)
+    for dim in dims - {"time"}:
+        if (coord := patch.get_coord(dim)).dtype.kind == "U":
+            msg = (
+                f"SEG-Y numbers its traces, so it cannot store the text labels of "
+                f"{dim!r}. To write the traces without them, number them first: "
+                f"patch.update_coords(channel=({dim!r}, np.arange({len(coord)})))"
+            )
+            msg += "." if dim == "channel" else f".set_dims({dim}='channel')."
+            raise PatchError(msg)
     has_distance_or_channel = dims & {"distance", "channel"}
     if len(dims) != 2 or "time" not in dims or not has_distance_or_channel:
         msg = (

@@ -152,6 +152,24 @@ class TestSegyWrite:
         with pytest.raises(PatchError, match="Can only save 2D patches"):
             patch.io.write(tmp_path, "segy")
 
+    @pytest.mark.parametrize("dim", ["seed_id", "channel"])
+    def test_text_labels_raise(self, channel_patch, tmp_path, dim):
+        """Traces labelled by text are refused, and the fix named writes them."""
+        pytest.importorskip("segyio")
+        path = tmp_path / "labelled.segy"
+        count = len(channel_patch.get_coord("channel"))
+        labels = np.array([f"UU.{x}..HHZ" for x in range(count)])
+        patch = channel_patch.rename_coords(channel=dim).update_coords(**{dim: labels})
+        if dim == "seed_id":
+            patch = patch.update_coords(channel=(dim, np.full(count, "HHZ")))
+        with pytest.raises(PatchError, match="numbers its traces") as info:
+            patch.io.write(path, "segy")
+        fix = str(info.value).split("number them first: ")[1].removesuffix(".")
+        eval(fix, {"patch": patch, "np": np}).io.write(path, "segy")
+        out = dc.read(path)[0].transpose(*channel_patch.dims)
+        assert np.allclose(out.data, channel_patch.data)
+        assert np.array_equal(out.get_array("channel"), np.arange(count))
+
     def test_multi_patch_spool_raises(self, random_spool, tmp_path):
         """Spools with more than one patch cant be written."""
         pytest.importorskip("segyio")

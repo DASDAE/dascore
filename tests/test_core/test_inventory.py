@@ -1009,6 +1009,14 @@ class TestAcquisition:
         acq = inv.Acquisition(code="RAW", distance_map=dmap)
         assert np.isclose(acq.channel_to_distance([5])[0], 110.0)
 
+    @pytest.mark.parametrize("codes", [["HHZ"], ["001", "002"]])
+    def test_text_channels_refused(self, codes):
+        """A channel code is no position along the fiber, even one of digits."""
+        dmap = inv.DistanceMap(channel=(0.0, 10.0), optical_distance=(100.0, 120.0))
+        acq = inv.Acquisition(code="RAW", distance_map=dmap)
+        with pytest.raises(InvalidInventoryError, match="these values are text"):
+            acq.channel_to_distance(codes)
+
     def test_no_map_raises(self):
         """An acquisition with no map places no channels."""
         acq = inv.Acquisition(code="RAW")
