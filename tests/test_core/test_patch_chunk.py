@@ -6516,6 +6516,62 @@ class TestChunkTextDistance:
         assert patch.shape == (3, 2 * text_spool[0].shape[1])
 
 
+class TestTextWidths:
+    """Patches of equal text labels join, however wide the labels are stored."""
+
+    @pytest.fixture(scope="class", params=["dimension", "rider"])
+    def patches(self, request):
+        """Two patches of two stations, one cut from a patch of a longer name."""
+
+        def _patch(names, start):
+            coords = {"time": np.arange(4.0) + start, "station": names}
+            if rides := request.param == "rider":
+                coords |= {"row": np.arange(len(names)), "station": ("row", names)}
+            data = np.full((len(names), 4), start + 1.0)
+            dims = ("row" if rides else "station", "time")
+            return dc.Patch(data, coords=coords, dims=dims)
+
+        long = _patch(np.array(["AR", "BZ", "LONG"]), 0)
+        return long.select(**{long.dims[0]: (0, 2)}, samples=True), _patch(
+            np.array(["AR", "BZ"], dtype="<U9"), 4
+        )
+
+    @pytest.fixture(scope="class", params=["memory", "directory"])
+    def spool(self, request, patches, tmp_path_factory):
+        """The two in memory, or in a file each."""
+        if request.param == "memory":
+            return dc.spool(list(patches))
+        path = tmp_path_factory.mktemp("text_widths")
+        for num, patch in enumerate(patches):
+            patch.io.write(path / f"{num}.h5", "dasdae")
+        return dc.spool(path).update(progress=None)
+
+    @pytest.mark.parametrize("method", ["chunk", "concatenate"])
+    def test_join(self, spool, method):
+        """Both plans make one patch."""
+        (patch,) = getattr(spool, method)(time=None)
+        assert patch.shape == (2, 8)
+        assert patch.get_array("station").tolist() == ["AR", "BZ"]
+        assert patch.data[0].tolist() == [1.0] * 4 + [5.0] * 4
+
+    def test_coverage(self, spool):
+        """Reports see one group."""
+        assert len(spool.get_coverage()) == 1
+
+    def test_stack(self, spool):
+        """Stacking leaves neither out."""
+        assert (spool.stack(dim_vary="time").data == 6).all()
+
+    def test_patches(self, patches, spool):
+        """Patches of equal labels are equal and add, read from files or not."""
+        first, second = patches
+        second = second.update_coords(time=first.get_coord("time"))
+        assert (first + second).data.tolist() == [[6.0] * 4] * 2
+        assert first.equals(second.new(data=first.data))
+        stations = [x.get_coord("station") for x in (*patches, *spool)]
+        assert all(x == stations[0] for x in stations)
+
+
 class TestChunkZeroStep:
     """A one-sample coordinate with a zero step keeps the step through a merge."""
 

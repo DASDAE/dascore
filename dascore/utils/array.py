@@ -140,15 +140,15 @@ def _is_text_coercible_array(data: Any) -> bool:
 
 
 def _coerce_text_array(data: ArrayLike) -> np.ndarray:
-    """Normalize text-coercible arrays to unicode numpy arrays."""
+    """Normalize text-coercible arrays to unicode, as wide as the longest label."""
     array = np.asarray(data)
     if not _is_text_coercible_array(array):
         msg = "CoordString requires string-like data."
         raise ValueError(msg)
-    if array.dtype.kind == "U":
-        return array.astype(array.dtype, copy=False)
-    if not array.size:
-        return np.empty(array.shape, dtype=f"U{array.dtype.itemsize}")
+    if array.dtype.kind == "U" or not array.size:
+        # equal labels are one dtype, whatever array they were cut from
+        width = np.char.str_len(array).max(initial=1) if array.size else 1
+        return array.astype(f"U{width}", copy=False)
     flat = array.reshape(-1)
     decoded = []
     for value in flat:
