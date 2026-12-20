@@ -118,6 +118,7 @@ from dascore.utils._chunk_plan import (
     _precision,
     _resolve_group_attrs,
     _structural,
+    _value_family,
     build_chunk_plan,
     build_concat_plan,
     build_coverage_frame,
@@ -3441,7 +3442,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         Each window is cut from the sources it reaches and joined across
         them as [`chunk`](`dascore.Spool.chunk`) joins, along every
-        dimension, so a gap leaves labelled fragments. Windows are either
+        dimension except those holding text, so a gap leaves labelled
+        fragments. Patches with different text labels stay apart. Windows are either
         `(n, 2)` arrays (`time=windows`, in the forms
         [Spool Chunking](`dascore/docs/notes/spool_chunking.qmd`) lists),
         or the features of an annotation set, lone rows included, cut to
@@ -3526,6 +3528,17 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             if not asks:  # every window bounds a dim these patches lack, or none
                 continue
             part = self._restrict_to_rows(rows)
+            # text has no order to join along: as in chunk, only pieces with
+            # the same labels can join
+            asked_dims = {x for i in asks for x in windows[i]}
+            texts = [
+                x
+                for x in have
+                if x not in asked_dims
+                and (part._df[f"{x}_min"].map(_value_family) == "text").any()
+            ]
+            have = [x for x in have if x not in texts]
+            same = [f"_{x}_def_key" for x in texts]
             # the pieces' first dim is the one with the most distinct starts
             # (ties: the one most windows bound); merges then join every dim
             split = {x: part._df[f"{x}_min"].nunique() for x in have}
@@ -3539,7 +3552,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             }
             source_rows, working = part._plan_frames(main, *others)
             joins = {"tolerance": tolerance, "max_shift": max_shift}
-            owning = joins | {"conflict": conflict, "others": others}
+            owning = joins | {"conflict": conflict, "others": others, "same": same}
             working = working.drop(columns=list(kinds), errors="ignore")  # replaced
             plan = window_plan(working, arrays, part._catalog, source_rows, owning)
             if plan.outputs.empty:
@@ -3564,6 +3577,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                     source_rows, frame = out._plan_frames(dim)
                 # only pieces of one window alike on every other dim can join
                 alike = [f"{x}_{y}" for x in have if x != dim for y in ("min", "max")]
+                alike += same
                 many = frame[[*labels, *alike]].astype(object).duplicated(keep=False)
                 if not many.any():
                     if out is None:

@@ -5310,7 +5310,7 @@ def _owned(df, same, name, req, pos, join, spans):
             sets.setdefault((rows, spans[window]), []).append(window)
     # rows overlap only where alike on every other dim, as in chunk's cells
     alike = [f"{x}_{y}" for x in join["others"] for y in ("min", "max")]
-    group = [*_resolve_group_attrs(None, df.columns), *alike]
+    group = [*_resolve_group_attrs(None, df.columns), *alike, *join["same"]]
     for (rows, spanned), windows in sets.items():  # max_shift if bounding `name`
         shift = None if spanned else join["max_shift"]
         sub = same.iloc[list(rows)].sort_values(f"{name}_min")
@@ -5341,9 +5341,10 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
     source order); bounds are inclusive, and a window open at both ends spans
     its dim, keeping rows lacking it. The rows' coordinates in `catalog`,
     found by ``sources`` (else the rows), name the samples kept. With
-    ``join`` (cut's `max_shift`, `conflict` and other dims), what a window's
-    earlier rows hold is theirs (`_owned`). Windows and rows pair in array
-    operations, never a window at a time; the first dim is the plan's.
+    ``join`` (cut's `max_shift`, `conflict`, other dims, and the columns which
+    must be the same to join), what a window's earlier rows hold is theirs
+    (`_owned`). Windows and rows pair in array operations, never a window at a
+    time; the first dim is the plan's.
     """
     df = _drop_patch_local_empty(_ensure_patch_row(df)).reset_index(drop=True)
     for x in list(windows) if len(windows) > 1 else ():  # beside another window
