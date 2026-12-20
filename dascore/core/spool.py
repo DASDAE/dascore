@@ -1328,12 +1328,12 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         Can be used to specify dimension ranges, labels of text coordinates,
         or glob matches on string attributes, read as SQLite's GLOB reads
-        them. Bare keyword
-        names resolve against attributes first, then coordinates; unknown
-        names raise. ``source_path`` selects like a string attribute,
-        matched against the ``source_path`` column of ``get_contents()``
-        (relative to the directory for a directory spool, normalised for
-        other spools); check that column for the exact spelling.
+        them. Bare keyword names resolve against attributes first, then
+        coordinates; unknown names raise. ``source_path`` selects like a
+        string attribute, matched against the ``source_path`` column of
+        ``get_contents()`` (relative to the directory for a directory spool,
+        normalised for other spools); check that column for the exact
+        spelling.
 
         Parameters
         ----------
