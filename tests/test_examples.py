@@ -194,6 +194,17 @@ class TestSpoolToDirectory:
         (path,) = tmp_path.iterdir()
         assert np.array_equal(dc.read(path)[0].data, random_patch.data + 2)
 
+    def test_one_file_of_two_names_raises(self, tmp_path):
+        """Names which reach one file, as by case or a link, are one name."""
+        spool = dc.get_example_spool("random_das")
+        names = [x.get_patch_name() for x in spool]
+        first, last = (tmp_path / f"{names[x]}.hdf5" for x in (0, -1))
+        first.touch()
+        last.hardlink_to(first)
+        with pytest.raises(InvalidSpoolError, match="Patches 0 and 2 "):
+            dc.examples.spool_to_directory(spool, tmp_path)
+        assert dc.read(first)[0].equals(spool[0])
+
 
 class TestRandomSpool:
     """The knobs on the random spool example."""

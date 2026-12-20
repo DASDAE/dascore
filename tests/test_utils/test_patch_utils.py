@@ -1131,7 +1131,25 @@ class TestTextDimNames:
         assert len(set(names)) == len(groups)
         assert all(x.isascii() and x.isprintable() for x in names)
         assert not any(set(x) & set('<>:"/\\|?*') for x in names)
-        assert max(len(x) for x in names) < 200
+
+    def test_long_names_are_files(self, tmp_path):
+        """Long attributes and labels give distinct names which files can have."""
+        patches = [
+            self._patch([label], acquisition_key="A.B..C", tag=tag)
+            for label in ("L" * 100, "L" * 99 + "M", "a")
+            for tag in ("r" * 100, "\xe9" * 100, "\xe9" * 99 + "e")
+        ]
+        names = [x.get_patch_name() for x in patches]
+        assert max(len(x.encode()) for x in names) <= 200
+        assert all(x.startswith("DAS__A.B..C__") for x in names)
+        assert all(x.endswith(f"__{self._ENDS}") for x in names)
+        dc.examples.spool_to_directory(dc.spool(patches), tmp_path / "files")
+        assert len(list((tmp_path / "files").iterdir())) == len(patches)
+        # An ordinary name is not cut, and one without labels never is.
+        assert "!" not in names[-3]
+        long = self._patch(["a"], tag="\xe9" * 100).rename_coords(dim_0="distance")
+        plain = long.update_coords(distance=np.array([1.0])).get_patch_name()
+        assert len(plain.encode()) > 200
 
     def test_spool_and_patch_agree(self, tmp_path):
         """An index, a planned spool and the patches they load name alike."""

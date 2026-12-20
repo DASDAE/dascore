@@ -3348,15 +3348,31 @@ class TestStringCoords:
         with pytest.raises(CoordError, match=r"range selection\. Pass a label"):
             string_coord.select(value)
 
-    @pytest.mark.parametrize("value", [1, 1.5, np.array([0, 1]), np.datetime64(1, "s")])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            *(1, 1.5, np.datetime64(1, "s"), np.array([0, 1])),
+            *(np.array([1], object), np.array(["alpha", 2.0], object)),
+        ],
+        ids=repr,
+    )
     def test_number_raises(self, string_coord, value):
         """A number equals no label, so it raises rather than select nothing."""
         with pytest.raises(CoordError, match=r"selection by number\. Pass a label"):
             string_coord.select(value)
 
-    def test_empty_array_selects_nothing(self, string_coord):
+    @pytest.mark.parametrize("dtype", [float, object])
+    def test_empty_array_selects_nothing(self, string_coord, dtype):
         """An empty array of labels, whatever its dtype, selects no label."""
-        assert not string_coord.select(np.array([]))[0].size
+        assert not string_coord.select(np.array([], dtype))[0].size
+
+    def test_object_array_of_labels(self, string_coord):
+        """Labels held as objects select, and a missing one selects nothing."""
+        labels = np.array(["beta", None, np.nan], object)
+        assert string_coord.select(labels)[0].values.tolist() == ["beta"]
+        positions = np.array([1])
+        out, _ = string_coord.select(positions, samples=True)
+        assert out.values.tolist() == ["beta"]
 
     def test_sample_select(self, string_coord):
         """Sample-based selection should still work."""

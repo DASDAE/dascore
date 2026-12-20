@@ -775,23 +775,27 @@ def spool_to_directory(spool, path=None, file_format="DASDAE", extension="hdf5")
         The file extension given to each saved file.
     """
     path = Path(tempfile.mkdtemp() if path is None else path)
-    written = []
+
+    def get_file_id(path):
+        """Return what `os.path.samefile` compares, to look files up by."""
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino
+
+    written = {}  # which patch each file written here holds
     for num, patch in enumerate(spool):
         name = get_patch_names(patch).iloc[0]
         out_path = path / (f"{name}.{extension}")
         # A file from an earlier call may be replaced, one from this call not;
         # some file systems ignore case, so the file is asked, not its name.
-        if out_path.exists():
-            for other, earlier in enumerate(written):
-                if out_path.samefile(earlier):
-                    msg = (
-                        f"Patches {other} and {num} of the spool are both named "
-                        f"{name!r}, so writing each to a file of its own would "
-                        "lose one. dc.write puts the whole spool in one file."
-                    )
-                    raise InvalidSpoolError(msg)
+        if out_path.exists() and (file_id := get_file_id(out_path)) in written:
+            msg = (
+                f"Patches {written[file_id]} and {num} of the spool are both named "
+                f"{name!r}, so writing each to a file of its own would lose one. "
+                "dc.write puts the whole spool in one file."
+            )
+            raise InvalidSpoolError(msg)
         patch.io.write(out_path, file_format=file_format)
-        written.append(out_path)
+        written[get_file_id(out_path)] = num
     return path
 
 

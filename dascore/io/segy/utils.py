@@ -331,10 +331,11 @@ def _get_segy_compatible_patch(spool, round_error_max=3e-9):
     dims = set(patch.dims)
     for dim in dims - {"time"}:
         if (coord := patch.get_coord(dim)).dtype.kind == "U":
+            numbers = f"dc.get_coord(start=0, step=1, shape={len(coord)})"
             msg = (
                 f"SEG-Y numbers its traces, so it cannot store the text labels of "
                 f"{dim!r}. To write the traces without them, number them first: "
-                f"patch.update_coords(channel=({dim!r}, np.arange({len(coord)})))"
+                f"patch.update_coords(channel=({dim!r}, {numbers}))"
             )
             msg += "." if dim == "channel" else f".set_dims({dim}='channel')."
             raise PatchError(msg)

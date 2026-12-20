@@ -4114,7 +4114,13 @@ class CoordString(_CoordModel, BaseStringCoord):
     def _select_by_value_array(self, array):
         """Select by labels; a number equals none, so it raises."""
         array = np.asarray(array)
-        if array.size and array.dtype.kind in "biufcmM":
+        numbers = array.size and array.dtype.kind in "biufcmM"
+        if array.dtype.kind == "O":  # a null is a missing label, not a number
+            numbers = any(
+                not isinstance(x, str | bytes) and not pd.isnull(x)
+                for x in array.ravel()
+            )
+        if numbers:
             _raise_string_coord_error(f"selection by number. {_TEXT_SELECTORS}")
         return super()._select_by_value_array(array)
 

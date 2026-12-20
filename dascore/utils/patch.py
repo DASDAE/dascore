@@ -728,9 +728,9 @@ def get_start_stop_step(patch: PatchType, dim):
     return start, stop, step
 
 
-# Longer labels are cut, and told apart by a digest, as file systems allow a
-# name of 255 bytes.
-_MAX_LABEL_FIELD = 100
+# File systems allow a name of 255 bytes; the rest is for an extension, and for
+# what a writer adds to it while it works.
+_MAX_NAME_BYTES = 200
 
 
 def _text_field(text: str) -> str:
@@ -742,6 +742,17 @@ def _text_field(text: str) -> str:
     """
     quoted = quote(text, safe="")
     return re.sub(r"~|^_|_(?=_|$)", lambda x: f"%{ord(x[0]):02X}", quoted)
+
+
+def _shorten(name: str) -> str:
+    """Cut the middle of a name too long for a file, leaving a digest of it all."""
+    data = name.encode()
+    if len(data) <= _MAX_NAME_BYTES:
+        return name
+    middle = f"!{hashlib.sha256(data).hexdigest()[:16]}!".encode()
+    tail = data[-42:]  # both ends of time, by default
+    out = data[: _MAX_NAME_BYTES - len(middle) - len(tail)] + middle + tail
+    return out.decode(errors="ignore")
 
 
 def _end_field(value) -> str:
@@ -779,13 +790,9 @@ def _text_dim_names(df, prefix, attrs, coords, sep) -> dict[int, str]:
                 labels.append("~".join(dict.fromkeys(pair)))
         if not labels:
             continue
-        field = ",".join(labels)
-        if len(field) > _MAX_LABEL_FIELD:
-            digest = hashlib.sha256(field.encode()).hexdigest()[:16]
-            field = f"{field[: _MAX_LABEL_FIELD - 17]}!{digest}"
         stated = [str(row[x]) for x in attrs if not _is_missing(row.get(x))]
-        fields = [prefix, *stated, field, *(_end_field(row.get(x)) for x in ends)]
-        out[num] = sep.join(fields)
+        times = [_end_field(row.get(x)) for x in ends]
+        out[num] = _shorten(sep.join([prefix, *stated, ",".join(labels), *times]))
     return out
 
 
@@ -833,8 +840,8 @@ def get_patch_names(
     labels in the order of text, as in
     ``DAS__UU.AR.01.HHE~UU.AR.01.HHZ__<start>__<end>``. Attributes left blank
     are then skipped. Characters a file name can't hold are written as in a
-    URL, ``%2F`` for a slash, and a long field of labels is cut and ends in a
-    digest of all of it.
+    URL, ``%2F`` for a slash, and a name of more than 200 bytes is cut in the
+    middle, around a digest of all of it.
 
     There are two special cases where the default logic is overwritten.
     The first one, is when a column called "name" already exists. This
