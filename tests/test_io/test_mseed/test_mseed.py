@@ -213,7 +213,7 @@ class TestReadWork:
 
     def test_passes_for_a_chunked_window(self, tmp_path, passes):
         """
-        A file takes a pass to be described, and one more if the window is in it.
+        A file takes a pass to be described, and two more if the window is in it.
 
         A performance guard: more passes give the same patch, only slower.
         """
@@ -230,40 +230,44 @@ class TestReadWork:
         whole = chunked[0]
         passes.clear()
         patch = window[0]
-        assert sorted(passes) == ["0.mseed", "1.mseed", "1.mseed", "2.mseed"]
+        assert sorted(passes) == ["0.mseed", *["1.mseed"] * 3, "2.mseed"]
         assert patch.equals(whole.select(time=(13, 16), samples=True))
         np.testing.assert_array_equal(patch.data, [[13, 14, 15]])
 
-    @pytest.mark.parametrize("rows, count", [((0, 2), 1), ((1, 2), 2)])
-    def test_array_passes(self, tmp_path, passes, rows, count):
-        """A window of every row is decoded in the pass which finds its records."""
-        sources = ["FDSN:XX_00000__H_S_F", "FDSN:XX_00001__H_S_F"]
-        path = _write_mseed(tmp_path / "two.mseed", source_ids=sources)
-        (meta,) = MSeedV3().get_metadata(path)
-        passes.clear()
-        data = MSeedV3().read_array(path, (rows, (4, 6)), meta._source.key)
-        assert len(passes) == count
-        expected = np.array([[4, 5], [104, 105]])[slice(*rows)]
-        np.testing.assert_array_equal(data, expected)
+    @pytest.mark.parametrize("rate", [10.0, 20.0])
+    def test_file_replaced_after_its_header_pass(self, tmp_path, monkeypatch, rate):
+        """
+        Another station's samples never come under the labels of the old file.
 
-    def test_damaged_record_of_another_group(self, monkeypatch):
-        """Only a damaged record of the group asked for stops the window."""
-        records = [
-            _MiniSeedRecord(),
-            _MiniSeedRecord(starttime=300_000_000),
-            _MiniSeedRecord(starttime=350_000_000, fail_unpack=True),
-            _MiniSeedRecord(starttime=400_000_000, samprate=20, fail_unpack=True),
-        ]
-        pymseed = _pymseed_for_records(records)
-        monkeypatch.setattr(mseed_core, "optional_import", lambda name: pymseed)
-        reader = MSeedV3()
-        good, *damaged = (x._source.key for x in reader.get_metadata("unused"))
-        data = reader.read_array("unused", ((0, 1), (4, 6)), good)
-        np.testing.assert_array_equal(data, [[1, 2]])
-        assert len(damaged) == 2
-        for key in damaged:
-            with pytest.raises(AssertionError, match="should not unpack"):
-                reader.read_array("unused", ((0, 1), (0, 3)), key)
+        At the same rate the new file has an array of the same key, which
+        doesn't name the station. Fault injection (rule B): nothing else
+        replaces a file between the pass which describes it and the next.
+        """
+        pymseed = pytest.importorskip("pymseed")
+        original = pymseed.MS3Record.from_file
+        path, other = tmp_path / "data.mseed", tmp_path / "other"
+        _write_mseed(path, source_ids=["FDSN:XX_00000__H_S_F"])
+        _write_mseed(
+            other,
+            source_ids=["FDSN:XX_00001__H_S_F"],
+            sample_rates=[rate],
+            data_samples=[np.arange(100, 110, dtype=np.int32)],
+        )
+
+        def from_file(name, **kwargs):
+            yield from original(name, **kwargs)
+            if other.exists():
+                other.replace(path)
+
+        window = dc.spool(path).chunk(time=None).select(time=(2, 5), samples=True)
+        assert len(window) == 1
+        monkeypatch.setattr(pymseed.MS3Record, "from_file", from_file)
+        patch = window[0]
+        assert not other.exists()
+        (new,) = dc.read(path)
+        expected = new.select(time=(0.2, 0.4), relative=True)
+        assert new.get_array("station").tolist() == ["00001"]
+        assert patch.equals(expected, only_required_attrs=True)
 
     @pytest.mark.parametrize("rate", [10, 1024])
     @pytest.mark.parametrize("array_only", [False, True])

@@ -33,9 +33,7 @@ https://geofon.gfz.de/redmine/projects/redmine/wiki/DAS.
 
 from __future__ import annotations
 
-import sys
 from collections import defaultdict
-from contextlib import suppress
 from dataclasses import dataclass
 
 import numpy as np
@@ -44,7 +42,7 @@ import dascore as dc
 from dascore.constants import snap_type, windows_type
 from dascore.exceptions import InvalidFiberFileError
 from dascore.io import FiberIO
-from dascore.io.utils import resolve_keyed_source, windows_to_slices
+from dascore.io.utils import resolve_keyed_source
 from dascore.utils.io import BinaryReader, LocalPath
 from dascore.utils.misc import optional_import
 
@@ -53,8 +51,6 @@ from .utils import (
     _can_merge_summaries,
     _coalesce_source_traces,
     _detect_format,
-    _duration_ns,
-    _get_group_key,
     _group_segments,
     _header_fields,
     _merge_summaries,
@@ -72,65 +68,14 @@ class _ReadSummary(_TraceSummary):
     records: list[int]
 
 
-def _samples_of(record, header: _ReadSummary) -> np.ndarray:
-    """Decode a record, whose array is good until the next record is read."""
-    record.unpack_data()
-    data = np.asarray(record.np_datasamples)
-    if data.shape != (header.sample_count,) or data.dtype != np.dtype(header.dtype):
-        raise InvalidFiberFileError(
-            "MiniSEED decoded segments have the wrong shape or dtype."
+def _scan_read_records(resource, pymseed):
+    """Keep record membership while applying the scanner's grouping rules."""
+    headers = [
+        _ReadSummary(**_header_fields(record, pymseed), records=[index])
+        for index, record in enumerate(
+            pymseed.MS3Record.from_file(str(resource), unpack_data=False)
         )
-    return data
-
-
-def _expected_records(key: str, windows):
-    """
-    Return a test for the records a window reads, as its group's key tells them.
-
-    The key states the codes, rate and start of the group, but not the order of
-    its rows. So the test fails from the first source more than the window has
-    rows, and a window which leaves rows out may need a second pass.
-    """
-    try:
-        codes, start, rate, count = key.rsplit(":", 3)
-        rows, time = windows_to_slices(windows, (sys.maxsize, int(count)))
-        rate, start = float(rate), int(start)
-        first, last = (start + _duration_ns(rate, x) for x in (time.start, time.stop))
-    except ValueError:  # no key, or one which tells no times
-        return lambda _: False
-    matches, spare = {}, rows.stop - rows.start
-
-    def expected(header) -> bool:
-        nonlocal spare
-        if not header.sample_count or header.sample_rate != rate:
-            return False
-        if header.start_ns >= last or header.next_start_ns <= first:
-            return False
-        if (source := (header.source_id, header.format_version)) not in matches:
-            group = _source_patch_key(_get_group_key(header))
-            matches[source] = group.rsplit(":", 3)[0] == codes
-            spare -= matches[source]
-        return matches[source] and spare >= 0
-
-    return expected
-
-
-def _scan_read_records(resource, pymseed, expected=lambda _: False):
-    """
-    Keep record membership while applying the scanner's grouping rules.
-
-    Also returns the samples of the `expected` records, by their ordinals.
-    """
-    headers, decoded = [], {}
-    for index, record in enumerate(
-        pymseed.MS3Record.from_file(str(resource), unpack_data=False)
-    ):
-        header = _ReadSummary(**_header_fields(record, pymseed), records=[index])
-        headers.append(header)
-        if expected(header):
-            # A record which can't be decoded may not be one of the group's.
-            with suppress(Exception):
-                decoded[index] = _samples_of(record, header).copy()
+    ]
 
     def merge(pending, summary):
         pending.records.extend(summary.records)
@@ -145,7 +90,7 @@ def _scan_read_records(resource, pymseed, expected=lambda _: False):
         _source_patch_key(group): segments
         for group, segments in _group_segments(summaries)
     }
-    return headers, summaries, groups, decoded
+    return headers, summaries, groups
 
 
 class MSeedV2(FiberIO):
@@ -170,10 +115,10 @@ class MSeedV2(FiberIO):
         """Share one header scan across every logical patch in this read."""
         resource = manager.get_resource(LocalPath)
         pymseed = optional_import("pymseed")
-        headers, summaries, groups, _ = _scan_read_records(resource, pymseed)
+        headers, summaries, groups = _scan_read_records(resource, pymseed)
 
         def load(requests):
-            return self._read_arrays(resource, pymseed, headers, groups, requests, {})
+            return self._read_arrays(resource, pymseed, headers, groups, requests)
 
         return _metadata_from_summaries(summaries, snap), load
 
@@ -185,21 +130,15 @@ class MSeedV2(FiberIO):
     ) -> np.ndarray:
         """Decode one compatible MiniSEED group in channel/time order."""
         pymseed = optional_import("pymseed")
-        headers, _, groups, decoded = _scan_read_records(
-            resource, pymseed, _expected_records(key, windows)
-        )
+        headers, _, groups = _scan_read_records(resource, pymseed)
         (array,) = self._read_arrays(
-            resource, pymseed, headers, groups, [(windows, key)], decoded
+            resource, pymseed, headers, groups, [(windows, key)]
         )
         return array
 
     @staticmethod
-    def _read_arrays(resource, pymseed, headers, groups, requests, decoded):
-        """
-        Copy selected record slices directly into their final output arrays.
-
-        Records not already `decoded` are read in one more pass over the file.
-        """
+    def _read_arrays(resource, pymseed, headers, groups, requests):
+        """Copy selected record slices directly into their final output arrays."""
         arrays, copies = [], defaultdict(list)
         for windows, key in requests:
             selected, time, array = _allocate_rows(
@@ -220,10 +159,6 @@ class MSeedV2(FiberIO):
                             (slice(start - offset, stop - offset), target)
                         )
                     offset += count
-        for index in copies.keys() & decoded.keys():
-            for selection, target in copies.pop(index):
-                target[:] = decoded[index][selection]
-            del decoded[index]
         if copies:
             record_count = 0
             for index, record in enumerate(
@@ -245,7 +180,14 @@ class MSeedV2(FiberIO):
                     raise InvalidFiberFileError(
                         "MiniSEED decoded segments disagree with scanned headers."
                     )
-                data = _samples_of(record, header)
+                record.unpack_data()
+                data = np.asarray(record.np_datasamples)
+                if data.shape != (header.sample_count,) or data.dtype != np.dtype(
+                    header.dtype
+                ):
+                    raise InvalidFiberFileError(
+                        "MiniSEED decoded segments have the wrong shape or dtype."
+                    )
                 for selection, target in targets:
                     target[:] = data[selection]
             if copies or record_count != len(headers):
