@@ -366,7 +366,8 @@ class TestPlans:
                 view = spool.select(**selection)
                 loaded = dc.spool(self._in_order(view))
                 out, expected = (getattr(x, report)() for x in (view, loaded))
-                names = [x for x in expected if x in out]
+                names = sorted(expected)
+                assert sorted(out) == names
                 one, two = (
                     x[names].astype(str).sort_values(names).to_numpy().tolist()
                     for x in (out, expected)
@@ -524,7 +525,7 @@ class TestFilesRead:
         assert [x for x in record if "1 file" in str(x.message)] == list(record)
         assert len(record) == 1
 
-    def test_plans_share_what_is_read(self, tmp_path):
+    def test_plans_share_what_is_read(self, tmp_path, monkeypatch):
         """What a selection read is not read again by any plan of its view."""
         zones = ["a", "b", "b", "c", "a", "b", "b", "a"]
         coords = {"distance": np.arange(8.0) ** 2, "zone": ("distance", zones)}
@@ -534,14 +535,20 @@ class TestFilesRead:
         with pytest.warns(DASCoreWarning, match=f"'zone' {READS} 1 file"):
             assert len(view) == 1
         loaded = dc.spool([x.load() for x in view])
+
+        def scan(*args, **kwargs):
+            raise AssertionError("a plan read the coordinates again")
+
+        monkeypatch.setattr(dc, "scan_payloads", scan)
         with warnings.catch_warnings():
             warnings.simplefilter("error", DASCoreWarning)
             _assert_same(view.chunk(distance=None), loaded.chunk(distance=None))
             _assert_same(view.chunk(distance=9), loaded.chunk(distance=9))
             for report in ("get_gaps", "get_coverage"):
                 one, two = (getattr(x, report)("distance") for x in (view, loaded))
+                ends = ["distance_min", "distance_max"]
                 assert len(one) == len(two)
-                assert one["distance_min"].tolist() == two["distance_min"].tolist()
+                assert one[ends].to_numpy().tolist() == two[ends].to_numpy().tolist()
             assert view.load_coords().get_contents()["depth_max"].tolist() == [6]
             assert len(view.snap_coords("distance")) == 1
 
