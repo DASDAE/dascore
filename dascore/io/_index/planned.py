@@ -63,7 +63,7 @@ from dascore.io._index.ingest import (
     typed_value,
 )
 from dascore.io._index.schema import SOURCE_STAT_COLUMNS
-from dascore.io.core import FiberIO
+from dascore.io.core import FiberIO, _required_resource_type
 from dascore.units import convert_units, get_quantity
 from dascore.utils._chunk_plan import (
     _SOURCE_COLUMNS,
@@ -80,6 +80,8 @@ from dascore.utils._chunk_plan import (
 )
 from dascore.utils.attrs import _is_missing
 from dascore.utils.gaps import RunRecord
+from dascore.utils.hdf5 import H5Reader
+from dascore.utils.io import BinaryReader, LocalPath
 from dascore.utils.misc import is_range
 from dascore.utils.misc import stated_units as _stated_units
 from dascore.utils.patch import concatenate_planned
@@ -783,6 +785,22 @@ def _output_records(
     return records
 
 
+def _decoded_to_open(name: str) -> bool:
+    """
+    Whether describing a format's patches already reads their data.
+
+    Told by the resource its `get_metadata` asks for: one which is neither a
+    path nor a file handle of DASCore's holds what was decoded to make it.
+    """
+    try:
+        fiber_io = FiberIO.manager.get_fiberio(format=name)
+    except UnknownFiberFormatError:
+        return True
+    kind = _required_resource_type(fiber_io.get_metadata)
+    handles = (BinaryReader, H5Reader, LocalPath)
+    return hasattr(kind, "get_handle") and not issubclass(kind, handles)
+
+
 class PlanResolver(PatchResolver):
     """
     Assemble plan-output rows from their member source patches.
@@ -1164,13 +1182,17 @@ class PlanResolver(PatchResolver):
         The outputs made of local files alone, by plans which can leave them unread.
 
         Data in memory may be of any library, a remote file is reopened without
-        its store's options, and a snap reads all of what it is given.
+        its store's options, a file decoded to be opened would be decoded again
+        for its window, and a snap reads all of what it is given.
         """
         if self.merge_kwargs.get("snap") is not None:
             return frozenset()
         paths = self.member_rows["source_path"].map(_row_str)
         # live patches, plans and remote files are named by URIs
         held = (paths != "") & ~paths.str.contains("://", regex=False)
+        formats = self.member_rows["source_format"].map(_row_str)
+        decoded = [x for x in formats[held].unique() if _decoded_to_open(x)]
+        held &= ~formats.isin(decoded)
         if self.merge_kwargs.get("fill_value") is not None:
             # a fill loads what states no step, and then forgets its file
             held &= self.member_rows[f"{self.dim}_step"].notna()

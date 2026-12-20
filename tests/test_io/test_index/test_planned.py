@@ -885,27 +885,63 @@ class TestWindowedReads:
         self._assert_windowed(files, derive, reads, names=("history", "origin_id"))
 
     @pytest.mark.parametrize(
-        "second",
-        [{"dtype": "float64"}, {"dtype": "int16"}, {"data_units": "mm/s"}],
+        "second, join, labels, whole",
+        [
+            ({"dtype": "float64"}, "chunk", "number", False),
+            ({"dtype": "int16"}, "chunk", "number", False),
+            ({"dtype": "float64"}, "chunk", "text", True),
+            ({"dtype": "float64"}, "concatenate", "number", True),
+            ({"data_units": "mm/s"}, "chunk", "number", True),
+        ],
         ids=str,
     )
-    def test_members_which_differ(self, tmp_path, second):
+    def test_members_which_differ(self, tmp_path, reads, second, join, labels, whole):
         """
-        Members joined by their values load as they always have.
+        Members of different dtypes or units are read whole to be joined.
 
-        No fallback is reported or refused, as these data are not lazy.
+        Not those `chunk` merges from the index alone, which holds no text
+        labels. No fallback is reported or refused, as the data are not lazy.
         """
         first = {"data_units": "m/s"} if "data_units" in second else {}
         parts = [self._part(0, 0, **first), self._part(0, 1, **second)]
+        if labels == "number":
+            parts = [x.update_coords(seed_id=np.arange(3)) for x in parts]
         files = self._in_files(parts, tmp_path)
 
         def derive(spool):
-            joined = spool.chunk(time=None, conflict="keep_first")
+            joined = getattr(spool, join)(time=None, conflict="keep_first")
             return joined.select(time=(_at(45), _at(55)))[0]
 
-        names = ("history", "origin_id")
+        expected = derive(dc.spool(list(files)))
+        reads.clear()
         with config_context(numpy_fallback="raise"):
-            self._assert_same(derive(files), derive(dc.spool(list(files))), names)
+            out = derive(files)
+        assert sum(reads) == (300 if whole else out.data.size)
+        # The index holds no history to give what is merged from it.
+        names = ("history", "origin_id") if whole else ("origin_id",)
+        self._assert_same(out, expected, names)
+
+    def test_decoded_to_open(self, tmp_path, monkeypatch):
+        """A pickle, decoded to learn what it holds, isn't decoded again."""
+        loads, load = [], pickle.load
+        parts = [self._part(0, number) for number in range(2)]
+
+        def counted(stream):
+            loads.append(stream)
+            return load(stream)
+
+        def derive(spool):
+            return spool.chunk(time=None).select(time=(_at(10), _at(19)))[0]
+
+        with config_context(allow_pickle_format=True):
+            for number, patch in enumerate(parts):
+                patch.io.write(tmp_path / f"{number}.pkl", "pickle")
+            files = dc.spool(tmp_path).update(progress=None)
+            expected = derive(dc.spool(list(files)))
+            monkeypatch.setattr(pickle, "load", counted)
+            out = derive(files)
+        assert len(loads) == len(parts)
+        self._assert_same(out, expected)
 
     def test_beside_memory(self, files, tmp_path):
         """An output with a patch in memory joins it to the files' samples."""
