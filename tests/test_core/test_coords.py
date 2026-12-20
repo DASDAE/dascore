@@ -3601,6 +3601,39 @@ class TestStringCoordUtilities:
         assert out.dtype.kind == "U"
         assert np.array_equal(out, np.array(["a", "bb"]))
 
+    @pytest.mark.parametrize("dtype", ["<U9", ">U2", ">U9", "S9", object])
+    def test_equal_however_stored(self, dtype):
+        """Equal labels are one coordinate, however wide or ordered their bytes."""
+        labels = np.array([["AR", "BZ"], ["C", ""]])
+        coord, other = get_coord(data=labels), get_coord(data=labels.astype(dtype))
+        assert other == coord and other.data_id == coord.data_id
+        assert other.dtype == coord.dtype == labels.dtype
+        assert other.values.tolist() == labels.tolist()
+
+    @pytest.mark.parametrize("label", ["AR\0", b"AR\0"])
+    def test_null_padded_objects(self, label):
+        """Labels padded with nulls, as in some files, are the labels alone."""
+        coord = get_coord(data=np.array([label, "BZ"], dtype=object))
+        expected = get_coord(data=np.array(["AR", "BZ"]))
+        assert coord == expected
+        assert coord.data_id == coord.new().data_id == expected.data_id
+
+    def test_equal_once_selected(self):
+        """Labels left of longer ones are those labels, as is none of any."""
+        coord = get_coord(data=np.array(["AR", "BZ", "LONG"]))
+        for out, expected in (
+            (coord[:2], ["AR", "BZ"]),
+            (coord.select(["AR", "BZ"])[0], ["AR", "BZ"]),
+            (coord.select("none")[0], np.array([], dtype=str)),
+        ):
+            expected = get_coord(data=np.array(expected))
+            assert out == expected and out.data_id == expected.data_id
+
+    def test_natural_width_is_not_copied(self):
+        """Labels stored as wide as the longest are held as they are."""
+        labels = np.array(["AR", "BZ"])
+        assert np.shares_memory(get_coord(data=labels).values, labels)
+
     def test_get_coord_rejects_mixed_object_string_arrays(self):
         """Mixed object arrays should stay generic arrays, not text."""
         data = np.array([*(str(i) for i in range(20)), 21], dtype=object)

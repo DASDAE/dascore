@@ -140,23 +140,22 @@ def _is_text_coercible_array(data: Any) -> bool:
 
 
 def _coerce_text_array(data: ArrayLike) -> np.ndarray:
-    """Normalize text-coercible arrays to unicode numpy arrays."""
+    """Normalize text-coercible arrays to unicode, as wide as the longest label."""
     array = np.asarray(data)
     if not _is_text_coercible_array(array):
         msg = "CoordString requires string-like data."
         raise ValueError(msg)
-    if array.dtype.kind == "U":
-        return array.astype(array.dtype, copy=False)
-    if not array.size:
-        return np.empty(array.shape, dtype=f"U{array.dtype.itemsize}")
-    flat = array.reshape(-1)
-    decoded = []
-    for value in flat:
-        if isinstance(value, bytes | bytearray | np.bytes_):
-            decoded.append(bytes(value).decode("utf-8"))
-        else:
-            decoded.append(str(value))
-    return np.asarray(decoded, dtype="U").reshape(array.shape)
+    if array.dtype.kind != "U":
+        decoded = []
+        for value in array.reshape(-1):
+            if isinstance(value, bytes | bytearray | np.bytes_):
+                decoded.append(bytes(value).decode("utf-8"))
+            else:
+                decoded.append(str(value))
+        array = np.asarray(decoded, dtype="U").reshape(array.shape)
+    # equal labels are one dtype, whatever array they were cut from
+    width = np.char.str_len(array).max(initial=1)
+    return array.astype(f"U{width}", copy=False)
 
 
 def is_string_byte_serializable_array(data: ArrayLike) -> bool:

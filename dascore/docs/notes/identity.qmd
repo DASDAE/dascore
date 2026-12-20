@@ -59,7 +59,7 @@ A `data_id` is the best name available for an object, and there are two grades.
 
 A **strong** ID is a hash of content. Coordinates always have one: a range hashes its start, stop, step and units, never its materialized values, and an array coordinate hashes the values it holds in memory. A strong ID needs nothing beside it.
 
-A coordinate is hashed exactly as it is written — in its own units and dtype — because that is what it selects with. Ten metres and a thousand centimetres cover the same fibre, but `select(distance=(0, 5))` cuts them differently, so they are two coordinates and two IDs.
+A coordinate is hashed exactly as it is written — in its own units and dtype — because that is what it selects with. Ten metres and a thousand centimetres cover the same fibre, but `select(distance=(0, 5))` cuts them differently, so they are two coordinates and two IDs. Text is selected by its labels, so they alone name it: an array of them is held as wide as the longest, whatever width it was stored with.
 
 ```{python}
 first = dc.get_coord(start=0, stop=10, step=1, units="m")
