@@ -504,3 +504,42 @@ class TestOtherPlans:
         _assert_labelled(patch)
         assert dict(zip(patch.dims, patch.shape)) == dict(leaf.sizes)
         np.testing.assert_array_equal(leaf["data"].values, patch.data)
+
+
+class TestKindsOfTime:
+    """Times whose step, kind or identity the index states in another way."""
+
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    def test_one_side_of_a_gap(self, store, verb):
+        """Times with a gap state no step until a selection leaves one side."""
+        near, far = (
+            dc.spool([_patch(_ticks(x, 50), distance) for x in (0, 1000)])
+            .concatenate(time=None)[0]
+            .new()
+            for distance in (NEAR, FAR)
+        )
+        view = store(near, far).select(time=_window(100, 400))
+        _assert_as_loaded(view, verb, 1, distance=None)
+
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    def test_dates_beside_numbers(self, store, verb):
+        """Patches timed by dates and by numbers join each with their kind."""
+        dated = [_patch(_ticks(0), x) for x in (NEAR, FAR)]
+        numbered = [x.update_coords(time=np.arange(100.0)) for x in dated]
+        view = store(*dated, *numbered).select(time=(20, 50), samples=True)
+        out, expected = (
+            list(getattr(x, verb)(distance=None)) for x in (view, dc.spool(list(view)))
+        )
+        assert [x.shape for x in out] == [(8, 30), (8, 30)]
+        kinds = {x.get_coord("time").dtype.kind for x in out}
+        assert kinds == {"M", "f"}
+        for patch in out:
+            assert any(patch.equals(x) for x in expected)
+
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    def test_samples_of_a_plan(self, store, verb):
+        """A plan of uneven times cut by samples states no identity, and joins."""
+        uneven = [_patch(UNEVEN[:40], x) for x in (NEAR, FAR)]
+        plan = store(*uneven).concatenate(time=None)
+        view = plan.select(time=(5, 20), samples=True)
+        _assert_as_loaded(view, verb, 1, distance=None)
