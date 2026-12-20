@@ -418,6 +418,69 @@ class TestExplicitCut:
         with pytest.raises(ParameterError, match="'station' need it to hold"):
             len(getattr(spool, method)(station=np.array([[0, 1]])))
 
+    @pytest.mark.parametrize("in_files", [False, True])
+    @pytest.mark.parametrize(
+        "held",
+        [
+            [("ABD", 0), ("ABD", 10)],
+            [("A", 0), ("A", 10), ("B", 0), ("B", 10)],
+            # the same first and last station, so the same range of labels
+            [("ABD", 0), ("ACD", 0), ("ABD", 10), ("ACD", 10)],
+            [("AB", 0), ("AB", 5)],
+            [("A", 0), ("A", 14), ("B", 0)],
+        ],
+        ids=["joined", "a station each", "same ends", "overlap", "gap"],
+    )
+    def test_beside_a_text_dimension(self, held, in_files, tmp_path):
+        """Stations are cut as they would be alone, never joined with others."""
+
+        def patch(number, names, first):
+            """Ten seconds of some stations, each sample told from the others."""
+            data = 1_000.0 * number + np.arange(10 * len(names)).reshape(-1, 10)
+            time = np.datetime64("2024-01-01") + np.arange(first, first + 10) * second
+            coords = {"station": list(names), "time": time}
+            return dc.Patch(data=data, dims=("station", "time"), coords=coords)
+
+        def content(spool):
+            """Each patch's stations, times, and data, in any order."""
+            arrays = [(x.get_array("time").tolist(), x.data.tolist()) for x in spool]
+            return sorted(zip([list(x.get_array("station")) for x in spool], arrays))
+
+        second = np.timedelta64(1_000_000_000, "ns")
+        patches = [patch(i, *x) for i, x in enumerate(held)]
+        spool = dc.spool(patches)
+        if in_files:
+            for num, one in enumerate(patches):
+                one.io.write(tmp_path / f"{num}.h5", "DASDAE")
+            spool = dc.spool(tmp_path).update(progress=None)
+        windows = np.array([[2, 5], [7, 16], [0, 30], [40, 50]]) * second
+        windows = np.datetime64("2024-01-01") + windows
+        expected = []
+        for names in sorted({x for x, _ in held}):
+            alone = [
+                x.update_coords(station=np.arange(len(names)))
+                for x, (y, _) in zip(patches, held)
+                if y == names
+            ]
+            cut = dc.spool(alone).cut(time=windows)
+            expected += [x.update_coords(station=list(names)) for x in cut]
+        assert expected
+        assert content(spool.cut(time=windows)) == content(expected)
+
+    def test_selected_beside_a_text_dimension(self):
+        """A selection by position leaves the stations of three dimensions apart."""
+        dims = ("station", "distance", "time")
+        coords = {"distance": [0.0, 1.0], "time": np.arange(4.0)}
+        patches = [
+            dc.Patch(np.full((1, 2, 4), i), coords | {"station": [x]}, dims)
+            for i, x in enumerate("AB")
+        ]
+        view = dc.spool(patches).select(station=(0, 1), samples=True)
+        out = view.cut(time=np.array([[0.0, 3.0]]))
+        got = sorted((x.get_array("station")[0], np.unique(x.data)[0]) for x in out)
+        assert got == [("A", 0), ("B", 1)]
+        assert {x.shape for x in out} == {(1, 2, 4)}
+
     def test_argument_validation_and_empty_requests(self):
         """Malformed windows and policy names fail before planning data."""
         spool = dc.spool(_patch(np.arange(10)))

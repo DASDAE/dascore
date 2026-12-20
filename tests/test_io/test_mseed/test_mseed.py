@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import io
+import os
 import tracemalloc
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -199,6 +201,80 @@ class TestReadWork:
         assert len(passes) == 2
         for patch in patches:
             np.testing.assert_array_equal(patch.data, np.arange(3)[None, :])
+
+    @pytest.fixture
+    def passes(self, monkeypatch):
+        """The name of the file each pass over a file reads."""
+        pymseed = pytest.importorskip("pymseed")
+        original, names = pymseed.MS3Record.from_file, []
+
+        def from_file(path, **kwargs):
+            names.append(Path(path).name)
+            return original(path, **kwargs)
+
+        monkeypatch.setattr(pymseed.MS3Record, "from_file", from_file)
+        return names
+
+    def test_passes_for_a_chunked_window(self, tmp_path, passes):
+        """
+        A file takes a pass to be described, and two more if the window is in it.
+
+        A performance guard: more passes give the same patch, only slower.
+        """
+        step = 100_000_000
+        for number in range(3):
+            _write_mseed(
+                tmp_path / f"{number}.mseed",
+                source_ids=["FDSN:XX_00000__H_S_F"],
+                starts=[number * 10 * step],
+                data_samples=[np.arange(10, dtype=np.int32) + number * 10],
+            )
+        chunked = dc.spool(tmp_path).update(progress=None).chunk(time=None)
+        window = chunked.select(time=(13, 16), samples=True)
+        whole = chunked[0]
+        passes.clear()
+        patch = window[0]
+        assert sorted(passes) == ["0.mseed", *["1.mseed"] * 3, "2.mseed"]
+        assert patch.equals(whole.select(time=(13, 16), samples=True))
+        np.testing.assert_array_equal(patch.data, [[13, 14, 15]])
+
+    @pytest.mark.parametrize("rate", [10.0, 20.0])
+    def test_file_replaced_after_its_header_pass(self, tmp_path, monkeypatch, rate):
+        """
+        Another station's samples never come under the labels of the old file.
+
+        At the same rate the new file has an array of the same key, which
+        doesn't name the station. Fault injection (rule B): nothing else
+        replaces a file between the pass which describes it and the next.
+        """
+        pymseed = pytest.importorskip("pymseed")
+        original, passes = pymseed.MS3Record.from_file, []
+        path, other = tmp_path / "data.mseed", tmp_path / "other"
+        _write_mseed(path, source_ids=["FDSN:XX_00000__H_S_F"])
+        _write_mseed(
+            other,
+            source_ids=["FDSN:XX_00001__H_S_F"],
+            sample_rates=[rate],
+            data_samples=[np.arange(100, 110, dtype=np.int32)],
+        )
+        # A coarse clock can give both files one time, and their sizes are equal.
+        os.utime(other, ns=(10**18, 10**18))
+
+        def from_file(name, **kwargs):
+            passes.append(name)
+            if len(passes) == 2:  # the first pass has closed the old file
+                other.replace(path)
+            return original(name, **kwargs)
+
+        window = dc.spool(path).chunk(time=None).select(time=(2, 5), samples=True)
+        assert len(window) == 1
+        monkeypatch.setattr(pymseed.MS3Record, "from_file", from_file)
+        patch = window[0]
+        assert not other.exists()
+        (new,) = dc.read(path)
+        expected = new.select(time=(0.2, 0.4), relative=True)
+        assert new.get_array("station").tolist() == ["00001"]
+        assert patch.equals(expected, only_required_attrs=True)
 
     @pytest.mark.parametrize("rate", [10, 1024])
     @pytest.mark.parametrize("array_only", [False, True])

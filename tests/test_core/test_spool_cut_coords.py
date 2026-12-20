@@ -83,16 +83,19 @@ def _assert_as_loaded(view, verb, number, **kwargs):
     assert sum(x.data.size for x in out) == sum(x.data.size for x in loaded)
 
 
-@pytest.fixture(params=["memory", "directory"])
+@pytest.fixture(params=["memory", "directory", "union"])
 def store(request, tmp_path):
-    """Serve patches from memory, or from a directory holding a file of each."""
+    """Serve patches from memory, from a file each, or the first beside files."""
 
     def _store(*patches):
-        if request.param == "memory":
-            return dc.spool(list(patches))
-        for num, patch in enumerate(patches):
+        held = {"memory": len(patches), "union": 1}.get(request.param, 0)
+        memory = dc.spool(list(patches[:held]))
+        if held == len(patches):
+            return memory
+        for num, patch in enumerate(patches[held:]):
             patch.io.write(tmp_path / f"{num}.h5", "DASDAE")
-        return dc.spool(tmp_path).update(progress=None)
+        files = dc.spool(tmp_path).update(progress=None)
+        return memory + files if held else files
 
     return _store
 
@@ -504,6 +507,62 @@ class TestOtherPlans:
         _assert_labelled(patch)
         assert dict(zip(patch.dims, patch.shape)) == dict(leaf.sizes)
         np.testing.assert_array_equal(leaf["data"].values, patch.data)
+
+
+class TestEqualSources:
+    """Equal sources cut alike join, wherever each of them is held."""
+
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    @pytest.mark.parametrize("rider", [[4, 5, 7, 9], [4.0, 5.0, 6.0, 7.0]])
+    @pytest.mark.parametrize(
+        "selection",
+        [
+            dict(distance=(1, 3), samples=True),
+            dict(distance=(1, 3)),
+            dict(distance=(1, 3), relative=True),
+            dict(depth=(1, 3), samples=True),
+            dict(depth=(5, 7)),
+            dict(depth=(1, -1), relative=True),
+        ],
+    )
+    def test_uneven_channels(self, store, verb, rider, selection):
+        """Uneven channels, or a rider on them, cut two patches alike."""
+        patches = [
+            _patch(_ticks(x), [0, 1, 3, 4]).update_coords(depth=("distance", rider))
+            for x in (0, 1000)
+        ]
+        _assert_as_loaded(store(*patches).select(**selection), verb, 1, time=None)
+
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    @pytest.mark.parametrize(
+        "selection",
+        [
+            dict(depth=(30, 90)),
+            dict(depth=(2, -2), relative=True),
+            dict(depth=(2, 12), samples=True),
+        ],
+    )
+    @pytest.mark.parametrize("rider", [UNEVEN[:16], 10.0 * np.arange(16)])
+    def test_patch_beside_a_plan(self, store, verb, rider, selection):
+        """A patch joins one planned from its parts, whose rider is unknown."""
+        whole, later = (
+            _patch(_ticks(x), np.arange(16.0), depth=("distance", rider))
+            for x in (0, 1000)
+        )
+        halves = [later.select(distance=x) for x in ((0, 7), (8, 15))]
+        spool = dc.spool([whole]) + store(*halves).chunk(distance=None)
+        _assert_as_loaded(spool.select(**selection), verb, 1, time=None)
+
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    def test_samples_of_other_riders(self, store, verb):
+        """Samples cut channels alike whatever rides them, so riders conflict."""
+        patches = [
+            _patch(_ticks(x), [0, 1, 3, 4]).update_coords(depth=("distance", depth))
+            for x, depth in ((0, [4, 5, 7, 9]), (1000, [1, 2, 7, 8]))
+        ]
+        view = store(*patches).select(depth=(1, 3), samples=True)
+        with pytest.raises(CoordMergeError, match="depth"):
+            list(getattr(view, verb)(time=None))
 
 
 class TestKindsOfTime:

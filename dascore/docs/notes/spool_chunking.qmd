@@ -41,6 +41,8 @@ assert all(p.shape[p.get_axis("distance")] <= 100 for p in chained)
 
 Plans are deterministic: the same spool gives the same plan whatever its row order. Members marked `_modified=False` load whole, skipping per-patch selection.
 
+A window of an output, taken by a later `select` or `chunk`, reads only the samples it keeps, or in MiniSEED the records which hold them. The output is first put together without its data, so the window's labels, attributes and ids are those it has in the whole output, and then cut. Outputs are still loaded whole if a member is in memory, is remote, is in a file which changed since it was indexed, or is in one which is decoded to learn what it holds (a pickle), or if joining the members needs their values: a snap, members of different data units, and members of different dtypes unless `chunk` can merge them from the index alone. The index describes a member only if every coordinate is a dimension and none has text labels, and `concatenate` doesn't merge from it.
+
 ## Which patches can merge
 
 Patches merge only when they agree on all four of these.

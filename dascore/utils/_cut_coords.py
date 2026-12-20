@@ -152,6 +152,13 @@ class _Cuts:
         for row in firsts:
             names = [x for x in on if on[x][row]]
             loads.append(self._loaded(stored[self.ids[row]], row, axis, names))
+        # samples count alike along any rider
+        valued = {
+            x for coords, samples, _ in self.residuals for x in coords if not samples
+        }
+        riders = [x for x in chosen if x != axis and x in valued]
+        marks = [self._mark(x, axis, riders) for x in firsts]
+        self._share(loads, marks, axis)
         for name, held in on.items():
             known = np.array([name in x for x in loads], dtype=bool)[codes]
             mine, rest = held[rows] & known, held[rows] & ~known
@@ -160,9 +167,25 @@ class _Cuts:
             if name != axis:
                 self.unknown.append((name, rows[rest]))
                 continue
-            groups, which = np.unique(codes[rest], return_inverse=True)
-            marks = [self._mark(firsts[x], axis, chosen) for x in groups]
-            self._set(axis, f"_{axis}_def_key", rows[rest], which, marks)
+            self._set(axis, f"_{axis}_def_key", rows[rest], codes[rest], marks)
+
+    @staticmethod
+    def _share(loads, marks, axis) -> None:
+        """
+        Let cuts marked alike state one identity, made for each or for none.
+
+        One source may be in memory and in a file, where its cut can't be made.
+        """
+        alike = {}
+        for load, mark in zip(loads, marks):
+            alike.setdefault(mark, []).append(load)
+        for mark, group in alike.items():
+            made = [x[axis] for x in group if axis in x]
+            for load in group if 0 < len(made) < len(group) else ():
+                if mark is None:  # nothing says these are equal
+                    load.pop(axis, None)
+                else:
+                    load.setdefault(axis, made[0])
 
     def _stored(self, rows) -> dict:
         """The index's rows for the patches of ``rows``, before any selection."""
@@ -206,19 +229,20 @@ class _Cuts:
             if (column := f"{name}_{end}") in self.rows:
                 self._set(name, column, rows, which, [getattr(x, end) for x in loads])
 
-    def _mark(self, row, axis, chosen) -> str | None:
+    def _mark(self, row, axis, riders) -> str | None:
         """
         Identify a cut nothing here can make by what is cut, as no other is.
 
         One view's selections cut equal sources equally. They may leave others
         equal too, but nothing says so. A source stating no identity keeps
         stating none, and loading settles it, as it does one left whole.
+        ``riders`` are those whose values a selection goes by.
         """
         if pd.isnull(key := self.keys[axis][row]):
             return None
         parts = [key]
-        for name in chosen:
-            if name != axis and self.dims[name][row] == axis:
+        for name in riders:
+            if self.dims[name][row] == axis:
                 # a rider stating no identity is told by the range it spans
                 ends = [str(self.rows[f"{name}_{x}"].iloc[row]) for x in ("min", "max")]
                 stated = self.keys[name][row]
