@@ -56,7 +56,7 @@ A spool holds a patch whose dimensional coordinates have several segments as one
 
 ## String coordinates
 
-`CoordString` is the dedicated coordinate type for string or categorical values. String coordinates do not support units, numeric range operations, relative selection, or slice-style range selection. They do support exact matching, wildcard matching, compiled regular expressions, boolean-mask selection, ordering, and lossy lexicographic min/max summaries.
+`CoordString` is the dedicated coordinate type for string or categorical values. String coordinates do not support units, numeric range operations, relative selection, or slice-style range selection other than a range open at both ends, and selecting by a number raises since it could match no label. They do support exact matching, wildcard matching, compiled regular expressions, boolean-mask selection, ordering, and lossy lexicographic min/max summaries.
 
 Plain string selectors reserve `*` and `?` for wildcard behavior. Compiled `re.Pattern` instances provide explicit regular-expression matching. Any construction path for string coordinates should reject unit-bearing inputs explicitly rather than silently dropping units.
 

@@ -4,7 +4,7 @@ execute:
   warning: false
 ---
 
-This page covers format-specific options beyond [reading and writing files](file_io.qmd): compression and chunking, Zarr stores, XDAS files, and how readers put stored coordinates on a grid.
+This page covers format-specific options beyond [reading and writing files](file_io.qmd): compression and chunking, Zarr stores, XDAS files, seismic formats, and how readers put stored coordinates on a grid.
 
 ```{python}
 from upath import UPath
@@ -78,6 +78,23 @@ Writing builds the new store beside the path and then moves it into place. On ob
 # XDAS
 
 DASCore reads, but does not write, NetCDF files in the XDAS layout. Each signal, including those in nested groups, becomes a patch whose `source_patch_key` is its path in the file (for example `"network/fiber_a/signal"`); a spool index records a file holding one signal with an empty key. Tie-point and sampled coordinates are decoded exactly without reading samples, and CF scale, offset and fill values are applied. A signal whose tie points leave a gap, overlap or change the step becomes one patch per evenly sampled stretch, keyed `"<path>#0"`, `"<path>#1"`, and so on. A virtual dataset whose source is missing raises; tile manifests are not supported.
+
+# Seismic formats
+
+MiniSEED, SAC and seismic ASDF files read as `(seed_id, time)` patches with one row per trace. The label of a row is its network, station, location and channel codes, such as `UU.AR.01.HHZ`, with blank codes left blank (`UU.AR..HHZ`). Each code is also a coordinate along `seed_id` (`network`, `station`, `location`, `channel`), as is `source_id`, the identifier the file states. Traces of one file share a patch where their network, location, channel, times and rate agree; SAC files hold one trace each.
+
+Since the labels tell traces apart, `chunk` joins the files of each trace and never mixes two. `concatenate` then stacks the traces whose times agree, whatever their station or channel, so HHZ and HNZ share a patch:
+
+```python
+spool = dc.spool("path/to/seismic/files")
+merged = spool.chunk(time=None).sort("seed_id")  # one patch per trace
+patch = merged.concatenate(seed_id=None)[0]  # (seed_id, time)
+
+vertical = patch.select(channel="HHZ")
+one_station = patch.select(seed_id="UU.AR.*")
+```
+
+Labels are text, so `select` takes a label, a pattern or an array of labels rather than a range; `samples=True` selects rows by position. An ASDF trace's `tag` attribute is its waveform tag, such as `raw_data`, which keeps raw and processed traces apart.
 
 # Snapping coordinates on read
 

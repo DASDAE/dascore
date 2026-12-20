@@ -88,14 +88,13 @@ from dascore.utils.patch_assembly import (
     fill_on_grid,
     source_range_column,
 )
-from dascore.utils.paths import is_local_path, is_memory_uri
+from dascore.utils.paths import PLAN_SCHEME, is_local_path, is_memory_uri
 from dascore.utils.time import to_float
 
 # Row columns which name dc.read's own keyword arguments; passing one along
 # as a trim hint would collide with the value the loader already supplies.
 _READ_KWARGS = ("path", "file_format", "file_version")
 
-PLAN_SCHEME = "plan://"
 # columns that are structural/positional rather than patch attributes
 _NON_ATTR = {"output_id", "dims", "coord_names", "patch"}
 

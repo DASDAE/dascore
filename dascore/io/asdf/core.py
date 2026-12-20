@@ -29,19 +29,18 @@ class ASDFV1(FiberIO):
         self, resource: H5Reader, *, snap: snap_type = ()
     ) -> list[dc.PatchMeta]:
         """Scan the waveforms' names and attrs."""
-        groups, channel_map = scan_groups(resource)
-        return get_metadata(groups, channel_map, snap)
+        return get_metadata(scan_groups(resource))
 
     def _prepare_read(self, manager, snap, keys=frozenset()):
         """Scan once for the read, opening only the wanted keys' waveforms."""
         resource = manager.get_resource(H5Reader)
-        groups, channel_map = _scan(resource, keys) if keys else scan_groups(resource)
+        groups = _scan(resource, keys) if keys else scan_groups(resource)
 
         def load(requests):
             for windows, key in requests:
                 yield self._reader(resource, groups, key)(windows)
 
-        return get_metadata(groups, channel_map, snap), load
+        return get_metadata(groups), load
 
     def read_array(
         self, resource: H5Reader, windows: windows_type = (), key: str = ""
@@ -51,7 +50,7 @@ class ASDFV1(FiberIO):
 
     def _prepare_array_reader(self, resource: H5Reader, *, key: str = ""):
         """Resolve the keyed group from the handle's one shared scan."""
-        return self._reader(resource, scan_groups(resource)[0], key)
+        return self._reader(resource, scan_groups(resource), key)
 
     @staticmethod
     def _reader(resource, groups, key):

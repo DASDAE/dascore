@@ -536,7 +536,9 @@ def _sized_coord(row: Mapping, dim: str, units=None):
     """A coordinate sizing the row's envelope, even one `coord_from_row` refuses."""
     if (coord := coord_from_row(row, dim, units=units)) is not None:
         return coord
-    low, high, step = (_as_numpy(row.get(f"{dim}_{x}")) for x in ("min", "max", "step"))
+    low, high, step = _row_values(row, dim) or (
+        _as_numpy(row.get(f"{dim}_{x}")) for x in ("min", "max", "step")
+    )
     if _is_null(step) or to_float(step) == 0:
         return get_coord(data=[low], units=units) if low == high else None
     start, stop = (high, low + step) if to_float(step) < 0 else (low, high + step)

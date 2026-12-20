@@ -3,34 +3,26 @@ IO support for SAC binary files.
 
 A SAC file holds one trace: a 632-byte header of 70 floats, 40 integers and
 24 strings, then float32 samples, in either byte order. DASCore reads it as
-a 2D ``("channel", "time")`` patch with one channel, as the MiniSEED reader
-maps a trace. The trace's identity is kept as per-channel coordinates:
-``network`` (KNETWK), ``station`` (KSTNM), ``location`` (KHOLE),
-``seed_channel`` (KCMPNM), and ``source_id``, the FDSN source identifier
-the MiniSEED reader builds from those codes
+a 2D ``("seed_id", "time")`` patch of one row, as the MiniSEED reader maps a
+trace. The label is ``NET.STA.LOC.CHA``, such as ``UU.AR.01.HHZ``. The codes
+are also coordinates along ``seed_id``: ``network`` (KNETWK), ``station``
+(KSTNM), ``location`` (KHOLE) and ``channel`` (KCMPNM), with ``source_id``,
+the FDSN source identifier the MiniSEED reader builds from those codes
 (``FDSN:<network>_<station>_<location>_<band>_<source>_<subsource>`` for a
-three-letter channel code). The ``tag`` attr is ``NET.STA.LOC.CHA``.
+three-letter channel code). A code the header leaves undefined is blank, so
+files which state none all have the label ``...`` and count as one trace.
 
-``channel`` is the trace's index in its file, so it is 0 in every file. The
-tag keeps traces apart, so ``chunk`` along time joins each trace's files and
-never mixes traces. To join traces along ``channel`` where their times agree,
-give each source one channel number, concatenate, grouping by nothing and
-dropping the differing tags, then join along time:
+The labels tell traces apart, so ``chunk`` along time joins each trace's
+files and never mixes traces. ``concatenate`` then stacks traces, such as the
+HHZ and HNZ of a station, in one patch where their times agree:
 
 ```python
 import dascore as dc
 
-patches = list(dc.spool("path/to/sac_directory"))
-sources = sorted({x.coords.get_array("source_id")[0] for x in patches})
-
-def numbered(patch):
-    channel = sources.index(patch.coords.get_array("source_id")[0])
-    return patch.replace(coords=patch.coords.update(channel=[channel]))
-
-joined = dc.spool([numbered(x) for x in patches]).concatenate(
-    channel=None, group=(), conflict="drop"
-)
-merged = joined.chunk(time=None)
+spool = dc.spool("path/to/sac_directory")
+merged = spool.chunk(time=None).sort("seed_id")
+patch = merged.concatenate(seed_id=None)[0]
+vertical = patch.select(channel="HHZ")
 ```
 
 Time starts at the reference time (NZYEAR, NZJDAY, NZHOUR, NZMIN, NZSEC,
@@ -79,7 +71,7 @@ class SacV6(FiberIO):
     ) -> list[dc.PatchMeta]:
         """Describe the trace from its header; a trace of no samples is no patch."""
         header = _read_trace_header(resource)
-        return [_get_metadata(header, snap)] if header.npts else []
+        return [_get_metadata(header)] if header.npts else []
 
     def read_array(
         self,

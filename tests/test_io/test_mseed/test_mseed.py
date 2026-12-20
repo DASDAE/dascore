@@ -11,7 +11,11 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import InvalidFiberFileError, MissingOptionalDependencyError
+from dascore.exceptions import (
+    CoordError,
+    InvalidFiberFileError,
+    MissingOptionalDependencyError,
+)
 from dascore.io.mseed import core as mseed_core
 from dascore.io.mseed import utils as mseed_utils
 from dascore.io.mseed.core import MSeedV2, MSeedV3
@@ -90,7 +94,7 @@ def _trace_summary(**kwargs):
         network="XX",
         station="00000",
         location="",
-        seed_channel="HSF",
+        channel="HSF",
         format_version="3",
         start_ns=0,
         sample_rate=10.0,
@@ -98,7 +102,6 @@ def _trace_summary(**kwargs):
         sample_type="i",
         encoding="11",
         publication_version=0,
-        record_length=256,
     )
     defaults.update(kwargs)
     return mseed_utils._TraceSummary(**defaults)
@@ -370,9 +373,15 @@ class TestMiniSeedRead:
     """Tests for reading MiniSEED files."""
 
     def test_read_multichannel(self, mseed_v3_path):
-        """Compatible traces are merged into one channel-time patch."""
+        """Compatible traces are merged into one patch, labelled by SEED id."""
         patch = dc.read(mseed_v3_path, file_format="MSEED", file_version="3")[0]
-        assert patch.dims == ("channel", "time")
+        assert patch.dims == ("seed_id", "time")
+        assert patch.get_array("seed_id").tolist() == [
+            "XX.00000..HSF",
+            "XX.00001..HSF",
+            "XX.00002..HSF",
+        ]
+        assert patch.attrs.tag == ""
         assert patch.shape == (3, 10)
         assert np.all(patch.data[1] == np.arange(10) + 100)
         assert patch.get_coord("time").step == np.timedelta64(100_000_000, "ns")
@@ -384,7 +393,7 @@ class TestMiniSeedRead:
         assert tuple(patch.coords.get_array("network")) == ("XX", "XX", "XX")
         assert tuple(patch.coords.get_array("station")) == ("00000", "00001", "00002")
         assert tuple(patch.coords.get_array("location")) == ("", "", "")
-        assert tuple(patch.coords.get_array("seed_channel")) == ("HSF", "HSF", "HSF")
+        assert tuple(patch.coords.get_array("channel")) == ("HSF", "HSF", "HSF")
 
     def test_same_channel_different_stations_merge(self, tmp_path):
         """Generic MiniSEED sources with compatible timing merge by station."""
@@ -399,7 +408,7 @@ class TestMiniSeedRead:
         patch = dc.read(path, file_format="MSEED", file_version="3")[0]
         assert patch.shape == (3, 10)
         assert tuple(patch.coords.get_array("station")) == ("00066", "00067", "00068")
-        assert tuple(patch.coords.get_array("seed_channel")) == ("HSF", "HSF", "HSF")
+        assert tuple(patch.coords.get_array("channel")) == ("HSF", "HSF", "HSF")
 
     def test_different_seed_channels_are_separate_patches(self, tmp_path):
         """Different physical components should not be merged into one patch."""
@@ -413,14 +422,14 @@ class TestMiniSeedRead:
         )
         spool = dc.read(path, file_format="MSEED", file_version="3")
         assert len(spool) == 3
-        assert {x.coords.get_array("seed_channel")[0] for x in spool} == {
+        assert {x.coords.get_array("channel")[0] for x in spool} == {
             "BHE",
             "BHN",
             "BHZ",
         }
 
-    def test_read_select_time_and_channel(self, mseed_v3_path):
-        """Time and channel selections are applied to the output patch."""
+    def test_read_select_time_and_seed_id(self, mseed_v3_path):
+        """Time and label selections are applied to the output patch."""
         time_min = np.datetime64("2024-01-01T00:00:00.200000000")
         time_max = np.datetime64("2024-01-01T00:00:00.500000000")
         patch = dc.read(
@@ -428,10 +437,11 @@ class TestMiniSeedRead:
             file_format="MSEED",
             file_version="3",
             time=(time_min, time_max),
-            channel=(1, 3),
+            seed_id="XX.0000[12]..HSF",
         )[0]
         assert patch.shape == (2, 4)
-        assert np.all(patch.get_coord("channel").values == np.array([1, 2]))
+        assert patch.get_array("station").tolist() == ["00001", "00002"]
+        assert np.array_equal(patch.data[:, 0], [102, 202])
         assert patch.get_coord("time").min() == time_min
 
     def test_fractional_rate_is_exact(self, tmp_path):
@@ -503,9 +513,9 @@ class TestMiniSeedRead:
         assert len(spool) == 2
         assert sorted(x.shape for x in spool) == [(1, 7), (2, 10)]
         assert sorted(len(x.get_coord("time")) for x in spool) == [7, 10]
-        assert sorted(tuple(x.get_coord("channel").values) for x in spool) == [
-            (0, 2),
-            (1,),
+        assert [x.get_array("station").tolist() for x in spool] == [
+            ["00000", "00002"],
+            ["00001"],
         ]
 
     def test_read_source_patch_key(self, tmp_path):
@@ -578,10 +588,10 @@ class TestMiniSeedRead:
         )
         assert len(patches) == 1
         assert patches[0]._source.key == target
-        assert tuple(patches[0].get_coord("channel").values) == (0,)
+        assert patches[0].get_array("seed_id").tolist() == ["XX.00000..HSF"]
 
-    def test_channel_filter_skips_unselected_record_unpack(self, monkeypatch):
-        """Channel reads do not decode records outside selected channels."""
+    def test_seed_id_filter_skips_unselected_record_unpack(self, monkeypatch):
+        """Reads by label do not decode the records of other sources."""
         records = [
             _MiniSeedRecord("FDSN:XX_00000__H_S_F"),
             _MiniSeedRecord("FDSN:XX_00001__H_S_F", fail_unpack=True),
@@ -593,11 +603,11 @@ class TestMiniSeedRead:
         patches = list(
             MSeedV3().read(
                 "unused",
-                channel=(0, 0),
+                seed_id="XX.00000..HSF",
             )
         )
         assert len(patches) == 1
-        assert tuple(patches[0].get_coord("channel").values) == (0,)
+        assert patches[0].get_array("seed_id").tolist() == ["XX.00000..HSF"]
 
     def test_unmatched_source_patch_key_returns_no_patches(self, monkeypatch):
         """Unknown source patch IDs produce no decoded patches."""
@@ -614,8 +624,8 @@ class TestMiniSeedRead:
         )
         assert patches == []
 
-    def test_unmatched_channel_returns_no_patches(self, monkeypatch):
-        """Channel selections with no sources produce no decoded patches."""
+    def test_unmatched_seed_id_returns_no_patches(self, monkeypatch):
+        """Labels which no source has produce no decoded patches."""
         records = [_MiniSeedRecord("FDSN:XX_00000__H_S_F", fail_unpack=True)]
         monkeypatch.setattr(
             "dascore.io.mseed.core.optional_import",
@@ -624,7 +634,7 @@ class TestMiniSeedRead:
         patches = list(
             MSeedV3().read(
                 "unused",
-                channel=(10, 10),
+                seed_id="XX.00010..HSF",
             )
         )
         assert patches == []
@@ -643,13 +653,108 @@ class TestMiniSeedRead:
         assert len(spool) == 2
 
 
+class TestSeedIds:
+    """How a MiniSEED source identifier becomes a label and codes."""
+
+    @pytest.mark.parametrize(
+        ("source_id", "seed_id", "channel"),
+        [
+            ("FDSN:UU_AR_01_H_H_Z", "UU.AR.01.HHZ", "HHZ"),
+            ("FDSN:UU_AR__H_H_Z", "UU.AR..HHZ", "HHZ"),
+            ("FDSN:UU_AR_01_HH_HY_ZZ", "UU.AR.01.HH_HY_ZZ", "HH_HY_ZZ"),
+            ("FDSN:UU_AR_01_H__Z", "UU.AR.01.H__Z", "H__Z"),
+            ("FDSN:UU_AR_0.1_H_H_Z", "UU.AR.0.1.HHZ", "HHZ"),
+            ("FDSN:UU_A.R_01_H_H_Z", "UU.A%2ER.01.HHZ", "HHZ"),
+            # Padding goes, as a code of "HZ" is stored; other blanks stay.
+            ("FDSN:UU_AR_01_H_Z_", "UU.AR.01.HZ", "HZ"),
+            ("FDSN:UU_AR_01_H_Z_Z", "UU.AR.01.HZZ", "HZZ"),
+            ("FDSN:UU_AR_01__H_Z", "UU.AR.01._H_Z", "_H_Z"),
+            ("my-sensor", "my-sensor", ""),
+            ("UU.AR.01.HHZ", "UU%2EAR%2E01%2EHHZ", ""),
+        ],
+    )
+    def test_labels(self, tmp_path, source_id, seed_id, channel):
+        """The label is the four codes; the source_id coordinate is verbatim."""
+        path = _write_mseed(tmp_path / "x.mseed", source_ids=[source_id])
+        (patch,) = dc.read(path)
+        assert patch.get_array("seed_id").tolist() == [seed_id]
+        assert patch.get_array("channel").tolist() == [channel]
+        assert patch.get_array("source_id").tolist() == [source_id]
+
+    @pytest.mark.parametrize(
+        "ids",
+        [
+            [
+                "FDSN:UU.AR_01_02_H_H_Z",
+                "FDSN:UU_AR.01_02_H_H_Z",
+                "FDSN:UU_AR_01.02_H_H_Z",
+                "FDSN:UU%2EAR_01_02_H_H_Z",
+            ],
+            ["FDSN:_AR____", "AR", "FDSN:_AR__A__"],
+            [f"FDSN:UU_AR_01_{x}" for x in ("H_Z_", "H__Z", "_H_Z", "__Z", "Z__")],
+        ],
+        ids=["dots", "not_fdsn", "blanks"],
+    )
+    def test_sources_do_not_collide(self, tmp_path, ids):
+        """Two sources whose codes look alike keep two labels."""
+        path = _write_mseed(tmp_path / "x.mseed", source_ids=ids)
+        labels = [y for x in dc.read(path) for y in x.get_array("seed_id")]
+        assert len(labels) == len(set(labels)) == len(ids)
+
+    @pytest.mark.parametrize(
+        ("second", "rate", "shapes"),
+        [
+            (3, 10.0, [(1, 10), (1, 10)]),
+            (0, 20.0, [(1, 10), (1, 10)]),
+            (0, 10.0, [(2, 10)]),
+        ],
+        ids=["gap", "rates", "same_start_and_count"],
+    )
+    def test_two_traces_of_one_source(self, tmp_path, second, rate, shapes):
+        """Every trace is kept under its source's label, in one patch or two."""
+        start = 1_704_067_200_000_000_000
+        # Written apart, as the library would join or drop what overlaps.
+        parts = [
+            _write_mseed(
+                tmp_path / f"{num}.part",
+                source_ids=["FDSN:UU_AR_01_H_H_Z"],
+                starts=[start + num * second * 1_000_000_000],
+                sample_rates=[(10.0, rate)[num]],
+                data_samples=[np.full(10, num, np.int32)],
+            )
+            for num in (0, 1)
+        ]
+        path = tmp_path / "two.mseed"
+        path.write_bytes(b"".join(x.read_bytes() for x in parts))
+        patches = list(dc.read(path))
+        assert [x.shape for x in patches] == shapes
+        labels = [y for x in patches for y in x.get_array("seed_id")]
+        assert labels == ["UU.AR.01.HHZ"] * 2
+        assert [y for x in patches for y in x.data[:, 0]] == [0, 1]
+        # A merge along time neither closes the gap nor drops a trace.
+        assert [x.shape for x in dc.spool(patches).chunk(time=None)] == shapes
+
+    @pytest.mark.parametrize("value", [(1, 3), (1, None), 1, np.array([0, 1])], ids=str)
+    def test_numbers_do_not_select(self, mseed_v3_path, value):
+        """Channel numbers, which read as rows before, raise rather than miss."""
+        with pytest.raises(CoordError, match="do not support"):
+            dc.read(mseed_v3_path, channel=value)
+
+    def test_rows_select_by_position(self, mseed_v3_path):
+        """Positions still pick rows, and an open range picks them all."""
+        patch = dc.read(mseed_v3_path, seed_id=(1, 3), samples=True)[0]
+        assert patch.get_array("station").tolist() == ["00001", "00002"]
+        for value in (..., (None, None)):
+            assert dc.read(mseed_v3_path, channel=value)[0].shape == (3, 10)
+
+
 class TestMiniSeedScan:
     """Tests for scanning MiniSEED files."""
 
     def test_scan(self, mseed_v3_path):
         """Scan returns metadata for the logical MiniSEED patch."""
         summary = dc.scan(mseed_v3_path, file_format="MSEED", file_version="3")[0]
-        assert summary.dims == ("channel", "time")
+        assert summary.dims == ("seed_id", "time")
         assert summary.shape == (3, 10)
         assert summary.dtype == "int32"
         assert summary.source_format == "MSEED"
@@ -870,11 +975,10 @@ class TestMiniSeedUtils:
     def test_contiguous_source_summaries_are_coalesced(self):
         """Contiguous scan summaries from one source are merged."""
         first = _trace_summary()
-        second = _trace_summary(start_ns=first.next_start_ns, record_length=512)
+        second = _trace_summary(start_ns=first.next_start_ns)
         out = mseed_utils._coalesce_source_summaries([second, first])
         assert len(out) == 1
         assert out[0].sample_count == first.sample_count + second.sample_count
-        assert out[0].record_length == 512
 
     def test_discontinuous_source_summaries_are_not_coalesced(self):
         """Discontinuous scan summaries from one source stay separate."""
@@ -895,17 +999,11 @@ class TestMiniSeedUtils:
         assert len(metadata) == len(patches) == 2
         for description, patch in zip(metadata, patches, strict=True):
             assert description.coords == patch.coords
-            assert description.attrs.mseed_encoding == patch.attrs.mseed_encoding
+            assert description.attrs.sample_type == patch.attrs.sample_type
             np.testing.assert_array_equal(patch.data, np.arange(3)[None, :])
 
-    def test_patch_from_segments_defaults_to_local_channel_indices(self):
-        """Patches can still be built without a global channel map."""
-        segment = _trace_summary()
-        coords = mseed_utils._get_coords([segment])
-        assert tuple(coords["channel"].values) == (0,)
-
-    def test_groups_arrive_in_channel_order(self):
-        """Groups list stations in channel order, not source ID order."""
+    def test_groups_arrive_in_station_order(self):
+        """Groups list rows in station order, not source ID order."""
         long, short = (
             _trace_summary(station=x, source_id=f"FDSN:XX_{x}__H_S_F")
             for x in ("ABC", "AB")
@@ -919,7 +1017,7 @@ class TestMiniSeedUtils:
             format_version="3",
             network="XX",
             location="",
-            seed_channel="HSF",
+            channel="HSF",
             start_ns=10,
             sample_rate=10.0,
             sample_count=12,
@@ -949,6 +1047,9 @@ class TestMiniSeedUtils:
         assert dc.get_format(path) == ("MSEED", "2")
         patch = dc.read(path)[0]
         assert np.array_equal(patch.data, np.arange(10)[None, :])
+        code = channel.decode().strip()
+        assert patch.get_array("channel").tolist() == [code]
+        assert patch.get_array("seed_id").tolist() == [f"BP.D0000..{code}"]
 
     def test_blank_channel(self, tmp_path):
         """A blank channel code detects, scans and reads."""
@@ -964,6 +1065,8 @@ class TestMiniSeedUtils:
         assert len(dc.scan(path)) == 1
         patch = dc.read(path)[0]
         assert np.array_equal(patch.data, np.arange(10)[None, :])
+        assert patch.get_array("channel").tolist() == [""]
+        assert patch.get_array("seed_id").tolist() == ["BP.D0000.."]
 
     @pytest.mark.parametrize(
         "field,value",
@@ -1037,7 +1140,7 @@ class TestRealMiniSeed:
             "00067",
             "00068",
         }
-        assert {x.coords.get_array("seed_channel")[0] for x in spool} == {"HSF"}
+        assert {x.coords.get_array("channel")[0] for x in spool} == {"HSF"}
 
 
 class TestDecodedArrayContract:
@@ -1121,7 +1224,7 @@ class TestDecodedArrayContract:
         path.write_bytes(b"".join(parts))
         summary = dc.scan(path)[0]
         full = dc.read(path)[0]
-        selected = dc.read(path, channel=(1, 1))[0]
+        selected = dc.read(path, seed_id="XX.00001..HSF")[0]
         assert summary.dtype == str(full.dtype) == str(selected.dtype) == "float64"
         np.testing.assert_array_equal(full.data, np.stack(rows))
         np.testing.assert_array_equal(selected.data, rows[1][None, :])
@@ -1198,7 +1301,7 @@ class TestDecodedSourceMatching:
             MSeedV3().read("unused")
 
     def test_decoded_sources_follow_metadata_order(self, monkeypatch):
-        """File record order cannot swap the metadata's channel order."""
+        """File record order cannot swap the metadata's row order."""
         records = [
             _MiniSeedRecord(
                 "FDSN:XX_00001__H_S_F", data=np.arange(100, 103, dtype=np.int32)

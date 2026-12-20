@@ -89,8 +89,13 @@ def explicit_windows(values: Mapping) -> dict[str, ExplicitRanges]:
     return out
 
 
-def file_source_coords(resolver, row, files=None):
-    """Return a file source's full coordinate metadata without reading data."""
+def file_source_coords(resolver, row, files=None, scan=True):
+    """
+    Return a file source's full coordinate metadata without reading data.
+
+    ``files`` holds the sources read so far; None for one it lacks unless
+    ``scan``.
+    """
     # The public scanner retains arbitrary and associated coordinate arrays.
     # Import locally because dascore imports this module during initialization.
     import dascore as dc  # noqa: PLC0415
@@ -104,6 +109,8 @@ def file_source_coords(resolver, row, files=None):
         str(row.get("source_format") or ""),
         str(row.get("source_version") or ""),
     )
+    if key not in files and not scan:
+        return None
     if key not in files:
         # the decode the source's patches are read under, as its rows were
         snap, shift = file_resolver.decode(path)
@@ -170,8 +177,12 @@ def _row_coordinate(row, name):
     return source.select(pa._row_bounds(row, name))[0]
 
 
-def _source_manager(resolver, row, files=None, projection=None):
-    """Recover source metadata, projecting a regular grid when sufficient."""
+def _source_manager(resolver, row, files=None, projection=None, scan=True):
+    """
+    Recover source metadata, projecting a regular grid when sufficient.
+
+    None where that takes a source ``files`` lacks and not ``scan``.
+    """
     path = str(row.get("source_path") or "")
     live = resolver.live_entries().get(path)
     if live is not None:
@@ -182,7 +193,7 @@ def _source_manager(resolver, row, files=None, projection=None):
             (item for prefix, item in plans.items() if path.startswith(prefix)), None
         )
         assert plan is not None, "plan source has no resolver"
-        return _planned_manager(plan, row, files, projection=projection)
+        return _planned_manager(plan, row, files, projection=projection, scan=scan)
     else:
         if not path or path.startswith("memorypatch://"):
             return None
@@ -197,7 +208,8 @@ def _source_manager(resolver, row, files=None, projection=None):
                 and np.dtype(dtype).kind in "iuMm"
             ):
                 return _one_coordinate(projection, coord)
-        coords = file_source_coords(getattr(resolver, "loader", resolver), row, files)
+        loader = getattr(resolver, "loader", resolver)
+        coords = file_source_coords(loader, row, files, scan)
     return None if coords is None else _project_manager(coords, projection)
 
 
@@ -212,7 +224,7 @@ def _uncut_row(row, dim):
     return row | (source if held else {f"{dim}_step": None})
 
 
-def _planned_manager(plan, row, files=None, projection=None):
+def _planned_manager(plan, row, files=None, projection=None, scan=True):
     """Recover a plan's coordinates with optional single-grid projection."""
     requested_projection = projection
     projected = projection == plan.dim and all(
@@ -231,7 +243,7 @@ def _planned_manager(plan, row, files=None, projection=None):
     local = any(s or r for _, s, r in plan.parent_residuals)
     for member in rows:
         source = _uncut_row(member, plan.dim) if local else member
-        coords = _source_manager(plan.loader, source, files, projection=projection)
+        coords = _source_manager(plan.loader, source, files, projection, scan)
         if coords is None:
             return None
         coords = _select_manager(coords, plan.parent_residuals)
