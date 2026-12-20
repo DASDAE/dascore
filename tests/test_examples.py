@@ -24,6 +24,7 @@ from dascore.exceptions import (
 from dascore.utils.downloader import fetch, get_fetcher
 from dascore.utils.intervals import normalize_value, value_kind
 from dascore.utils.time import to_float
+from tests.conftest import _NO_LINK
 
 
 class _Marker:
@@ -200,7 +201,10 @@ class TestSpoolToDirectory:
         names = [x.get_patch_name() for x in spool]
         first, last = (tmp_path / f"{names[x]}.hdf5" for x in (0, -1))
         first.touch()
-        last.hardlink_to(first)
+        try:
+            last.hardlink_to(first)
+        except _NO_LINK:
+            pytest.skip("this file system has no hard links")
         with pytest.raises(InvalidSpoolError, match="Patches 0 and 2 "):
             dc.examples.spool_to_directory(spool, tmp_path)
         assert dc.read(first)[0].equals(spool[0])

@@ -1169,6 +1169,13 @@ class TestTextDimNames:
         plain = long.update_coords(distance=np.array([1.0])).get_patch_name()
         assert len(plain.encode()) > 200
 
+    def test_without_times(self):
+        """A patch with no time leaves the times of its name blank."""
+        coords = {"station": ["a", "b"], "distance": np.arange(3.0)}
+        patch = dc.Patch(np.ones((2, 3)), coords=coords, dims=tuple(coords))
+        assert patch.get_patch_name() == "DAS__a~b____"
+        assert get_patch_names(dc.spool(patch)).tolist() == ["DAS__a~b____"]
+
     def test_spool_and_patch_agree(self, tmp_path):
         """An index, a planned spool and the patches they load name alike."""
         second = np.timedelta64(1, "s")
