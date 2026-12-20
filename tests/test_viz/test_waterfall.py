@@ -1521,61 +1521,117 @@ class TestReviewedCellRendering:
 class TestTextDimension:
     """Rows named by text are evenly spaced, in the patch's order."""
 
-    def test_rows_keep_the_patch_order(self, make_text_patch):
+    def test_rows_keep_the_patch_order(self, make_text_patch, get_names):
         """Each label sits on its own row, first row lowest, data unmoved."""
         patch = make_text_patch(5)
         ax = patch.viz.waterfall()
-        ax.figure.canvas.draw()
-        named = {
-            x.get_text(): y
-            for x, y in zip(ax.get_yticklabels(), ax.get_yticks(), strict=True)
-            if x.get_text()
-        }
-        assert named == {x: i for i, x in enumerate(patch.get_array("sensor"))}
+        assert get_names(ax.yaxis) == dict(enumerate(patch.get_array("sensor")))
         assert ax.get_ylim() == (-0.5, 4.5)
         assert np.array_equal(ax.images[0].get_array(), patch.data)
         assert ax.get_ylabel() == "Sensor"
 
     @pytest.mark.parametrize("rows", [1, 3, 40, 500])
     @pytest.mark.parametrize("transpose", [False, True])
-    def test_labels_are_a_readable_subset(self, make_text_patch, rows, transpose):
-        """Any number of rows shows at most ten labels, all on the figure."""
+    def test_labels_are_a_readable_subset(
+        self, make_text_patch, get_names, rows, transpose
+    ):
+        """At most ten rows are named, each by its own name, all on the figure."""
         patch = make_text_patch(rows)
         patch = patch.transpose() if transpose else patch
         ax = patch.viz.waterfall()
-        ax.figure.canvas.draw()
         axis = ax.xaxis if transpose else ax.yaxis
-        ticks = [x for x in axis.get_major_ticks() if x.label1.get_text()]
-        shown = [x.label1.get_text() for x in ticks]
+        labels = patch.get_array("sensor")
+        shown = get_names(axis)
         assert min(rows, 3) <= len(shown) <= 10
-        assert len(set(shown)) == len(shown)
-        assert set(shown) <= set(patch.get_array("sensor"))
-        boxes = [x.label1.get_window_extent() for x in ticks]
+        assert all(labels[int(row)] == name for row, name in shown.items())
+        ticks = [x.label1 for x in axis.get_major_ticks() if x.label1.get_text()]
+        boxes = [x.get_window_extent() for x in ticks]
         assert not any(a.overlaps(b) for a, b in pairwise(boxes))
         page = ax.figure.bbox
         assert all(x.x0 >= page.x0 and x.y0 >= page.y0 for x in boxes)
+        assert all(x.x1 <= page.x1 and x.y1 <= page.y1 for x in boxes)
 
-    def test_zoom_names_more_rows(self, make_text_patch):
-        """Labels follow the limits, and a hover names the nearest row."""
+    @pytest.mark.parametrize("transpose", [False, True])
+    @pytest.mark.parametrize(
+        "limits, rows",
+        [
+            ((99.5, 103.5), [100, 101, 102, 103]),
+            ((99.9, 100.2), [100]),
+            ((100.1, 100.4), []),
+            ((-9.5, 1.5), [0]),
+        ],
+    )
+    def test_zoom(self, make_text_patch, get_names, transpose, limits, rows):
+        """Only rows are named, however close; a hover names the nearest."""
         patch = make_text_patch(500)
-        ax = patch.viz.waterfall()
-        ax.set_ylim(99.5, 103.5)
-        ax.figure.canvas.draw()
-        ticks = zip(ax.get_yticks(), ax.get_yticklabels(), strict=True)
-        shown = [x.get_text() for y, x in ticks if 99.5 < y < 103.5]
-        assert shown == patch.get_array("sensor")[100:104].tolist()
-        assert ax.format_ydata(100.4) == patch.get_array("sensor")[100]
+        labels = patch.get_array("sensor")
+        ax = (patch.transpose() if transpose else patch).viz.waterfall()
+        x = "x" if transpose else "y"
+        getattr(ax, f"set_{x}lim")(limits)
+        assert get_names(getattr(ax, f"{x}axis")) == {i: labels[i] for i in rows}
+        assert getattr(ax, f"format_{x}data")(100.4) == labels[100]
 
-    def test_repeated_labels(self, make_text_patch):
-        """Rows of one name stay apart."""
-        patch = make_text_patch(3).update_coords(sensor=["a", "b", "a"])
+    @pytest.mark.parametrize(
+        "names, shown",
+        [
+            (["a", "b", "a"], {0: "a", 1: "b", 2: "a"}),
+            (np.array(["a", None, "b"], dtype=object), {0: "a", 2: "b"}),
+            (np.array([np.nan, "a", None], dtype=object), {1: "a"}),
+        ],
+    )
+    def test_repeated_and_missing_names(self, make_text_patch, get_names, names, shown):
+        """Rows of one name, or of none, stay apart."""
+        patch = make_text_patch(3).update_coords(sensor=names)
         ax = patch.viz.waterfall()
-        ax.figure.canvas.draw()
-        assert [x.get_text() for x in ax.get_yticklabels() if x.get_text()] == [
-            "a",
-            "b",
-            "a",
-        ]
+        assert get_names(ax.yaxis) == shown
+        assert ax.get_ylim() == (-0.5, 2.5)
+        # A second plot finds the same rows.
+        patch.viz.waterfall(ax=ax)
+        assert get_names(ax.yaxis) == shown
+
+    def test_second_plot_joins_the_names(self, make_text_patch, get_names):
+        """Another patch on the same axis goes to the rows of its own names."""
+        patch = make_text_patch(3)
+        ax = patch.update_coords(sensor=["a", "b", "c"]).viz.waterfall()
+        patch.update_coords(sensor=["c", "d", "e"]).viz.waterfall(ax=ax)
+        assert [x.get_extent()[2:] for x in ax.images] == [[-0.5, 2.5], [1.5, 4.5]]
+        ax.set_ylim(-0.5, 4.5)
+        assert get_names(ax.yaxis) == dict(enumerate("abcde"))
+
+    @pytest.mark.parametrize("names", ["cba", "acb", "cad", "bcad"])
+    def test_rows_out_of_order_raise(self, make_text_patch, get_names, names):
+        """An image can't reorder its rows, so it is refused, not mislabelled."""
+        ax = make_text_patch(3).update_coords(sensor=list("abc")).viz.waterfall()
+        patch = make_text_patch(len(names)).update_coords(sensor=list(names))
+        with pytest.raises(ParameterError, match="names of 'sensor' in another order"):
+            patch.viz.waterfall(ax=ax)
+        assert len(ax.images) == 1
+        assert get_names(ax.yaxis) == {0: "a", 1: "b", 2: "c"}
+
+    @pytest.mark.parametrize("shared", [False, True])
+    def test_names_and_numbers_do_not_mix(self, make_text_patch, shared):
+        """Numbers on an axis of names are refused, and the reverse."""
+        text = make_text_patch(3)
+        numbers = text.update_coords(sensor=[10.0, 20.0, 30.0])
+        for first, second, msg in (
+            (text, numbers, "numbers on the y axis, which already shows names"),
+            (numbers, text, "names on the y axis, which already shows numbers"),
+        ):
+            _, axes = plt.subplots(2, sharey=True)
+            first.viz.waterfall(ax=axes[0])
+            with pytest.raises(ParameterError, match=msg):
+                second.viz.waterfall(ax=axes[int(shared)])
+            # Nothing is left to mix with once the axis is cleared.
+            axes[0].clear()
+            second.viz.waterfall(ax=axes[0])
+
+    def test_squeezed_text_keeps_the_layout(self, make_text_patch):
+        """A text dimension which isn't drawn doesn't change the figure."""
+        patch = make_text_patch(3)
+        assert patch.viz.waterfall().figure.get_layout_engine() is not None
+        numbers = patch.update_coords(sensor=[0.0, 1.0, 2.0])
+        flat = numbers.append_dims("station").update_coords(station=["a"])
+        assert flat.viz.waterfall().figure.get_layout_engine() is None
 
     def test_irregular_other_dimension(self, make_text_patch):
         """Text rows are cells one row high beside an irregular coordinate."""
@@ -1590,13 +1646,11 @@ class TestTextDimension:
         bars = [x for x in ax.lines if str(x.get_gid()).startswith(BAR_GID)]
         assert {tuple(x.get_ydata()) for x in bars} == {(-0.5, 1.5), (1.5, 2.5)}
 
-    def test_specplot(self, make_text_patch):
+    def test_specplot(self, make_text_patch, get_names):
         """A spectrum along the other dimension keeps the names of its rows."""
         patch = make_text_patch(3).dft("time", real=True).abs()
         ax = patch.viz.specplot(log=True)
-        ax.figure.canvas.draw()
-        shown = [x.get_text() for x in ax.get_yticklabels() if x.get_text()]
-        assert shown == patch.get_array("sensor").tolist()
+        assert get_names(ax.yaxis) == dict(enumerate(patch.get_array("sensor")))
 
     def test_spectrum_along_text_raises(self, make_text_patch):
         """Text has no spacing, and the message says that is the trouble."""

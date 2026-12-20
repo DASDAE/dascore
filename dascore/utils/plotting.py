@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import string
+from collections import Counter
+from weakref import WeakSet
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib import ticker
+from matplotlib.category import StrCategoryLocator, UnitData
 
 from dascore.exceptions import ParameterError
 from dascore.units import (
@@ -17,8 +20,12 @@ from dascore.units import (
     maybe_convert_percent_to_fraction,
 )
 from dascore.units import s as seconds
+from dascore.utils.attrs import _is_missing
 from dascore.utils.misc import suppress_warnings, tukey_fence
 from dascore.utils.time import dtype_time_like
+
+# Artists made from patches; they tell an axis of numbers from an unused one.
+_DRAWN = WeakSet()
 
 
 def _get_dim_label(patch, dim):
@@ -165,8 +172,10 @@ def _get_ax(ax, **kwargs):
 
 
 def _is_text(values) -> bool:
-    """Whether a coordinate, or an array, holds text."""
-    return np.dtype(values.dtype).kind in "US"
+    """Whether a coordinate, or an array, holds text, some of it maybe missing."""
+    if (kind := np.dtype(values.dtype).kind) != "O":
+        return kind in "US"
+    return all(isinstance(x, str) or _is_missing(x) for x in np.asarray(values).flat)
 
 
 def _text_layout(patch) -> dict:
@@ -175,19 +184,73 @@ def _text_layout(patch) -> dict:
     return {"layout": "constrained"} if text else {}
 
 
-def _label_text_axis(axis, labels):
-    """Name evenly spaced rows by their text, as many as fit at any zoom."""
+class _Repeat(str):
+    """A name used before in its dimension: the same text, but a row of its own."""
 
-    def name(position, _=None):
-        row = round(position)
-        return str(labels[row]) if 0 <= row < len(labels) else ""
+    key: tuple[str, int]
 
-    locator = ticker.MaxNLocator("auto", integer=True, min_n_ticks=1)
-    axis.set_major_locator(locator)
-    axis.set_major_formatter(ticker.FuncFormatter(name))
+    def __new__(cls, name, count=0):
+        out = super().__new__(cls, name)
+        out.key = (str(name), count)
+        return out
+
+    def __eq__(self, other):
+        return self.key == getattr(other, "key", None)
+
+    def __hash__(self):
+        return hash(self.key)
+
+
+class _RowLocator(ticker.MaxNLocator):
+    """Ticks on named rows only, as many as fit at any zoom."""
+
+    def __init__(self, rows):
+        super().__init__("auto", integer=True, min_n_ticks=1)
+        self._rows = rows
+
+    def tick_values(self, vmin, vmax):
+        """Return the ticks between two limits."""
+        ticks = np.asarray(super().tick_values(vmin, vmax))
+        return ticks[np.isin(ticks, self._rows())]
+
+
+def _place_rows(axis, labels):
+    """
+    Return where each row of a text dimension belongs on an axis, and name it there.
+
+    Matplotlib's categories hold the names, so whatever is drawn by name on the
+    same axis, before or after, shares its rows.
+    """
+    names, seen = [], Counter()
+    for label in labels:
+        name = "" if _is_missing(label) else str(label)
+        names.append(_Repeat(name, seen[name]) if seen[name] else name)
+        seen[name] += 1
+    axis.update_units(names)
+    # Matplotlib's own locator ticks every row.
+    if isinstance(locator := axis.get_major_locator(), StrCategoryLocator):
+        axis.set_major_locator(_RowLocator(locator))
     # Matplotlib spaces x ticks for labels of about five characters.
-    if axis.axis_name == "x" and max(map(len, labels), default=0) > 5:
+    if axis.axis_name == "x" and max(map(len, names), default=0) > 5:
         axis.set_tick_params(rotation=90)
+    return axis.convert_units(names)
+
+
+def _refuse_mixed_axes(ax, x, y):
+    """Raise if x or y would put numbers on an axis of names, or names on numbers."""
+    for axis, values in ((ax.xaxis, x), (ax.yaxis, y)):
+        text, named = _is_text(values), isinstance(axis.units, UnitData)
+        group = getattr(ax, f"get_shared_{axis.axis_name}_axes")().get_siblings(ax)
+        drawn = (artist for other in group for artist in other.get_children())
+        used = named or any(artist in _DRAWN for artist in drawn)
+        if used and text != named:
+            new, old = ("names", "numbers") if text else ("numbers", "names")
+            msg = (
+                f"Cannot place {new} on the {axis.axis_name} axis, which already "
+                f"shows {old}: its ticks would be wrong for one of them. Plot "
+                "this patch on another axis."
+            )
+            raise ParameterError(msg)
 
 
 def _maybe_invert_yaxis(ax, patch, dim, ascending=True):

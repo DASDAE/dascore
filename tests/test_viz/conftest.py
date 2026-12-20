@@ -50,3 +50,18 @@ def make_text_patch():
         return dc.Patch(data=data, coords=coords, dims=("sensor", "time"))
 
     return make
+
+
+@pytest.fixture(scope="session")
+def get_names():
+    """Return a function giving the names shown within an axis, by position."""
+
+    def get(axis) -> dict[float, str]:
+        axis.axes.figure.canvas.draw()
+        low, high = sorted(axis.get_view_interval())
+        ticks = zip(axis.get_ticklocs(), axis.get_ticklabels(), strict=True)
+        shown = [(x, y.get_text()) for x, y in ticks if low <= x <= high]
+        assert len({x for x, _ in shown}) == len(shown)
+        return {float(x): name for x, name in shown if name}
+
+    return get

@@ -368,16 +368,16 @@ class TestTextDimension:
 
     @pytest.mark.parametrize("rows", [3, 40, 500])
     @pytest.mark.parametrize("transpose", [False, True])
-    def test_traces_are_named(self, make_text_patch, rows, transpose):
-        """Each shown label sits at its own trace, first trace lowest."""
+    def test_traces_are_named(self, make_text_patch, get_names, rows, transpose):
+        """Each shown name sits at its own trace, first trace lowest."""
         patch = make_text_patch(rows)
+        labels = patch.get_array("sensor")
         ax = (patch.transpose() if transpose else patch).viz.wiggle()
-        ax.figure.canvas.draw()
-        shown = [x.get_text() for x in ax.get_yticklabels()]
+        # Each trace starts at zero, so at its own row.
+        assert [x[0, 1] for x in _get_traces(ax)] == list(range(rows))
+        shown = get_names(ax.yaxis)
         assert min(rows, 3) <= len(shown) <= 10
-        traces, labels = _get_traces(ax), patch.get_array("sensor")
-        rows_shown = [labels.tolist().index(x) for x in shown]
-        assert np.allclose(ax.get_yticks(), [traces[x][0, 1] for x in rows_shown])
+        assert all(labels[int(row)] == name for row, name in shown.items())
         assert _trace_display_y(ax, 0) < _trace_display_y(ax, rows - 1)
 
     def test_descending_names_do_not_flip(self, make_text_patch):
@@ -385,14 +385,92 @@ class TestTextDimension:
         patch = make_text_patch(3).update_coords(sensor=["c", "b", "a"])
         assert not patch.viz.wiggle().yaxis_inverted()
 
+    def test_mostly_flat_traces(self, make_text_patch):
+        """Traces which are mostly flat still get a row each."""
+        patch = make_text_patch(5)
+        data = np.where(np.arange(5)[:, None] == 2, patch.data * 1e6, 0)
+        ax = patch.new(data=data).viz.wiggle()
+        spans = [np.ptp(x[:, 1]) for x in _get_traces(ax)]
+        assert np.allclose(spans, [0, 0, 1, 0, 0])
+
     @pytest.mark.parametrize("rows", [3, 40, 500])
-    def test_connected_along_text(self, make_text_patch, rows):
+    def test_connected_along_text(self, make_text_patch, get_names, rows):
         """Samples along a text dimension are one apart, with few labels."""
-        patch = make_text_patch(rows).update_coords(
-            sensor=np.array(["b", "a"] * rows)[:rows]
-        )
+        labels = np.array(["b", "a"] * rows)[:rows]
+        patch = make_text_patch(rows).update_coords(sensor=labels)
         ax = patch.viz.wiggle(dim="sensor")
-        ax.figure.canvas.draw()
         assert _get_traces(ax)[0][:, 0].tolist() == list(range(rows))
-        shown = [x.get_text() for x in ax.get_xticklabels() if x.get_text()]
+        shown = get_names(ax.xaxis)
         assert min(rows, 3) <= len(shown) <= 10
+        assert all(labels[int(row)] == name for row, name in shown.items())
+        ax.set_xlim(0.1, 0.4)
+        assert not get_names(ax.xaxis)
+
+    @pytest.mark.parametrize("dim", ["sensor", "time"])
+    @pytest.mark.parametrize(
+        "names, rows, shown",
+        [
+            ("abc", [0, 1, 2], "abc"),
+            ("cab", [2, 0, 1], "abc"),
+            ("dbe", [3, 1, 4], "abcde"),
+        ],
+    )
+    def test_second_plot_joins_the_names(
+        self, make_text_patch, get_names, dim, names, rows, shown
+    ):
+        """Another patch on the same axis goes to the rows of its own names."""
+        patch = make_text_patch(3)
+        ax = patch.update_coords(sensor=list("abc")).viz.wiggle(dim=dim)
+        other = patch.update_coords(sensor=list(names)) * 10
+        other.viz.wiggle(dim=dim, ax=ax)
+        if dim == "sensor":
+            axis, places = ax.xaxis, ax.collections[1].get_segments()[0][:, 0]
+        else:
+            axis = ax.yaxis
+            places = [x[0, 1] for x in ax.collections[1].get_segments()]
+        assert list(places) == rows
+        assert get_names(axis) == dict(enumerate(shown))
+
+    def test_shares_matplotlib_categories(self, make_text_patch, get_names):
+        """Anything else drawn by name finds the row of that name."""
+        _, ax = plt.subplots()
+        ax.scatter(["c", "a"], [0, 0])
+        patch = make_text_patch(3).update_coords(sensor=list("abc"))
+        patch.viz.wiggle(dim="sensor", ax=ax)
+        after = ax.scatter(["b"], [0])
+        assert get_names(ax.xaxis) == {0: "c", 1: "a", 2: "b"}
+        traces = next(x for x in ax.collections if isinstance(x, LineCollection))
+        assert traces.get_segments()[0][:, 0].tolist() == [1, 2, 0]
+        assert after.get_offsets()[0, 0] == 2
+
+    @pytest.mark.parametrize("dim, axis", [("sensor", "x"), ("time", "y")])
+    def test_names_and_numbers_do_not_mix(self, make_text_patch, dim, axis):
+        """Numbers on an axis of names are refused, and the reverse."""
+        text = make_text_patch(3)
+        numbers = text.update_coords(sensor=[10.0, 20.0, 30.0])
+        with pytest.raises(ParameterError, match=f"numbers on the {axis} axis"):
+            numbers.viz.wiggle(dim=dim, ax=text.viz.wiggle(dim=dim))
+        with pytest.raises(ParameterError, match=f"names on the {axis} axis"):
+            text.viz.wiggle(dim=dim, ax=numbers.viz.wiggle(dim=dim))
+
+    def test_single_trace(self, make_text_patch, get_names):
+        """One trace follows the same rules along its only dimension."""
+        trace = make_text_patch(3).select(time=3, samples=True)
+        numbers = trace.update_coords(sensor=[10.0, 20.0, 30.0])
+        ax = trace.viz.wiggle()
+        assert get_names(ax.xaxis) == dict(enumerate(trace.get_array("sensor")))
+        with pytest.raises(ParameterError, match="numbers on the x axis"):
+            numbers.viz.wiggle(ax=ax)
+        with pytest.raises(ParameterError, match="names on the x axis"):
+            trace.viz.wiggle(ax=numbers.viz.wiggle())
+
+    def test_missing_names(self, make_text_patch, get_names):
+        """A row without a name is drawn without one."""
+        names = np.array([None, "a", np.nan], dtype=object)
+        patch = make_text_patch(3).update_coords(sensor=names)
+        ax = patch.viz.wiggle()
+        assert get_names(ax.yaxis) == {1: "a"}
+        assert [x[0, 1] for x in _get_traces(ax)] == [0, 1, 2]
+        ax = patch.viz.wiggle(dim="sensor")
+        assert get_names(ax.xaxis) == {1: "a"}
+        assert _get_traces(ax)[0][:, 0].tolist() == [0, 1, 2]

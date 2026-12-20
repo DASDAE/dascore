@@ -19,6 +19,7 @@ from dascore.utils.array_api import refuse_lazy
 from dascore.utils.gaps import GapTolerance, get_gap_edges, is_monotonic_and_finite
 from dascore.utils.patch import patch_function
 from dascore.utils.plotting import (
+    _DRAWN,
     _add_colorbar,
     _format_time_axis,
     _get_ax,
@@ -29,8 +30,9 @@ from dascore.utils.plotting import (
     _get_plot_values,
     _get_scale,
     _is_text,
-    _label_text_axis,
     _maybe_invert_yaxis,
+    _place_rows,
+    _refuse_mixed_axes,
     _text_layout,
 )
 from dascore.utils.time import is_datetime64
@@ -50,14 +52,23 @@ def _validate_gap_factor(gap_factor):
         raise ParameterError(msg)
 
 
-def _number_text_dims(patch):
-    """Put the rows of each text dimension at 0, 1, 2...; also return its labels."""
-    text = {d: patch.get_array(d) for d in patch.dims if _is_text(patch.get_coord(d))}
-    for dim, labels in text.items():
-        rows = get_coord(start=0, step=1, shape=(len(labels),))
+def _number_text_dims(ax, patch):
+    """Swap each text dimension for the places of its rows on the axes."""
+    for axis, dim in zip((ax.yaxis, ax.xaxis), patch.dims, strict=True):
+        if not _is_text(patch.get_coord(dim)):
+            continue
+        rows = _place_rows(axis, patch.get_array(dim))
+        if np.any(np.diff(rows) != 1):
+            msg = (
+                f"Cannot draw a waterfall here: the {axis.axis_name} axis already "
+                f"shows names of {dim!r} in another order, or with others between "
+                "them. Order the patches alike, or plot this one on another axis."
+            )
+            raise ParameterError(msg)
+        places = get_coord(start=int(rows[0]), step=1, shape=(len(rows),))
         edges = dict.fromkeys(_cell_edge_names(dim, patch.coords))
-        patch = patch.update_coords(**{dim: rows}, **edges)
-    return patch, text
+        patch = patch.update_coords(**{dim: places}, **edges)
+    return patch
 
 
 def _validate_patch_dims(patch):
@@ -74,6 +85,8 @@ def _validate_patch_dims(patch):
             raise ParameterError(msg)
     for dim in patch.dims:
         coord = patch.get_coord(dim)
+        if _is_text(coord):
+            continue
         if not (coord.sorted or coord.reverse_sorted) and np.all(
             np.isfinite(coord.values)
         ):
@@ -82,9 +95,9 @@ def _validate_patch_dims(patch):
     return patch
 
 
-def _format_axis_labels(ax, patch, dims_r, text):
+def _format_axis_labels(ax, patch, dims_r):
     """
-    Format axis labels and handle time-like and text axes.
+    Format axis labels and handle time-like axes.
     """
     for dim, x in zip(dims_r, ["x", "y"], strict=True):
         getattr(ax, f"set_{x}label")(_get_dim_label(patch, dim))
@@ -92,8 +105,6 @@ def _format_axis_labels(ax, patch, dims_r, text):
         dtype = patch.get_coord(dim).dtype
         if is_datetime64(dtype):
             _format_time_axis(ax, dim, x)
-        elif dim in text:
-            _label_text_axis(getattr(ax, f"{x}axis"), text[dim])
         if x == "y":
             _maybe_invert_yaxis(ax, patch, dim)
 
@@ -261,7 +272,9 @@ def waterfall(
     take precedence; cells that cannot form uniform image pixels are drawn
     individually, including overlapping cells and gaps. Nonmonotonic
     coordinates raise `ParameterError`. The rows of a text dimension are
-    evenly spaced in the patch's order, with as many labels as fit.
+    evenly spaced in the patch's order, with as many labels as fit. On an
+    ``ax`` which already shows names, rows go to their own names; a patch
+    with them in another order raises `ParameterError`.
 
     Parameters
     ----------
@@ -352,8 +365,6 @@ def waterfall(
         msg = "Cannot plot a Patch with an empty dimension."
         raise ParameterError(msg)
     # Validate inputs
-    layout = _text_layout(patch)
-    patch, text = _number_text_dims(patch)
     patch = _validate_patch_dims(patch)
     _validate_gap_factor(gap_factor)
     # a gap is a spacing past gap_factor steps, measured against the
@@ -371,7 +382,9 @@ def waterfall(
     # Setup axes and data. A figure this call built is one whose room a
     # legend may take; any other belongs to the caller.
     owned = ax is None
-    ax = _get_ax(ax, **layout)
+    ax = _get_ax(ax, **_text_layout(patch))
+    _refuse_mixed_axes(ax, *map(patch.get_coord, dims_r))
+    patch = _number_text_dims(ax, patch)
     if log:
         data = np.log10(np.abs(patch.data) + np.finfo(np.float64).eps)
     else:
@@ -426,10 +439,11 @@ def waterfall(
         )
         if plan is not None:
             label_edges = mesh_cell_edges(*cells[plan.dim])
+    _DRAWN.add(im)
     if scale is not None and len(scale) == 2 and np.all(np.isfinite(scale)):
         im.set_clim(np.asarray(scale))
     # Format axis labels and handle time-like dimensions
-    _format_axis_labels(ax, patch, dims_r, text)
+    _format_axis_labels(ax, patch, dims_r)
     # Add colorbar if requested
     if cbar:
         label = _get_data_label(patch)
