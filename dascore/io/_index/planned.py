@@ -1203,13 +1203,13 @@ class PlanResolver(PatchResolver):
         for name in SOURCE_STAT_COLUMNS:
             # `output_unchanged` passes over a file the index didn't measure
             held &= self._source_stats.get(name, NO_STAT) != NO_STAT
-        if self.merge_kwargs.get("fill_value") is not None:
-            # a fill loads what states no step, and then forgets its file
-            held &= self.member_rows[f"{self.dim}_step"].notna()
         for prefix, plan in getattr(self.loader, "plan_entries", dict)().items():
             if (nested := paths.str.startswith(prefix)).any():
                 ids = paths[nested].str.removeprefix(prefix).astype(int)
                 held[nested] = ids.isin(getattr(plan, "_outputs_in_files", ()))
+        if self.merge_kwargs.get("fill_value") is not None:
+            # a fill loads what states no step, and then forgets its file
+            held &= self.member_rows[f"{self.dim}_step"].notna()
         whole = held.groupby(self.member_rows["output_id"]).all()
         return frozenset(whole.index[whole].astype(int))
 
