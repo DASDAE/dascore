@@ -3364,6 +3364,13 @@ class TestStringCoords:
         assert np.array_equal(out.values, np.array(["beta", "delta"]))
         assert np.array_equal(indexer, np.array([False, True, False, True]))
 
+    @pytest.mark.parametrize("ends", [(None, None, 2), (None, None, -1), (3, 0, -2)])
+    def test_stepped_samples(self, string_coord, ends):
+        """A slice of positions may have a step, also a backward one."""
+        out, indexer = string_coord.select(slice(*ends), samples=True)
+        assert np.array_equal(out.values, string_coord.values[slice(*ends)])
+        assert np.array_equal(string_coord.values[indexer], out.values)
+
     def test_sort(self):
         """String coords should sort lexicographically."""
         coord = get_coord(data=np.array(["gamma", "alpha", "delta"]))

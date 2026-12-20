@@ -4089,14 +4089,16 @@ class CoordString(_CoordModel, BaseStringCoord):
         """Select by exact values, wildcard patterns, regexes, samples, or masks."""
         if relative:
             _raise_string_coord_error("relative selection")
-        is_range = args is Ellipsis or isinstance(args, slice | tuple)
-        if args is None or (is_range and sanitize_range_param(args) == (None, None)):
+        if args is None:
             return self, slice(None)
         if is_array(args):
             return self._select_by_array(args, samples=samples)
         if samples:
             return self._select_by_samples(args)
-        if is_range:
+        if args is Ellipsis or isinstance(args, slice | tuple):
+            stepped = isinstance(args, slice) and args.step is not None
+            if not stepped and all(x is None for x in sanitize_range_param(args)):
+                return self, slice(None)
             _raise_string_coord_error(f"range selection. {_TEXT_SELECTORS}")
         labels = self.values.ravel()  # patterns match labels, whatever the shape
         if isinstance(args, re.Pattern):

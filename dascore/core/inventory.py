@@ -1053,7 +1053,9 @@ class DistanceMap(InventoryModel):
             ``Acquisition.channel_to_distance``.
         """
         vals = np.atleast_1d(np.asarray(values))
-        if vals.dtype.kind in "SU":
+        if vals.dtype.kind not in "biuf" and any(
+            isinstance(x, str | bytes) for x in vals.ravel().tolist()
+        ):
             # numpy would read a channel code such as "001" as a number.
             msg = (
                 f"the {axis or self.axes[0]!r} axis of a distance_map is read by "
