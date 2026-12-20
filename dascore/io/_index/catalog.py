@@ -902,6 +902,28 @@ def _dims_of(df: pd.DataFrame, name: str) -> set[str]:
     return {x for dims in stated for x in dims.split(",")}
 
 
+def _countable_residuals(df: pd.DataFrame, residuals) -> tuple[tuple, set[str]]:
+    """
+    The ranges whose ends the rows can tell, and the coordinates with others.
+
+    Positions and relative bounds count from what an earlier selection by
+    label left along the dimension, which only the patch can say.
+    """
+    cut, uncounted, out = set(), set(), []
+    for residual in residuals:
+        by_label, ranges = split_labels((residual,))
+        for coords, samples, relative in ranges:
+            if samples or relative:
+                lost = {x for x in coords if cut & _dims_of(df, x)}
+                uncounted |= lost
+                coords = {x: y for x, y in coords.items() if x not in lost}
+            if coords:
+                out.append((coords, samples, relative))
+        for name in (x for coords, _, _ in by_label for x in coords):
+            cut |= _dims_of(df, name)
+    return tuple(out), uncounted
+
+
 def _source_envelopes(df: pd.DataFrame, residuals) -> dict[str, pd.Series]:
     """
     Each hintable coordinate's envelope, before any selection trims it.
@@ -913,14 +935,10 @@ def _source_envelopes(df: pd.DataFrame, residuals) -> dict[str, pd.Series]:
     so the untrimmed values are kept aside here while they are still
     true. Relative selections keep them too, as planning's sample grid.
     """
-    by_label, residuals = split_labels(residuals)
+    _, uncounted = _countable_residuals(df, residuals)
+    _, residuals = split_labels(residuals)
     names = _hintable_names(residuals) | {x for c, _, r in residuals if r for x in c}
-    # positions count what a selection by label left along the dimension, which
-    # only the patch can say
-    cut = {y for coords, _, _ in by_label for x in coords for y in _dims_of(df, x)}
-    counted = {x for c, samples, r in residuals if samples or r for x in c}
-    names -= {x for x in counted if cut & _dims_of(df, x)}
-    if not names:
+    if not (names := names - uncounted):
         return {}
     # A coordinate riding a dimension is trimmed by a selection on that
     # dimension, and the reverse; the envelopes follow that only as a
@@ -1677,8 +1695,9 @@ class PatchCatalog:
                 patch_local_adjusted_envelopes,
             )
 
+            ranges, _ = _countable_residuals(df, self._residuals)
             df = patch_local_adjusted_envelopes(
-                df, self.range_residuals, drop_empty=False, riders=riders
+                df, ranges, drop_empty=False, riders=riders
             )
             df = self._clipped_to_runs(df)
             df = with_label_cuts(df, cuts) if cuts else df

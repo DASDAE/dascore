@@ -546,6 +546,27 @@ class TestFilesRead:
             view = spool.select(zone=["aa", "b"]).select(**counted)
             _assert_same(view, [expected])
 
+    @pytest.mark.parametrize("bounds", [(2.5, 9), (-2, None)])
+    def test_range_after_positions(self, tmp_path, bounds):
+        """A range after positions keeps the patch, and contents hold its labels."""
+        patch = dc.Patch(
+            np.arange(5.0),
+            coords={"distance": np.arange(5.0), "zone": ("distance", list("ABABA"))},
+            dims=("distance",),
+        )
+        local = {"relative" if bounds[1] is None else "samples": True}
+        counted = dict(distance=bounds if "relative" in local else (1, 2), **local)
+        expected = patch.select(zone="B").select(**counted).select(distance=(0.5, 9))
+        assert expected.size
+        for spool in (_write([patch], tmp_path / "a"), dc.spool(patch)):
+            view = spool.select(zone="B").select(**counted).select(distance=(0.5, 9))
+            assert len(view) == 1
+            _assert_same(view, [expected])
+            row = view.get_contents().iloc[0]
+            labels = expected.get_array("distance")
+            assert row["distance_min"] <= labels.min()
+            assert row["distance_max"] >= labels.max()
+
     def test_plans_share_what_is_read(self, tmp_path, monkeypatch):
         """What a selection read is not read again by any plan of its view."""
         zones = ["a", "b", "b", "c", "a", "b", "b", "a"]
