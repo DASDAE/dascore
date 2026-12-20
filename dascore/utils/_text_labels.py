@@ -9,11 +9,10 @@ all the patches stating the same coordinates.
 
 from __future__ import annotations
 
-import hashlib
 import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
 import numpy as np
@@ -24,8 +23,9 @@ from dascore.utils._explicit_ranges import _select_manager, _source_manager
 # what a selection does to a coordinate: it keeps none of its labels, all, or
 # some, or the index can't tell
 GONE, WHOLE, CUT, UNKNOWN = range(4)
-# starts the identity of a dimension labels cut, alike for rows left alike
-_CUT_KEY = "cut:"
+
+# the selectors which name labels, as `as_labels` gives them
+_NAMING = (str, list, re.Pattern)
 
 
 def as_labels(value) -> str | list[str] | re.Pattern | None:
@@ -42,9 +42,7 @@ def split_labels(residuals) -> tuple[tuple, tuple]:
     out: tuple[list, list] = [], []
     for coords, samples, relative in residuals:
         # a view holds its ranges as tuples
-        labels = {
-            k for k, v in coords.items() if isinstance(v, str | list | re.Pattern)
-        }
+        labels = {k for k, v in coords.items() if isinstance(v, _NAMING)}
         for part, names in zip(out, (labels, coords.keys() - labels), strict=True):
             if mine := {k: v for k, v in coords.items() if k in names}:
                 part.append((mine, samples, relative))
@@ -76,10 +74,8 @@ def judge_labels(stated: Iterable[Sequence], value) -> list[tuple[int, list]]:
         labels = [low] if low == high else [low, high]
         kept = [x for x in labels if x in matched]
         if names is None:
-            near, known = (
-                high >= start and (low <= start or low.startswith(start)),
-                False,
-            )
+            near = high >= start and (low <= start or low.startswith(start))
+            known = False
         else:
             inside = names[bisect_left(names, low) : bisect_right(names, high)]
             near, known = bool(inside), pd.notna(count) and {*inside} <= {*labels}
@@ -102,31 +98,15 @@ class LabelCuts(NamedTuple):
     groups: pd.Series
     # whether each group keeps a sample
     kept: np.ndarray
-    # the coordinates each group has cut: the ends left of each, None if unknown
-    left: list[dict[str, tuple | None]]
-    # what identifies the dimensions each group has cut
-    keys: np.ndarray
+    # the coordinates each group has cut: the ends left of each, null if
+    # unknown, and the identity of what it was
+    left: list[dict[str, tuple]]
 
     @property
     def lost(self) -> set[str]:
         """The coordinates cut in any group left with a sample."""
         held = zip(self.left, self.kept, strict=True)
         return {x for left, kept in held if kept for x in left}
-
-
-def _stating(rows: pd.DataFrame, what: str) -> list[str]:
-    """The coordinates whose private ``what`` column the rows hold."""
-    end = f"_{what}"
-    columns = [str(x) for x in rows if str(x).startswith("_")]
-    return [x[1 : -len(end)] for x in columns if x.endswith(end)]
-
-
-def _along(rows: pd.DataFrame, names: Iterable[str]) -> list[str]:
-    """The coordinates sharing a dimension with one of ``names``, in any row."""
-    spans = {x: rows[f"_{x}_dims"].dropna().unique() for x in _stating(rows, "dims")}
-    spans = {x: {z for y in ys for z in y.split(",")} for x, ys in spans.items()}
-    held = {y for x in names for y in spans.get(x, ())}
-    return [x for x, dims in spans.items() if dims & held]
 
 
 def _labels_left(source, residuals, names: Iterable[str]) -> dict:
@@ -149,12 +129,20 @@ def label_cuts(rows: pd.DataFrame, residuals, resolver, files: dict) -> LabelCut
     tell are read into ``files``, one for all stating the same coordinates.
     """
     # Circular import: chunk planning uses the catalog.
-    from dascore.utils._chunk_plan import _alike  # noqa: PLC0415
+    from dascore.utils._chunk_plan import (  # noqa: PLC0415
+        _alike,
+        _identified_coords,
+        _names_dim,
+    )
 
     by_label, by_range = split_labels(residuals)
     ranges = [x for coords, _, _ in by_range for x in coords]
     chosen = [(k, v) for coords, _, _ in by_label for k, v in coords.items()]
-    along = _along(rows, dict(chosen))
+    cells = {x: f"_{x}_dims" for x in sorted(_identified_coords(rows))}
+    cells = {x: rows[y] for x, y in cells.items() if y in rows}
+    named = [y for x, _ in chosen if x in cells for y in cells[x].dropna().unique()]
+    dims = {x for y in named for x in y.split(",")}
+    along = [x for x, y in cells.items() if any(_names_dim(y, z).any() for z in dims)]
     stated = [f"_{x}_{y}" for x in along for y in ("dims", "coord_dtype", "def_key")]
     known = np.ones(len(rows), dtype=bool)
     for name in along:  # only some identities tell every label
@@ -169,7 +157,6 @@ def label_cuts(rows: pd.DataFrame, residuals, resolver, files: dict) -> LabelCut
         ends = [f"{name}_min", f"{name}_max", f"_{name}_count"]
         judged.append(judge_labels(([x.get(y) for y in ends] for x in table), value))
     kept, left = np.ones(len(table), dtype=bool), [{} for _ in table]
-    keys = np.full(len(table), None, dtype=object)
     for group, row in enumerate(table):
         shape = {x: y for x in along if isinstance(y := row[f"_{x}_dims"], str)}
         ends, cutting = {}, [shape[x] for x in ranges if x in shape]
@@ -179,7 +166,8 @@ def label_cuts(rows: pd.DataFrame, residuals, resolver, files: dict) -> LabelCut
                 continue
             refused = "," in shape[name] or row[f"_{name}_coord_dtype"] == "object"
             if refused or not shape[name]:  # or no sample goes with its labels
-                left[group] |= {name: None} if refused or kind != WHOLE else {}
+                if refused or kind != WHOLE:
+                    left[group][name] = None, None, None
             elif kind == GONE:
                 kept[group] = False
             elif kind != WHOLE:
@@ -202,11 +190,11 @@ def label_cuts(rows: pd.DataFrame, residuals, resolver, files: dict) -> LabelCut
         dims = {shape[x] for x in ends}
         for name in (x for x in shape if dims & {*shape[x].split(",")}):
             low, high = row.get(f"{name}_min"), row.get(f"{name}_max")
-            only = (low, high) if isinstance(low, str) and low == high else None
-            left[group][name] = ends.get(name) or only
-        said = repr(([row[x] for x in stated], sources[firsts[group]], residuals))
-        keys[group] = f"{_CUT_KEY}{hashlib.sha256(said.encode()).hexdigest()[:32]}"
-    return LabelCuts(pd.Series(groups, index=rows.index), kept, left, keys)
+            only = isinstance(low, str) and low == high
+            said = ends.get(name) or ((low, high) if only else (None, None))
+            key = row[f"_{name}_def_key"]
+            left[group][name] = *said, key if isinstance(key, str) else None
+    return LabelCuts(pd.Series(groups, index=rows.index), kept, left)
 
 
 def with_label_cuts(rows: pd.DataFrame, cuts: LabelCuts) -> pd.DataFrame:
@@ -214,73 +202,27 @@ def with_label_cuts(rows: pd.DataFrame, cuts: LabelCuts) -> pd.DataFrame:
     State what is left of the coordinates selections by label cut.
 
     Those whose ends only the patch can say are unknown, but a dimension
-    keeps its own, which bound what is left of it.
+    keeps its own, which bound what is left of it. Each keeps the identity of
+    what it was, though an unknown one marks it (see `unknown_riders`).
     """
     # Circular import: chunk planning uses the catalog.
-    from dascore.utils._chunk_plan import _forget  # noqa: PLC0415
+    from dascore.utils._chunk_plan import CUT_KEY, _forget  # noqa: PLC0415
 
     groups = cuts.groups[rows.index].to_numpy()
     cut = np.array([bool(x) for x in cuts.left], dtype=bool)[groups]
     rows = rows.assign(_modified=rows.get("_modified", False) | cut)
-    for name in {x for left in cuts.left for x in left}:
+    for name in cuts.lost:
         mine = np.array([name in x for x in cuts.left], dtype=bool)[groups]
-        ends = np.array([x.get(name) or (None, None) for x in cuts.left], dtype=object)
-        ends, dims = ends[groups], (rows[f"_{name}_dims"] == name).to_numpy()
-        told, key = mine & pd.notna(ends[:, 0]), f"_{name}_def_key"
-        rows.loc[told, [f"{name}_min", f"{name}_max"]] = ends[told]
-        _forget(rows, name, rows.index[mine & ~told & ~dims])
-        keys = np.where(dims, cuts.keys[groups], None)
-        rows[key] = np.where(mine, keys, rows[key].astype(object))
-        rows.loc[mine & dims, [f"{name}_step", f"_{name}_grid"]] = None
+        said = [x.get(name, (None, None, None)) for x in cuts.left]
+        said = np.array(said, dtype=object)[groups]
+        told = mine & pd.notna(said[:, 0])
+        rows.loc[told, [f"{name}_min", f"{name}_max"]] = said[told, :2]
+        rides = mine & (rows[f"_{name}_dims"] != name).to_numpy()
+        rows.loc[mine & ~rides, [f"{name}_step", f"_{name}_grid"]] = None
+        unknown = rides & ~told
+        _forget(rows, name, rows.index[unknown])
+        keys = [f"{CUT_KEY}{x}" if x else None for x in said[unknown, 2]]
+        key = rows[f"_{name}_def_key"].astype(object)
+        key[unknown] = keys
+        rows[f"_{name}_def_key"] = key
     return rows
-
-
-def labels_cut(rows: pd.DataFrame, dim: str) -> np.ndarray:
-    """Whether selections by label cut each row along ``dim``."""
-    keys = rows.get(f"_{dim}_def_key", pd.Series("", index=rows.index))
-    return keys.astype(str).str.startswith(_CUT_KEY).to_numpy(dtype=bool)
-
-
-def with_cut_dims(
-    rows: pd.DataFrame, planned: Collection[str], read: Callable
-) -> tuple[pd.DataFrame, list[str]]:
-    """
-    The relation with the dimensions labels cut stated as they load, and those read.
-
-    Rows may join where the same labels are left of them. ``read(row)`` gives
-    a row's coordinates to tell, once for all cut alike, and not at all if
-    every row is, or along the dimensions ``planned``.
-    """
-    # Circular import: chunk planning uses the catalog.
-    from dascore.utils._chunk_plan import _grid_terms, _set_column  # noqa: PLC0415
-
-    told = []
-    for dim in sorted({*_stating(rows, "def_key")} - {*planned}):
-        keys, cut = rows[f"_{dim}_def_key"], labels_cut(rows, dim)
-        if not cut.any() or keys.nunique() < 2:
-            continue
-        told.append(dim)
-        cells: dict[str, dict] = {}
-        for index, key in keys[cut].drop_duplicates().items():
-            coords = read(rows.loc[index])
-            for name, coord in () if coords is None else coords.coord_map.items():
-                if dim not in coords.dim_map[name]:
-                    continue
-                ends = {"min": coord.min(), "max": coord.max(), "step": coord.step}
-                grid = _grid_terms(coord) if coord.evenly_sampled else None
-                private = {"def_key": f"fp:{coord.data_id}", "grid": grid}
-                said = {f"{name}_{x}": y for x, y in ends.items()}
-                said |= {f"_{name}_{x}": y for x, y in private.items()}
-                for column, value in said.items():
-                    cells.setdefault(column, {})[key] = value
-        like, rows = rows, rows.copy(deep=False)
-        for column, said in cells.items():
-            old = like[column].astype(object)
-            new = [said.get(x, y) for x, y in zip(keys, old, strict=True)]
-            _set_column(rows, column, new, like)
-    return rows, told
-
-
-def without_counts(rows: pd.DataFrame) -> pd.DataFrame:
-    """The relation without the number of labels, which only judging them needs."""
-    return rows.drop(columns=[f"_{x}_count" for x in _stating(rows, "count")])

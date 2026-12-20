@@ -3335,11 +3335,57 @@ class TestStringCoords:
         assert out is string_coord
         assert indexer == slice(None)
 
+    @pytest.mark.parametrize("value", [..., (None, None), (None, ...), slice(None)])
+    def test_open_range_is_noop(self, string_coord, value):
+        """A range open at both ends keeps every label."""
+        out, indexer = string_coord.select(value)
+        assert out is string_coord
+        assert indexer == slice(None)
+
+    @pytest.mark.parametrize("value", [("alpha", "beta"), (1, None), slice("a", None)])
+    def test_range_raises(self, string_coord, value):
+        """A bounded range says what to pass instead."""
+        with pytest.raises(CoordError, match=r"range selection\. Pass a label"):
+            string_coord.select(value)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            *(1, 1.5, np.datetime64(1, "s"), np.array([0, 1])),
+            *(np.array([1], object), np.array(["alpha", 2.0], object)),
+        ],
+        ids=repr,
+    )
+    def test_number_raises(self, string_coord, value):
+        """A number equals no label, so it raises rather than select nothing."""
+        with pytest.raises(CoordError, match=r"selection by number\. Pass a label"):
+            string_coord.select(value)
+
+    @pytest.mark.parametrize("dtype", [float, object])
+    def test_empty_array_selects_nothing(self, string_coord, dtype):
+        """An empty array of labels, whatever its dtype, selects no label."""
+        assert not string_coord.select(np.array([], dtype))[0].size
+
+    def test_object_array_of_labels(self, string_coord):
+        """Labels held as objects select, and a missing one selects nothing."""
+        labels = np.array(["beta", None, np.nan], object)
+        assert string_coord.select(labels)[0].values.tolist() == ["beta"]
+        positions = np.array([1])
+        out, _ = string_coord.select(positions, samples=True)
+        assert out.values.tolist() == ["beta"]
+
     def test_sample_select(self, string_coord):
         """Sample-based selection should still work."""
         out, indexer = string_coord.select(np.array([1, 3]), samples=True)
         assert np.array_equal(out.values, np.array(["beta", "delta"]))
         assert np.array_equal(indexer, np.array([False, True, False, True]))
+
+    @pytest.mark.parametrize("ends", [(None, None, 2), (None, None, -1), (3, 0, -2)])
+    def test_stepped_samples(self, string_coord, ends):
+        """A slice of positions may have a step, also a backward one."""
+        out, indexer = string_coord.select(slice(*ends), samples=True)
+        assert np.array_equal(out.values, string_coord.values[slice(*ends)])
+        assert np.array_equal(string_coord.values[indexer], out.values)
 
     def test_sort(self):
         """String coords should sort lexicographically."""

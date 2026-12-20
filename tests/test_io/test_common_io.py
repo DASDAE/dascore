@@ -312,9 +312,7 @@ VENDOR_ATTRS = frozenset(
         "magnitude",
         "magnitude_type",
         "mode",
-        "mseed_encoding",
         "mseed_publication_version",
-        "mseed_record_length",
         "phase_to_strain",
         "packet_type",
         "project",
@@ -852,7 +850,13 @@ class TestRead:
         assert len(summaries_from_file)
         patch_init = _cached_read(path, io=io)[0]
         for dim in patch_init.dims:
-            trim_start, trim_stop = _get_coord_trim_values(patch_init.get_coord(dim))
+            coord = patch_init.get_coord(dim)
+            if coord.dtype.kind == "U":
+                # Text has no ranges; a label selects the rows which have it.
+                labels = [x.get_array(dim) for x in io.read(path, **{dim: coord[0]})]
+                assert labels and all(np.all(x == coord[0]) for x in labels)
+                continue
+            trim_start, trim_stop = _get_coord_trim_values(coord)
             # first test double ended query
             trim_tuple = (trim_start, trim_stop)
             spool = io.read(path, **{dim: trim_tuple})

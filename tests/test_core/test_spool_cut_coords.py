@@ -1,0 +1,545 @@
+"""
+Tests that a view plans as the patches it loads would.
+
+A selection waits until a patch loads, so ``view.verb(...)`` must group its
+patches as ``dc.spool(list(view)).verb(...)`` does: by the labels each patch
+keeps, not by those of the source it was cut from.
+"""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+
+import dascore as dc
+from dascore.exceptions import CoordMergeError
+from dascore.units import get_quantity
+from dascore.warnings import DASCoreWarning
+
+# planning over uneven labels in files reads them, and says so
+pytestmark = pytest.mark.filterwarnings("ignore:Planning read")
+
+M, FT = get_quantity("m"), get_quantity("ft")
+START = np.datetime64("2024-01-01", "ns")
+MS = np.timedelta64(1, "ms")
+UNEVEN = np.cumsum(np.random.default_rng(0).integers(1, 20, 300))
+
+
+def _at(ms):
+    """The instant ``ms`` milliseconds in, or each of several."""
+    return START + np.asarray(ms) * MS
+
+
+def _window(first, last):
+    """The range between two times in milliseconds."""
+    return _at(first), _at(last)
+
+
+def _ticks(first, count=100, step=10):
+    """Evenly spaced milliseconds."""
+    return first + np.arange(count) * step
+
+
+def _patch(time, distance, **coords):
+    """
+    A patch at these milliseconds and metres.
+
+    Each sample is worked out from its labels, so a sample joined under
+    another's labels shows (`_assert_labelled`).
+    """
+    time, distance = np.asarray(time), np.asarray(distance)
+    coords = {"distance": distance, "time": _at(time)} | coords
+    shape = len(distance), len(time)
+    patch = dc.Patch(np.zeros(shape), coords=coords, dims=("distance", "time"))
+    return patch.new(data=_samples(patch))
+
+
+def _samples(patch):
+    """The sample at each of a patch's labels, in a dtype which holds them all."""
+    time = (patch.get_array("time") - START) / MS
+    return np.add.outer(patch.get_array("distance").astype(np.float64) * 1e5, time)
+
+
+def _assert_labelled(patch):
+    """Each sample is the one its labels name."""
+    expected, data = _samples(patch), patch.transpose("distance", "time", ...).data
+    assert np.isfinite(data).all()
+    # any dimension beyond these two repeats the samples
+    expected = np.expand_dims(expected, tuple(range(2, data.ndim)))
+    assert np.allclose(data, expected, rtol=0, atol=1e-3)
+
+
+def _assert_as_loaded(view, verb, number, **kwargs):
+    """A view's plan makes ``number`` outputs, those its loaded patches make."""
+    loaded = dc.spool(list(view))
+    out, expected = (list(getattr(x, verb)(**kwargs)) for x in (view, loaded))
+    assert len(getattr(view, verb)(**kwargs)) == len(out) == number
+    assert len(expected) == number
+    for patch, other in zip(out, expected, strict=True):
+        assert patch.equals(other)
+        _assert_labelled(patch)
+    assert sum(x.data.size for x in out) == sum(x.data.size for x in loaded)
+
+
+@pytest.fixture(params=["memory", "directory"])
+def store(request, tmp_path):
+    """Serve patches from memory, or from a directory holding a file of each."""
+
+    def _store(*patches):
+        if request.param == "memory":
+            return dc.spool(list(patches))
+        for num, patch in enumerate(patches):
+            patch.io.write(tmp_path / f"{num}.h5", "DASDAE")
+        return dc.spool(tmp_path).update(progress=None)
+
+    return _store
+
+
+# two stretches of fiber which adjoin, channel after channel
+NEAR, FAR = np.arange(4.0), np.arange(4.0, 8.0)
+# what cuts the time each stretch holds, the times, and the outputs left along
+# distance
+ALONG_DISTANCE = {
+    "aligned starts": ({"time": _window(200, 700)}, (_ticks(0), _ticks(0)), 1),
+    "different starts": ({"time": _window(200, 700)}, (_ticks(0), _ticks(50)), 1),
+    "bounds off the samples": ({"time": _window(203, 698)}, (_ticks(0), _ticks(50)), 1),
+    "open end": ({"time": (_at(200), None)}, (_ticks(0), _ticks(50, 95)), 1),
+    "half a step apart": ({"time": _window(200, 700)}, (_ticks(0), _ticks(5)), 2),
+    "another step": ({"time": _window(200, 700)}, (_ticks(0), _ticks(0, 200, 5)), 2),
+    "one whole, one cut": (
+        {"time": _window(200, 700)},
+        (_ticks(200, 51), _ticks(50)),
+        1,
+    ),
+    "descending": (
+        {"time": _window(200, 700)},
+        (_ticks(990, step=-10), _ticks(1040, step=-10)),
+        1,
+    ),
+    "opposite directions": (
+        {"time": _window(200, 700)},
+        (_ticks(0), _ticks(990, step=-10)),
+        2,
+    ),
+    "uneven": (
+        {"time": _window(UNEVEN[60], UNEVEN[150])},
+        (UNEVEN[:200], UNEVEN[30:230]),
+        1,
+    ),
+    "uneven, one whole": (
+        {"time": _window(UNEVEN[60], UNEVEN[150])},
+        (UNEVEN[:200], UNEVEN[60:151]),
+        1,
+    ),
+    "uneven, one label moved": (
+        {"time": _window(UNEVEN[60], UNEVEN[150])},
+        (UNEVEN[:200], UNEVEN[:200] + (np.arange(200) == 100)),
+        2,
+    ),
+    "relative, one start": (
+        {"time": (0.2, 0.7), "relative": True},
+        (_ticks(0), _ticks(0, 120)),
+        1,
+    ),
+    "relative, two starts": (
+        {"time": (0.2, 0.7), "relative": True},
+        (_ticks(0), _ticks(50)),
+        2,
+    ),
+    "relative, uneven": (
+        {"time": (0.2, 0.7), "relative": True},
+        (UNEVEN[:200], UNEVEN[:150]),
+        1,
+    ),
+    "relative to the end": (
+        {"time": (-0.5, None), "relative": True},
+        (_ticks(0), _ticks(400, 60)),
+        1,
+    ),
+    "samples, one start": (
+        {"time": (10, 60), "samples": True},
+        (_ticks(0), _ticks(0, 120)),
+        1,
+    ),
+    "samples, two starts": (
+        {"time": (10, 60), "samples": True},
+        (_ticks(0), _ticks(50)),
+        2,
+    ),
+    "samples from the end": (
+        {"time": (-50, None), "samples": True},
+        (_ticks(0), _ticks(400, 60)),
+        1,
+    ),
+}
+
+
+class TestPlansAsLoaded:
+    """A view groups its patches as it would group them loaded (#1840)."""
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("case", ALONG_DISTANCE)
+    def test_join_along_distance(self, store, case, verb):
+        """Stretches of fiber join where their cut times are equal, and only there."""
+        select, (near, far), number = ALONG_DISTANCE[case]
+        view = store(_patch(near, NEAR), _patch(far, FAR)).select(**select)
+        _assert_as_loaded(view, verb, number, distance=None)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize(
+        "select, number",
+        [
+            ({"distance": (3, 6)}, 1),
+            ({"distance": (2.7, 6.2)}, 1),
+            ({"distance": (3 * M, 6 * M)}, 1),
+            ({"distance": (9.5 * FT, 20 * FT)}, 1),
+            ({"distance": (1, 4), "samples": True}, 2),
+            ({"distance": (3, 6), "time": (_at(300), _at(1500))}, 1),
+        ],
+        ids=["value", "off the samples", "quantity", "feet", "samples", "both"],
+    )
+    def test_join_along_time(self, store, select, number, verb):
+        """Files covering different channels join where one range cuts them alike."""
+        first, second = np.arange(10.0), np.arange(2.0, 12)
+        patches = _patch(_ticks(0), first), _patch(_ticks(1000), second)
+        patches = [x.set_units(distance="m") for x in patches]
+        _assert_as_loaded(store(*patches).select(**select), verb, number, time=None)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_select_by_a_rider(self, store, verb):
+        """A range of a coordinate riding the cut dimension cuts it too."""
+        first, second = np.arange(10.0), np.arange(2.0, 12)
+        view = store(
+            _patch(_ticks(0), first, depth=("distance", first * 2 + 1)),
+            _patch(_ticks(1000), second, depth=("distance", second * 2 + 1)),
+        ).select(depth=(7, 13))
+        _assert_as_loaded(view, verb, 1, time=None)
+
+    def test_concatenate_on_a_new_dimension(self, store):
+        """Cut patches stack where every dimension they keep is equal."""
+        patches = _patch(_ticks(0), NEAR), _patch(_ticks(50), NEAR)
+        view = store(*patches).select(time=_window(200, 700))
+        (out,) = view.concatenate(shot=None)
+        assert out.shape == (4, 51, 2)
+        for num, patch in enumerate(view):
+            _assert_labelled(patch)
+            assert np.array_equal(out.data[..., num], patch.data)
+
+    def test_rounding_is_not_forgiven(self, store):
+        """Cuts a rounding error apart stay apart, as they do once loaded."""
+        fiber = dc.get_coord(start=0.0, step=0.1, shape=(50,))
+        other = dc.get_coord(start=0.7, step=0.1, shape=(50,))
+        view = store(_patch(_ticks(0), fiber), _patch(_ticks(1000), other))
+        view = view.select(distance=(1, 2))
+        one, two = (x.get_array("distance") for x in view)
+        assert np.allclose(one, two) and not np.array_equal(one, two)
+        for verb in ("concatenate", "chunk"):
+            _assert_as_loaded(view, verb, 2, time=None)
+
+    def test_two_windows_of_one_source(self, store):
+        """Equal sources cut by different windows stay apart."""
+        spool = store(_patch(_ticks(0), NEAR), _patch(_ticks(0), FAR))
+        view = spool[:1].select(time=_window(200, 700))
+        view += spool[1:].select(time=_window(300, 800))
+        for verb in ("concatenate", "chunk"):
+            _assert_as_loaded(view, verb, 2, distance=None)
+
+    def test_mixed_units(self, store):
+        """Metres and centimetres are apart cut as they are whole."""
+        metres = _patch(_ticks(0), np.arange(10.0)).set_units(distance="m")
+        others = _patch(_ticks(1000), np.arange(2.0, 12)).set_units(distance="m")
+        spool = store(metres, others.convert_units(distance="cm"))
+        view = spool.select(distance=(3 * M, 6 * M))
+        loaded = dc.spool(list(view))
+        for verb in ("concatenate", "chunk"):
+            out, expected = (getattr(x, verb)(time=None) for x in (view, loaded))
+            assert len(out) == len(expected) == len(spool.concatenate(time=None))
+            assert all(x.equals(y) for x, y in zip(out, expected, strict=True))
+
+    def test_planning_again(self, store):
+        """A plan of a plan keeps joined what the first one joined."""
+        patches = [_patch(_ticks(1000 * x), np.arange(x, x + 10.0)) for x in range(3)]
+        joined = store(*patches).select(distance=(3, 8)).chunk(time=None)
+        _assert_as_loaded(joined, "chunk", 1, time=None)
+        _assert_as_loaded(joined, "chunk", 6, time=0.5)
+        _assert_as_loaded(joined.select(distance=(4, 6)), "chunk", 6, time=0.5)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("step", [1, -1])
+    def test_selecting_from_a_plan(self, store, step, verb):
+        """Patches a plan made are cut as any others are, whichever way they run."""
+        fiber = np.arange(12)
+        patches = [
+            _patch(_ticks(0), fiber[:10][::step]),
+            _patch(_ticks(1000), fiber[2:][::step]),
+        ]
+        view = store(*patches).chunk(distance=None).select(distance=(3, 8))
+        _assert_as_loaded(view, verb, 1, time=None)
+
+
+class TestRiders:
+    """Coordinates riding a cut dimension are policed by the labels that load."""
+
+    def view(self, store, near, far, starts=(0, 50)):
+        """Two stretches with a rider along time, cut to one window."""
+        first, second = (_ticks(x) for x in starts)
+        return store(
+            _patch(first, NEAR, temp=("time", near)),
+            _patch(second, FAR, temp=("time", far)),
+        ).select(time=_window(200, 700))
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize(
+        "labels",
+        [np.arange(300.0) * 0.5, UNEVEN * 1.0, UNEVEN.astype(str)],
+        ids=["even", "uneven", "text"],
+    )
+    def test_equal_once_cut(self, store, labels, verb):
+        """Riders whose sources differ join where the labels kept are equal."""
+        view = self.view(store, labels[:100], labels[5:105])
+        _assert_as_loaded(view, verb, 1, distance=None)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_one_whole(self, store, verb):
+        """A rider left whole joins one the index cannot cut."""
+        labels = UNEVEN * 1.0
+        view = store(
+            _patch(_ticks(200, 51), NEAR, temp=("time", labels[20:71])),
+            _patch(_ticks(0), FAR, temp=("time", labels[:100])),
+        ).select(time=_window(200, 700))
+        _assert_as_loaded(view, verb, 1, distance=None)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("labels", [np.arange(300.0) * 0.5, UNEVEN * 1.0])
+    def test_different_labels_conflict(self, store, labels, verb):
+        """Riders that differ in the window conflict, as their patches do."""
+        view = self.view(store, labels[:100], labels[6:106])
+        for spool in (view, dc.spool(list(view))):
+            with pytest.raises(CoordMergeError, match="temp"):
+                list(getattr(spool, verb)(distance=None))
+
+    def test_one_without_it(self, store):
+        """A patch without a rider whose labels nothing read conflicts in chunk."""
+        near = _patch(_ticks(0), NEAR, temp=("time", UNEVEN[:100] * 1.0))
+        view = store(near, _patch(_ticks(50), FAR)).select(time=_window(200, 700))
+        for spool in (view, dc.spool(list(view))):
+            with pytest.raises(CoordMergeError, match="temp"):
+                spool.chunk(distance=None)
+        _assert_as_loaded(view, "concatenate", 1, distance=None)
+
+    def test_different_labels_dropped(self, store):
+        """A chunk told to drop what conflicts drops a rider cut differently."""
+        labels = UNEVEN * 1.0
+        view = self.view(store, labels[:100], labels[6:106])
+        (patch,) = view.chunk(distance=None, conflict="drop")
+        assert patch.shape == (8, 51)
+        assert "temp" not in patch.coords.coord_map
+        _assert_labelled(patch)
+
+
+class TestSeveralDimensions:
+    """Coordinates on several dimensions are policed by the labels that load."""
+
+    def view(self, store, *temps, starts=(0, 50), **select):
+        """Two stretches whose ``temp`` is along time and shot, cut to a window."""
+        patches = []
+        for start, distance, temp in zip(starts, (NEAR, FAR), temps, strict=True):
+            patch = _patch(_ticks(start), distance)
+            patch = patch.new(
+                data=np.repeat(patch.data[..., None], 3, axis=-1),
+                coords={**patch.coords.coord_map, "shot": np.arange(3)},
+                dims=("distance", "time", "shot"),
+            )
+            if temp is not None:
+                temp = np.add.outer(np.asarray(temp) * 1.0, np.arange(3) * 1e3)
+                patch = patch.update_coords(temp=(("time", "shot"), temp))
+            patches.append(patch)
+        return store(*patches).select(**{"time": _window(200, 700), **select})
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("select", [{}, {"shot": (1, 2)}], ids=["one", "both"])
+    def test_equal_once_cut(self, store, select, verb):
+        """Sources which differ join where the labels kept are equal."""
+        view = self.view(store, UNEVEN[:100], UNEVEN[5:105], **select)
+        _assert_as_loaded(view, verb, 1, distance=None)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_one_whole(self, store, verb):
+        """A patch the selection leaves whole joins one it cuts alike."""
+        view = self.view(
+            store, UNEVEN[20:120], UNEVEN[:100], starts=(200, 0), time=_window(200, 990)
+        )
+        assert [x.shape for x in view] == [(4, 80, 3)] * 2
+        _assert_as_loaded(view, verb, 1, distance=None)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_different_labels_conflict(self, store, verb):
+        """Labels which differ in the window conflict, as their patches do."""
+        view = self.view(store, UNEVEN[:100], UNEVEN[6:106])
+        for spool in (view, dc.spool(list(view))):
+            with pytest.raises(CoordMergeError, match="temp"):
+                list(getattr(spool, verb)(distance=None))
+
+    def test_one_without_it(self, store):
+        """A patch without the coordinate conflicts in chunk, and not once joined."""
+        view = self.view(store, UNEVEN[:100], None)
+        for spool in (view, dc.spool(list(view))):
+            with pytest.raises(CoordMergeError, match="temp"):
+                spool.chunk(distance=None)
+        _assert_as_loaded(view, "concatenate", 1, distance=None)
+
+    @pytest.mark.parametrize("offset", [5, 6], ids=["equal", "moved"])
+    def test_drop(self, store, offset):
+        """A chunk told to drop what conflicts drops only labels which differ."""
+        view = self.view(store, UNEVEN[:100], UNEVEN[offset : offset + 100])
+        kwargs = {"distance": None, "conflict": "drop"}
+        out, expected = view.chunk(**kwargs), dc.spool(list(view)).chunk(**kwargs)
+        assert ("temp" in out[0].coords.coord_map) is (offset == 5)
+        assert out[0].equals(expected[0])
+        _assert_labelled(out[0])
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_along_the_planned_dimension(self, store, verb):
+        """A coordinate partly along the planned dimension is joined along it."""
+        temp = np.add.outer(NEAR, np.arange(100.0))
+        view = store(
+            _patch(_ticks(0), NEAR, temp=(("distance", "time"), temp)),
+            _patch(_ticks(50), FAR, temp=(("distance", "time"), temp + 9)),
+        ).select(time=_window(200, 700))
+        _assert_as_loaded(view, verb, 1, distance=None)
+
+
+class TestUnreadLabels:
+    """Cuts only a file's labels could settle are grouped by their sources."""
+
+    @pytest.fixture
+    def directory(self, tmp_path):
+        """Files with uneven times: two of one kind, and one of another."""
+        moved = UNEVEN[:200] + (np.arange(200) == 100)
+        times = (UNEVEN[:200], UNEVEN[:200], moved)
+        for num, time in enumerate(times):
+            distance = np.arange(4.0) + 4 * num
+            _patch(time, distance).io.write(tmp_path / f"{num}.h5", "DASDAE")
+        return dc.spool(tmp_path).update(progress=None)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_one_source_joins(self, directory, verb):
+        """One selection cuts equal sources equally, and nothing is read."""
+        view = directory.select(time=(10, 60), samples=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DASCoreWarning)
+            out = list(getattr(view, verb)(distance=None))
+        assert [x.shape for x in out] == [(8, 50), (4, 50)]
+        for patch in out:
+            _assert_labelled(patch)
+
+    @pytest.mark.parametrize("dtype", ["float16", "float32"])
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_small_floats(self, store, dtype, verb):
+        """Labels the index states only roughly join as they load."""
+        fiber = (np.arange(20) * 0.1).astype(dtype)
+        view = store(_patch(_ticks(0), fiber), _patch(_ticks(1000), fiber))
+        view = view.select(distance=(0.45, 1.2), relative=True)
+        loaded = dc.spool(list(view))
+        out, expected = (list(getattr(x, verb)(time=None)) for x in (view, loaded))
+        assert len(out) == len(expected) == 1
+        assert out[0].equals(expected[0])
+        _assert_labelled(out[0])
+
+    @pytest.mark.parametrize("dtype", ["float16", "float32"])
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    def test_small_floats_of_two_sources(self, store, dtype, verb):
+        """A range cuts different small floats to equal ones."""
+        fiber = (np.arange(22) * 0.5).astype(dtype)
+        view = store(_patch(_ticks(0), fiber[:20]), _patch(_ticks(1000), fiber[2:]))
+        _assert_as_loaded(view.select(distance=(1.2, 6.2)), verb, 1, time=None)
+
+
+class TestOtherPlans:
+    """Reports and the other verbs group a view's patches as chunk does."""
+
+    @pytest.fixture
+    def view(self, store):
+        """Two joined files and a later one, whose channels one range cuts alike."""
+        patches = [
+            _patch(_ticks(start), np.arange(num, num + 10.0))
+            for num, start in enumerate((0, 1000, 2500))
+        ]
+        return store(*patches).select(distance=(3, 8))
+
+    def test_reports(self, view):
+        """Gaps and coverage find the one group chunk joins."""
+        (gap,) = view.get_gaps("time").to_dict("records")
+        assert (gap["time_min"], gap["time_max"]) == (_at(1990), _at(2500))
+        assert len(view.get_coverage("time")) == 1
+        loaded = dc.spool(list(view))
+        for name in ("get_gaps", "get_coverage"):
+            got, expected = (getattr(x, name)("time") for x in (view, loaded))
+            assert got["time_min"].tolist() == expected["time_min"].tolist()
+
+    def test_cut(self, view):
+        """A window over two files loads as one patch."""
+        (out,) = view.cut(time=[_window(900, 1100)])
+        assert out.shape == (6, 21)
+        _assert_labelled(out)
+
+    def test_fill_gaps(self, view):
+        """A gap between files is filled once their channels match."""
+        (out,) = view.fill_gaps(time=1)
+        assert out.shape == (6, 350)
+        assert np.isnan(out.data).sum() == 6 * 50
+
+    def test_xarray(self, store):
+        """Patches whose samples are cut alike export as one leaf."""
+        pytest.importorskip("xarray")
+        pytest.importorskip("dask")
+        short = _patch(_ticks(1000), np.arange(8.0))
+        spool = store(_patch(_ticks(0), np.arange(10.0)), short)
+        view = spool.select(distance=(2, 6), samples=True)
+        tree = view.io.to_xarray()
+        (leaf,) = (x.dataset for x in tree.subtree if x.dataset.data_vars)
+        (patch,) = view.chunk(time=None)
+        _assert_labelled(patch)
+        assert dict(zip(patch.dims, patch.shape)) == dict(leaf.sizes)
+        np.testing.assert_array_equal(leaf["data"].values, patch.data)
+
+
+class TestKindsOfTime:
+    """Times whose step, kind or identity the index states in another way."""
+
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    def test_one_side_of_a_gap(self, store, verb):
+        """Times with a gap state no step until a selection leaves one side."""
+        near, far = (
+            dc.spool([_patch(_ticks(x, 50), distance) for x in (0, 1000)])
+            .concatenate(time=None)[0]
+            .new()
+            for distance in (NEAR, FAR)
+        )
+        view = store(near, far).select(time=_window(100, 400))
+        _assert_as_loaded(view, verb, 1, distance=None)
+
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    def test_dates_beside_numbers(self, store, verb):
+        """Patches timed by dates and by numbers join each with their kind."""
+        dated = [_patch(_ticks(0), x) for x in (NEAR, FAR)]
+        numbered = [x.update_coords(time=np.arange(100.0)) for x in dated]
+        view = store(*dated, *numbered).select(time=(20, 50), samples=True)
+        out, expected = (
+            list(getattr(x, verb)(distance=None)) for x in (view, dc.spool(list(view)))
+        )
+        assert [x.shape for x in out] == [(8, 30), (8, 30)]
+        kinds = {x.get_coord("time").dtype.kind for x in out}
+        assert kinds == {"M", "f"}
+        for patch in out:
+            assert any(patch.equals(x) for x in expected)
+
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    def test_samples_of_a_plan(self, store, verb):
+        """A plan of uneven times cut by samples states no identity, and joins."""
+        uneven = [_patch(UNEVEN[:40], x) for x in (NEAR, FAR)]
+        plan = store(*uneven).concatenate(time=None)
+        view = plan.select(time=(5, 20), samples=True)
+        _assert_as_loaded(view, verb, 1, distance=None)

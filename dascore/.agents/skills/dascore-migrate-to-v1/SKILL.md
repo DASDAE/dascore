@@ -171,7 +171,7 @@ Selecting samples by a mask or array (`select`, `dropna`) leaves each stretch of
 - **Writing DASDAE.** `dc.write(..., "DASDAE")` writes format version 2, which 0.1.x cannot read. Pass `file_version="1"` while collaborators still run 0.1.x. Version 1 cannot hold fractional steps or gaps, and 0.1.x reads the `origin_id` and `data_id` such files carry as ordinary attributes, so merging patches with different ids there needs `conflict="drop"`.
 - **Write options.** `dc.write` raises `ParameterError` for an option the format's writer does not declare, rather than ignoring it.
 - **Silent: globs.** String metadata globs follow SQLite, so a character class is negated with `[^...]`. The 0.1.x spelling `[!...]` no longer negates, and selects a different set of patches without an error.
-- **Patch names.** `get_patch_names` defaults to `acquisition_key` and `tag`, rather than `network`, `station`, and `tag`, which changes the names DASCore gives patches inside files it writes.
+- **Patch names.** `get_patch_names` defaults to `acquisition_key` and `tag`, rather than `network`, `station`, and `tag`, and adds the first and last label of a dimension of text, which changes the names DASCore gives patches inside files it writes.
 
 ## Format authors
 

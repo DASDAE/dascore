@@ -40,7 +40,8 @@ See [installing a pre-release](../installation.qmd#pre-releases); `[extras]` bri
     - Access DASCore functions on the `dc` xarray namespace.
 - [A simplified and more efficient FiberIO interface](../contributing/new_format.qmd)
     - Formats implement `get_version`, `get_metadata`, and `read_array`; [`dc.read_array`](`dascore.read_array`) reads part of a file without building a patch.
-    - New readers: MiniSEED (v2 and v3), Sintela protobuf, AI4EPS, OptaSense ODH4, WITSML 1.4 DTS, Silixa H5 v2, and XDAS NetCDF. New writers: CF NetCDF-4 and Zarr.
+    - New readers for seismic data: MiniSEED (v2 and v3), SAC, and seismic ASDF. Each trace is a row of a `(seed_id, time)` patch, labelled with its SEED id (`UU.AR.01.HHZ`); see [seismic formats](../tutorial/file_formats.qmd#seismic-formats).
+    - Other new readers: Sintela protobuf, AI4EPS, OptaSense ODH4, WITSML 1.4 DTS, Silixa H5 v2, and XDAS NetCDF. New writers: CF NetCDF-4 and Zarr.
 - [Unique processing and patch identity markers](../notes/identity.qmd)
     - Lays a strong foundation for computational planning and data provenance tracking.
 - [Support for remote files and directories thanks to universal-pathlib](../tutorial/remote_patches.qmd)

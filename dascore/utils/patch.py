@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import inspect
+import re
 import warnings
 from collections import namedtuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import datetime, timedelta
 from itertools import accumulate
+from pathlib import PurePath
 from typing import Any, Literal, Protocol, cast, overload
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
@@ -79,7 +84,7 @@ from dascore.utils.patch_registry import (
     call_operation,
     register_patch_function,
 )
-from dascore.utils.paths import is_memory_uri
+from dascore.utils.paths import PLAN_SCHEME, is_memory_uri
 from dascore.utils.time import to_float
 from dascore.warnings import DASCoreWarning
 
@@ -724,6 +729,80 @@ def get_start_stop_step(patch: PatchType, dim):
     return start, stop, step
 
 
+# File systems allow a name of 255 bytes; the rest is for an extension, and for
+# what a writer adds to it while it works.
+_MAX_NAME_BYTES = 200
+
+
+def _text_field(text: str) -> str:
+    """
+    Spell a label for a file name, so that no other label gives the same.
+
+    What some file system refuses is percent-encoded, and so are the marks a
+    name is put together with: "~" and underscores which could join a "__".
+    """
+    quoted = quote(text, safe="")
+    return re.sub(r"~|^_|_(?=_|$)", lambda x: f"%{ord(x[0]):02X}", quoted)
+
+
+def _shorten(name: str) -> str:
+    """Cut the middle of a name too long for a file, leaving a digest of it all."""
+    data = name.encode()
+    if len(data) <= _MAX_NAME_BYTES:
+        return name
+    middle = f"!{hashlib.sha256(data).hexdigest()[:16]}!".encode()
+    tail = data[-42:]  # both ends of time, by default
+    out = data[: _MAX_NAME_BYTES - len(middle) - len(tail)] + middle + tail
+    return out.decode(errors="ignore")
+
+
+def _end_field(value) -> str:
+    """Spell one end of a coordinate for a name, to the second for a time."""
+    if _is_missing(value):
+        return ""
+    if isinstance(value, datetime | timedelta | np.datetime64 | np.timedelta64):
+        text = str(value).split(".")[0]
+        return re.sub("[:-]", "_", text).replace(" ", "T")
+    return str(value)
+
+
+def _text_dim_names(df, prefix, attrs, coords, sep) -> dict[int, str]:
+    """
+    Return the names of the patches with a dimension of text, by position.
+
+    Each is made from its own row alone, so a spool and the patch it loads
+    agree, and gives the first and last label of every such dimension.
+    """
+    if "dims" not in df:
+        return {}
+    dims = {y for x in df["dims"].unique() for y in str(x).split(",")} - set(coords)
+    wanted = [f"{x}_{end}" for x in dims for end in ("min", "max")]
+    if not any(x in df and df[x].dtype.kind == "O" for x in wanted):
+        return {}
+    ends = [f"{x}_{end}" for x in coords for end in ("min", "max")]
+    columns = [x for x in dict.fromkeys(("dims", *attrs, *wanted, *ends)) if x in df]
+    out = {}
+    for num, row in enumerate(df[columns].to_dict("records")):
+        labels = []
+        for dim in str(row["dims"]).split(","):
+            pair = [row.get(f"{dim}_min"), row.get(f"{dim}_max")]
+            if dim not in coords and any(isinstance(x, str) for x in pair):
+                pair = ["" if _is_missing(x) else _text_field(x) for x in pair]
+                labels.append("~".join(dict.fromkeys(pair)))
+        if not labels:
+            continue
+        stated = [str(row[x]) for x in attrs if not _is_missing(row.get(x))]
+        times = [_end_field(row.get(x)) for x in ends]
+        out[num] = _shorten(sep.join([prefix, *stated, ",".join(labels), *times]))
+    return out
+
+
+def _with_names(names: pd.Series, new: Mapping[int, str]) -> pd.Series:
+    """Return names with those at the positions of `new` replaced."""
+    values = [new.get(num, name) for num, name in enumerate(names)]
+    return pd.Series(values, index=names.index, dtype=names.dtype) if new else names
+
+
 def get_patch_names(
     # Forwarded straight to scan_to_df, so anything it scans works here,
     # including a plain list of patches. Spelled out rather than reusing
@@ -758,6 +837,13 @@ def get_patch_names(
 
     Notes
     -----
+    A dimension of text adds its label to the name, or its first and last
+    labels in the order of text, as in
+    ``DAS__UU.AR.01.HHE~UU.AR.01.HHZ__<start>__<end>``. Attributes left blank
+    are then skipped. Characters a file name can't hold are written as in a
+    URL, ``%2F`` for a slash, and a name of more than 200 bytes is cut in the
+    middle, around a digest of all of it.
+
     There are two special cases where the default logic is overwritten.
     The first one, is when a column called "name" already exists. This
     will simply be returned.
@@ -806,15 +892,13 @@ def get_patch_names(
 
     def _get_filename(path_ser, strip_extension):
         """Get the file name from a path series."""
-        ser = path_ser.astype(str)
-        split_ser = ser.str.split("/")
+        # PurePath also splits on the backslashes of Windows paths, only there.
+        file_names = [PurePath(x).name for x in path_ser.astype(str)]
         if strip_extension:
             # Only the extension: an acquisition_key puts dots in the name
             # itself, and splitting on the first one would collide every
             # patch of one source onto a single truncated name.
-            file_names = [x[-1].rsplit(".", 1)[0] for x in split_ser]
-        else:
-            file_names = [x[-1] for x in split_ser]
+            file_names = [x.rsplit(".", 1)[0] for x in file_names]
         return pd.Series(file_names)
 
     # Validate inputs. Note we cannot use the validation decorator or
@@ -835,19 +919,25 @@ def get_patch_names(
     # Handle special cases.
     if "name" in col_set:
         return df["name"].astype(str)
+    text_names = _text_dim_names(df, prefix, attrs, coords, sep)
     path_ser = df["source_path"].astype(str) if "source_path" in col_set else None
     if path_ser is not None:
         # synthetic in-memory identities are not real file names
         usable = path_ser.str.len().gt(0) & ~path_ser.map(is_memory_uri)
-        if usable.all():
-            return _get_filename(df["source_path"], strip_extension)
+        if text_names or usable.all():
+            file_names = _get_filename(df["source_path"], strip_extension)
+            for num in text_names:
+                if usable.iloc[num] and not path_ser.iloc[num].startswith(PLAN_SCHEME):
+                    text_names[num] = file_names.iloc[num]
+            if usable.all():
+                return _with_names(file_names, text_names)
     # Determine the requested fields; absent columns render as empty so
     # names don't depend on which metadata engine produced the dataframe.
     coord_fields = zip([f"{x}_min" for x in coords], [f"{x}_max" for x in coords])
     fields = list(attrs) + [field for pair in coord_fields for field in pair]
     sub = df.reindex(columns=fields).pipe(_format_time_columns).astype(str).fillna("")
     out = f"{prefix}_{sep}" + sub[fields[0]].str.cat(sub[fields[1:]], sep=sep)
-    return out
+    return _with_names(out, text_names)
 
 
 def _unique_patch_names(names) -> list[str]:

@@ -1456,6 +1456,10 @@ class _SampleTracker:
         return after
 
 
+# what starts the identity of a coordinate a selection cut
+CUT_KEY = "cut:"
+
+
 def _forget(frame: pd.DataFrame, name: str, rows) -> None:
     """State ``name`` unknown on ``rows``: no range, step or identity."""
     columns = [f"{name}_{x}" for x in ("min", "max", "step")] + [f"_{name}_def_key"]
@@ -1466,13 +1470,15 @@ def unknown_riders(df: pd.DataFrame, name: str) -> np.ndarray:
     """
     Whether each row holds the rider ``name`` with an unknown range.
 
-    A cut rider the index can't place states no range and no identity,
-    where a rider whose labels are all NaN states its identity.
+    A cut rider the index can't place states no range and no identity, or that
+    of what was cut after `CUT_KEY`, where a rider whose labels are all NaN
+    states its identity.
     """
     dims = df.get(f"_{name}_dims")
     if dims is None or f"{name}_min" not in df:
         return np.zeros(len(df), dtype=bool)
     key = df.get(f"_{name}_def_key", pd.Series(None, index=df.index, dtype=object))
+    key = key.where(~key.astype(str).str.startswith(CUT_KEY))
     out = dims.notna() & (dims != name) & key.isna()
     return (out & df[f"{name}_min"].isna() & df[f"{name}_max"].isna()).to_numpy()
 
@@ -3092,6 +3098,31 @@ def _mark_riders(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, set[str]]:
     return df.assign(**marked), set(marked)
 
 
+def _state_unknown_riders(
+    df: pd.DataFrame, codes: np.ndarray
+) -> tuple[pd.DataFrame, set[str]]:
+    """
+    State each rider a row holds unknown as the first of its partition to state it.
+
+    Loading compares the labels, so only whether a member holds it is
+    policed: where no member states it, a marker tells it from a member
+    without it. Returns the frame and the columns which may hold a marker.
+    """
+    filled, marked = {}, set()
+    for coord in _identified_coords(df):
+        unknown = unknown_riders(df, coord)
+        if not unknown.any() or unknown.all():
+            continue
+        for suffix in ("_min", "_max", "_step"):
+            if (col := f"{coord}{suffix}") in df.columns:
+                stated = df[col].groupby(codes).transform("first")
+                if suffix == "_min" and (lost := unknown & stated.isna()).any():
+                    stated = stated.where(~lost, _RIDES + df[f"_{coord}_dims"])
+                    marked.add(col)
+                filled[col] = df[col].where(~unknown, stated)
+    return df.assign(**filled), marked
+
+
 def _member_codes(values: pd.Series, rows: int, members: np.ndarray) -> np.ndarray:
     """
     Code each member by its value, alike where the values are; -1 where missing.
@@ -3127,7 +3158,8 @@ def _carried_columns(
     and its first conflicting column, exactly as per-partition policing
     did; partitions which produced no outputs (`active` False) are never
     policed. Coordinates riding `name` are policed only for being held
-    (`_mark_riders`) and carry no envelope.
+    (`_mark_riders`) and carry no envelope, and an unknown rider matches what
+    the others holding it state (`_state_unknown_riders`).
 
     `outputs` is four arrays, of rows given as positions in `sorted_df`:
     each output's partition, the row it loads first, every output's member
@@ -3142,6 +3174,7 @@ def _carried_columns(
         outputs = np.arange(len(seg_starts)), seg_starts, every, codes
     parts, heads, member_rows, owner = outputs
     sorted_df, riders = _mark_riders(sorted_df, name)
+    sorted_df, unknown = _state_unknown_riders(sorted_df, codes)
     n_parts = len(seg_starts)
     first = sorted_df.iloc[seg_starts].reset_index(drop=True)
     has_dims = "dims" in sorted_df.columns
@@ -3222,7 +3255,7 @@ def _carried_columns(
                     keeps = ~conflicted[parts, index]
                 if not keeps.any():
                     continue  # dropped by every output: omit entirely
-            if col in riders:
+            if col in riders | unknown:
                 # the derived catalog describes riders from the members
                 values = values.mask(values.astype(str).str.startswith(_RIDES))
             out = values.loc[heads].reset_index(drop=True)
@@ -4238,7 +4271,8 @@ def build_concat_plan(
 
     Partitions as a chunk plan does — kind (the config's attrs, compared
     for equality, so a missing value is a value), dimensions, the identity
-    of every other dimension, and how the concatenated dimension is
+    of every other dimension (as the row loads, see
+    `dascore.utils._cut_coords`), and how the concatenated dimension is
     spelled (its units and value kind; a patch with no values along it
     states neither, so it follows the one spelling the others share and
     forms its own group when they state two) — and then groups each
@@ -4407,7 +4441,8 @@ def build_concat_plan(
     # non-dimensional coordinates are described from the members when the
     # catalog is derived (riders of the dimension follow it member by
     # member, so their envelopes differ by design) and policed by their
-    # identity keys below; their envelopes are not attrs to carry
+    # identity keys below; their envelopes are not attrs to carry, nor is
+    # their being held policed
     blanked = {}
     for coord in _identified_coords(sorted_df) - {name}:
         structural = _structural(sorted_df, coord)
@@ -4417,6 +4452,8 @@ def build_concat_plan(
             if (col := f"{coord}_{suffix}") in sorted_df.columns:
                 # kept where the coordinate is a dimension of the row
                 blanked[col] = sorted_df[col].where(structural)
+        if (col := f"_{coord}_dims") in sorted_df.columns:
+            blanked[col] = sorted_df[col].where(structural)
     policed_df = sorted_df.assign(**blanked)
     carried = _carried_columns(policed_df, codes, seg_starts, name, conflict, active)
     data: dict[str, Any] = dict(carried)

@@ -114,6 +114,7 @@ from dascore.utils._chunk_plan import (
     _drop_emptied,
     _drop_patch_local_empty,
     _ensure_patch_row,
+    _names_dim,
     _narrow,
     _precision,
     _resolve_group_attrs,
@@ -151,7 +152,7 @@ from dascore.utils._explicit_ranges import (
     explicit_windows,
     looks_explicit,
 )
-from dascore.utils._text_labels import as_labels, labels_cut, with_cut_dims
+from dascore.utils._text_labels import as_labels
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
@@ -664,16 +665,18 @@ def _same_rows(one: Spool, two: Spool) -> bool:
     return True
 
 
-def _warn_read(names, count: int) -> None:
-    """Warn that planning read ``names``' labels from ``count`` files, if any."""
+def _warn_read(names, count: int, cut: bool = False) -> None:
+    """Warn that planning read the labels of ``names`` from ``count`` files, if any."""
     if not count:
         return
-    msg = (
-        f"Planning read the {', '.join(map(repr, sorted(names)))} labels "
-        f"of {count} file(s), since the index holds only the ends "
-        "of a coordinate with no step. To plan from the index alone, "
-        "write the data on a grid, eg snapped with Spool.snap_coords."
+    why = (
+        "the index holds only the ends of a coordinate with no step. To plan from "
+        "the index alone, write the data on a grid, eg snapped with Spool.snap_coords."
     )
+    if cut:
+        why = "the index can't tell which samples a selection by label left."
+    msg = f"Planning read the {', '.join(map(repr, sorted(names)))} labels "
+    msg += f"of {count} file(s), since {why}"
     warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
 
 
@@ -2805,26 +2808,30 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # the index holds only the ends of a coordinate with no step, so a
         # plan needing its labels reads them
         key = "_index_row" if "_index_row" in working.columns else "_patch_row"
-        files, names = self._catalog.files, set()
-        known = len(files)
+        files, names, held, count = self._catalog.files, set(), {}, 0
 
         def read(row, name):
+            nonlocal count
             names.add(name)
-            return self._read_coord(row, name, key, files)
+            known = len(files)
+            held[row[key], name] = coord = self._read_coord(row, name, key, files)
+            count += len(files) - known
+            return coord
 
         # a member a selection emptied holds nothing to plan
         selected = {x for coords, _, _ in self._catalog.range_residuals for x in coords}
         working = _drop_emptied(working, selected, read)
+        if dim is not None:  # patches group by what they load, not by their sources
+            args = (working, dim, files, key, held)
+            base, working = self._with_cut_coords(base.loc[working.index], *args)
         # a sample or relative selection resolves against the whole patch at
         # load, so its runs cannot be planned apart
         local = any(s or r for _, s, r in self._catalog.residuals)
         for name in (dim, *cut_dims) if cut and dim is not None and not local else ():
             working = self._with_runs(working, name, modified=True)
-        if dim is not None:
-            working = self._with_cut_dims(working, dim, *cut_dims)
         if labels and dim is not None:
             working = with_labels(working, dim, partial(read, name=dim))
-        _warn_read(names, len(files) - known)
+        _warn_read(names, count)
         base = base[base["_patch_row"].isin(working["_patch_row"])]
         return base.reset_index(drop=True), working.reset_index(drop=True)
 
@@ -2846,38 +2853,36 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             # a sample or relative selection resolves against the loaded
             # coordinate, which the stored runs do not know, so it is read
             indexed = dict.fromkeys(indexed)
-        # nor does any row know which samples a selection by label left; text
-        # has no runs
-        text = df[f"{dim}_min"].map(lambda x: isinstance(x, str))
-        restated = set(df[key][labels_cut(df, dim) & ~text])
+        # nor does any row know which samples a selection by label left
+        restated = set()
+        if catalog.cuts_labels and (low := f"{dim}_min") in df:
+            cells = [f"_{x}_dims" for x in catalog.label_names]
+            along = [_names_dim(df[x], dim) for x in cells if x in df]
+            cut = df[df["_modified"] & np.any(along, axis=0)]
+            number = [not isinstance(x, str) for x in cut[low]]  # text has no runs
+            restated = set(cut[key][number])
         indexed |= dict.fromkeys(restated)
         read = partial(self._read_coord, name=dim, key=key, files=files)
         out = with_runs(df, dim, indexed, read, modified, key, restated)
         if restated:
-            _warn_read([dim], len(files) - known)
+            _warn_read([dim], len(files) - known, cut=True)
         return out
 
-    def _with_cut_dims(self, df: pd.DataFrame, *planned: str) -> pd.DataFrame:
-        """The relation, stating the labels a selection left on its other dimensions."""
-        files = self._catalog.files
-        key, known = "_index_row" if "_index_row" in df else "_patch_row", len(files)
-        read = partial(self._read_coords, key=key, files=files)
-        out, cut = with_cut_dims(df, planned, read)
-        _warn_read(cut, len(files) - known)
+    def _with_cut_coords(self, base, working, dim, files, key="_patch_row", read=None):
+        """The rows stating the coordinates selections cut; see `with_cut_coords`."""
+        from dascore.utils._cut_coords import with_cut_coords  # noqa: PLC0415
+
+        known = len(files)
+        out = with_cut_coords(base, working, dim, self._catalog, key, read, files)
+        _warn_read(self._catalog.label_names, len(files) - known, cut=True)
         return out
 
     def _read_coord(self, row, name: str, key: str | None, files: dict):
-        """The row's coordinate ``name``, read as `_read_coords` reads them."""
-        coords = self._read_coords(row, key, files, name)
-        return None if coords is None else coords.coord_map.get(name)
-
-    def _read_coords(self, row, key: str | None, files: dict, name=None):
         """
-        The row's coordinates, read from its source and selected as they load.
+        The row's coordinate, read from its source and selected as it loads.
 
         ``key`` names the column holding the row's place in this spool's
-        relation, None where the row is one of its own. Only ``name`` is
-        read, if given and alone selected.
+        relation, None where the row is one of its own.
         """
         catalog = self._catalog
         residuals, source = catalog.residuals, row
@@ -2888,7 +2893,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         whole = any(set(x) - {name} for x, _, _ in residuals)
         projection = None if whole else name
         coords = _source_manager(catalog.resolver, source, files, projection)
-        return None if coords is None else _select_manager(coords, residuals)
+        if coords is None:
+            return None
+        return _select_manager(coords, residuals).coord_map.get(name)
 
     def _build_chunk_plan(self, dim_kwargs, **params):
         """Build one plan from this spool's current source rows."""
@@ -2970,21 +2977,22 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         )
         return plan
 
-    def _report_relation(self) -> pd.DataFrame:
+    def _report_relation(self, dim: str) -> pd.DataFrame:
         """
-        Return the relation a gap report reads: the rows the spool presents.
+        Return the relation a gap report on ``dim`` reads: the rows presented.
 
         Unlike [`_plan_frames`](`dascore.core.spool.Spool._plan_frames`)
         a plan-backed spool is never collapsed to its members. Chunk
         collapses because re-planning a dimension replaces the plan; a
         report describes the patches the spool actually holds, so it
         reads the plan's outputs. The catalog has already replayed residual
-        selections into those envelopes. No dimension is needed: the whole
-        relation is returned and the caller picks its columns.
+        selections into those envelopes, and the coordinates they cut off
+        ``dim`` are stated as chunk states them.
         """
         base = _ensure_patch_row(self._df.reset_index(drop=True))
         working = base.drop(columns=list(self._drop_columns), errors="ignore")
-        return _drop_patch_local_empty(working)
+        working = _drop_patch_local_empty(working)
+        return self._with_cut_coords(working, working, dim, self._catalog.files)[1]
 
     def get_gaps(
         self,
@@ -3080,7 +3088,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert late.get_gaps(tolerance=1.5).empty
         """
         out = build_gap_frame(
-            self._with_runs(self._with_cut_dims(self._report_relation(), dim), dim),
+            self._with_runs(self._report_relation(dim), dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3162,7 +3170,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert (random_spool().get_coverage()["coverage"] == 1).all()
         """
         out = build_coverage_frame(
-            self._with_runs(self._with_cut_dims(self._report_relation(), dim), dim),
+            self._with_runs(self._report_relation(dim), dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3697,8 +3705,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         Patches are partitioned using the compatibility rules from ``chunk``, then
         joined in coordinate order, or spool order when no ordering is available.
-        Incompatible patches form separate outputs. Conflicting attributes follow
-        ``conflict``; irreconcilable coordinates raise when an output loads.
+        Incompatible patches form separate outputs. A selection counts: patches
+        join where planning can tell that the coordinates they will load are equal.
+        Conflicting attributes follow ``conflict``; irreconcilable coordinates
+        raise when an output loads.
 
         Parameters
         ----------

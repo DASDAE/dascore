@@ -98,8 +98,28 @@ assert out.attrs.data_type == "velocity"
 Only once the kind matches do coordinates matter, and each operation has its own fit:
 
 - **Operators, ufuncs, and `where`** broadcast. A dimension only one patch has is appended to the other as length one; a dimension both have is aligned on the intersection of its coordinate values, so the result covers only where both patches have data. Sharing a dimension but none of its values is a conflict and raises a [`PatchCoordinateError`](`dascore.exceptions.PatchCoordinateError`) — an empty result is never what was meant, and it would propagate silently.
-- **`concatenate`** requires the same dimensions and equal coordinates except along the concatenated dimension; **`stack`** the same, except along `dim_vary`, which must still have the same shape. `Spool.concatenate` partitions a spool's metadata as `chunk` does — kind, dimensions, the identity of every other dimension, and the concatenated dimension's units and value kind (a patch with no values along it states neither, so it follows the one spelling the others state, and stays out when they state two) — so patches which differ on those land in separate outputs, then joins each partition's patches in the order of the dimension (when its step is known; irregular values, labels, and a new dimension keep spool order), contiguous or not; like `chunk`, it polices the remaining *attributes* with `conflict`. Coordinates are not policed by it: one riding the concatenated dimension is joined along it, and any other must agree between the members or the output raises when it loads — a patch never quietly loses a coordinate its catalog row describes. A selection still to be applied when the patches load leaves their coordinate identities undecided, so such patches stay in separate outputs; load them (`dc.spool(list(spool))`) to concatenate what the selection reconciles. Where the index knows a coordinate only by a summary — no `data_id` of its values — two patches whose summaries agree plan together and are settled when the output loads: equal values concatenate, different ones raise rather than being mixed.
+- **`concatenate`** requires the same dimensions and equal coordinates except along the concatenated dimension; **`stack`** the same, except along `dim_vary`, which must still have the same shape. `Spool.concatenate` partitions a spool's metadata as `chunk` does — kind, dimensions, the identity of every other dimension, and the concatenated dimension's units and value kind (a patch with no values along it states neither, so it follows the one spelling the others state, and stays out when they state two) — so patches which differ on those land in separate outputs, then joins each partition's patches in the order of the dimension (when its step is known; irregular values, labels, and a new dimension keep spool order), contiguous or not; like `chunk`, it polices the remaining *attributes* with `conflict`. Coordinates are not policed by it: one riding the concatenated dimension is joined along it, and any other must agree between the members or the output raises when it loads — a patch never quietly loses a coordinate its catalog row describes. Where the index knows a coordinate only by a summary — no `data_id` of its values — two patches whose summaries agree plan together and are settled when the output loads: equal values concatenate, different ones raise rather than being mixed.
 - **`chunk`** partitions further by structure (the dimensions tuple, the coordinate identity of every non-chunked dimension, the chunked dimension's units), sampling interval, and continuity; see [Spool Chunking](spool_chunking.qmd).
+
+`Spool.concatenate` and `Spool.chunk` fit patches by the coordinates they will load, so a selection still waiting to be applied counts. Files which recorded different stretches of time, or of fiber, join once one range cuts them to equal labels, as they would if loaded first. Equal means equal: cuts of two grids which differ in the last place of a float stay apart, loaded or not.
+
+```{python}
+# a later recording which starts five channels further along
+shifted = patch.update_coords(distance_min=5, time_min=dc.to_datetime64("2030-01-01"))
+spool = dc.spool([patch, shifted])
+assert len(spool.concatenate(time=None)) == 2
+
+view = spool.select(distance=(5, 100))
+assert len(view.concatenate(time=None)) == 1
+assert view.concatenate(time=None) == dc.spool(list(view)).concatenate(time=None)
+```
+
+Planning can't always tell what a selection leaves. It reads labels from files only where a range selects a coordinate with no step, and warns how many files it read. So patches whose dimensions would be equal once loaded can still stay apart, or raise a conflict:
+
+- when a sample selection (`samples=True`) cuts a dimension with no step, in a spool of files, or in any spool after a union or `snap_coords`;
+- when a selection follows a `chunk` along the same dimension, in a spool of files whose labels are integers or floats of fewer than 64 bits.
+
+Loading the selected patches first, with `dc.spool(list(view))`, settles both. Any other coordinate planning can't tell is compared when the output loads, and a difference raises then.
 
 ```{python}
 from dascore.exceptions import PatchCoordinateError

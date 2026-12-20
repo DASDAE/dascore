@@ -70,50 +70,52 @@ class TestRead:
     """Traces map to patches as in the MiniSEED reader."""
 
     def test_compatible_traces_join(self, spool):
-        """Shared network, location, SEED channel, timing and tag make one patch."""
+        """Shared network, location, channel, timing and tag make one patch."""
         (patch,) = [x for x in spool if x.shape[0] == 3]
-        assert patch.dims == ("channel", "time")
+        assert patch.dims == ("seed_id", "time")
         expected = np.stack([_data(i, 6) for i in range(3)])
         assert np.array_equal(patch.data, expected)
-        assert list(patch.get_coord("channel").values) == [0, 1, 2]
-        assert list(patch.coords.get_array("source_id")) == [
-            "MG.0000..ESN",
-            "MG.0001..ESN",
-            "MG.0002..ESN",
-        ]
+        for name in ("seed_id", "source_id"):
+            assert list(patch.get_array(name)) == [
+                "MG.0000..ESN",
+                "MG.0001..ESN",
+                "MG.0002..ESN",
+            ]
         assert list(patch.coords.get_array("station")) == ["0000", "0001", "0002"]
-        assert set(patch.coords.get_array("seed_channel")) == {"ESN"}
+        assert set(patch.coords.get_array("channel")) == {"ESN"}
         time = patch.get_coord("time")
         assert time.min() == np.datetime64(_START, "ns")
         assert time.step == np.timedelta64(10, "ms")
-        assert patch.attrs.tag == "MG..ESN.raw_data"
+        assert patch.attrs.tag == "raw_data"
         assert patch.attrs.sample_rate == 100.0
 
     def test_incompatible_traces_split(self, spool):
         """Start, rate, count, location and tag each split a patch."""
         assert len(spool) == 8
-        singles = {x.attrs.tag + x.coords.get_array("source_id")[0]: x for x in spool}
-        assert np.array_equal(
-            singles["MG..ESN.raw_dataMG.0005..ESN"].data[0], _data(5, 5)
-        )
-        assert "MG.01.ESN.raw_dataMG.0006.01.ESN" in singles
-        # Each source keeps its file-wide channel index in every patch.
-        for name, channel in [
-            ("MG..ESN.raw_dataMG.0003..ESN", 3),
-            ("MG..ESN.raw_dataMG.0004..ESN", 4),
-            ("MG..ESN.processedMG.0000..ESN", 0),
-            ("MG..ESN.raw__dataMG.0001..ESN", 1),
-        ]:
-            assert singles[name].get_coord("channel").values.tolist() == [channel]
-        start = singles["MG..ESN.raw_dataMG.0003..ESN"].get_coord("time").min()
+        singles = {
+            (x.attrs.tag, x.get_array("seed_id")[0]): x
+            for x in spool
+            if x.shape[0] == 1
+        }
+        assert set(singles) == {
+            ("raw_data", "MG.0003..ESN"),
+            ("raw_data", "MG.0004..ESN"),
+            ("raw_data", "MG.0005..ESN"),
+            ("raw_data", "MG.0006.01.ESN"),
+            ("processed", "MG.0000..ESN"),
+            ("raw__data", "MG.0001..ESN"),
+        }
+        short = singles["raw_data", "MG.0005..ESN"]
+        assert np.array_equal(short.data[0], _data(5, 5))
+        start = singles["raw_data", "MG.0003..ESN"].get_coord("time").min()
         assert start == np.datetime64(_START + 10_000_000, "ns")
 
     def test_mixed_dtypes(self, spool):
         """A group of int and float traces reads as their common dtype."""
-        (patch,) = [x for x in spool if x.attrs.tag == "XX..ESN.raw_data"]
+        (patch,) = [x for x in spool if x.get_array("network")[0] == "XX"]
         assert patch.dtype == np.float64
         assert np.array_equal(patch.data, np.stack([_data(9, 6), _data(10, 6)]))
-        assert patch.get_coord("channel").values.tolist() == [7, 8]
+        assert patch.get_array("station").tolist() == ["0100", "0101"]
 
     def test_empty_waveform_skipped(self, tmp_path):
         """A waveform with no samples is skipped; its neighbours still read."""
@@ -125,7 +127,7 @@ class TestRead:
         ]
 
     def test_join_points(self, tmp_path):
-        """The docstring's recipe joins per-point patches in channel order."""
+        """The docstring's recipe joins per-point patches in order."""
         path = write_asdf(tmp_path / "points.h5", _POINTS)
         spool = dc.spool(path)
         assert len(spool) == 3
@@ -134,8 +136,8 @@ class TestRead:
         with h5py.File(path, "a") as h5:
             group = h5["Waveforms"].require_group("MG.0009")
             group["MG.0009.09.ESN__start__end__raw_data"] = np.zeros(6)
-        (patch,) = spool.concatenate(channel=None, group=(), conflict="drop")
-        assert patch.get_coord("channel").values.tolist() == [0, 1, 2]
+        (patch,) = spool.concatenate(seed_id=None)
+        assert patch.get_array("seed_id").tolist() == [x[0] for x in _POINTS]
         assert np.array_equal(patch.data, np.stack([_data(i, 6) for i in range(3)]))
 
     def test_dotted_location(self, tmp_path):
@@ -147,12 +149,13 @@ class TestRead:
         path = write_asdf(tmp_path / "dotted.h5", points)
         spool = dc.spool(path)
         assert len(spool) == 2
-        (patch,) = spool.concatenate(channel=None, group=(), conflict="drop")
+        (patch,) = spool.concatenate(seed_id=None)
         coords = patch.coords
+        assert coords.get_array("seed_id").tolist() == [x[0] for x in points]
         assert coords.get_array("network").tolist() == ["FF", "FF"]
         assert coords.get_array("station").tolist() == ["0555", "0556"]
         assert coords.get_array("location").tolist() == ["2154.209353", "2155.1"]
-        assert coords.get_array("seed_channel").tolist() == ["", ""]
+        assert coords.get_array("channel").tolist() == ["", ""]
         assert np.array_equal(patch.data, np.stack([_data(i, 6) for i in range(2)]))
         # The scan predicts what each read returns.
         for meta, read in zip(dc.scan_payloads(path), dc.read(path)):
@@ -178,11 +181,11 @@ class TestRead:
         assert len(calls) == 1
 
     def test_selection(self, asdf_path):
-        """A channel and time selection reads the right values."""
+        """A label, time and tag selection reads the right values."""
         start = np.datetime64(_START, "ns")
         times = (start + np.timedelta64(20, "ms"), start + np.timedelta64(40, "ms"))
-        out = dc.read(asdf_path, channel=(1, 2), time=times, tag="MG..ESN.raw_data")
-        (patch,) = [x for x in out if x.shape[0] == 2]
+        labels = np.array(["MG.0001..ESN", "MG.0002..ESN"])
+        (patch,) = dc.read(asdf_path, seed_id=labels, time=times, tag="raw_data")
         assert np.array_equal(patch.data, np.stack([_data(i, 6)[2:5] for i in (1, 2)]))
 
     def test_keyed_read_reads_only_the_window(self, asdf_path, tmp_path):

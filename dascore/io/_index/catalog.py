@@ -64,7 +64,6 @@ from dascore.utils._text_labels import (
     label_cuts,
     split_labels,
     with_label_cuts,
-    without_counts,
 )
 from dascore.utils.identity import (
     _PathAttrs,
@@ -1320,6 +1319,11 @@ class PatchCatalog:
             return self._cutting.get(self._revision.value)
 
     @property
+    def label_names(self) -> set[str]:
+        """The coordinates of which labels are selected."""
+        return {x for coords, _, _ in self._by_label for x in coords}
+
+    @property
     def files(self) -> dict:
         """Where to keep the files read for their coordinates, which labels share."""
         return self._revision.files if self._by_label else {}
@@ -1623,7 +1627,9 @@ class PatchCatalog:
             df = self._clipped_to_runs(df)
             df = with_label_cuts(df, cuts) if cuts else df
             df = _forget_what_a_trim_invalidates(df, self.range_residuals)
-            df = without_counts(df).reset_index(drop=True)
+            # only judging labels needs their number
+            counts = [x for x in df if str(x)[0] == "_" and str(x).endswith("_count")]
+            df = df.drop(columns=counts).reset_index(drop=True)
             # after every step which drops rows, so it follows the rows kept
             df = _without_unstated_attrs(df, self.backend)
             # the index drops blanks, so a stamp's column may be partial or absent
@@ -1641,9 +1647,9 @@ class PatchCatalog:
         known = len(self.files)
         cuts = label_cuts(df, self._residuals, self.resolver, self.files)
         if count := len(self.files) - known:
-            names = sorted({repr(x) for coords, _, _ in self._by_label for x in coords})
+            names = ", ".join(map(repr, sorted(self.label_names)))
             msg = (
-                f"Selecting {', '.join(names)} read the labels of {count} file(s), "
+                f"Selecting {names} read the labels of {count} file(s), "
                 "since the index holds only the smallest and largest label of each "
                 "patch, in text order."
             )
