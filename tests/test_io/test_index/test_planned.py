@@ -871,6 +871,13 @@ class TestWindowedReads:
         assert isinstance(out.data, np.ndarray)
         assert out.backend == spool[0].backend
 
+    def test_lazy(self, files, reads):
+        """A window of a lazy spool is read when it is loaded."""
+        spool = files.set_backend("lazy").chunk(time=None)
+        patch = spool.select(time=(_at(10), _at(19)))[0]
+        assert not reads
+        assert patch.load().data.size == sum(reads) == 30
+
     def test_members_in_other_units(self, tmp_path, reads):
         """A member converted to its neighbour's units needs no more read."""
         first = dc.get_example_patch().select(distance=(0, 40), samples=True)
@@ -942,6 +949,18 @@ class TestWindowedReads:
             out = derive(files)
         assert len(loads) == len(parts)
         self._assert_same(out, expected)
+
+    def test_of_a_fill(self, files, reads):
+        """A fill places its window's members itself, and loads each whole."""
+
+        def derive(spool):
+            filled = spool.chunk(time=None).fill_gaps("time").sort("seed_id")
+            return filled.select(time=(_at(10), _at(19)))[0]
+
+        expected = derive(dc.spool(list(files)))
+        reads.clear()
+        self._assert_same(derive(files), expected)
+        assert sum(reads) == 150
 
     def test_beside_memory(self, files, tmp_path):
         """An output with a patch in memory joins it to the files' samples."""

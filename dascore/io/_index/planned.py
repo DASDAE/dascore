@@ -792,10 +792,7 @@ def _decoded_to_open(name: str) -> bool:
     Told by the resource its `get_metadata` asks for: one which is neither a
     path nor a file handle of DASCore's holds what was decoded to make it.
     """
-    try:
-        fiber_io = FiberIO.manager.get_fiberio(format=name)
-    except UnknownFiberFormatError:
-        return True
+    fiber_io = FiberIO.manager.get_fiberio(format=name)
     kind = _required_resource_type(fiber_io.get_metadata)
     handles = (BinaryReader, H5Reader, LocalPath)
     return hasattr(kind, "get_handle") and not issubclass(kind, handles)

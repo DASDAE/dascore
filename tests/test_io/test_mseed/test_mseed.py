@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import tracemalloc
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -196,6 +197,73 @@ class TestReadWork:
         assert len(passes) == 2
         for patch in patches:
             np.testing.assert_array_equal(patch.data, np.arange(3)[None, :])
+
+    @pytest.fixture
+    def passes(self, monkeypatch):
+        """The name of the file each pass over a file reads."""
+        pymseed = pytest.importorskip("pymseed")
+        original, names = pymseed.MS3Record.from_file, []
+
+        def from_file(path, **kwargs):
+            names.append(Path(path).name)
+            return original(path, **kwargs)
+
+        monkeypatch.setattr(pymseed.MS3Record, "from_file", from_file)
+        return names
+
+    def test_passes_for_a_chunked_window(self, tmp_path, passes):
+        """
+        A file takes a pass to be described, and one more if the window is in it.
+
+        A performance guard: more passes give the same patch, only slower.
+        """
+        step = 100_000_000
+        for number in range(3):
+            _write_mseed(
+                tmp_path / f"{number}.mseed",
+                source_ids=["FDSN:XX_00000__H_S_F"],
+                starts=[number * 10 * step],
+                data_samples=[np.arange(10, dtype=np.int32) + number * 10],
+            )
+        chunked = dc.spool(tmp_path).update(progress=None).chunk(time=None)
+        window = chunked.select(time=(13, 16), samples=True)
+        whole = chunked[0]
+        passes.clear()
+        patch = window[0]
+        assert sorted(passes) == ["0.mseed", "1.mseed", "1.mseed", "2.mseed"]
+        assert patch.equals(whole.select(time=(13, 16), samples=True))
+        np.testing.assert_array_equal(patch.data, [[13, 14, 15]])
+
+    @pytest.mark.parametrize("rows, count", [((0, 2), 1), ((1, 2), 2)])
+    def test_array_passes(self, tmp_path, passes, rows, count):
+        """A window of every row is decoded in the pass which finds its records."""
+        sources = ["FDSN:XX_00000__H_S_F", "FDSN:XX_00001__H_S_F"]
+        path = _write_mseed(tmp_path / "two.mseed", source_ids=sources)
+        (meta,) = MSeedV3().get_metadata(path)
+        passes.clear()
+        data = MSeedV3().read_array(path, (rows, (4, 6)), meta._source.key)
+        assert len(passes) == count
+        expected = np.array([[4, 5], [104, 105]])[slice(*rows)]
+        np.testing.assert_array_equal(data, expected)
+
+    def test_damaged_record_of_another_group(self, monkeypatch):
+        """Only a damaged record of the group asked for stops the window."""
+        records = [
+            _MiniSeedRecord(),
+            _MiniSeedRecord(starttime=300_000_000),
+            _MiniSeedRecord(starttime=350_000_000, fail_unpack=True),
+            _MiniSeedRecord(starttime=400_000_000, samprate=20, fail_unpack=True),
+        ]
+        pymseed = _pymseed_for_records(records)
+        monkeypatch.setattr(mseed_core, "optional_import", lambda name: pymseed)
+        reader = MSeedV3()
+        good, *damaged = (x._source.key for x in reader.get_metadata("unused"))
+        data = reader.read_array("unused", ((0, 1), (4, 6)), good)
+        np.testing.assert_array_equal(data, [[1, 2]])
+        assert len(damaged) == 2
+        for key in damaged:
+            with pytest.raises(AssertionError, match="should not unpack"):
+                reader.read_array("unused", ((0, 1), (0, 3)), key)
 
     @pytest.mark.parametrize("rate", [10, 1024])
     @pytest.mark.parametrize("array_only", [False, True])
