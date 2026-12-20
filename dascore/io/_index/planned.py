@@ -1782,10 +1782,10 @@ def collapse_working_df(catalog: PatchCatalog) -> pd.DataFrame | None:
     # quietly drop the ones it added.
     if resolver.merge_kwargs.get("fill_value") is not None:
         return None
-    if any(samples or relative for _, samples, relative in catalog.residuals):
-        return None
-    # nor do they follow labels, which may keep any of their samples
+    # Labels may keep any of a member's samples, which its row can't say.
     if catalog.cuts_labels:
+        return None
+    if any(samples or relative for _, samples, relative in catalog.residuals):
         return None
     # A selection on a coordinate riding the dimension, in any member,
     # trims the dimension as each output loads, which its members'

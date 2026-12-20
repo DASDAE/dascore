@@ -93,7 +93,7 @@ class _Cuts:
 
     def __init__(self, rows, dim, catalog, ids, read, files):
         self.rows, self.dim, self.catalog, self.ids = rows, dim, catalog, ids
-        self.read, self.files = read, files
+        self.read, self.files, self.scan = read, files, False
         self.residuals = catalog.residuals
         # every coordinate the rows identify, and where each row holds it
         self.names = [x for x in _identified_coords(rows) if f"_{x}_dims" in rows]
@@ -134,14 +134,12 @@ class _Cuts:
         firsts = rows[firsts]
         # only the files tell which labels are left, where several may be equal
         whole = np.unique(self.keys[axis][on[axis] & ~self.cut].astype(str))
-        scan = len(firsts) + len(whole) > 1 and not {*chosen}.isdisjoint(
-            self.catalog.label_names
-        )
+        by_label = self.catalog.label_names.intersection(chosen)
+        self.scan = bool(by_label) and len(firsts) + len(whole) > 1
         stored, loads = self._stored(firsts), []
         for row in firsts:
             names = [x for x in on if on[x][row]]
-            source = stored[self.ids[row]]
-            loads.append(self._loaded(source, row, axis, names, scan))
+            loads.append(self._loaded(stored[self.ids[row]], row, axis, names))
         for name, held in on.items():
             known = np.array([name in x for x in loads], dtype=bool)[codes]
             mine, rest = held[rows] & known, held[rows] & ~known
@@ -160,12 +158,12 @@ class _Cuts:
         stored = self.catalog.backend.query(patch_rows=ids)
         return {x["_patch_row"]: x for x in stored.to_dict("records")}
 
-    def _loaded(self, stored: Mapping, row: int, axis: str, names, scan) -> dict:
+    def _loaded(self, stored: Mapping, row: int, axis: str, names: list[str]) -> dict:
         """The coordinates of ``names`` a row loads, where they can be known."""
         # the selections replay on the dimension and what they select by
         needed = {axis, *(x for x in names if x in self.selected)}
         try:
-            coords = self._source(stored, row, names, needed, scan)
+            coords = self._source(stored, row, names, needed)
             on = {x: (axis, y) for x, y in coords.items()} | {axis: coords[axis]}
             manager = get_coord_manager(on, dims=(axis,))
             out = dict(_select_manager(manager, self.residuals).coord_map)
@@ -175,14 +173,14 @@ class _Cuts:
         out |= {x: y for x, y in read.items() if y is not None}
         return {x: y for x, y in out.items() if len(y)}
 
-    def _source(self, stored: Mapping, row: int, names, needed, scan) -> dict:
+    def _source(self, stored: Mapping, row: int, names, needed) -> dict:
         """The uncut coordinates of ``names``; KeyError if one ``needed`` is unknown."""
         resolver, coords = self.catalog.resolver, {}
         if str(stored["source_path"]) not in resolver.live_entries():
             coords = {x: _indexed_coord(stored, x, self.keys[x][row]) for x in names}
             coords = {x: y for x, y in coords.items() if y is not None}
         if not needed <= set(coords):
-            manager = _source_manager(resolver, stored, self.files, scan=scan)
+            manager = _source_manager(resolver, stored, self.files, scan=self.scan)
             held = {} if manager is None else manager.coord_map
             coords = {x: held[x] for x in names if x in held}
         return coords if needed <= set(coords) else {}
