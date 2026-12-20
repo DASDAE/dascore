@@ -2486,6 +2486,10 @@ _MORE_CALLS = (
     lambda p: p.tau_p(np.array([1e3, 2e3])),
     lambda p: p.dispersion_phase_shift(np.arange(100, 200, 50), approx_resolution=10),
     lambda p: p.unselect(time=(0, 10), samples=True),
+    lambda p: p.update_coords(
+        line=("distance", np.arange(p.shape[0]) % 2),
+        position=("distance", np.arange(p.shape[0]) // 2),
+    ).unstack(distance=("line", "position")),
 )
 
 

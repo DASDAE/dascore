@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tracemalloc
 import warnings
 
 import numpy as np
@@ -2703,3 +2704,224 @@ class TestAddDistanceToMetadata:
         shot = pd.Series({"x": 10, "y": 10})
         out = random_patch_with_xyz.add_distance_to(shot, ord=1)
         assert out.get_coord("origin_distance").values[0] == 20
+
+
+_COMPLETE = [f"UU.{s}.01.{c}" for s in ("AR", "BZ") for c in ("HHE", "HHN", "HHZ")]
+_INCOMPLETE = [x for x in _COMPLETE if x != "UU.BZ.01.HHN"]
+_TO_CUBE = {"seed_id": ("station", "channel")}
+
+
+def _nodal_patch(ids, dtype="float32", **riders):
+    """A patch of (seed_id, time) with a row of its own values for each id."""
+    codes = np.array([x.split(".") for x in ids]).reshape(-1, 4).T
+    names = ("network", "station", "location", "channel")
+    coords = {k: ("seed_id", v) for k, v in zip(names, codes, strict=True)}
+    coords |= {k: ("seed_id", np.array(v)) for k, v in riders.items()}
+    coords |= {"seed_id": np.array(ids, "U"), "time": dc.to_datetime64(np.arange(4))}
+    data = np.arange(1, len(ids) * 4 + 1).reshape(-1, 4).astype(dtype)
+    return dc.Patch(data=data, coords=coords, dims=("seed_id", "time"))
+
+
+class TestUnstack:
+    """Split a dimension into several, by coordinates along it."""
+
+    @pytest.mark.parametrize("ids", (_COMPLETE, _INCOMPLETE, _INCOMPLETE[2:3]))
+    @pytest.mark.parametrize("seed", (None, 0, 1))
+    def test_each_row_in_its_cell(self, ids, seed):
+        """Every row is in the cell of its station and channel, whatever the order."""
+        if seed is not None:
+            ids = list(np.random.default_rng(seed).permutation(ids))
+        patch = _nodal_patch(ids)
+        cube = patch.unstack(**_TO_CUBE)
+        assert cube.dims == ("station", "channel", "time")
+        stations, channels = cube.get_array("station"), cube.get_array("channel")
+        assert stations.tolist() == sorted({x.split(".")[1] for x in ids})
+        assert channels.tolist() == sorted({x.split(".")[3] for x in ids})
+        assert cube.coords.dim_map["seed_id"] == ("station", "channel")
+        labels = cube.get_array("seed_id")
+        for i, station in enumerate(stations):
+            for j, channel in enumerate(channels):
+                seed_id = f"UU.{station}.01.{channel}"
+                if seed_id in ids:
+                    assert labels[i, j] == seed_id
+                    assert np.array_equal(
+                        cube.data[i, j], patch.data[ids.index(seed_id)]
+                    )
+                else:
+                    assert labels[i, j] == ""
+                    assert np.isnan(cube.data[i, j]).all()
+
+    def test_new_dimensions_take_the_place_of_the_old(self):
+        """The dimensions before and after the split one stay where they are."""
+        patch = _nodal_patch(_INCOMPLETE).append_dims(sweep=[1, 2])
+        patch = patch.transpose("time", "seed_id", "sweep")
+        cube = patch.unstack(**_TO_CUBE)
+        assert cube.dims == ("time", "station", "channel", "sweep")
+        other = patch.transpose("seed_id", "time", "sweep").unstack(**_TO_CUBE)
+        assert np.array_equal(
+            cube.data, other.transpose(*cube.dims).data, equal_nan=True
+        )
+
+    def test_three_names(self):
+        """More names make more dimensions, so two location codes have a cell each."""
+        ids = [*_INCOMPLETE, "UU.AR.02.HHZ"]
+        patch = _nodal_patch(ids)
+        cube = patch.unstack(seed_id=("station", "location", "channel"))
+        assert cube.shape == (2, 2, 3, 4)
+        assert np.array_equal(cube.data[0, 1, 2], patch.data[-1])
+        assert np.isfinite(cube.data).sum() == patch.data.size
+
+    def test_one_name(self):
+        """One name replaces the dimension, with the rows in its order."""
+        patch = _nodal_patch(_COMPLETE).select(channel="HHZ")
+        patch = patch.order(seed_id=["UU.BZ.01.HHZ", "UU.AR.01.HHZ"])
+        out = patch.unstack(seed_id="station")
+        assert out.dims == ("station", "time")
+        assert out.get_array("station").tolist() == ["AR", "BZ"]
+        assert out.coords.dim_map["seed_id"] == ("station",)
+        assert np.array_equal(out.data, patch.data[::-1])
+
+    def test_integers(self):
+        """Integer data keep their dtype, and need a fill only for empty cells."""
+        full = _nodal_patch(_COMPLETE, "int32").unstack(**_TO_CUBE)
+        assert full.dtype == np.int32
+        patch = _nodal_patch(_INCOMPLETE, "int32")
+        with pytest.raises(ParameterError, match=r"fill_value=0.*float"):
+            patch.unstack(**_TO_CUBE)
+        cube = patch.unstack(**_TO_CUBE, fill_value=0)
+        assert cube.dtype == np.int32
+        assert not cube.data[1, 1].any()
+        assert np.array_equal(cube.data[cube.data != 0], patch.data.ravel())
+
+    def test_coordinates_of_the_rows(self):
+        """One value for each station goes along it; others go over all cells."""
+        patch = _nodal_patch(
+            _INCOMPLETE,
+            elevation=[10.0, 10, 10, np.nan, np.nan],
+            azimuth=[90.0, 0, 0, 91, 1],
+            serial=["e", "n", "z", "e2", "z2"],
+            installed=np.arange(5).astype("datetime64[D]"),
+        )
+        quality = patch.get_array("azimuth")[:, None] + np.arange(4)
+        patch = patch.update_coords(quality=(("seed_id", "time"), quality))
+        cube = patch.set_units(azimuth="degrees").unstack(**_TO_CUBE)
+        dims = cube.coords.dim_map
+        assert dims["network"] == dims["location"] == dims["elevation"] == ("station",)
+        assert cube.get_array("elevation").tolist()[0] == 10
+        cells = ("station", "channel")
+        assert dims["azimuth"] == dims["serial"] == dims["installed"] == cells
+        assert dims["quality"] == (*cells, "time")
+        # The empty cell has no value, in the spelling of each type.
+        assert cube.get_array("serial").tolist() == [["e", "n", "z"], ["e2", "", "z2"]]
+        for name in ("azimuth", "installed", "quality"):
+            missing = pd.isnull(cube.get_array(name))
+            assert missing[1, 1].all() and missing.sum() == missing[1, 1].size
+        assert cube.get_array("azimuth")[1, 2] == 1
+        assert cube.get_coord("azimuth").units == get_quantity("degrees")
+
+    def test_integer_coordinate(self):
+        """Integers can't say a cell is empty, so they are dropped if one is."""
+        with suppress_warnings(action="error"):
+            full = _nodal_patch(_COMPLETE, gain=np.arange(6)).unstack(**_TO_CUBE)
+        assert full.get_array("gain").tolist() == [[0, 1, 2], [3, 4, 5]]
+        patch = _nodal_patch(_INCOMPLETE, gain=np.arange(5), count=[3, 3, 3, 2, 2])
+        with pytest.warns(DASCoreWarning, match="dropped associated coordinates: gain"):
+            cube = patch.unstack(**_TO_CUBE)
+        assert "gain" not in cube.coords.coord_map
+        assert cube.get_array("count").tolist() == [3, 2]
+
+    def test_numbers(self):
+        """Any dimension can be split, by numbers as by text."""
+        distance = get_coord(data=np.arange(12) * 0.5, units="m")
+        patch = dc.Patch(
+            data=np.arange(36.0).reshape(3, 12),
+            coords={
+                "time": np.arange(3),
+                "distance": distance,
+                "line": ("distance", np.arange(12) % 3 * 100),
+                "position": ("distance", np.arange(12) // 3 * 2.5),
+            },
+            dims=("time", "distance"),
+        ).set_units(position="ft")
+        out = patch.unstack(distance=("line", "position"))
+        assert out.shape == (3, 3, 4)
+        assert out.get_coord("line").step == 100
+        position = out.get_coord("position")
+        assert position.step == 2.5 and position.units == get_quantity("ft")
+        assert np.array_equal(out.get_array("distance")[1], [0.5, 2, 3.5, 5])
+        assert out.get_coord("distance").units == distance.units
+        assert np.array_equal(out.data[0, 1], [1, 4, 7, 10])
+
+    def test_dimension_without_labels(self):
+        """A dimension without labels leaves no coordinate behind."""
+        coords = {"time": np.arange(4), "station": ("x", ["B", "A"])}
+        data = np.arange(8).reshape(2, 4)
+        patch = dc.Patch(data=data, coords=coords, dims=("x", "time"))
+        out = patch.unstack(x="station")
+        assert set(out.coords.coord_map) == {"station", "time"}
+        assert np.array_equal(out.data, data[::-1])
+
+    @pytest.mark.parametrize(
+        ("names", "error", "match"),
+        (
+            ("stations", UnknownCoordinateError, "stations"),
+            (("station", "time"), ParameterError, "already dimensions"),
+            (("station", "seed_id"), ParameterError, "already dimensions"),
+            (("station", "second"), ParameterError, "run along it.*'time'"),
+            (("station", "station"), ParameterError, "different coordinate names"),
+            ((), ParameterError, "one or more"),
+            ("depth", ParameterError, "not every row has a value"),
+        ),
+    )
+    def test_bad_names(self, names, error, match):
+        """A name which can't be a new dimension is refused, saying why."""
+        patch = _nodal_patch(_COMPLETE, depth=[np.nan, 1, 2, 3, 4, 5])
+        patch = patch.update_coords(second=("time", np.arange(4)))
+        with pytest.raises(error, match=match):
+            patch.unstack(seed_id=names)
+
+    def test_bad_dimension(self):
+        """The keyword is one dimension of the patch."""
+        patch = _nodal_patch(_COMPLETE)
+        for kwargs in ({}, {"station": "channel"}, {"time": "a", "seed_id": "b"}):
+            with pytest.raises(ParameterError, match="exactly one dimension"):
+                patch.unstack(**kwargs)
+
+    @pytest.mark.parametrize("extra", ("UU.BZ.02.HHZ", "UU.BZ.01.HHZ"))
+    def test_shared_cell(self, extra):
+        """Two location codes, or a repeated id, are refused with their rows."""
+        patch = _nodal_patch([*_INCOMPLETE, extra])
+        match = rf"station=BZ, channel=HHZ.*4 \(UU.BZ.01.HHZ\), 5 \({extra}\)"
+        with pytest.raises(ParameterError, match=match):
+            patch.unstack(**_TO_CUBE)
+
+    def test_history(self):
+        """The call is in the history once, and the input is left as it was."""
+        patch = _nodal_patch(_INCOMPLETE)
+        before = patch.data.copy()
+        cube = patch.unstack(**_TO_CUBE)
+        (line,) = cube.attrs.history
+        assert line.startswith("unstack(") and "station" in line
+        assert np.array_equal(patch.data, before)
+        assert not patch.attrs.history
+
+    def test_one_copy(self):
+        """The data are copied once, even where cells are empty; a memory guard."""
+        patch = _nodal_patch(_INCOMPLETE)
+        coords = patch.coords.update(time=np.arange(200_000))
+        patch = dc.Patch(data=np.ones(coords.shape), coords=coords)
+        tracemalloc.start()
+        try:
+            cube = patch.unstack(**_TO_CUBE)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 1.2 * cube.data.nbytes
+
+    def test_dasdae_round_trip(self, tmp_path):
+        """Coordinates over two dimensions, blanks included, are stored."""
+        cube = _nodal_patch(_INCOMPLETE, azimuth=np.arange(5.0)).unstack(**_TO_CUBE)
+        dc.write(cube, tmp_path / "cube.h5", "dasdae")
+        out = dc.read(tmp_path / "cube.h5")[0]
+        assert out.coords == cube.coords
+        assert np.array_equal(out.data, cube.data, equal_nan=True)
