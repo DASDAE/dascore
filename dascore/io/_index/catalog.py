@@ -1692,13 +1692,20 @@ class PatchCatalog:
                 df = df.assign(**sources)
             # Circular import: chunk planning also uses the catalog.
             from dascore.utils._chunk_plan import (  # noqa: PLC0415
+                join_replayed,
                 patch_local_adjusted_envelopes,
             )
 
-            ranges, _ = _countable_residuals(df, self._residuals)
-            df = patch_local_adjusted_envelopes(
-                df, ranges, drop_empty=False, riders=riders
-            )
+            args = dict(drop_empty=False, riders=riders)
+            ranges, uncounted = _countable_residuals(df, self._residuals)
+            if uncounted and cuts:
+                # a row no label cuts counts as before
+                cut = cuts.groups[df.index].map(lambda x: bool(cuts.left[x]))
+                parts = ((df[~cut], self.range_residuals), (df[cut], ranges))
+                parts = [patch_local_adjusted_envelopes(*x, **args) for x in parts]
+                df = join_replayed(parts, df)
+            else:
+                df = patch_local_adjusted_envelopes(df, self.range_residuals, **args)
             df = self._clipped_to_runs(df)
             df = with_label_cuts(df, cuts) if cuts else df
             df = _forget_what_a_trim_invalidates(df, self.range_residuals)

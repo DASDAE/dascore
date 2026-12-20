@@ -567,6 +567,27 @@ class TestFilesRead:
             assert row["distance_min"] <= labels.min()
             assert row["distance_max"] >= labels.max()
 
+    def test_windows_of_a_patch_left_whole(self, tmp_path):
+        """Windows start at the first sample kept, where a label cut nothing."""
+        labels = {"ABABAB": 6.0, "BBBBBB": 0.0}
+        patches = [
+            dc.Patch(
+                np.arange(6.0) + start,
+                coords={
+                    "distance": np.arange(6.0) + start * 2,
+                    "zone": ("distance", list(zones)),
+                },
+                dims=("distance",),
+            )
+            for zones, start in labels.items()
+        ]
+        positions = dict(distance=(1, 5), samples=True)
+        kept = [x.select(zone="B").select(**positions) for x in patches]
+        window = dict(distance=3.0, keep_partial=True)
+        for spool in (_write(patches, tmp_path / "a"), dc.spool(patches)):
+            view = spool.select(zone="B").select(**positions)
+            _assert_same(view.chunk(**window), dc.spool(kept).chunk(**window))
+
     def test_plans_share_what_is_read(self, tmp_path, monkeypatch):
         """What a selection read is not read again by any plan of its view."""
         zones = ["a", "b", "b", "c", "a", "b", "b", "a"]
