@@ -4466,8 +4466,8 @@ class TestSpoolRepr:
         assert counted.call_count == 1
 
 
-class TestTextDimension:
-    """No range cuts a text dimension, so a selection on another leaves it whole."""
+class TestSelectionBesideLabels:
+    """A selection on one dimension keeps every label of another: text, or NaN."""
 
     labels = tuple(f"UU.S{x:02d}.01.HHZ" for x in range(5))
     start = np.datetime64("2024-01-01", "ns")
@@ -4504,18 +4504,23 @@ class TestTextDimension:
         return _make
 
     @pytest.mark.parametrize("window", windows)
-    @pytest.mark.parametrize("length", (None, 0.5))
+    @pytest.mark.parametrize("length", (None, 50))
     def test_select_then_chunk(self, make_spool, window, length):
         """Chunking a selection along time keeps every label and its samples."""
         spool = make_spool([self._patch(self.labels, x) for x in (0, 1)])
-        view = spool.select(time=self._window(window))
-        out = list(view.chunk(time=length))
-        expected = list(dc.spool(list(view)).chunk(time=length))
-        assert len(out) == len(expected)
-        for patch, loaded in zip(out, expected, strict=True):
+        first, last = window[0] or 0, window[1] + 1
+        size = length or last - first
+        chunks = spool.select(time=self._window(window)).chunk(
+            time=length and length * np.timedelta64(10, "ms")
+        )
+        starts = range(first, last - size + 1, size)
+        assert len(chunks) == len(starts)
+        for patch, start in zip(chunks, starts, strict=True):
             assert tuple(patch.get_array("seed_id")) == self.labels
-            assert patch.get_coord("time") == loaded.get_coord("time")
-            assert np.array_equal(patch.data, loaded.data)
+            samples = np.arange(start, start + size)
+            assert np.array_equal(patch.data, np.arange(5)[:, None] * 1_000 + samples)
+            step = np.timedelta64(10, "ms")
+            assert np.array_equal(patch.get_array("time"), self.start + samples * step)
 
     @pytest.mark.parametrize("window", windows)
     @pytest.mark.parametrize("select_first", (True, False))
@@ -4533,3 +4538,17 @@ class TestTextDimension:
         first = window[0] or 0
         numbers = np.arange(first, window[1] + 1)
         assert np.array_equal(patch.data, np.arange(5)[:, None] * 1_000 + numbers)
+
+    @pytest.mark.parametrize("method", ("chunk", "concatenate", "fill_gaps"))
+    def test_missing_label(self, make_spool, method):
+        """A row whose label is NaN stays when time is cut."""
+        labels = np.array([0.0, np.nan, 2.0])
+        data = np.arange(30.0).reshape(3, 10)
+        patch = dc.Patch(
+            data=data,
+            coords={"distance": labels, "time": np.arange(10.0)},
+            dims=("distance", "time"),
+        )
+        (out,) = getattr(make_spool([patch]).select(time=(2, 5)), method)(time=None)
+        assert np.array_equal(out.get_array("distance"), labels, equal_nan=True)
+        assert np.array_equal(out.data, data[:, 2:6])
