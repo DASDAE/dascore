@@ -35,7 +35,7 @@ assert loaded.dtype == out.dtype and loaded.shape == out.shape
 - `Patch.load` (and `Spool.load`, which calls it), `np.asarray(patch)`, writing the patch to a file, and `Patch.set_backend` naming a backend in memory, or a spool set to one handing out a lazy patch it holds, where the caller asks for the values;
 - `Patch.equals` (and `==`), which compares them.
 
-Everything else refuses. A spool with no lazy backend reads its files as it always has: those data were never lazy.
+Everything else refuses. A spool with no lazy backend hands out data in memory, whatever the setting: those data were never lazy, though a [window of a chunked output](spool_chunking.qmd) is cut before it is read.
 
 ```{python}
 from dascore.exceptions import LazyOperationError

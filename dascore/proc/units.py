@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import ConfigDict, model_serializer
 
 import dascore as dc
+from dascore._lazy.contract import Unchanged
 from dascore.core.processor import PatchProcessor
 from dascore.models.base import DascoreBaseModel
 from dascore.units import conversion_factors, get_factor_and_unit, units_match
@@ -173,6 +174,10 @@ class ConvertUnits(PatchProcessor):
         # The data are promoted with the factors which scale them.
         dtype = meta.dtype if factors is None else _scaled_dtype(meta.dtype, *factors)
         return meta.new(coords=coords, attrs=attrs, dtype=dtype), plan
+
+    def chunk_contract(self, dtype, plan):
+        """Nothing to do for the data where they keep their units."""
+        return None if plan else Unchanged()
 
     def kernel(self, data, *, mult1=None, add=None, mult2=None):
         """Return the data converted; the data if their units stand."""

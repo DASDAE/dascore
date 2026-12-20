@@ -41,6 +41,8 @@ assert all(p.shape[p.get_axis("distance")] <= 100 for p in chained)
 
 Plans are deterministic: the same spool gives the same plan whatever its row order. Members marked `_modified=False` load whole, skipping per-patch selection.
 
+A window of an output, taken by a later `select` or `chunk`, reads only the samples it keeps. The output is first put together without its data, so the window's labels, attributes and ids are those it has in the whole output, and then cut. Outputs with members which are in memory or remote, or whose values must be read to join them (a snap, members of different dtypes or data units), are still loaded whole.
+
 ## Which patches can merge
 
 Patches merge only when they agree on all four of these.

@@ -47,6 +47,7 @@ from dascore.io._index.catalog import (
     _row_source_patch_key,
     apply_exact_residuals,
     directory_decodes,
+    read_what_is_kept,
     resolve_texts_against_root,
 )
 from dascore.io._index.indexer import scan_unit_stats
@@ -859,7 +860,12 @@ class PlanResolver(PatchResolver):
         by metadata.
         """
         state = dict(self.__dict__)
-        for name in ("_stored_by_row", "_members_by_output", "_member_records"):
+        for name in (
+            "_stored_by_row",
+            "_members_by_output",
+            "_member_records",
+            "_outputs_in_files",
+        ):
             state.pop(name, None)
         index = self.parent_index
         return state | {"parent_index": index if isinstance(index, str) else None}
@@ -1132,6 +1138,52 @@ class PlanResolver(PatchResolver):
         """Assemble the output patch a plan row describes."""
         output_id = int(_row_source_patch_key(row))
         members = self.member_rows[self.member_rows["output_id"] == output_id]
+        if self._cuts_outputs(members) and self.cuts_unread(row):
+            return read_what_is_kept(lambda: self._assemble(row, members, **trim))
+        return self._assemble(row, members, **trim)
+
+    def cuts_unread(self, row: Mapping) -> bool:
+        """
+        Whether an output can be put together unread, so a cut of it reads less.
+
+        Not a fill's, which places its window's members itself.
+        """
+        if self.mode == "identity" or self.merge_kwargs.get("fill_value") is not None:
+            return False
+        return int(_row_source_patch_key(row)) in self._outputs_in_files
+
+    def _cuts_outputs(self, members: pd.DataFrame) -> bool:
+        """Whether any of an output's members is a part of another plan's output."""
+        if not (self.parent_residuals or np.any(members.get("_modified", False))):
+            return False
+        return members["source_path"].map(_row_str).str.startswith(PLAN_SCHEME).any()
+
+    @cached_property
+    def _outputs_in_files(self) -> frozenset[int]:
+        """
+        The outputs made of local files alone, by plans which can leave them unread.
+
+        Data in memory may be of any library, a remote file is reopened without
+        its store's options, and a snap reads all of what it is given.
+        """
+        if self.merge_kwargs.get("snap") is not None:
+            return frozenset()
+        paths = self.member_rows["source_path"].map(_row_str)
+        # live patches, plans and remote files are named by URIs
+        held = (paths != "") & ~paths.str.contains("://", regex=False)
+        if self.merge_kwargs.get("fill_value") is not None:
+            # a fill loads what states no step, and then forgets its file
+            held &= self.member_rows[f"{self.dim}_step"].notna()
+        for prefix, plan in getattr(self.loader, "plan_entries", dict)().items():
+            if (nested := paths.str.startswith(prefix)).any():
+                ids = paths[nested].str.removeprefix(prefix).astype(int)
+                held[nested] = ids.isin(getattr(plan, "_outputs_in_files", ()))
+        whole = held.groupby(self.member_rows["output_id"]).all()
+        return frozenset(whole.index[whole].astype(int))
+
+    def _assemble(self, row: Mapping, members: pd.DataFrame, **trim) -> dc.Patch:
+        """Load the members of an output and put them together."""
+        output_id = int(_row_source_patch_key(row))
         dim, merge = self.dim, self.merge_kwargs
         if self.mode == "identity":
             # one untouched member per output; residuals apply at load
