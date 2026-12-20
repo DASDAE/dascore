@@ -896,6 +896,12 @@ def _hintable_names(residuals) -> set[str]:
     return out - barred
 
 
+def _dims_of(df: pd.DataFrame, name: str) -> set[str]:
+    """The dimensions a coordinate lies along in any row."""
+    stated = df.get(f"_{name}_dims", pd.Series(dtype=object)).dropna().unique()
+    return {x for dims in stated for x in dims.split(",")}
+
+
 def _source_envelopes(df: pd.DataFrame, residuals) -> dict[str, pd.Series]:
     """
     Each hintable coordinate's envelope, before any selection trims it.
@@ -907,7 +913,13 @@ def _source_envelopes(df: pd.DataFrame, residuals) -> dict[str, pd.Series]:
     so the untrimmed values are kept aside here while they are still
     true. Relative selections keep them too, as planning's sample grid.
     """
+    by_label, residuals = split_labels(residuals)
     names = _hintable_names(residuals) | {x for c, _, r in residuals if r for x in c}
+    # positions count what a selection by label left along the dimension, which
+    # only the patch can say
+    cut = {y for coords, _, _ in by_label for x in coords for y in _dims_of(df, x)}
+    counted = {x for c, samples, r in residuals if samples or r for x in c}
+    names -= {x for x in counted if cut & _dims_of(df, x)}
     if not names:
         return {}
     # A coordinate riding a dimension is trimmed by a selection on that
@@ -1658,7 +1670,7 @@ class PatchCatalog:
             )
             cuts = self._label_cuts(df) if self._by_label else None
             df = df[cuts.kept[cuts.groups]] if cuts else df
-            if sources := _source_envelopes(df, self.range_residuals):
+            if sources := _source_envelopes(df, self._residuals):
                 df = df.assign(**sources)
             # Circular import: chunk planning also uses the catalog.
             from dascore.utils._chunk_plan import (  # noqa: PLC0415

@@ -525,6 +525,27 @@ class TestFilesRead:
         assert [x for x in record if "1 file" in str(x.message)] == list(record)
         assert len(record) == 1
 
+    @pytest.mark.parametrize(
+        "counted",
+        [
+            dict(distance=(1, 3), samples=True),
+            dict(depth=(1, 3), samples=True),
+            dict(distance=(1, 4), relative=True),
+        ],
+    )
+    def test_positions_count_what_labels_left(self, tmp_path, counted):
+        """Positions count the samples a label left, not those of the file."""
+        zones = ["ab", "b", "ab", "ab", "aa", "ab", "aa"]
+        coords = {"distance": np.arange(7.0), "zone": ("distance", zones)}
+        coords["depth"] = ("distance", np.arange(7.0) * 2)
+        patch = dc.Patch(np.arange(7.0), coords=coords, dims=("distance",))
+        files = _write([patch], tmp_path / "a")
+        expected = patch.select(zone=["aa", "b"]).select(**counted)
+        assert 0 < expected.size < 3
+        for spool in (files, dc.spool(patch)):
+            view = spool.select(zone=["aa", "b"]).select(**counted)
+            _assert_same(view, [expected])
+
     def test_plans_share_what_is_read(self, tmp_path, monkeypatch):
         """What a selection read is not read again by any plan of its view."""
         zones = ["a", "b", "b", "c", "a", "b", "b", "a"]
