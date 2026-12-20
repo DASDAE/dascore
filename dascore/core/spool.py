@@ -3528,8 +3528,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             if not asks:  # every window bounds a dim these patches lack, or none
                 continue
             part = self._restrict_to_rows(rows)
-            # text has no order to join along: as in chunk, only pieces with
-            # the same labels can join
+            # text has no order to join along, so only pieces with the same
+            # labels can join, as in chunk
             asked_dims = {x for i in asks for x in windows[i]}
             texts = [
                 x
@@ -3538,7 +3538,6 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 and (part._df[f"{x}_min"].map(_value_family) == "text").any()
             ]
             have = [x for x in have if x not in texts]
-            same = [f"_{x}_def_key" for x in texts]
             # the pieces' first dim is the one with the most distinct starts
             # (ties: the one most windows bound); merges then join every dim
             split = {x: part._df[f"{x}_min"].nunique() for x in have}
@@ -3552,7 +3551,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             }
             source_rows, working = part._plan_frames(main, *others)
             joins = {"tolerance": tolerance, "max_shift": max_shift}
-            owning = joins | {"conflict": conflict, "others": others, "same": same}
+            owning = joins | {"conflict": conflict, "others": others}
             working = working.drop(columns=list(kinds), errors="ignore")  # replaced
             plan = window_plan(working, arrays, part._catalog, source_rows, owning)
             if plan.outputs.empty:
@@ -3576,8 +3575,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 if out is not None:
                     source_rows, frame = out._plan_frames(dim)
                 # only pieces of one window alike on every other dim can join
-                alike = [f"{x}_{y}" for x in have if x != dim for y in ("min", "max")]
-                alike += same
+                beside = [x for x in (*have, *texts) if x != dim]
+                alike = [f"{x}_{y}" for x in beside for y in ("min", "max")]
                 many = frame[[*labels, *alike]].astype(object).duplicated(keep=False)
                 if not many.any():
                     if out is None:

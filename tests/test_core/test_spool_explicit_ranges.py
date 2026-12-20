@@ -467,6 +467,20 @@ class TestExplicitCut:
         assert expected
         assert content(spool.cut(time=windows)) == content(expected)
 
+    def test_selected_beside_a_text_dimension(self):
+        """A selection by position leaves the stations of three dimensions apart."""
+        dims = ("station", "distance", "time")
+        coords = {"distance": [0.0, 1.0], "time": np.arange(4.0)}
+        patches = [
+            dc.Patch(np.full((1, 2, 4), i), coords | {"station": [x]}, dims)
+            for i, x in enumerate("AB")
+        ]
+        view = dc.spool(patches).select(station=(0, 1), samples=True)
+        out = view.cut(time=np.array([[0.0, 3.0]]))
+        got = sorted((x.get_array("station")[0], np.unique(x.data)[0]) for x in out)
+        assert got == [("A", 0), ("B", 1)]
+        assert {x.shape for x in out} == {(1, 2, 4)}
+
     def test_argument_validation_and_empty_requests(self):
         """Malformed windows and policy names fail before planning data."""
         spool = dc.spool(_patch(np.arange(10)))
