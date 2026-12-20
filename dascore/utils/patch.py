@@ -1660,63 +1660,7 @@ def _concatenate_group(
     from dascore._lazy.array import join  # noqa: PLC0415
 
     data = join([x.data for x in patches], axis=axis, new_axis=new_dim)
-    if new_dim:
-        coords = first.coords.update(**{dim: (dim, len(patches))})
-    else:
-        members = [x.get_coord(dim) for x in patches]
-        units = _lowest_units(members) or next(
-            (x.units for x in members if x.units is not None), None
-        )
-        if units is not None:
-            members = [
-                x if x.units is None else x.convert_units(units) for x in members
-            ]
-        try:  # members chaining in order join exactly, each its own segment
-            joined_dim = dc.core.coords.concat_coords(*members)
-            # segments, not members: one may sit in another's gap
-            lows = [s.min() for x in members if not x.degenerate for s in x.segments]  # ty: ignore[unresolved-attribute]
-            if lows != sorted(lows, reverse=joined_dim.reverse_sorted):
-                raise CoordError("concat_coords put the members in its own order")
-        except (CoordError, TypeError):  # others join by value, as released
-            values = np.concatenate(_joinable(members, dim), axis=0)
-            joined_dim = dc.core.coords.get_coord(data=values, units=units, snap=True)
-            ordered = joined_dim.sorted or joined_dim.reverse_sorted
-            if not (ordered or joined_dim._partial or pd.isnull(values).any()):
-                msg = (
-                    f"Concatenating along {dim!r} gave labels out of order, as "
-                    "the patches overlap or are not in order."
-                )
-                warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
-        # coordinates riding the dimension which every member states the
-        # same way join along it too; resizing the dimension drops the rest
-        riders = {}
-        for name, cdims in first.coords.dim_map.items():
-            if name == dim or dim not in cdims:
-                continue
-            # the plan refuses a rider some member lacks or attaches elsewhere
-            assert all(x.coords.dim_map.get(name) == cdims for x in patches)
-            # one spelling, the one the catalog keeps too: that of the
-            # member lowest along the rider; a unitless member adopts it,
-            # as a unitless operand conflicts with nothing
-            members = [x.get_coord(name) for x in patches]
-            try:
-                units = _lowest_units(members)
-                if units is not None:
-                    members = [x.convert_units(units) for x in members]
-            except (DimensionalityError, UnitError) as err:
-                # seconds beside metres: the members cannot be joined at all
-                msg = (
-                    f"Cannot concatenate along {dim!r}: the coordinate {name!r} "
-                    f"is stated in units which do not convert to one another "
-                    f"({err}). Pass conflict='drop' to leave it out."
-                )
-                raise CoordMergeError(msg) from err
-            rider_axis = cdims.index(dim)
-            # a rider joins the same way its dimension does: a member which
-            # states nothing takes the kind of the members which do
-            joined = np.concatenate(_joinable(members, dim), axis=rider_axis)
-            riders[name] = (cdims, dc.core.coords.get_coord(data=joined, units=units))
-        coords = first.coords.update(**{dim: joined_dim}, **riders)
+    coords = _concatenated_coords([x.coords for x in patches], dim)
     warn_if_histories_differ([x.attrs for x in patches], "Concatenating")
     attrs = _maybe_add_history_str(attrs, "concatenate")
     attrs = stamp(attrs, [x.attrs for x in patches], operation)
@@ -1724,6 +1668,71 @@ def _concatenate_group(
         out = dc.Patch(data=data, attrs=attrs, coords=coords, dims=dims)
     # Made of several, it is of the first one's backend.
     return out._with_backend(first._backend)
+
+
+def _concatenated_coords(
+    coords: Sequence[dc.CoordManager], dim: str
+) -> dc.CoordManager:
+    """
+    The coordinates of patches concatenated along `dim`, in the order given.
+
+    As for `_concatenate_group`, the patches are known to fit.
+    """
+    first = coords[0]
+    if dim not in first.dims:
+        return first.update(**{dim: (dim, len(coords))})
+    members = [x.coord_map[dim] for x in coords]
+    units = _lowest_units(members) or next(
+        (x.units for x in members if x.units is not None), None
+    )
+    if units is not None:
+        members = [x if x.units is None else x.convert_units(units) for x in members]
+    try:  # members chaining in order join exactly, each its own segment
+        joined_dim = dc.core.coords.concat_coords(*members)
+        # segments, not members: one may sit in another's gap
+        lows = [s.min() for x in members if not x.degenerate for s in x.segments]  # ty: ignore[unresolved-attribute]
+        if lows != sorted(lows, reverse=joined_dim.reverse_sorted):
+            raise CoordError("concat_coords put the members in its own order")
+    except (CoordError, TypeError):  # others join by value, as released
+        values = np.concatenate(_joinable(members, dim), axis=0)
+        joined_dim = dc.core.coords.get_coord(data=values, units=units, snap=True)
+        ordered = joined_dim.sorted or joined_dim.reverse_sorted
+        if not (ordered or joined_dim._partial or pd.isnull(values).any()):
+            msg = (
+                f"Concatenating along {dim!r} gave labels out of order, as "
+                "the patches overlap or are not in order."
+            )
+            warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
+    # coordinates riding the dimension which every member states the
+    # same way join along it too; resizing the dimension drops the rest
+    riders = {}
+    for name, cdims in first.dim_map.items():
+        if name == dim or dim not in cdims:
+            continue
+        # the plan refuses a rider some member lacks or attaches elsewhere
+        assert all(x.dim_map.get(name) == cdims for x in coords)
+        # one spelling, the one the catalog keeps too: that of the
+        # member lowest along the rider; a unitless member adopts it,
+        # as a unitless operand conflicts with nothing
+        members = [x.coord_map[name] for x in coords]
+        try:
+            units = _lowest_units(members)
+            if units is not None:
+                members = [x.convert_units(units) for x in members]
+        except (DimensionalityError, UnitError) as err:
+            # seconds beside metres: the members cannot be joined at all
+            msg = (
+                f"Cannot concatenate along {dim!r}: the coordinate {name!r} "
+                f"is stated in units which do not convert to one another "
+                f"({err}). Pass conflict='drop' to leave it out."
+            )
+            raise CoordMergeError(msg) from err
+        rider_axis = cdims.index(dim)
+        # a rider joins the same way its dimension does: a member which
+        # states nothing takes the kind of the members which do
+        joined = np.concatenate(_joinable(members, dim), axis=rider_axis)
+        riders[name] = (cdims, dc.core.coords.get_coord(data=joined, units=units))
+    return first.update(**{dim: joined_dim}, **riders)
 
 
 def _joinable(coords, dim: str) -> list[np.ndarray]:
