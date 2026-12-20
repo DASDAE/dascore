@@ -4464,3 +4464,72 @@ class TestSpoolRepr:
         with mock.patch.object(Spool, "__len__", return_value=18) as counted:
             str(spool)
         assert counted.call_count == 1
+
+
+class TestTextDimension:
+    """No range cuts a text dimension, so a selection on another leaves it whole."""
+
+    labels = tuple(f"UU.S{x:02d}.01.HHZ" for x in range(5))
+    start = np.datetime64("2024-01-01", "ns")
+    # keeps part of each of two patches, or the first whole and part of the second
+    windows = ((25, 160), (None, 160))
+
+    def _patch(self, labels, number):
+        """A patch of one row per label, 100 samples long, the number-th in time."""
+        step = np.timedelta64(10, "ms")
+        rows = np.array([self.labels.index(x) for x in labels])
+        time = dc.get_coord(
+            start=self.start + number * 100 * step, step=step, shape=(100,)
+        )
+        data = rows[:, None] * 1_000 + np.arange(100) + number * 100
+        coords = {"seed_id": np.array(labels), "time": time}
+        return dc.Patch(data=data, coords=coords, dims=("seed_id", "time"))
+
+    def _window(self, window):
+        """The time range from one sample to another."""
+        step = np.timedelta64(10, "ms")
+        return tuple(None if x is None else self.start + x * step for x in window)
+
+    @pytest.fixture(params=("memory", "directory"))
+    def make_spool(self, request, tmp_path):
+        """A function putting patches in a spool."""
+
+        def _make(patches):
+            if request.param == "memory":
+                return dc.spool(patches)
+            for number, patch in enumerate(patches):
+                patch.io.write(tmp_path / f"{number}.h5", "dasdae")
+            return dc.spool(tmp_path).update(progress=None)
+
+        return _make
+
+    @pytest.mark.parametrize("window", windows)
+    @pytest.mark.parametrize("length", (None, 0.5))
+    def test_select_then_chunk(self, make_spool, window, length):
+        """Chunking a selection along time keeps every label and its samples."""
+        spool = make_spool([self._patch(self.labels, x) for x in (0, 1)])
+        view = spool.select(time=self._window(window))
+        out = list(view.chunk(time=length))
+        expected = list(dc.spool(list(view)).chunk(time=length))
+        assert len(out) == len(expected)
+        for patch, loaded in zip(out, expected, strict=True):
+            assert tuple(patch.get_array("seed_id")) == self.labels
+            assert patch.get_coord("time") == loaded.get_coord("time")
+            assert np.array_equal(patch.data, loaded.data)
+
+    @pytest.mark.parametrize("window", windows)
+    @pytest.mark.parametrize("select_first", (True, False))
+    def test_select_then_concatenate(self, make_spool, window, select_first):
+        """Patches cut in time join along the text dimension with every label."""
+        groups = (self.labels[:3], self.labels[3:])
+        spool = make_spool([self._patch(x, y) for x in groups for y in (0, 1)])
+        cut = {"time": self._window(window)}
+        if select_first:
+            merged = spool.select(**cut).chunk(time=None)
+        else:
+            merged = spool.chunk(time=None).select(**cut)
+        (patch,) = merged.concatenate(seed_id=None)
+        assert tuple(patch.get_array("seed_id")) == self.labels
+        first = window[0] or 0
+        numbers = np.arange(first, window[1] + 1)
+        assert np.array_equal(patch.data, np.arange(5)[:, None] * 1_000 + numbers)
