@@ -166,22 +166,23 @@ def _converted_dtype(dtype, units, target) -> np.dtype:
     return dc.proc.units.ConvertUnits().kernel(np.empty(0, dtype), **plan).dtype
 
 
-def _drop_associated_ranges(row, kwargs, plan_dim) -> dict:
+def _drop_whole_ranges(row, kwargs, narrowed) -> dict:
     """
-    Drop the ranges of coordinates which merely ride a dimension.
+    Drop the ranges which are a coordinate's whole extent.
 
     `_convert_min_max_in_kwargs` collapses the row's `<name>_min`/
     `<name>_max` pairs into `<name>: [min, max]` ranges, which travel on
-    as read hints. Only the planned dimension's range is a trim; an
-    associated (non-dimensional) coordinate's is its whole extent, and
-    asking a reader to select on it drops the channels a string
-    coordinate labels with neither endpoint, or a numeric one leaves NaN.
+    as read hints. Those of the dimensions the plan `narrowed` are trims,
+    as are those of dimensions a selection cut, whose rows keep the whole
+    extent beside it. Asking a reader to select any other drops the labels
+    which are NaN, or text other than the two ends. No range cuts text, so
+    its range is always the whole extent.
     """
-    raw_dims = row["dims"]
-    assert isinstance(raw_dims, str), "a member row always names its dimensions"
-    dims = {x for x in raw_dims.split(",") if x}
     ranged = {x.rsplit("_", 1)[0] for x in row if x.endswith(("_min", "_max"))}
-    drop = ranged - dims - {plan_dim}
+    dims = {x for x in row["dims"].split(",") if x}
+    cut = {x for x in dims if isinstance(row.get(f"_{x}_source_envelope"), Mapping)}
+    text = {x for x in ranged if isinstance(row.get(f"{x}_min"), str)}
+    drop = (ranged - cut - set(narrowed)) | text
     return {k: v for k, v in kwargs.items() if k not in drop}
 
 
@@ -936,9 +937,10 @@ class PatchAssembler:
         """Load a single patch and trim it to its instruction range."""
         # convert kwargs to format understood by parser/patch.select
         kwargs = _convert_min_max_in_kwargs(patch_kwargs, joined)
-        kwargs = _drop_associated_ranges(patch_kwargs, kwargs, self.plan_dim)
+        narrowed = {self.plan_dim, *self.trim_dims}
+        kwargs = _drop_whole_ranges(patch_kwargs, kwargs, narrowed)
         if kwargs.get("_modified"):  # read hints and trims take the same bounds
-            for dim in {self.plan_dim, *self.trim_dims} & set(kwargs):
+            for dim in narrowed & set(kwargs):
                 kwargs[dim] = _row_bounds(patch_kwargs, dim) or kwargs[dim]
         patch = self.load_patch(kwargs)
         # If the limits of the source patch were not modified, we can just
