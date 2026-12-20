@@ -61,7 +61,7 @@ A single range in native units can be pushed into the reader on even or uneven c
 
 The spool's contents follow such a trim before anything loads: selecting on one coordinate narrows the advertised range of every evenly sampled coordinate on its dimension, so `get_contents`, `get_coverage` and `chunk` see what the patch will hold. Times and integers are advertised exactly, and so are float labels on a grid the index records, short of its precision, and float grids whose labels need no rounding. Other float ends between a patch's first and last labels are rebuilt from its start and step, which can differ in the last places from the labels a patch cut from a longer grid counts from that grid's start, so they are moved out by 4 ulp of the patch's largest label, or a tenth of a step where that is less, as are `chunk`'s. Spools compare float ends within twice the float allowance of the [coordinate contract](coordinates.qmd), within which a looked-up value is that label, so a view equals the spool of the patches it loads. A coordinate on several dimensions keeps its whole range; one riding the dimension with no step states an unknown one (see [Riders](#riders)).
 
-Attribute filters, including on `data_id`, always query the indexed file metadata, not ids generated when a selected patch loads.
+Attribute filters, including on `data_id`, always match what the index says of each whole patch, not ids generated when a selected patch loads.
 
 ## Riders
 

@@ -42,7 +42,7 @@ from collections.abc import Callable, Mapping, Sequence, Set
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import PurePath
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -272,7 +272,56 @@ def derive(inputs: Sequence[str], operation: str, output: int | None = None) -> 
     payload: list[Any] = [list(inputs), operation]
     if output is not None:
         payload.append(int(output))
-    return H("derived", payload)
+    # ids and a position are as JSON spells them already
+    return H("derived", payload, encoded=True)
+
+
+def hive_data_id(data_id: str | None, path_attrs: str | None) -> str | None:
+    """
+    Return the id a file's array takes under folders which state attrs.
+
+    The folders restate the patch, so it is not the one the file holds. Its
+    id is the one `Patch.update_attrs` gives for what the path states, but
+    given whether or not the file already says the same: an index row holds
+    the path's values over the file's and could not tell, and its id must be
+    the loaded patch's.
+
+    Parameters
+    ----------
+    data_id
+        The id of the array as its file states it. One which names no array
+        is kept as it is.
+    path_attrs
+        What the path states, as JSON; None or empty where it states nothing.
+    """
+    if not data_id or not path_attrs:
+        return data_id
+    return derive([data_id], _path_attrs_operation(path_attrs))
+
+
+@lru_cache(maxsize=4096)
+def _path_attrs_operation(path_attrs: str) -> str:
+    """The id of stating some path attrs, which every file of a folder shares."""
+    return operation_id("update_attrs", json.loads(path_attrs))
+
+
+class _PathAttrs:
+    """
+    What the folders above a file state, as JSON, for one read of that file.
+
+    The read is handed this, rather than finding it in its context, so that
+    no other file it reads on the way is named by it. `named` tells whether
+    the read gave its patches their ids: one which reads for itself may not.
+    """
+
+    def __init__(self, stated: str):
+        self.stated = stated
+        self.named = False
+
+    def name(self, data_id: str) -> str | None:
+        """Return the id the file's array takes, noting that it was given."""
+        self.named = True
+        return hive_data_id(data_id, self.stated)
 
 
 def strong_data_id(patch) -> str:

@@ -78,6 +78,7 @@ from dascore.io._index.schema import (
     quote,
 )
 from dascore.units import convert_units
+from dascore.utils.identity import hive_data_id
 
 # Structural columns whose ns-integer storage maps to pandas time types.
 _TIME_COLS = {"time_min": "datetime", "time_max": "datetime", "time_step": "timedelta"}
@@ -211,6 +212,7 @@ class SQLiteIndexBackend:
         self._con.isolation_level = None
         self._con.execute("PRAGMA foreign_keys = ON")
         self._con.execute("PRAGMA busy_timeout = 30000")
+        self._con.create_function("hive_data_id", 2, hive_data_id, deterministic=True)
         # A read-only index refuses every write, schema creation included.
         if read_only:
             self._con.execute("PRAGMA query_only = ON")

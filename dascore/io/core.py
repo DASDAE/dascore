@@ -80,6 +80,7 @@ from dascore.utils.array_api import _as_numpy_dtype, decide_fallback
 from dascore.utils.downloader import resolve_example_uri
 from dascore.utils.hdf5 import H5Reader, _ManagedH5pyFile, stored_byte_layout
 from dascore.utils.identity import (
+    _PathAttrs,
     _without_ids,
     derive,
     ids_enabled,
@@ -990,6 +991,7 @@ class FiberIO:
         iterable of keys.
         """
         provenance_source = select.pop("_provenance_source", None)
+        path_attrs = select.pop("_path_attrs", None)
         snap = _resolve_snap(self, snap, select.pop("snap_dims", None))
         wanted = normalize_source_patch_keys(source_patch_key)
         relative = select.pop("relative", False)
@@ -1027,6 +1029,7 @@ class FiberIO:
                     snap=snap,
                     default_snap=_default_snap(type(self)),
                     identity=identity,
+                    path_attrs=path_attrs,
                 )
             selected, requests = [], []
             for index, patch in zip(indices, chosen, strict=True):
@@ -1817,6 +1820,7 @@ def _stamp_source_ids(
     snap: snap_type | None = None,
     default_snap: snap_type = True,
     identity: tuple[str, int | None, int | None] | None = None,
+    path_attrs: _PathAttrs | None = None,
 ) -> list[dc.Patch]:
     """
     Stamp selected patches, retaining their original source ordinals and keys.
@@ -1827,7 +1831,8 @@ def _stamp_source_ids(
     makes a different array of the same bytes, so it is an operation on the
     stored thing. `identity` is the source's stat, taken before its metadata
     were read; byte offsets are kept only when their recorded stat matches it
-    and the patch has the stored shape.
+    and the patch has the stored shape. `path_attrs` is what the folders
+    above the source state over its patches, which names them apart from it.
     """
     indices = range(len(patches)) if indices is None else indices
     if not indices:
@@ -1874,6 +1879,9 @@ def _stamp_source_ids(
             data_id = (attrs.data_id if stored else "") or origin_id
             if patch_decode is not None:
                 data_id = derive([data_id], patch_decode)
+            # before anything is cut, so that a cut is one of the restated
+            if path_attrs is not None:
+                data_id = path_attrs.name(data_id)
             ids = {"origin_id": origin_id, "data_id": data_id}
             # Validate IDs supplied by a reader; derived IDs are trusted strings
             # and need no second validation of every scientific attribute.

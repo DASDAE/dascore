@@ -87,7 +87,7 @@ assert window.attrs.data_id == patch.isel(time=slice(10, 20)).attrs.data_id
 assert window.attrs.data_id != patch.select(time=(10, 21), samples=True).attrs.data_id
 ```
 
-Reading under a decode option other than the format's default, such as a `snap` which names other dimensions, is itself an operation, so it names a different array than the default read of the same file.
+Reading under a decode option other than the format's default, such as a `snap` which names other dimensions, is itself an operation, so it names a different array than the default read of the same file. So are the attributes hive-style folders state: a directory spool's patch under them has an ID derived from its file's and those attributes, and its windows are counted from the whole array as any stored patch's are (see [Path attributes](spool_index.qmd#path-attributes)).
 
 Equal IDs mean the same array under either grade. Unequal IDs promise nothing: the same bytes reached two ways can carry two IDs. A strong ID only makes equal IDs more common, which is what lets identical coordinate arrays in thousands of files share one entry.
 
