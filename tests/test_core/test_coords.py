@@ -3610,6 +3610,14 @@ class TestStringCoordUtilities:
         assert other.dtype == coord.dtype == labels.dtype
         assert other.values.tolist() == labels.tolist()
 
+    @pytest.mark.parametrize("label", ["AR\0", b"AR\0"])
+    def test_null_padded_objects(self, label):
+        """Labels padded with nulls, as in some files, are the labels alone."""
+        coord = get_coord(data=np.array([label, "BZ"], dtype=object))
+        expected = get_coord(data=np.array(["AR", "BZ"]))
+        assert coord == expected
+        assert coord.data_id == coord.new().data_id == expected.data_id
+
     def test_equal_once_selected(self):
         """Labels left of longer ones are those labels, as is none of any."""
         coord = get_coord(data=np.array(["AR", "BZ", "LONG"]))
