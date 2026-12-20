@@ -81,10 +81,9 @@ def judge_labels(stated: Iterable[Sequence], value) -> list[tuple[int, list]]:
             near, known = bool(inside), pd.notna(count) and {*inside} <= {*labels}
         if not near:
             return GONE, []
-        # all between two labels of one beginning share it, and no labels at
-        # all are stated as "None"
+        # all between two labels of one beginning share it
         alike = value == f"{start}*" and kept == labels
-        if alike or count == len(labels) or low == high != "None":
+        if alike or low == high or count == len(labels):
             return WHOLE if kept == labels else CUT if kept else GONE, kept
         return (CUT, kept) if known else (UNKNOWN, [])
 
@@ -114,10 +113,9 @@ def _labels_left(source, residuals, names: Iterable[str]) -> dict:
     held = [x for x in names if x in source.coord_map]
     dims = {y for x in held for y in source.dim_map[x]}
     for coords, samples, relative in residuals:
-        # the others leave each label, and nothing selects from no samples
+        # the others leave each label
         mine = {k: v for k, v in coords.items() if dims & {*source.dim_map.get(k, ())}}
-        if all(len(source.coord_map[x]) for x in held):
-            source = _select_manager(source, ((mine, samples, relative),))
+        source = _select_manager(source, ((mine, samples, relative),))
     return {x: source.coord_map[x] for x in held}
 
 

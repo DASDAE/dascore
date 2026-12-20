@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import pickle
 import re
+import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import dascore as dc
@@ -277,6 +279,10 @@ class TestContents:
         assert view == dc.spool(patches[1])
         assert view.get_contents()["data_id"].tolist() == [patches[1].attrs.data_id]
         assert view.unresolved_coords == ()
+        # nor does one whose labels were read to tell
+        spool = dc.spool(_traces("A.HHE", "A.HHN", "B.HHZ"))
+        assert spool.select(channel="HH[ENZ]") == spool
+        assert spool.select(channel="HH[ENZ]").unresolved_coords == ()
 
     def test_cut_dimension(self):
         """A view cutting a text dimension equals the patches it loads."""
@@ -368,6 +374,13 @@ class TestPlans:
                 assert one == two
                 assert len(one) or report == "get_gaps"
 
+    def test_gaps_in_text(self, spool):
+        """A text dimension has no gaps, cut or not."""
+        with suppress_warnings(DASCoreWarning):
+            for one in (spool, spool.select(trace="B.*")):
+                with pytest.raises(ParameterError, match="holds text"):
+                    one.get_gaps("trace")
+
     def test_different_riders(self):
         """Patches left with equal dimensions but different riders conflict."""
         patches = [_traces("A.HHE", "B.HHE"), _traces("B.HHE", "C.HHE", t0=4)]
@@ -421,11 +434,23 @@ class TestCutNumericDimension:
             assert len(out) == len(expected) > 0
             _assert_same(out, expected)
 
+    def test_contents(self, view):
+        """The dimension states the range it had, and no step."""
+        row = view.get_contents().iloc[0]
+        assert (row["distance_min"], row["distance_max"]) == (0, 7)
+        assert pd.isna(row["distance_step"])
+
     def test_gap(self, view):
         """The labels cut out leave a gap."""
         with suppress_warnings(DASCoreWarning):
             gaps = view.get_gaps(dim="distance")
         assert gaps[["distance_min", "distance_max"]].values.tolist() == [[2.0, 5.0]]
+
+    def test_coverage(self, view):
+        """One stretch of labels covers itself, not the range of its patch."""
+        with suppress_warnings(DASCoreWarning):
+            out = view.select(distance=(4, 9)).get_coverage("distance")
+        assert out[["distance_min", "distance_max"]].values.tolist() == [[5.0, 7.0]]
 
     def test_whole_patch(self):
         """A patch whose labels all match plans as it was."""
@@ -462,6 +487,7 @@ class TestFilesRead:
         ]
         spool = self._without(_write(patches, tmp_path / "a"), 0, 1, 2)
         sizes = {"HHE": 2, "HHZ": 1, "HHN": 0, "HH*": 2, "*": 3, "X": 0, "BHE": 1}
+        sizes |= {"A*": 0, "X*": 0}
         for value, size in sizes.items():
             view = spool.select(channel=value)
             assert len(view) == len(view.get_contents()) == size
@@ -501,22 +527,28 @@ class TestFilesRead:
     def test_plans_share_what_is_read(self, tmp_path):
         """What a selection read is not read again by any plan of its view."""
         zones = ["a", "b", "b", "c", "a", "b", "b", "a"]
-        coords = {"distance": np.arange(8.0), "zone": ("distance", zones)}
+        coords = {"distance": np.arange(8.0) ** 2, "zone": ("distance", zones)}
+        coords["depth"] = ("distance", np.arange(8.0))
         patch = dc.Patch(np.arange(8.0), coords=coords, dims=("distance",))
-        spool = _write([patch], tmp_path / "a")
-        view = spool.select(zone="b")
+        view = _write([patch], tmp_path / "a").select(zone="b")
         with pytest.warns(DASCoreWarning, match=f"'zone' {READS} 1 file"):
             assert len(view) == 1
-        self._without(spool, 0)
-        assert len(view.chunk(distance=None)) == 2
-        assert len(view.get_gaps("distance")) == 1
-        assert view.get_coverage("distance")["covered"].tolist() == [2.0]
-        assert len(view.load_coords()) == len(view.snap_coords("distance")) == 1
+        loaded = dc.spool([x.load() for x in view])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DASCoreWarning)
+            _assert_same(view.chunk(distance=None), loaded.chunk(distance=None))
+            _assert_same(view.chunk(distance=9), loaded.chunk(distance=9))
+            for report in ("get_gaps", "get_coverage"):
+                one, two = (getattr(x, report)("distance") for x in (view, loaded))
+                assert len(one) == len(two)
+                assert one["distance_min"].tolist() == two["distance_min"].tolist()
+            assert view.load_coords().get_contents()["depth_max"].tolist() == [6]
+            assert len(view.snap_coords("distance")) == 1
 
     def test_comparing_what_is_left(self, tmp_path):
         """Whether patches left alike join takes the labels of those cut."""
-        patches = [_traces("A.HHE"), _traces("A.HHE", "A.HHZ", t0=4)]
-        patches = [x.update_coords(depth=None) for x in patches]
+        names = ["A.HHE", "B.HHE"]
+        patches = [_traces(*names), _traces(*names, "B.HHZ", t0=4)]
         spool = self._without(_write(patches, tmp_path / "a"), 0)
         view = spool.select(channel="HHE")
         with pytest.warns(DASCoreWarning, match="Planning read the 'channel' .* 1 fi"):
@@ -530,6 +562,7 @@ class TestFilesRead:
             assert len(spool.select(channel="HHZ", station="A")) == 1
         spool = dc.spool(_traces("A.HHE", "B.HHZ"))
         assert len(spool.select(channel="HHZ", station="A")) == 0
+        assert len(spool.select(channel="HHZ", station="A", trace="B.*")) == 0
 
     def test_plan_outputs(self, tmp_path):
         """An output is told by its own ends, or by reading its members."""
@@ -559,7 +592,8 @@ class TestFilesRead:
     def test_cut_members(self):
         """A range which cut a plan's members may have dropped their end labels."""
         spool = dc.spool(_traces("A.HHE", "B.HHZ")).select(depth=(0, 1))
-        assert len(spool.chunk(time=None).select(trace="B.*")) == 0
+        for value in ("B.*", "B.HHZ"):
+            assert len(spool.chunk(time=None).select(trace=value)) == 0
 
     def test_update(self, tmp_path):
         """A view of an updated directory follows its new files."""

@@ -1609,13 +1609,9 @@ class PatchCatalog:
                 ]
             )
             cuts = self._label_cuts(df) if self._by_label else None
-            lost = cuts.lost if cuts else set()
             df = df[cuts.kept[cuts.groups]] if cuts else df
-            # labels leave any of a coordinate's samples, which its source's
-            # range can't place
-            sources = _source_envelopes(df, self.range_residuals)
-            unplaced = [_source_column(x) for x in lost]
-            df = df.assign(**sources).drop(columns=unplaced, errors="ignore")
+            if sources := _source_envelopes(df, self.range_residuals):
+                df = df.assign(**sources)
             # Circular import: chunk planning also uses the catalog.
             from dascore.utils._chunk_plan import (  # noqa: PLC0415
                 patch_local_adjusted_envelopes,
@@ -1639,7 +1635,8 @@ class PatchCatalog:
                 df[name] = filled.astype(dtype)
             # Re-read the revision: bootstrapping the backend above can
             # bump it, and this frame reflects the state after that.
-            self._cutting.set(bool(lost), self._revision.value)
+            cutting = bool(cuts and cuts.lost)
+            self._cutting.set(cutting, self._revision.value)
             return cache.set(df, self._revision.value)
 
     def _label_cuts(self, df: pd.DataFrame) -> LabelCuts:
