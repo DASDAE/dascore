@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 import struct
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
 from itertools import groupby
 from struct import unpack
 from typing import Any, Literal, TypeVar
@@ -73,7 +74,7 @@ class _SourceTrace:
     @property
     def sample_step(self) -> Fraction:
         """Return the exact sample spacing in seconds."""
-        return _duration_seconds(self.sample_rate)
+        return _step_ns(self.sample_rate) / ONE_BILLION
 
     @property
     def next_start_ns(self) -> int:
@@ -103,15 +104,16 @@ class _TraceGroupKey:
     sample_count: int
 
 
-def _duration_seconds(sample_rate: float, sample_count: int = 1) -> Fraction:
-    """Convert a sample count and MiniSEED sample rate to exact seconds."""
+# Cached, as every record of a file asks for the step of the same few rates.
+@lru_cache(maxsize=256, typed=True)
+def _step_ns(sample_rate: float) -> Fraction:
+    """Convert a MiniSEED sample rate to the exact sample spacing in nanoseconds."""
     if sample_rate == 0:
         msg = "MiniSEED sample rate cannot be zero."
         raise ValueError(msg)
     # MiniSEED negative sample rates encode the sample period in seconds.
     rate = Fraction(str(sample_rate))
-    samples = Fraction(sample_count, 1)
-    return samples / rate if rate > 0 else samples * abs(rate)
+    return ONE_BILLION * (1 / rate if rate > 0 else abs(rate))
 
 
 def _continues(expected_start_ns: int, start_ns: int, sample_rate: float) -> bool:
@@ -123,20 +125,21 @@ def _continues(expected_start_ns: int, start_ns: int, sample_rate: float) -> boo
     from the expected start by one nanosecond either way (1009 samples at
     1024 Hz end at .5 ns). On a whole-nanosecond grid a nanosecond is a gap.
     """
-    exact = (_duration_seconds(sample_rate) * ONE_BILLION).denominator == 1
-    tolerance = 0 if exact else 1
+    tolerance = 0 if _step_ns(sample_rate).denominator == 1 else 1
     return abs(expected_start_ns - start_ns) <= tolerance
 
 
 def _duration_ns(sample_rate: float, sample_count: int = 1) -> int:
     """Convert a sample count and MiniSEED sample rate to nanoseconds."""
-    return round(_duration_seconds(sample_rate, sample_count) * ONE_BILLION)
+    return round(sample_count * _step_ns(sample_rate))
 
 
 # The underscores pymseed leaves for padding: "H_Z_" for a code of "HZ".
 _PADDED_CHANNEL = re.compile("(?:[^_]_[^_]?|_)_")
 
 
+# Cached, as every record of a file names one of the same few sources.
+@lru_cache(maxsize=4096)
 def _source_id_to_nslc(pymseed, source_id: str) -> tuple[str, str, str, str]:
     """Return a MiniSEED source ID's NSLC codes; one not FDSN is the station."""
     parse_errors = (ValueError, TypeError)
@@ -162,11 +165,16 @@ def _record_dtype(record) -> str:
 
 def _record_to_summary(record, pymseed) -> _TraceSummary:
     """Convert a PyMseed record header without unpacking samples."""
+    return _TraceSummary(**_header_fields(record, pymseed))
+
+
+def _header_fields(record, pymseed) -> dict[str, Any]:
+    """Return what a PyMseed record's header states of a trace."""
     network, station, location, channel = _source_id_to_nslc(
         pymseed, str(record.sourceid)
     )
     dtype = _record_dtype(record)
-    return _TraceSummary(
+    return dict(
         source_id=str(record.sourceid),
         network=network,
         station=station,
@@ -225,7 +233,12 @@ def _can_merge_summaries(pending: _TraceSummary, summary: _TraceSummary) -> bool
 
 def _merge_summaries(pending: _T, summary: _T) -> _T:
     """Combine contiguous header counts while keeping the original grid."""
-    return replace(pending, sample_count=pending.sample_count + summary.sample_count)
+    fields: dict[str, Any] = dict(
+        pending.__dict__,
+        sample_count=pending.sample_count + summary.sample_count,
+    )
+    # What `replace` does in more time, for each of a file's many records.
+    return type(pending)(**fields)
 
 
 def _coalesce_source_summaries(summaries: list[_TraceSummary]) -> list[_TraceSummary]:

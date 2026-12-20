@@ -4,19 +4,24 @@ Tests for derived catalogs (plan-as-catalog) and coverage of their edges.
 
 from __future__ import annotations
 
+import os
 import pickle
 import re
+from contextlib import contextmanager
 
 import numpy as np
 import pandas as pd
 import pytest
 
 import dascore as dc
+from dascore.config import config_context
 from dascore.exceptions import (
+    InvalidFiberIOError,
     InvalidSpoolQueryError,
     MissingPatchError,
     ParameterError,
 )
+from dascore.io import core as io_core
 from dascore.io._index.planned import (
     PLAN_SCHEME,
     PlanResolver,
@@ -711,6 +716,344 @@ class TestRePlanKeepsTheTrim:
         assert len(merged) == 1
         assert merged[0].shape == patch.shape
         assert np.array_equal(merged[0].data, patch.data)
+
+
+def _at(steps):
+    """Return the time some steps of `TestWindowedReads`' grid from its start."""
+    # Not whole milliseconds, so a window in them lies between samples.
+    start, step = np.datetime64("2020-01-01", "ns"), 2_000_001
+    return start + np.timedelta64(round(steps * step), "ns")
+
+
+class TestWindowedReads:
+    """
+    A window of a chunked or concatenated spool reads only its own samples.
+
+    Performance guards which count what is read: loading whole files gives
+    the same patches, only slower. The patches are held to those of a spool
+    of the same patches in memory, which are whole before they are cut.
+    """
+
+    @staticmethod
+    def _part(node, number, dtype="float32", **attrs):
+        """Return one of the four parts, of 50 samples, of a node's record."""
+        # Odd parts are off the grid by a fraction of a step, so that joining
+        # them to the others moves their labels.
+        first = 50 * number + 0.2 * (number % 2)
+        data = np.random.default_rng([node, number]).random((3, 50)) * 100
+        patch = dc.Patch(
+            data=data.astype(dtype),
+            coords={
+                "seed_id": np.array([f"UU.N{node}.01.HH{x}" for x in "ENZ"]),
+                "time": dc.get_coord(
+                    start=_at(first), step=_at(1) - _at(0), shape=(50,)
+                ),
+            },
+            dims=("seed_id", "time"),
+            attrs=attrs,
+        )
+        return patch.abs()
+
+    @staticmethod
+    def _in_files(patches, path):
+        """Return the spool of a directory with a file for each patch."""
+        for number, patch in enumerate(patches):
+            patch.io.write(path / f"{number:02}.h5", "DASDAE")
+        return dc.spool(path).update(progress=None)
+
+    @staticmethod
+    def _cube(spool):
+        """Return the nodes joined in time and then to each other, in one patch."""
+        # Sorted as nodes which start together are in no order of their own.
+        return spool.chunk(time=None).sort("seed_id").concatenate(seed_id=None)
+
+    @pytest.fixture(scope="class")
+    def files(self, tmp_path_factory):
+        """The records of three nodes, each in four files."""
+        parts = [self._part(node, part) for node in range(3) for part in range(4)]
+        return self._in_files(parts, tmp_path_factory.mktemp("windowed_reads"))
+
+    @pytest.fixture()
+    def reads(self, monkeypatch):
+        """The size of every array read from a file, by either route."""
+        sizes = []
+        open_reader, hook = io_core._open_array_reader, io_core._paired_hook
+
+        def counted(data):
+            sizes.append(data.size)
+            return data
+
+        @contextmanager
+        def opened(source):
+            with open_reader(source) as load:
+                yield lambda window: counted(load(window))
+
+        def paired(fiber_io, name):
+            found = hook(fiber_io, name)
+            if name != "_prepare_read":
+                return found
+
+            def prepare(*args, **kwargs):
+                patches, load = found(*args, **kwargs)
+                return patches, lambda requests: map(counted, load(requests))
+
+            return prepare
+
+        monkeypatch.setattr(io_core, "_open_array_reader", opened)
+        monkeypatch.setattr(io_core, "_paired_hook", paired)
+        return sizes
+
+    @staticmethod
+    def _assert_same(out, expected, names=("history", "data_id", "origin_id")):
+        """Assert two patches agree, in their dtypes and the attrs named too."""
+        assert out == expected
+        assert out.data.dtype == expected.data.dtype
+        for name in names:
+            assert getattr(out.attrs, name) == getattr(expected.attrs, name)
+
+    def _assert_windowed(self, files, derive, reads, **kwargs):
+        """Assert each patch derived reads what it holds, and is as in memory."""
+        held = derive(dc.spool(list(files)))
+        out = derive(files)
+        assert len(out) == len(held) > 0
+        for index, expected in enumerate(held):
+            reads.clear()
+            patch = out[index]
+            assert sum(reads) == patch.data.size
+            self._assert_same(patch, expected, **kwargs)
+
+    @pytest.mark.parametrize(
+        "derive",
+        [
+            lambda x: x.chunk(time=None).sort("seed_id"),
+            lambda x: x.chunk(time=None).sort("seed_id").concatenate(seed_id=None),
+            lambda x: x.concatenate(time=None).sort("seed_id"),
+            lambda x: x.chunk(time=None).concatenate(time=None).sort("seed_id"),
+            lambda x: TestWindowedReads._cube(x.chunk(time=None).fill_gaps("time")),
+        ],
+        ids=["chunk", "across", "along", "chunk-along", "filled"],
+    )
+    @pytest.mark.parametrize(
+        "window",
+        [(10, 20), (10.5, 20.4), (48, 103), (49.6, 50.3), (190, 400), (None, 3)],
+        ids=["samples", "between", "seams", "seam", "past-end", "open"],
+    )
+    def test_select(self, files, reads, derive, window):
+        """A range reads its samples, wherever the files and the joins lie."""
+        time = tuple(x if x is None else _at(x) for x in window)
+        self._assert_windowed(files, lambda x: derive(x).select(time=time), reads)
+
+    @pytest.mark.parametrize(
+        "cut",
+        [
+            lambda x: x.chunk(time=_at(20) - _at(0), keep_partial=True),
+            lambda x: x.select(time=(45, -100), samples=True),
+            lambda x: x.select(time=(0.01, -0.02), relative=True),
+            lambda x: x.select(seed_id=(2, 4), samples=True),
+            lambda x: x.select(time=np.array([[_at(5), _at(9)], [_at(95), _at(105)]])),
+        ],
+        ids=["chunk", "samples", "relative", "text-dim", "windows"],
+    )
+    def test_other_cuts(self, files, reads, cut):
+        """Every other way to cut a joined patch reads what it keeps."""
+
+        def derive(spool):
+            return cut(self._cube(spool))
+
+        self._assert_windowed(files, derive, reads)
+
+    @pytest.mark.parametrize("backend", [None, "numpy"])
+    def test_pickled(self, files, reads, backend):
+        """A spool sent to another process still reads the window alone."""
+        spool = files if backend is None else files.set_backend(backend)
+        view = spool.chunk(time=None).select(time=(_at(10), _at(19)))
+        out = pickle.loads(pickle.dumps(view))[0]
+        assert sum(reads) == out.data.size == 30
+        assert isinstance(out.data, np.ndarray)
+        assert out.backend == spool[0].backend
+
+    def test_lazy(self, files, reads):
+        """A window of a lazy spool is read when it is loaded."""
+        spool = files.set_backend("lazy").chunk(time=None)
+        patch = spool.select(time=(_at(10), _at(19)))[0]
+        assert not reads
+        assert patch.load().data.size == sum(reads) == 30
+
+    def test_members_in_other_units(self, tmp_path, reads):
+        """A member converted to its neighbour's units needs no more read."""
+        first = dc.get_example_patch().select(distance=(0, 40), samples=True)
+        first = first.set_units(distance="m").update_coords(distance_min=0)
+        second = first.update_coords(distance_min=40).convert_units(distance="cm")
+        files = self._in_files([first, second], tmp_path)
+
+        def derive(spool):
+            return spool.chunk(distance=None).select(distance=(35, 45))
+
+        # Each load of a converted member is given a data_id of its own.
+        self._assert_windowed(files, derive, reads, names=("history", "origin_id"))
+
+    @pytest.mark.parametrize(
+        "second, join, labels, whole",
+        [
+            ({"dtype": "float64"}, "chunk", "number", False),
+            ({"dtype": "int16"}, "chunk", "number", False),
+            ({"dtype": "float64"}, "chunk", "text", True),
+            ({"dtype": "float64"}, "concatenate", "number", True),
+            ({"data_units": "mm/s"}, "chunk", "number", True),
+        ],
+        ids=str,
+    )
+    def test_members_which_differ(self, tmp_path, reads, second, join, labels, whole):
+        """
+        Members of different dtypes or units are read whole to be joined.
+
+        Not those `chunk` merges from the index alone, which holds no text
+        labels. No fallback is reported or refused, as the data are not lazy.
+        """
+        first = {"data_units": "m/s"} if "data_units" in second else {}
+        parts = [self._part(0, 0, **first), self._part(0, 1, **second)]
+        if labels == "number":
+            parts = [x.update_coords(seed_id=np.arange(3)) for x in parts]
+        files = self._in_files(parts, tmp_path)
+
+        def derive(spool):
+            joined = getattr(spool, join)(time=None, conflict="keep_first")
+            return joined.select(time=(_at(45), _at(55)))[0]
+
+        expected = derive(dc.spool(list(files)))
+        reads.clear()
+        with config_context(numpy_fallback="raise"):
+            out = derive(files)
+        assert sum(reads) == (300 if whole else out.data.size)
+        # The index holds no history to give what is merged from it.
+        names = ("history", "origin_id") if whole else ("origin_id",)
+        self._assert_same(out, expected, names)
+
+    def test_decoded_to_open(self, tmp_path, monkeypatch):
+        """A pickle, decoded to learn what it holds, isn't decoded again."""
+        loads, load = [], pickle.load
+        parts = [self._part(0, number) for number in range(2)]
+
+        def counted(stream):
+            loads.append(stream)
+            return load(stream)
+
+        def derive(spool):
+            return spool.chunk(time=None).select(time=(_at(10), _at(19)))[0]
+
+        with config_context(allow_pickle_format=True):
+            for number, patch in enumerate(parts):
+                patch.io.write(tmp_path / f"{number}.pkl", "pickle")
+            files = dc.spool(tmp_path).update(progress=None)
+            expected = derive(dc.spool(list(files)))
+            monkeypatch.setattr(pickle, "load", counted)
+            out = derive(files)
+        assert len(loads) == len(parts)
+        self._assert_same(out, expected)
+
+    def test_of_a_fill(self, files, reads):
+        """A fill places its window's members itself, and loads each whole."""
+
+        def derive(spool):
+            filled = spool.chunk(time=None).fill_gaps("time").sort("seed_id")
+            return filled.select(time=(_at(10), _at(19)))[0]
+
+        expected = derive(dc.spool(list(files)))
+        reads.clear()
+        self._assert_same(derive(files), expected)
+        assert sum(reads) == 150
+
+    def test_beside_memory(self, files, tmp_path):
+        """An output with a patch in memory joins it to the files' samples."""
+        first, *others = files
+        mixed = self._in_files(others, tmp_path) + dc.spool(first)
+        out, expected = (
+            self._cube(x).select(time=(_at(45), _at(55)))[0] for x in (mixed, files)
+        )
+        self._assert_same(out, expected)
+
+    @pytest.mark.parametrize("error", [InvalidFiberIOError, OSError])
+    def test_failed_read(self, files, monkeypatch, error):
+        """
+        A file which does not hold the array its row states is read as a patch.
+
+        Any other error of a file which did not change is raised. Fault
+        injection (rule B): the stat check stops any file the index would
+        not still describe, so the reader's error is injected.
+        """
+        view = files.chunk(time=None).select(time=(_at(45), _at(55)))
+        expected = view[0]
+
+        def fail(window):
+            raise error("not the array which was declared")
+
+        @contextmanager
+        def opened(source):
+            yield fail
+
+        monkeypatch.setattr(io_core, "_open_array_reader", opened)
+        if error is InvalidFiberIOError:
+            self._assert_same(view[0], expected)
+        else:
+            with pytest.raises(error, match="not the array"):
+                view[0]
+
+    @pytest.mark.parametrize(
+        "cut",
+        [
+            lambda x: x.select(time=(_at(10), _at(19))),
+            lambda x: x.chunk(time=_at(10) - _at(0)),
+        ],
+        ids=["select", "chunk"],
+    )
+    def test_file_replaced_before_it_is_read(self, tmp_path, monkeypatch, cut):
+        """
+        A new file's samples never come under the labels of the old one.
+
+        Fault injection (rule B): nothing else replaces a file between the
+        steps which describe it and read it.
+        """
+        files = self._in_files([self._part(1, 0), self._part(2, 0)], tmp_path)
+        view = cut(self._cube(files))
+        assert len(view)
+        # Other sensors at the same times, whose array has the same shape.
+        other = tmp_path / "other"
+        self._part(0, 0).io.write(other, "DASDAE")
+        # A coarse clock can give both files one time, and their sizes may be equal.
+        os.utime(other, ns=(10**18, 10**18))
+        open_reader = io_core._open_array_reader
+
+        @contextmanager
+        def opened(source):
+            if other.exists():
+                other.replace(tmp_path / "00.h5")
+            with open_reader(source) as load:
+                yield load
+
+        monkeypatch.setattr(io_core, "_open_array_reader", opened)
+        out = view[0]
+        assert not other.exists()
+        self._assert_same(out, cut(self._cube(files.update(progress=None)))[0])
+
+    def test_filled_without_a_step(self, tmp_path):
+        """
+        A window above a fill still names the samples of its file it holds.
+
+        An engine test (rule E): a fill reads a record with no step, so the
+        source on the patch is the only thing a window of it could lose.
+        """
+        times = _at(0) + np.arange(50) ** 2 * (_at(1) - _at(0))
+        uneven = self._part(0, 0).update_coords(seed_id=np.arange(3), time=times)
+        files = self._in_files([uneven], tmp_path)
+        filled = files.chunk(time=None).fill_gaps("time").cut(time=times[None, [0, -1]])
+        out = filled.select(time=(3, 20), samples=True)[0]
+        assert out._source.windows == ((0, 3), (3, 20))
+
+    def test_snap_is_read_once(self, files, reads):
+        """A snap needs all its data, so a window after one reads no more."""
+        snapped = self._cube(files.chunk(time=None).snap_coords("time"))
+        out = snapped.select(time=(_at(45), _at(55)))[0]
+        assert out.data.size < sum(reads) <= 3 * 4 * 150
 
 
 class TestStatedUnits:

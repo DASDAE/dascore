@@ -199,6 +199,7 @@ CALLS = {
     "Imag": lambda x: x.imag(),
     "Angle": lambda x: x.angle(),
     "Conj": lambda x: x.conj(),
+    "ConvertUnits": lambda x: x.convert_units(distance="ft"),
     "_Query": lambda x: x.select(time=(5, 300), distance=(2, 90), samples=True),
     "PassFilter": lambda x: x.pass_filter(time=(10, 100)),
     # Approximate by design, to its tolerance; see APPROXIMATE.
