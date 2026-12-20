@@ -3210,19 +3210,18 @@ class TestConcatenatePartitions:
         assert coord.min() == first.get_coord("time").min()
         assert np.all(np.diff(coord.values.astype("int64")) > 0)
 
-    def test_selection_before_concatenate_stays_apart(self):
-        """Coordinates a pending selection might reconcile are not guessed."""
+    def test_selection_before_concatenate_joins(self):
+        """Coordinates a pending selection cuts alike are one, as once loaded."""
         base = dc.get_example_patch()
         time = base.get_coord("time")
         shifted = base.update_coords(time_min=time.max() + time.step, distance_min=5)
         selected = dc.spool([base, shifted]).select(distance=(5, 299))
         with suppress_warnings(action="error"):
             out = selected.concatenate(time=None)
-        assert len(out) == 2
-        # loading the selected patches settles their coordinates
         loaded = dc.spool(list(selected)).concatenate(time=None)
-        assert len(loaded) == 1
-        assert loaded[0].shape[1] == 2 * base.shape[1]
+        assert len(out) == len(loaded) == 1
+        assert out[0].equals(loaded[0])
+        assert out[0].shape[1] == 2 * base.shape[1]
 
     def test_assembly_does_not_read_the_kind_config(self, pair):
         """A plan decides kind; assembly must not re-read the config later."""

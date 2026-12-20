@@ -3089,6 +3089,24 @@ def _mark_riders(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, set[str]]:
     return df.assign(**marked), set(marked)
 
 
+def _state_unknown_riders(df: pd.DataFrame, codes: np.ndarray) -> pd.DataFrame:
+    """
+    State each rider a row holds unknown as the first of its partition to state it.
+
+    What nothing states can't be policed; loading compares the labels.
+    """
+    filled = {}
+    for coord in _identified_coords(df):
+        unknown = unknown_riders(df, coord)
+        if not unknown.any() or unknown.all():
+            continue
+        for suffix in ("_min", "_max", "_step"):
+            if (col := f"{coord}{suffix}") in df.columns:
+                stated = df[col].groupby(codes).transform("first")
+                filled[col] = df[col].where(~unknown, stated)
+    return df.assign(**filled)
+
+
 def _member_codes(values: pd.Series, rows: int, members: np.ndarray) -> np.ndarray:
     """
     Code each member by its value, alike where the values are; -1 where missing.
@@ -3124,7 +3142,8 @@ def _carried_columns(
     and its first conflicting column, exactly as per-partition policing
     did; partitions which produced no outputs (`active` False) are never
     policed. Coordinates riding `name` are policed only for being held
-    (`_mark_riders`) and carry no envelope.
+    (`_mark_riders`) and carry no envelope, and an unknown rider matches what
+    the others state (`_state_unknown_riders`).
 
     `outputs` is four arrays, of rows given as positions in `sorted_df`:
     each output's partition, the row it loads first, every output's member
@@ -3139,6 +3158,7 @@ def _carried_columns(
         outputs = np.arange(len(seg_starts)), seg_starts, every, codes
     parts, heads, member_rows, owner = outputs
     sorted_df, riders = _mark_riders(sorted_df, name)
+    sorted_df = _state_unknown_riders(sorted_df, codes)
     n_parts = len(seg_starts)
     first = sorted_df.iloc[seg_starts].reset_index(drop=True)
     has_dims = "dims" in sorted_df.columns
@@ -4228,7 +4248,8 @@ def build_concat_plan(
 
     Partitions as a chunk plan does — kind (the config's attrs, compared
     for equality, so a missing value is a value), dimensions, the identity
-    of every other dimension, and how the concatenated dimension is
+    of every other dimension (as the row loads, see
+    `dascore.utils._cut_coords`), and how the concatenated dimension is
     spelled (its units and value kind; a patch with no values along it
     states neither, so it follows the one spelling the others share and
     forms its own group when they state two) — and then groups each

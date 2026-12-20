@@ -1,0 +1,227 @@
+"""
+State the coordinates a view's selections cut as its patches load them.
+
+A selection waits until a patch loads, so a view's rows keep the identities
+of their sources' coordinates, which say nothing of the samples kept. Plans
+group patches by those identities, so planning restates the cut ones here,
+and a view groups its patches as it would the patches it loads. No file is
+read: a coordinate comes from its patch in memory, from the index where its
+identity confirms what the index rebuilds, or from labels read already.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+import numpy as np
+import pandas as pd
+
+from dascore.core.coordmanager import get_coord_manager
+from dascore.exceptions import DASCoreError
+from dascore.io._index.catalog import _residual_cuts_unmarked_rows
+from dascore.utils._chunk_plan import (
+    _alike,
+    _forget,
+    _held_coord,
+    _identified_coords,
+)
+from dascore.utils._explicit_ranges import _select_manager, _source_manager
+from dascore.utils.patch_assembly import coord_at_stored_unit
+
+
+def with_cut_coords(
+    base: pd.DataFrame,
+    working: pd.DataFrame,
+    dim: str,
+    catalog,
+    key: str = "_patch_row",
+    read: Mapping | None = None,
+    files: dict | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Source and planning rows stating the coordinates selections cut as they load.
+
+    Coordinates along ``dim``, the planned dimension, keep their sources'
+    identities, which place their samples. A dimension nothing at hand can
+    cut shares an identity only with the same cut of the same source, and a
+    rider is stated unknown (`unknown_riders`). Only the planning rows
+    restate riders: what a plan publishes of one is settled as before.
+
+    Parameters
+    ----------
+    base, working
+        The rows members load from and those planned over, row for row.
+    dim
+        The planned dimension.
+    catalog
+        The view the rows belong to, with its pending selections.
+    key
+        The column naming each row's patch in the catalog's index.
+    read
+        Coordinates read already, as they load, by patch and name.
+    files
+        The sources read already, as `file_source_coords` holds them.
+    """
+    if not catalog.residuals or working.empty:
+        return base, working
+    cuts = _Cuts(working, catalog, working[key].to_numpy(), read or {}, files or {})
+    axes = sorted(cuts.axes() - {dim})
+    for axis in axes:
+        cuts.restate(axis)
+    for name, columns in cuts.columns.items():
+        columns = {
+            x: pd.Series(y, index=working.index).infer_objects()
+            for x, y in columns.items()
+        }
+        working = working.assign(**columns)
+        if name in axes:
+            base = base.assign(**columns)
+    for name, rows in cuts.unknown:
+        _forget(working, name, working.index[rows])
+    return base, working
+
+
+class _Cuts:
+    """The coordinates a view's selections cut, restated one dimension at a time."""
+
+    def __init__(self, rows, catalog, ids, read, files):
+        self.rows, self.catalog, self.ids = rows, catalog, ids
+        self.read, self.files = read, files
+        self.residuals = catalog.residuals
+        # every coordinate the rows identify, and where each row holds it
+        self.names = [x for x in _identified_coords(rows) if f"_{x}_dims" in rows]
+        self.names.sort()
+        self.dims = {x: rows[f"_{x}_dims"].to_numpy(object) for x in self.names}
+        self.keys = {x: rows[f"_{x}_def_key"].to_numpy(object) for x in self.names}
+        named = {name for coords, _, _ in self.residuals for name in coords}
+        self.selected = [x for x in self.names if x in named]
+        # the rows a selection may cut; samples do not mark the rows they cut
+        self.cut = np.ones(len(rows), dtype=bool)
+        if "_modified" in rows and not _residual_cuts_unmarked_rows(self.residuals):
+            self.cut = rows["_modified"].fillna(False).to_numpy(dtype=bool)
+        # each coordinate's restated columns, and the rows riders are unknown in
+        self.columns: dict[str, dict[str, np.ndarray]] = {}
+        self.unknown: list[tuple[str, np.ndarray]] = []
+
+    def axes(self) -> set[str]:
+        """The dimensions a selected coordinate lies on alone, in any row cut."""
+        cells = {y for x in self.selected for y in pd.unique(self.dims[x][self.cut])}
+        return {x for x in cells if isinstance(x, str) and "," not in x}
+
+    def restate(self, axis: str) -> None:
+        """Restate each coordinate on ``axis`` in the rows a selection cuts there."""
+        on = {x: y == axis for x, y in self.dims.items() if (y == axis).any()}
+        chosen = [x for x in on if x in self.selected]
+        rows = np.flatnonzero(self.cut & np.any([on[x] for x in chosen], axis=0))
+        # Rows of the same source coordinates load the same cut, so it is made
+        # once; one whose source states no identity is like no other.
+        keys = [np.where(on[x], self.keys[x], "")[rows] for x in on]
+        unsure = np.any([pd.isnull(x) for x in keys], axis=0)
+        codes, firsts = _alike([*keys, np.where(unsure, rows, -1)])
+        firsts = rows[firsts]
+        stored, loads = self._stored(firsts), []
+        for row in firsts:
+            names = [x for x in on if on[x][row]]
+            loads.append(self._loaded(stored[self.ids[row]], row, axis, names))
+        for name, held in on.items():
+            known = np.array([name in x for x in loads], dtype=bool)[codes]
+            mine, rest = held[rows] & known, held[rows] & ~known
+            groups, which = np.unique(codes[mine], return_inverse=True)
+            self._write(name, rows[mine], which, [loads[x][name] for x in groups])
+            if name != axis:
+                self.unknown.append((name, rows[rest]))
+                continue
+            groups, which = np.unique(codes[rest], return_inverse=True)
+            marks = [self._mark(firsts[x], axis, chosen) for x in groups]
+            self._set(axis, f"_{axis}_def_key", rows[rest], which, marks)
+
+    def _stored(self, rows) -> dict:
+        """The index's rows for the patches of ``rows``, before any selection."""
+        ids = [int(x) for x in self.ids[rows]]
+        stored = self.catalog.backend.query(patch_rows=ids)
+        return {x["_patch_row"]: x for x in stored.to_dict("records")}
+
+    def _loaded(self, stored: Mapping, row: int, axis: str, names: list[str]) -> dict:
+        """The coordinates of ``names`` a row loads, where they can be known."""
+        # the selections replay on the dimension and what they select by
+        needed = {axis, *(x for x in names if x in self.selected)}
+        try:
+            coords = self._source(stored, row, names, needed)
+            on = {x: (axis, y) for x, y in coords.items()} | {axis: coords[axis]}
+            manager = get_coord_manager(on, dims=(axis,))
+            out = dict(_select_manager(manager, self.residuals).coord_map)
+        except (DASCoreError, KeyError, TypeError, ValueError):
+            out = {}  # out of reach, or a selection loading refuses by name
+        read = {x: self.read.get((self.ids[row], x)) for x in names}
+        out |= {x: y for x, y in read.items() if y is not None}
+        return {x: y for x, y in out.items() if len(y)}
+
+    def _source(self, stored: Mapping, row: int, names, needed) -> dict:
+        """The uncut coordinates of ``names``; KeyError if one ``needed`` is unknown."""
+        resolver, coords = self.catalog.resolver, {}
+        if str(stored["source_path"]) not in resolver.live_entries():
+            coords = {x: _indexed_coord(stored, x, self.keys[x][row]) for x in names}
+            coords = {x: y for x, y in coords.items() if y is not None}
+        if not needed <= set(coords):
+            manager = _source_manager(resolver, stored, self.files, scan=False)
+            held = {} if manager is None else manager.coord_map
+            coords = {x: held[x] for x in names if x in held}
+        return coords if needed <= set(coords) else {}
+
+    def _write(self, name, rows, which, coords) -> None:
+        """State in each of ``rows`` the one of ``coords`` it loads, as ingested."""
+        loads = [x.to_summary() for x in coords]
+        keys = [f"fp:{x.data_id}" for x in loads]
+        self._set(name, f"_{name}_def_key", rows, which, keys)
+        for end in ("min", "max", "step"):
+            if (column := f"{name}_{end}") in self.rows:
+                self._set(name, column, rows, which, [getattr(x, end) for x in loads])
+
+    def _mark(self, row, axis, chosen) -> str | None:
+        """
+        Identify a cut nothing here can make by what is cut, as no other is.
+
+        One view's selections cut equal sources equally. They may leave others
+        equal too, but nothing says so. A source stating no identity keeps
+        stating none, and loading settles it, as it does one left whole.
+        """
+        if pd.isnull(key := self.keys[axis][row]):
+            return None
+        parts = [key]
+        for name in chosen:
+            if name != axis and self.dims[name][row] == axis:
+                # a rider stating no identity is told by the range it spans
+                ends = [str(self.rows[f"{name}_{x}"].iloc[row]) for x in ("min", "max")]
+                stated = self.keys[name][row]
+                parts += ends if pd.isnull(stated) else [stated]
+        return f"cut:{'|'.join(parts)}"
+
+    def _set(self, name, column, rows, which, values) -> None:
+        """Set each of ``rows`` of a column of ``name`` to the value it is told."""
+        if not len(rows):
+            return
+        columns = self.columns.setdefault(name, {})
+        if (out := columns.get(column)) is None:
+            stated = self.rows[column]
+            # a column stating nothing yet can hold whatever it is given
+            kind = object if stated.isna().all() else None
+            out = columns[column] = stated.to_numpy(kind, copy=True)
+        held = np.empty(len(values), dtype=object)
+        # a frame's column of objects holds times as pandas scalars
+        held[:] = [_boxed(x) for x in values] if out.dtype == object else values
+        out[rows] = held.astype(out.dtype)[which]
+
+
+def _boxed(value):
+    """A value as a frame's column of objects holds it."""
+    if isinstance(value, np.datetime64):
+        return pd.Timestamp(value)
+    if isinstance(value, np.timedelta64):
+        return pd.Timedelta(value)
+    return value
+
+
+def _indexed_coord(row: Mapping, name: str, key):
+    """The coordinate an index row states, if the identity ``key`` confirms it."""
+    coord = coord_at_stored_unit(_held_coord(row, name), row, name)
+    return coord if coord is not None and key == f"fp:{coord.data_id}" else None
