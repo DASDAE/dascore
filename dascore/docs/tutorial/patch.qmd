@@ -227,6 +227,16 @@ The new dimension is appended to the array. Use `transpose` to place it elsewher
 reordered = expanded.transpose("distance", "realization", "time")
 ```
 
+[`Patch.unstack`](`dascore.Patch.unstack`) splits a dimension into several, by coordinates which run along it. This one has ten positions on each line:
+
+```{python}
+number = np.arange(patch.coord_shapes["distance"][0])
+lines = patch.update_coords(
+    line=("distance", number // 10), position=("distance", number % 10)
+)
+grid = lines.unstack(distance=("line", "position"))  # (line, position, time)
+```
+
 # Processing and visualization
 
 Patch methods form a fluent interface, so processing steps can be chained:

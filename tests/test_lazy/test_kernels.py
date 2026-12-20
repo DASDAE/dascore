@@ -192,6 +192,14 @@ CONTRACTED = sorted(
 )
 
 
+def _cube(patch):
+    """Split distance into 77 by 4 cells, eight of them empty, rows out of order."""
+    cell = np.arange(patch.shape[0]) * 11 % 307
+    line, position = ("distance", cell // 4), ("distance", cell % 4)
+    patch = patch.update_coords(distance=cell * 1.0, line=line, position=position)
+    return patch.unstack(distance=("line", "position"), fill_value=0)
+
+
 # How each of them is called. An operation declared later needs an entry.
 CALLS = {
     "Abs": lambda x: x.abs(),
@@ -210,6 +218,7 @@ CALLS = {
     ),
     "GaussianFilter": lambda x: x.gaussian_filter(time=1.5, distance=1, samples=True),
     "Windowed": lambda x: x.window(time=64, distance=8, samples=True).detrend("time"),
+    "Unstack": _cube,
 }
 
 # Cuts of the two axes: uneven ones, and pieces shorter than any halo.
@@ -258,8 +267,10 @@ class TestContractsHold:
         assert lazy.attrs.data_id == eager.attrs.data_id
         for edges in GRIDS:
             out = np.empty(lazy.shape, lazy.dtype)
-            # A selection is shorter, so only the cuts inside it apply.
-            inside = [[x for x in e if x < n] for e, n in zip(edges, lazy.shape)]
+            # A selection is shorter, so only the cuts inside it apply; a third
+            # axis is cut as the second.
+            axes = zip((*edges, edges[-1]), lazy.shape)
+            inside = [[x for x in e if x < n] for e, n in axes]
             for low, high in grid(lazy.shape, inside):
                 box = tuple(slice(int(a), int(b)) for a, b in zip(low, high))
                 out[box] = compute(lazy.data, box)

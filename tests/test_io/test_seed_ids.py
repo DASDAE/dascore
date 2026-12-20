@@ -146,6 +146,23 @@ class TestJoins:
         assert vertical.get_array("seed_id").tolist() == ["UU.AR.01.HHZ"]
         assert np.all(vertical.data == 3)
 
+    def test_stations_by_components(self, write, open_spool):
+        """The stacked traces unstack by station and channel, one of them missing."""
+        values = {"UU.AR.01.HHN": 1, "UU.AR.01.HHZ": 2, "UU.BZ.01.HHZ": 3}
+        for seed_id, value in values.items():
+            for hour in (0, 1):
+                write(seed_id, hour * 1000, value)
+        (patch,) = open_spool().chunk(time=None).concatenate(seed_id=None)
+        cube = patch.unstack(seed_id=("station", "channel"), fill_value=0)
+        assert cube.dims == ("station", "channel", "time")
+        assert cube.dtype == patch.dtype
+        assert cube.data[..., 0].tolist() == cube.data[..., -1].tolist()
+        assert cube.data[..., 0].tolist() == [[1, 2], [0, 3]]
+        for name in ("seed_id", "source_id"):
+            assert cube.coords.dim_map[name] == ("station", "channel")
+            assert (cube.get_array(name) == "").tolist() == [[0, 0], [1, 0]]
+        assert cube.coords.dim_map["network"] == ("station",)
+
     def test_storage_does_not_stop_a_join(self, tmp_path, open_spool):
         """How a file stores its records is no reason to keep its traces apart."""
         pymseed = pytest.importorskip("pymseed")
