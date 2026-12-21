@@ -22,6 +22,7 @@ from dascore.io.mseed import core as mseed_core
 from dascore.io.mseed import utils as mseed_utils
 from dascore.io.mseed.core import MSeedV2, MSeedV3
 from dascore.utils.downloader import fetch
+from dascore.warnings import DASCoreWarning
 from tests.test_io._common_io_test_utils import skip_timeout
 
 
@@ -727,6 +728,62 @@ class TestMiniSeedRead:
         )
         spool = dc.read(path, file_format="MSEED", file_version="3")
         assert len(spool) == 2
+
+
+class TestUnsampledRecords:
+    """Records at 0 Hz, such as a digitizer's log, have no times. See #1869."""
+
+    @staticmethod
+    def _records(source_id, data, rate, encoding, kind):
+        """One source's samples from 1970 on, as MiniSEED 2 records."""
+        pymseed = pytest.importorskip("pymseed")
+        record = pymseed.MS3Record()
+        record.sourceid = source_id
+        record.starttime = 0
+        record.samprate = rate
+        record.encoding = encoding
+        record.reclen = 512
+        record.formatversion = 2
+        return b"".join(record.generate(data, kind))
+
+    def _log(self):
+        """A log record at 0 Hz."""
+        pymseed = pytest.importorskip("pymseed")
+        text = np.frombuffer(b"clock locked to GPS", "uint8")
+        source_id = "FDSN:XX_STA_00_L_O_G"
+        return self._records(source_id, text, 0.0, pymseed.DataEncoding.TEXT, "t")
+
+    def _waves(self):
+        """One second of waveforms at 100 Hz."""
+        pymseed = pytest.importorskip("pymseed")
+        data = np.arange(100, dtype="int32")
+        source_id = "FDSN:XX_STA_00_H_H_Z"
+        return self._records(source_id, data, 100.0, pymseed.DataEncoding.INT32, "i")
+
+    def test_read_leaves_log_out(self, tmp_path):
+        """The waveforms are read, and the log's source is named."""
+        path = tmp_path / "day.mseed"
+        path.write_bytes(self._waves() + self._log())
+        with pytest.warns(DASCoreWarning, match="FDSN:XX_STA_00_L_O_G"):
+            (patch,) = dc.read(path)
+        assert patch.get_array("channel").tolist() == ["HHZ"]
+        np.testing.assert_array_equal(patch.data, np.arange(100)[None, :])
+
+    def test_spool_indexes_waveforms(self, tmp_path):
+        """A directory's index keeps the file, with its waveforms."""
+        (tmp_path / "day.mseed").write_bytes(self._waves() + self._log())
+        with pytest.warns(DASCoreWarning, match="0 Hz"):
+            spool = dc.spool(tmp_path).update(progress=None)
+            patch = spool[0]
+        assert len(spool) == 1
+        assert patch.shape == (1, 100)
+
+    def test_log_alone_gives_no_patches(self, tmp_path):
+        """A file holding only a log has no patches."""
+        path = tmp_path / "log.mseed"
+        path.write_bytes(self._log())
+        with pytest.warns(DASCoreWarning, match="0 Hz"):
+            assert len(dc.read(path)) == 0
 
 
 class TestSeedIds:

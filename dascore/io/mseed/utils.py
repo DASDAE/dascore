@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import struct
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -15,11 +16,12 @@ from typing import Any, Literal, TypeVar
 import numpy as np
 
 import dascore as dc
-from dascore.constants import ONE_BILLION
+from dascore.constants import _DASCORE_DIR, ONE_BILLION
 from dascore.core import get_coord, get_coord_manager
 from dascore.core.source import ArraySource
 from dascore.io.utils import windows_to_slices
 from dascore.utils.io import BinaryReader, LocalPath, read_exactly
+from dascore.warnings import DASCoreWarning
 
 _T = TypeVar("_T", bound="_TraceSummary")
 _T2 = TypeVar("_T2", bound="_SourceTrace")
@@ -246,14 +248,28 @@ def _coalesce_source_summaries(summaries: list[_TraceSummary]) -> list[_TraceSum
     return _coalesce_source_traces(summaries, _can_merge_summaries, _merge_summaries)
 
 
+def _sampled_summaries(summaries: Sequence[_T]) -> list[_T]:
+    """
+    Return the record summaries holding samples along time.
+
+    A record at 0 Hz, such as a digitizer's log, has samples but no times;
+    it is left out, with a warning naming its source.
+    """
+    unsampled = {x.source_id for x in summaries if x.sample_count and not x.sample_rate}
+    if unsampled:
+        msg = (
+            "MiniSEED records at 0 Hz have no times and are left out: "
+            f"{', '.join(sorted(unsampled))}"
+        )
+        warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
+    return [x for x in summaries if x.sample_count and x.sample_rate]
+
+
 def _scan_segments(path: LocalPath, pymseed) -> list[_TraceSummary]:
     """Read and coalesce MiniSEED record metadata without unpacking samples."""
-    summaries = []
-    for record in pymseed.MS3Record.from_file(str(path), unpack_data=False):
-        summary = _record_to_summary(record, pymseed)
-        if summary.sample_count:
-            summaries.append(summary)
-    return _coalesce_source_summaries(summaries)
+    records = pymseed.MS3Record.from_file(str(path), unpack_data=False)
+    summaries = [_record_to_summary(record, pymseed) for record in records]
+    return _coalesce_source_summaries(_sampled_summaries(summaries))
 
 
 def _row_order(trace: _SourceTrace) -> tuple[str, str]:
