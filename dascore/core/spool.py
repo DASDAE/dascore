@@ -157,7 +157,7 @@ from dascore.utils._explicit_ranges import (
     looks_explicit,
 )
 from dascore.utils._shared_snap import shared_snap
-from dascore.utils._text_labels import as_labels, label_cuts
+from dascore.utils._text_labels import as_labels, label_cuts, label_names
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
@@ -2715,7 +2715,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
     def _with_labels_cut(self) -> Self:
         """The spool, with what labels cut read, for a derived catalog to state."""
-        cuts = label_cuts(self._df, self._catalog.residuals)
+        # without a label, this must not realize the relation
+        residuals = self._catalog.residuals
+        cuts = label_names(residuals) and label_cuts(self._df, residuals)
         return self.load_coords() if cuts else self
 
     def _materialize_lossy(
