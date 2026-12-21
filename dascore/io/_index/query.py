@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import operator
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import NamedTuple
@@ -922,7 +922,7 @@ def apply_residuals(
 def resolve_query(
     attr_names: set[str],
     coord_names: set[str],
-    text_names: Collection[str] = (),
+    takes_labels: Callable[[str], bool] = lambda name: False,
     /,
     _attrs=None,
     _coords=None,
@@ -932,8 +932,8 @@ def resolve_query(
     Resolve bare kwargs into a Query: attrs first, then coords.
 
     Implements section 1 of the selector spec; raises on unknown names or
-    names supplied in more than one namespace. ``text_names`` are the
-    coordinates labels and patterns may select. The name sets are
+    names supplied in more than one namespace. ``takes_labels`` tells if
+    labels and patterns may select a coordinate. The name sets are
     positional-only because every remaining keyword is a user's selector,
     and an attr happening to be called `coord_names` is theirs to select on.
     """
@@ -954,7 +954,7 @@ def resolve_query(
         """
         if value is None or value is Ellipsis:
             return value
-        if name in text_names and (labels := as_labels(value)) is not None:
+        if (labels := as_labels(value)) is not None and takes_labels(name):
             return labels
         is_bool_array = (isinstance(value, np.ndarray) and value.dtype == np.bool_) or (
             isinstance(value, list)

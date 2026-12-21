@@ -157,7 +157,7 @@ from dascore.utils._explicit_ranges import (
     looks_explicit,
 )
 from dascore.utils._shared_snap import shared_snap
-from dascore.utils._text_labels import as_labels, label_cuts
+from dascore.utils._text_labels import as_labels, label_cuts, label_names
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
@@ -3573,9 +3573,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         if residuals:
             cut = catalog.backend.query(patch_rows=list(sources))
             sources = {x["_patch_row"]: x for x in cut.to_dict("records")}
-        # only its source tells what a coordinate riding a dimension cuts
+        # only its source tells what labels, or a coordinate riding a dimension, cut
         every = {x for row in dims.unique() for x in row.split(",")}
-        rides = any(set(x) - every for x, _, _ in residuals)
+        rides = label_names(residuals) or any(set(x) - every for x, _, _ in residuals)
         kind = _kind_codes(rows, _resolve_group_attrs(None, rows.columns))
         coords, kinds, names = {}, {}, {}
         for index, key in enumerate(rows["_patch_row"]):
@@ -3589,10 +3589,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             else:
                 read = None if rides else dim
                 manager = _source_manager(catalog.resolver, row, files, read)
-            coord = _select_manager(manager, residuals).coord_map[dim]
-            if not len(coord):
+            manager = _select_manager(manager, residuals)
+            if 0 in manager.shape:
                 continue
-            coords[index] = coord
+            coords[index] = coord = manager.coord_map[dim]
             units = (f"_{x}_units" for x in dims[index].split(","))
             units = [str(row.get(x) or "") for x in ("data_units", *units)]
             kinds[index] = (kind[index], dims[index], str(coord.units), *units)

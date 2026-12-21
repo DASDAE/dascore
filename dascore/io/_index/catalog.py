@@ -1508,6 +1508,10 @@ class PatchCatalog:
 
     # --- selection ------------------------------------------------------
 
+    def _takes_labels(self, name: str) -> bool:
+        """Whether labels may select a coordinate; an empty view states no kind."""
+        return name in self.backend.text_coord_names() or not len(self)
+
     def select(
         self,
         *,
@@ -1527,7 +1531,7 @@ class PatchCatalog:
         query = resolve_query(
             self.backend.attr_names() | SOURCE_ATTRS,
             self.backend.coord_names(),
-            self.backend.text_coord_names(),
+            self._takes_labels,
             _attrs=_attrs,
             _coords=_coords,
             **kwargs,
