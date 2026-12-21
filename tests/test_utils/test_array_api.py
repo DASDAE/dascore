@@ -465,6 +465,15 @@ def _with_xyz(patch):
     return patch.update_coords(x=("distance", np.arange(patch.shape[0]) * 2.0))
 
 
+def _in_lines(patch):
+    """Return the patch on lines of positions, some of which are empty."""
+    cell = np.arange(1, patch.shape[0] + 1)
+    size = patch.shape[0] // 3 + 1
+    line, position = ("distance", cell % size), ("distance", cell // size)
+    # Float labels, which an empty cell can lack.
+    return patch.update_coords(distance=cell * 1.0, line=line, position=position)
+
+
 def _acquired(patch):
     """Return the patch named by the example inventory's acquisition."""
     return patch.update_attrs(acquisition_key="DAS.R2D1..RAW")
@@ -549,6 +558,7 @@ _CONVERTED = {
     "correlate_shift": (lambda p: p.correlate_shift("time"), None),
     "reassemble": (lambda p: p.reassemble(), _tiled),
     "fill_gaps": (lambda p: p.fill_gaps("time"), _holed),
+    "unstack": (lambda p: p.unstack(distance=("line", "position")), _in_lines),
     "dft": (lambda p: p.dft("time"), None),
     "idft": (lambda p: p.idft(), _transformed),
     "stft": (lambda p: p.stft(time=64, samples=True), None),
@@ -602,6 +612,7 @@ _NUMPY_ONLY = {
     "align_to_coord",
     "reassemble",
     "fill_gaps",
+    "unstack",
     "stft",
     "istft",
     "spectral_centroid",

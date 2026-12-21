@@ -88,6 +88,7 @@ taper_range	env
 tau_p	axes	distance	dt	p_vals	uniform
 transpose	axes
 unselect	indexer
+unstack	axis	rows
 velocity_to_strain_rate	axes	spacing	step
 velocity_to_strain_rate_edgeless	ahead	behind	gauge_length
 where	cond_steps	data_steps	other_steps

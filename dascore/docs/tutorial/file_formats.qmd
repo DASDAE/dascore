@@ -96,6 +96,14 @@ one_station = patch.select(seed_id="UU.AR.*")
 
 Labels are text, so `select` takes a label, a pattern or an array of labels rather than a range; `samples=True` selects rows by position. An ASDF trace's `tag` attribute is its waveform tag, such as `raw_data`, which keeps raw and processed traces apart.
 
+[`Patch.unstack`](`dascore.Patch.unstack`) splits the rows by station and channel, which gives an array of three dimensions:
+
+```python
+cube = patch.unstack(seed_id=("station", "channel"), fill_value=0)  # (station, channel, time)
+```
+
+A station which lacks a channel has an empty cell there. It holds `fill_value`, NaN by default; the data of many MiniSEED files are integers, which can't hold NaN, so this example fills with 0. `seed_id` becomes a coordinate over `station` and `channel`, blank for an empty cell.
+
 # Snapping coordinates on read
 
 Many instruments store a timestamp per sample, from a clock that jitters or runs apart from the sampling. Readers put the dimensions a format stores this way on a grid, from the start and rate the file states or else from its first and last labels, and check the grid against a few stored labels. Where one sits more than `dascore.config.max_shift` (a fifth of a step) off it, the file may hold a gap, so the labels are kept as stored, with a warning naming the file. `snap` chooses the dimensions: by default the format's own (its reader's `get_metadata` signature shows them; DASDAE's shows None, putting a stored list of labels on a grid only where every label is within `max_shift` of one and otherwise keeping it without a warning), `True` for all, `False` for none, or a tuple of names. `dc.read`, `dc.scan`, `dc.scan_payloads` and `dc.spool` all take it; a directory's index records the `snap` and `max_shift` it was scanned under, and rescans its files when opened with others.

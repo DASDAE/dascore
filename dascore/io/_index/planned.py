@@ -1206,13 +1206,13 @@ class PlanResolver(PatchResolver):
         for name in SOURCE_STAT_COLUMNS:
             # `output_unchanged` passes over a file the index didn't measure
             held &= self._source_stats.get(name, NO_STAT) != NO_STAT
-        if self.merge_kwargs.get("fill_value") is not None:
-            # a fill loads what states no step, and then forgets its file
-            held &= self.member_rows[f"{self.dim}_step"].notna()
         for prefix, plan in getattr(self.loader, "plan_entries", dict)().items():
             if (nested := paths.str.startswith(prefix)).any():
                 ids = paths[nested].str.removeprefix(prefix).astype(int)
                 held[nested] = ids.isin(getattr(plan, "_outputs_in_files", ()))
+        if self.merge_kwargs.get("fill_value") is not None:
+            # a fill loads what states no step, and then forgets its file
+            held &= self.member_rows[f"{self.dim}_step"].notna()
         whole = held.groupby(self.member_rows["output_id"]).all()
         return frozenset(whole.index[whole].astype(int))
 
@@ -1845,6 +1845,36 @@ def reached(members: pd.DataFrame, dim: str, start, stop) -> pd.DataFrame:
     return members[reach]
 
 
+def cut_before_plans(catalog: PatchCatalog, dim: str) -> set:
+    """
+    The patch rows of plan outputs which a selection on ``dim`` cut first.
+
+    Such an output states a coordinate with no step as that selection left
+    it stated, unless a chunk along ``dim``, which reads its labels, followed.
+    """
+    dims = catalog.backend.coord_dims_map()
+
+    def plans(resolver):
+        return getattr(resolver, "plan_entries", dict)()
+
+    def cut(plan):
+        if plan.mode == "chunk" and plan.dim == dim:
+            return False
+        names = {x for coords, _, _ in plan.parent_residuals for x in coords}
+        if any(dim in dims.get(x, x).split(",") for x in names):
+            return True
+        parent = plan.loader
+        alone = isinstance(parent, PlanResolver)
+        return any(map(cut, [parent] if alone else plans(parent).values()))
+
+    found = [x for x, y in plans(catalog.resolver).items() if cut(y)]
+    if not found:
+        return set()
+    rows = catalog.to_df()
+    planned = rows["source_path"].astype(str).str.startswith(tuple(found))
+    return set(rows.loc[planned, "_patch_row"])
+
+
 def collapse_working_df(catalog: PatchCatalog) -> pd.DataFrame | None:
     """
     Return the re-planning frame for a derived catalog, or None.
@@ -1875,10 +1905,17 @@ def collapse_working_df(catalog: PatchCatalog) -> pd.DataFrame | None:
         return None
     if any(samples or relative for _, samples, relative in catalog.residuals):
         return None
+    dim, members = resolver.dim, resolver.member_rows
+    # Members with no step were joined where they overlapped, which their
+    # trims no longer do, and the index can't see where a selection cuts them.
+    if (step := members.get(f"{dim}_step")) is not None and step.isna().any():
+        cut = any(dim in coords for coords, _, _ in catalog.residuals)
+        # a concatenation trims none, and its seams show only in its members
+        if resolver.mode != "concat" or cut or cut_before_plans(catalog, dim):
+            return None
     # A selection on a coordinate riding the dimension, in any member,
     # trims the dimension as each output loads, which its members'
     # envelopes do not follow.
-    dim, members = resolver.dim, resolver.member_rows
     riders = {x for coords, _, _ in catalog.residuals for x in coords} - {dim}
     riding = ((dict.fromkeys(riders), False, False),)
     if dim in _trimmed_dims(riding, catalog.backend.coord_dims_map(), members):

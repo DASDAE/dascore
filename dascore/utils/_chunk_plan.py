@@ -118,14 +118,93 @@ class _NoOutputError(ChunkError):
     """No stretch is long enough to give one output."""
 
 
-def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
+def _exact(run) -> bool:
+    """Whether a run record's step, if any, is not rounded off its true spacing."""
+    span = run.max - run.min
+    rounds = run.step is not None and not isinstance(span, float)
+    return not rounds or (run.count - 1) * abs(run.step) == span
+
+
+def _places(run) -> bool:
+    """Whether a run record says where each of its labels is, to the tick."""
+    ticks = run.step is not None and not isinstance(run.max - run.min, float)
+    return ticks and _exact(run)
+
+
+def _inside(run, low, high):
+    """
+    A run's first and last labels from ``low`` to ``high``.
+
+    A bound stands in for a label the run can't place.
+    """
+    low, high, start = max(run.min, low), min(run.max, high), run.min
+    if low > high or run.count < 2 or not _places(run):
+        return low, high
+    size = abs(run.step)
+    first, last = (low - start) // size, (high - start) // size
+    first += start + first * size < low
+    return start + first * size, start + last * size
+
+
+def unseen_cuts(df, dim: str, residuals, indexed, key, planned=()) -> set:
+    """
+    The ``key`` of each row whose labels on ``dim`` only a read can tell.
+
+    The index holds the ends of a coordinate with no step and its runs
+    (``indexed``, as for `with_runs`). A row a selection cut states the
+    selection's bounds, or what it held before, rather than the ends of
+    what it keeps, unless each run cut by a range places its labels.
+    ``planned`` names the outputs of plans made after such a cut.
+    """
+    lo, hi, step = (f"{dim}_{x}" for x in ("min", "max", "step"))
+    if not (residuals or planned) or not {lo, hi, step} <= set(df.columns):
+        return set()
+    trimmed = df.get("_modified", pd.Series(False, index=df.index))
+    trimmed = trimmed.fillna(False).to_numpy(dtype=bool)
+    stepless = df[step].isna().to_numpy()
+    ranged, blind = np.zeros((2, len(df)), dtype=bool)
+    if planned:
+        blind |= stepless & df[key].isin(planned).to_numpy()
+    for coords, samples, relative in residuals:
+        local = samples or relative  # marks no row it trims
+        for name, value in coords.items():
+            if local and type(value[0]) in (int, float) and value == (0, None):
+                continue  # it keeps every label
+            if name == dim and local:
+                blind |= stepless
+            elif name == dim:
+                ranged |= stepless & trimmed
+            elif (dims := df.get(f"_{name}_dims")) is not None:
+                on = [x for x in dims.dropna().unique() if dim in x.split(",")]
+                unplaced = stepless | df[f"{name}_step"].isna().to_numpy()
+                blind |= dims.isin(on).to_numpy() & unplaced & (trimmed | local)
+    usable = df[lo].notna().to_numpy() & _structural(df, dim)
+    out = set()
+    for num in np.flatnonzero((ranged | blind) & usable):
+        row = df.iloc[num]
+        if isinstance(row[lo], str):
+            continue  # text has no runs to place
+        runs = None if blind[num] else indexed.get(row[key])
+        kept = [x for x in runs or () if x.max >= row[lo] and x.min <= row[hi]]
+        cut = [x for x in kept if x.min < row[lo] or x.max > row[hi]]
+        # one segment left states its grid, which a rounded step can't
+        alone = len(kept) == 1 and not _exact(kept[0])
+        if runs is None or alone or not all(map(_places, cut)):
+            out.add(row[key])
+    return out
+
+
+def _stretches(df, dim: str, indexed, read, key="_patch_row", loads=False):
     """
     The rows cut between their segments, and each segment clipped to its row.
 
     Returns the positions of the rows cut, and ``(position, low, high,
-    step, first)`` for each segment which survives its row's envelope,
-    ``first`` being the segment's first label, or None where its stated
-    step is rounded off its true spacing, so no lattice counts from it.
+    step, first, grid)`` for each segment which survives its row's
+    envelope, ``first`` being the segment's first label, or None where its
+    stated step is rounded off its true spacing, so no lattice counts from
+    it. ``loads`` says ``read`` gives a coordinate as its row loads, whose
+    segments are the row's own, however few; one alone states the
+    ``grid`` its ends and step round, as the index does.
     """
     lo, hi = f"{dim}_min", f"{dim}_max"
     cut, out = [], []
@@ -134,39 +213,54 @@ def _stretches(df: pd.DataFrame, dim: str, indexed, read, key="_patch_row"):
     candidates = df[key].isin(list(indexed)) & df[lo].notna()
     for index in np.flatnonzero(candidates.to_numpy()):
         row = df.iloc[index]
-        stretches = indexed[row[key]]
+        stretches, own, grid = indexed[row[key]], False, None
         if stretches is None and (coord := read(row)) is not None:
-            stretches = coord._run_records()
-        if len(stretches or ()) < 2:
+            stretches, own = coord._run_records() if len(coord) else (), loads
+            grid = coord._grid if own and len(coord) else None
+            if grid is not None and coord.dtype.kind != "f":
+                # a step of whole ticks says it all
+                grid = _grid_terms(coord) if grid.step_den > 1 else None
+        if stretches is None or (len(stretches) < 2 and not own):
             continue
         cut.append(index)
         for stretch in stretches:
-            low, high = max(stretch.min, row[lo]), min(stretch.max, row[hi])
-            step, span = stretch.step, stretch.max - stretch.min
-            exact = step is None or isinstance(span, float)
-            exact = exact or (stretch.count - 1) * step == span
+            low, high = stretch.min, stretch.max
+            if not own:
+                low, high = _inside(stretch, row[lo], row[hi])
+            first = stretch.min if grid or _exact(stretch) else None
             if low <= high:
-                out.append((index, low, high, step, stretch.min if exact else None))
+                out.append((index, low, high, stretch.step, first, grid))
     return cut, out
 
 
-def with_runs(df, dim: str, indexed, read, modified=False, key="_patch_row"):
+def with_runs(
+    df, dim: str, indexed, read, modified=False, key="_patch_row", whole=False
+):
     """
     The relation with each row cut into its coordinate's segments.
 
     ``indexed`` maps a ``_patch_row`` to the run records its index states
-    (None where it stored the coordinate without them), and ``read``
-    returns a row's coordinate in that case. Each segment is the row with
-    the segment's envelope and step, clipped to the row's own envelope, so
-    a selection trims it; a row none of whose segments survive the clip
-    lies in a gap and is dropped. ``modified`` marks the
+    (None where it can't say which labels the row keeps), and ``read``
+    returns a row's coordinate, as it loads, in that case. Each segment is
+    the row with the segment's envelope and step, clipped to the row's own
+    envelope, so a selection trims it; a row none of whose segments survive
+    the clip lies in a gap and is dropped. ``modified`` marks the
     stretches to load as selections of their patch, and `coalesce_runs`
     reads the stretches landing in one output back as one member. ``key``
-    names the column ``indexed`` is keyed by.
+    names the column ``indexed`` is keyed by. ``whole`` keeps each row in
+    one piece, from its first segment to its last.
     """
-    cut, stretches = _stretches(df, dim, indexed, read, key)
+    cut, stretches = _stretches(df, dim, indexed, read, key, loads=True)
     if not cut:
         return df
+    if whole:
+        pieces = {}
+        for index, low, high, *rest in stretches:
+            if index in pieces:  # several segments share no step
+                _, a, b, _, *rest = pieces[index]
+                low, high, rest = min(a, low), max(b, high), [None, *rest]
+            pieces[index] = (index, low, high, *rest)
+        stretches = list(pieces.values())
     split = df.iloc[[x[0] for x in stretches]].copy()
     names = (f"{dim}_min", f"{dim}_max", f"{dim}_step")
     # ends of several kinds, held as objects, keep each segment's step in its kind
@@ -175,6 +269,10 @@ def with_runs(df, dim: str, indexed, read, modified=False, key="_patch_row"):
         _set_column(split, col, [x[num] for x in stretches], like)
     # each stretch's samples count from its own first label
     split[f"_{dim}_source_envelope"] = [{names[0]: x[4]} for x in stretches]
+    grids = [x[5] for x in stretches]
+    if any(x is not None for x in grids):
+        # a series, since a cell may be a tuple
+        split[f"_{dim}_grid"] = pd.Series(grids, index=split.index, dtype=object)
     # a segment is no longer its source's whole range
     ends = [f"_{dim}_src_{x}" for x in ("low", "high", "step")]
     split = split.drop(columns=ends, errors="ignore")
@@ -202,8 +300,8 @@ def with_labels(df: pd.DataFrame, dim: str, read) -> pd.DataFrame:
     gives a row's coordinate as it loads, or None where its source can't
     say. The row's labels inside its envelope ride as stored (the dtype
     and order selecting them infers a step in) as ``_{dim}_labels``, its
-    envelope narrows to them, and a row holding none, as a selection on
-    another coordinate along ``dim`` may leave it, is dropped.
+    envelope narrows to them, and a row holding none, as where its file was
+    replaced since the index saw it, is dropped.
     """
     lo, hi, step = (f"{dim}_{x}" for x in ("min", "max", "step"))
     if df.empty or not {lo, hi, step} <= set(df.columns):
@@ -241,7 +339,8 @@ def clip_to_runs(df: pd.DataFrame, dim: str, indexed, read) -> pd.DataFrame:
     cut, stretches = _stretches(df, dim, indexed, read)
     if not cut:
         return df
-    reached = pd.DataFrame(stretches, columns=["row", "low", "high", "step", "_"])
+    columns = ["row", "low", "high", "step", "first", "grid"]
+    reached = pd.DataFrame(stretches, columns=columns)
     bounds = reached.groupby("row").agg(low=("low", "min"), high=("high", "max"))
     out = df.copy(deep=False)
     rows = bounds.index.to_numpy(dtype=np.int64)
@@ -556,8 +655,11 @@ def _adjust_relative_envelopes(df, coords, uncertain):
                 | (new_min > mins)
                 | (new_max < maxs)
             )
-            sub[cols[0]] = new_min.clip(lower=mins, upper=maxs)
-            sub[cols[1]] = new_max.clip(lower=mins, upper=maxs)
+            for col, end in zip(cols, (new_min, new_max), strict=True):
+                end = end.clip(lower=mins, upper=maxs)
+                # held as float64 again: a plan starts a patch just past the
+                # last one's end, which a narrower column rounds back to it
+                sub[col] = end.astype(np.float64) if end.dtype.kind == "f" else end
             pieces.append(sub[keep])
         df = pd.concat(pieces).sort_index() if pieces else df.iloc[:0]
     return df

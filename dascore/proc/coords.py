@@ -13,8 +13,9 @@ from pydantic import ConfigDict, field_validator
 from scipy.interpolate import interp1d
 
 import dascore as dc
-from dascore._lazy.contract import Unchanged, Window
+from dascore._lazy.contract import Cells, Unchanged, Window
 from dascore.constants import PatchType, select_values_description
+from dascore.core.coordmanager import _warn_dropped, get_coord_manager
 from dascore.core.coords import BaseCoord, BaseNumericCoord, _fill_layout
 from dascore.core.interfaces import BaseLazyArray
 from dascore.core.processor import PatchProcessor
@@ -30,6 +31,7 @@ from dascore.utils.docs import compose_docstring
 from dascore.utils.indexing import get_indexers, label_indexer
 from dascore.utils.misc import (
     _apply_union_indexers,
+    _get_nullish,
     broadcast_for_index,
     get_parent_code_name,
     iterate,
@@ -1536,7 +1538,8 @@ def _fill_scalar(value, dtype) -> np.ndarray:
     if not same:
         msg = (
             f"Cannot fill data of dtype {np.dtype(dtype)} with {value!r}. Pass "
-            "a value of that dtype, or cast the data first (eg to float for NaN)."
+            "a value of that dtype, such as fill_value=0, or cast the data first "
+            "(eg to float for NaN)."
         )
         raise ParameterError(msg)
     return cast
@@ -1686,3 +1689,197 @@ class FillGaps(PatchProcessor):
             return data
         fill = _fill_scalar(self.fill_value, data.dtype)
         return _place_blocks(data, axis, length, blocks, fill)
+
+
+def _check_unstack_names(meta, dim: str, names: tuple) -> None:
+    """Refuse names which can't become the dimensions a dimension is split into."""
+    coords = meta.coords
+    _check_coord_names(meta, names)
+    if not names or len(set(names)) < len(names):
+        msg = f"unstack needs one or more different coordinate names, not {names}."
+        raise ParameterError(msg)
+    if taken := [x for x in names if x in coords.dims]:
+        msg = f"Cannot unstack {dim!r} by {taken}: already dimensions of the patch."
+        raise ParameterError(msg)
+    if other := {x: coords.dim_map[x] for x in names if coords.dim_map[x] != (dim,)}:
+        msg = (
+            f"Cannot unstack {dim!r} by coordinates which do not run along it "
+            f"alone. The dimensions of each are: {other}."
+        )
+        raise ParameterError(msg)
+    if unset := [x for x in names if pd.isnull(coords.get_array(x)).any()]:
+        msg = f"Cannot unstack {dim!r} by {unset}: not every row has a value."
+        raise ParameterError(msg)
+
+
+def _rows_of_cells(coords, dim: str, names, labels, codes) -> np.ndarray:
+    """Return the row which goes to each cell, -1 where none does."""
+    order = np.arange(len(codes[0]))
+    rows = np.full([len(x) for x in labels], -1)
+    rows[codes] = order
+    last = rows[codes]
+    if (shared := last != order).any():
+        mates = np.flatnonzero(last == last[shared][0])
+        ids = coords.get_array(dim)
+        told = ", ".join(f"{x} ({ids[x]})" for x in mates[:5])
+        cell = ", ".join(f"{x}={coords.get_array(x)[mates[0]]}" for x in names)
+        msg = (
+            f"Cannot unstack {dim!r}: {len(mates)} rows share the cell {cell}, "
+            f"such as rows {told}. Also name a coordinate which tells them apart, "
+            "or keep only one of them."
+        )
+        raise ParameterError(msg)
+    return rows
+
+
+def _take_cells(data, axis: int, rows: np.ndarray, fill):
+    """Split an axis over the cells of `rows`; a negative row is an empty cell."""
+    index = partial(broadcast_for_index, data.ndim, axis)
+    out = data[index(np.maximum(rows, 0))]
+    if (empty := rows < 0).any():
+        out[index(empty)] = fill
+    return out
+
+
+def _one_value_each(values, axis: int, first, codes):
+    """
+    Return the one value each label has along an axis, None if one has several.
+
+    `codes` is the label of each row, and `first` the first row of each label.
+    """
+    out = values.take(first, axis)
+    spread = out.take(codes, axis)
+    same = (spread == values) | (pd.isnull(spread) & pd.isnull(values))
+    return out if same.all() else None
+
+
+def _coord_cells(values, axis: int, rows):
+    """Return a coordinate's values in their cells, None if its dtype has no blank."""
+    kind = values.dtype.kind
+    if (rows < 0).any() and kind not in "UfcMm":
+        return None
+    fill = "" if kind == "U" else _get_nullish(values.dtype)
+    return _take_cells(values, axis, rows, fill)
+
+
+class Unstack(PatchProcessor):
+    """
+    Split a dimension into several, by coordinates which run along it.
+
+    For example, a patch of `(seed_id, time)`, with a row for each channel of
+    each station, becomes one of `(station, channel, time)`. The sorted unique
+    values of each coordinate label its new dimension, and each row goes to the
+    cell of its values.
+
+    Parameters
+    ----------
+    patch
+        The patch whose dimension is split.
+    fill_value
+        The value of cells no row goes to. It must fit the data's dtype: NaN
+        cannot fill integer data, so pass an integer or cast the data to float
+        first. Not used if every cell has a row.
+    **kwargs
+        The dimension to split, and the names of the coordinates along it which
+        become dimensions in its place, eg `seed_id=("station", "channel")`. A
+        single name replaces the dimension and sorts its rows.
+
+    Raises
+    ------
+    ParameterError
+        If a name is not a coordinate along the dimension alone, two rows share
+        a cell, or a cell is empty and the data can't hold `fill_value`.
+
+    Notes
+    -----
+    - The labels of the old dimension are kept as a coordinate over the new ones.
+      Any other coordinate along the old dimension goes along the first new one
+      if each of its labels has one value, and over all of them otherwise.
+    - In an empty cell, such a coordinate is NaN, NaT or, for text, blank. One
+      whose dtype has no such value (integers, booleans) is dropped with a
+      warning.
+    - Two rows share a cell when, for example, a station has two location codes:
+      also name `"location"`, or select one first. A channel with a gap can also
+      have two rows; [`Spool.fill_gaps`](`dascore.Spool.fill_gaps`) joins them
+      before they are stacked.
+    - A lazy patch stays lazy. A selection from the result reads only its own
+      window along the other dimensions, and every row from the first to the last
+      it needs. With rows sorted by station, then channel, one station reads only
+      its own rows, and one channel of all stations also the rows between.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import dascore as dc
+    >>>
+    >>> # Three channels; station BZ has no HHN.
+    >>> patch = dc.Patch(
+    ...     data=np.arange(12.0).reshape(3, 4),
+    ...     dims=("seed_id", "time"),
+    ...     coords={
+    ...         "seed_id": ["UU.AR.01.HHN", "UU.AR.01.HHZ", "UU.BZ.01.HHZ"],
+    ...         "time": dc.to_datetime64(np.arange(4)),
+    ...         "station": ("seed_id", ["AR", "AR", "BZ"]),
+    ...         "channel": ("seed_id", ["HHN", "HHZ", "HHZ"]),
+    ...     },
+    ... )
+    >>> cube = patch.unstack(seed_id=("station", "channel"))
+    >>> assert cube.dims == ("station", "channel", "time")
+    >>> assert cube.shape == (2, 2, 4)
+    >>>
+    >>> # The cell without a row is filled, and has a blank id.
+    >>> assert np.isnan(cube.data[1, 0]).all()
+    >>> assert cube.get_array("seed_id")[1].tolist() == ["", "UU.BZ.01.HHZ"]
+    """
+
+    fill_value: Any = np.nan
+
+    model_config = ConfigDict(extra="allow")
+    _positional_fields = ()
+
+    def get_metadata(self, meta):
+        """Return the coordinates over the new dimensions, and each cell's row."""
+        coords = meta.coords
+        dim, axis, value = get_dim_axis_value(meta, kwargs=self.model_extra or {})[0]
+        names = tuple(iterate(value))
+        _check_unstack_names(meta, dim, names)
+        uniques = [np.unique(coords.get_array(x), True, True) for x in names]
+        labels, firsts, codes = zip(*uniques, strict=True)
+        rows = _rows_of_cells(coords, dim, names, labels, codes)
+        new, lost = {}, []
+        for name, dims in coords.dim_map.items():
+            coord = coords.coord_map[name]
+            if name in names:
+                dims, coord = (name,), coord.new(values=labels[names.index(name)])
+            elif name == dim and coord._partial:  # it has no labels to keep
+                continue
+            elif dim in dims:
+                at, over, values = dims.index(dim), names[:1], None
+                if name != dim:  # the old labels name cells, so go over them all
+                    values = _one_value_each(coord.values, at, firsts[0], codes[0])
+                if values is None:
+                    over, values = names, _coord_cells(coord.values, at, rows)
+                if values is None:
+                    lost.append(name)
+                    continue
+                dims = (*dims[:at], *over, *dims[at + 1 :])
+                coord = coord.new(values=values)
+            new[name] = (dims, coord)
+        if lost:
+            _warn_dropped(dim, lost, "Unstacking")
+        dims = (*coords.dims[:axis], *names, *coords.dims[axis + 1 :])
+        out = meta.new(coords=get_coord_manager(new, dims=dims))
+        return out, {"axis": axis, "rows": rows}
+
+    def numpy_kernel(self, data, *, axis, rows):
+        """Return each row in its cell, and the fill value in empty ones."""
+        return _take_cells(data, axis, rows, self._fill(rows, data.dtype))
+
+    def chunk_contract(self, dtype, plan):
+        """Return which rows cells need; a fill the dtype can't hold raises now."""
+        self._fill(plan["rows"], dtype)
+        return Cells(**plan)
+
+    def _fill(self, rows, dtype):
+        """Return the fill value in the data's dtype, None if no cell is empty."""
+        return _fill_scalar(self.fill_value, dtype) if (rows < 0).any() else None
