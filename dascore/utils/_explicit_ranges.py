@@ -12,7 +12,7 @@ import pandas as pd
 from dascore.config import config_context
 from dascore.exceptions import ParameterError
 from dascore.units import Quantity, convert_units
-from dascore.utils._text_labels import label_names
+from dascore.utils._text_labels import left_to_cut
 from dascore.utils.misc import express_range_for_coord, suppress_warnings
 
 
@@ -139,14 +139,10 @@ def file_source_coords(resolver, row, files=None, scan=True):
 
 def _select_manager(coords, residuals):
     """Replay coordinate selectors on metadata, including shared dimensions."""
-    by_label = label_names(residuals)
     for selectors, samples, relative in residuals:
-        if by_label and 0 in coords.shape:  # nothing is left to cut
-            break
         usable = {
             name: express_range_for_coord(value, coords.coord_map[name])
-            for name, value in selectors.items()
-            if name in coords.coord_map
+            for name, value in left_to_cut(selectors, residuals, coords).items()
         }
         if usable:
             coords, _ = coords.select(samples=samples, relative=relative, **usable)

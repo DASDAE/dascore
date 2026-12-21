@@ -667,7 +667,24 @@ def _same_rows(one: Spool, two: Spool) -> bool:
         near = (apart <= slack) & ~(apart >= step[:, None] / 2)
         if not (same | near).all():
             return False
-    return True
+    return not _other_labels(one._df, two._df)
+
+
+def _other_labels(one: pd.DataFrame, two: pd.DataFrame) -> bool:
+    """
+    Whether matching rows state different labels for a text coordinate.
+
+    Its ends don't say which labels lie between them; its id does.
+    """
+    from dascore.io._index.ingest import def_key_data_id  # noqa: PLC0415
+
+    for key in (x for x in map(str, one) if x.endswith("_def_key") and x in two):
+        low = one.get(f"{key[1:-8]}_min", pd.Series(dtype=object))
+        text = low.map(lambda x: isinstance(x, str)).to_numpy(bool)
+        ids = [x[key][text].map(def_key_data_id).to_numpy() for x in (one, two)]
+        if any(None not in x and x[0] != x[1] for x in zip(*ids, strict=True)):
+            return True
+    return False
 
 
 def _warn_read(names, files: dict) -> None:

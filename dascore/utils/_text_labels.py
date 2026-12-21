@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 
 import numpy as np
@@ -44,6 +44,19 @@ def without_labels(residuals) -> tuple:
         for coords, *flags in residuals
     )
     return tuple(x for x in kept if x[0])
+
+
+def left_to_cut(selectors: Mapping, residuals, coords) -> dict:
+    """
+    The selectors of coordinates a manager holds which have samples to cut.
+
+    Labels may leave a dimension none, along which nothing else selects.
+    """
+    held = {k: v for k, v in selectors.items() if k in coords.coord_map}
+    if not label_names(residuals):
+        return held
+    empty = {x for x, size in zip(coords.dims, coords.shape, strict=True) if not size}
+    return {k: v for k, v in held.items() if not empty & {*coords.dim_map[k]}}
 
 
 def label_query(labels: str | list[str] | re.Pattern) -> str:
