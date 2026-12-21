@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import operator
 import re
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import NamedTuple
@@ -31,7 +31,7 @@ from dascore.exceptions import (
 from dascore.io._index.ingest import TypedValue, typed_value
 from dascore.io._index.schema import PatchRow, glob_expr, quote
 from dascore.units import convert_units, get_quantity
-from dascore.utils._text_labels import GONE, UNKNOWN, as_labels, judge_labels
+from dascore.utils._text_labels import as_labels, label_query
 from dascore.utils.misc import glob_to_regex, is_range
 from dascore.utils.misc import stated_units as _normalize_unit
 from dascore.utils.pd import resolve_selector_namespaces
@@ -72,13 +72,6 @@ class CoordExists:
 
 
 COORD_EXISTS = CoordExists()
-
-
-@dataclass(frozen=True)
-class UndecidedLabels:
-    """Predicate for patches of which the index can't tell what labels keep."""
-
-    labels: str | list[str] | re.Pattern
 
 
 @dataclass(frozen=True)
@@ -625,34 +618,12 @@ def _numbers_on_times(conditions: list, params: list, lo, hi) -> tuple[list, lis
     return [conditions[0], f"(({numbers}) OR ({times}))"], [*params, *args]
 
 
-def _add_label_clause(where: _Where, name: str, value, texts: list[tuple]) -> None:
-    """Add a clause for the patches holding samples which labels may keep."""
-    if undecided := isinstance(value, UndecidedLabels):
-        value = value.labels
-    judged = judge_labels([x[1:] for x in texts], value)
-    held = [
-        row
-        for (row, *_), (kind, _) in zip(texts, judged, strict=True)
-        if (kind == UNKNOWN if undecided else kind != GONE)
-    ]
-    held_clause = "pc.coord_row IN (SELECT value FROM json_each(?))"
-    if not undecided:  # labels along no dimension keep the data, whichever match
-        held_clause += " OR (pc.coord_dims = '' AND pc.coord_row IN "
-        held_clause += "(SELECT coord_row FROM coord_defs WHERE value_kind = 'str'))"
-    where.add(
-        "coalesce(p.data_size, 1) > 0 AND p.patch_row IN (SELECT pc.patch_row "
-        f"FROM patch_coords pc WHERE pc.coord_name = ? AND ({held_clause}))",
-        *(name, json.dumps(held)),
-    )
-
-
 def build_coord_clause(
     where: _Where,
     coord_meta: MetaRows,
     name: str,
     value,
     time_span: int | None = None,
-    texts: Callable[[], list[tuple]] = list,
 ) -> None:
     """
     Add a patch_coords/coord_defs semi-join clause for one coord
@@ -661,12 +632,15 @@ def build_coord_clause(
     Candidacy only: envelope overlap, never false negatives. Exact
     membership/boolean masks are applied at patch load, above this layer.
     ``time_span`` is the index's `max_time_span`, which bounds where an
-    absolute-time overlap can start, and ``texts`` gives the row, ends and
-    number of labels of each text definition.
+    absolute-time overlap can start.
     """
-    labels = value if isinstance(value, UndecidedLabels) else as_labels(value)
-    if labels is not None:
-        _add_label_clause(where, name, labels, texts())
+    if (labels := as_labels(value)) is not None:
+        where.add(
+            "p.patch_row IN (SELECT patch_row FROM patch_coords WHERE coord_name = ? "
+            "AND coord_row IN (SELECT coord_row FROM coord_defs WHERE "
+            "value_kind = 'str' AND may_hold_label(?, min_str, max_str)))",
+            *(name, label_query(labels)),
+        )
         return
     rows = coord_meta.named(name)
     if isinstance(value, CoordExists):
@@ -778,7 +752,6 @@ def _build_where(
     attr_meta: MetaRows,
     coord_meta: MetaRows,
     time_span: int | None = None,
-    texts: Callable[[], list[tuple]] = list,
 ) -> tuple[_Where, list[tuple[str, re.Pattern]]]:
     """Compose the shared WHERE clause and any regex residuals."""
     where = _Where()
@@ -789,7 +762,7 @@ def _build_where(
             if residual is not None:
                 residuals.append((name, residual))
         for name, value in one.coords.items():
-            build_coord_clause(where, coord_meta, name, value, time_span, texts)
+            build_coord_clause(where, coord_meta, name, value, time_span)
     return where, residuals
 
 
@@ -865,7 +838,6 @@ def build_sql(
     patch_rows=None,
     ids_only: bool = False,
     time_span: int | None = None,
-    texts: Callable[[], list[tuple]] = list,
 ) -> tuple[str, list, list[tuple[str, re.Pattern]]]:
     """
     Build SQL for one or more AND-composed queries.
@@ -879,8 +851,7 @@ def build_sql(
     ordering (see `_order_clause`); ``patch_rows`` restricts rows to an
     id membership (one JSON parameter, so the SQLite bound-variable cap
     does not limit membership size); ``time_span`` is the index's
-    `max_time_span` and ``texts`` its text definitions (see
-    `build_coord_clause`).
+    `max_time_span` (see `build_coord_clause`).
 
     Returns (sql, params, residuals), where residuals pairs attr names
     with regex patterns that must be re-applied to the resulting
@@ -889,7 +860,7 @@ def build_sql(
     back to a projected count.
     """
     queries = _as_query_list(query)
-    where, residuals = _build_where(queries, attr_meta, coord_meta, time_span, texts)
+    where, residuals = _build_where(queries, attr_meta, coord_meta, time_span)
     if patch_rows is not None:
         where.add(
             "p.patch_row IN (SELECT value FROM json_each(?))",
@@ -962,7 +933,7 @@ def resolve_query(
 
     Implements section 1 of the selector spec; raises on unknown names or
     names supplied in more than one namespace. ``text_names`` are the
-    coordinates which labels and patterns may select. The name sets are
+    coordinates labels and patterns may select. The name sets are
     positional-only because every remaining keyword is a user's selector,
     and an attr happening to be called `coord_names` is theirs to select on.
     """
@@ -977,10 +948,9 @@ def resolve_query(
 
         Coordinates select by range — a (start, stop) tuple or slice
         with None/... open ends (a 2-element list is the legacy range
-        form) — and text ones by label, list of labels, or pattern. Other
-        scalars and value membership have no exact patch-level meaning and
-        raise here, eagerly, rather than failing when a patch is
-        materialized.
+        form) — and text ones by label or pattern. Other scalars and
+        membership have no exact patch-level meaning and raise here,
+        eagerly, rather than failing when a patch is materialized.
         """
         if value is None or value is Ellipsis:
             return value

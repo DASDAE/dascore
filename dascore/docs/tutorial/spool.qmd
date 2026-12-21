@@ -99,26 +99,6 @@ import re
 regex_tags = diverse.select(tag=re.compile(r"^some"))
 ```
 
-A text coordinate is selected by its labels: one label, a list of them, a glob, or a compiled regular expression. As in [`Patch.select`](`dascore.Patch.select`), each patch keeps the samples with those labels, and the spool leaves out the patches without any.
-
-```{python}
-stations = dc.Patch(
-    data=np.zeros((3, 100)),
-    coords={
-        "seed_id": ["XX.A..HHE", "XX.A..HHZ", "XX.B..HHZ"],
-        "channel": ("seed_id", ["HHE", "HHZ", "HHZ"]),
-        "time": dc.to_datetime64(np.arange(100) / 100),
-    },
-    dims=("seed_id", "time"),
-)
-vertical = dc.spool(stations).select(channel="HHZ")
-assert vertical[0].get_array("seed_id").tolist() == ["XX.A..HHZ", "XX.B..HHZ"]
-station_a = dc.spool(stations).select(seed_id="XX.A.*")
-assert station_a[0].shape == (2, 100)
-```
-
-Where the index can't tell which labels a patch holds, they are read from its file, with a warning; see [Selecting by label](../notes/spool_selection.qmd#selecting-by-label).
-
 ## Unselect
 
 [`Spool.unselect`](`dascore.core.spool.Spool.unselect`) returns patches rejected by the same attribute selection.
@@ -127,7 +107,7 @@ Where the index can't tell which labels a patch holds, they are read from its fi
 not_tagged = diverse.unselect(tag="some_tag")
 ```
 
-Patch coordinates are excluded because complementing a range or labels would split patches; use [`Patch.unselect`](`dascore.Patch.unselect`) for that. Inventory coordinates are allowed; see [Inventory](inventory.qmd).
+Patch coordinates are excluded because complementing an interior range would split every patch; use [`Patch.unselect`](`dascore.Patch.unselect`) for that. Inventory coordinates are allowed; see [Inventory](inventory.qmd).
 
 # Chunking
 

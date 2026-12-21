@@ -1709,12 +1709,8 @@ def _concatenated_coords(
     for name, cdims in first.dim_map.items():
         if name == dim or dim not in cdims:
             continue
-        if any(x.dim_map.get(name) != cdims for x in coords):
-            msg = (
-                f"Cannot concatenate along {dim!r}: some patch lacks the "
-                f"coordinate {name!r}, or attaches it to other dimensions."
-            )
-            raise CoordMergeError(msg)
+        # the plan refuses a rider some member lacks or attaches elsewhere
+        assert all(x.dim_map.get(name) == cdims for x in coords)
         # one spelling, the one the catalog keeps too: that of the
         # member lowest along the rider; a unitless member adopts it,
         # as a unitless operand conflicts with nothing

@@ -114,7 +114,7 @@ assert len(view.concatenate(time=None)) == 1
 assert view.concatenate(time=None) == dc.spool(list(view)).concatenate(time=None)
 ```
 
-Planning can't always tell what a selection leaves. On the dimensions it doesn't join along, it reads labels from files only where a range selects a coordinate with no step, or a [selection by label](spool_selection.qmd#selecting-by-label) cuts a patch, and warns how many files it read (for the one it does, see [Chunking a view](spool_chunking.qmd#chunking-a-view)). Patches whose sources hold equal coordinates always join. Others whose dimensions would be equal once loaded can still stay apart, or raise a conflict:
+Planning can't always tell what a selection leaves. On the dimensions it doesn't join along, it reads labels from files only where a range selects a coordinate with no step, and warns how many files it read (for the one it does, see [Chunking a view](spool_chunking.qmd#chunking-a-view)). Patches whose sources hold equal coordinates always join. Others whose dimensions would be equal once loaded can still stay apart, or raise a conflict:
 
 - when a sample selection (`samples=True`), or one by a coordinate riding it, cuts a dimension with no step, and one of the patches is in a file;
 - when a selection follows a `chunk` along the same dimension, in a spool of files whose labels are integers or floats of fewer than 64 bits.

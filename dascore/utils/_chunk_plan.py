@@ -1555,10 +1555,6 @@ class _SampleTracker:
         return after
 
 
-# what starts the identity of a coordinate a selection cut
-CUT_KEY = "cut:"
-
-
 def _forget(frame: pd.DataFrame, name: str, rows) -> None:
     """State ``name`` unknown on ``rows``: no range, step or identity."""
     columns = [f"{name}_{x}" for x in ("min", "max", "step")] + [f"_{name}_def_key"]
@@ -1569,15 +1565,13 @@ def unknown_riders(df: pd.DataFrame, name: str) -> np.ndarray:
     """
     Whether each row holds the rider ``name`` with an unknown range.
 
-    A cut rider the index can't place states no range and no identity, or that
-    of what was cut after `CUT_KEY`, where a rider whose labels are all NaN
-    states its identity.
+    A cut rider the index can't place states no range and no identity,
+    where a rider whose labels are all NaN states its identity.
     """
     dims = df.get(f"_{name}_dims")
     if dims is None or f"{name}_min" not in df:
         return np.zeros(len(df), dtype=bool)
     key = df.get(f"_{name}_def_key", pd.Series(None, index=df.index, dtype=object))
-    key = key.where(~key.astype(str).str.startswith(CUT_KEY))
     out = dims.notna() & (dims != name) & key.isna()
     return (out & df[f"{name}_min"].isna() & df[f"{name}_max"].isna()).to_numpy()
 
@@ -1652,22 +1646,6 @@ def _own_dtypes(df: pd.DataFrame, name: str) -> pd.DataFrame:
     return df if kind is None else _as_kind(df, name, kind)
 
 
-def join_replayed(outs: list[pd.DataFrame], df: pd.DataFrame) -> pd.DataFrame:
-    """Join parts of ``df`` whose envelopes were adjusted apart."""
-    # a kind left alone keeps its dtype
-    out = pd.concat([x for x in outs if len(x)] or outs[:1])
-    if (empty := out.get(_PATCH_LOCAL_EMPTY)) is not None:
-        # a part whose replay marked no row empty has none
-        out[_PATCH_LOCAL_EMPTY] = empty.fillna(False).astype(bool)
-    for column in out.columns.intersection(df.columns):
-        # a column one dtype held before the split holds it again, so a
-        # row stating no step keeps the null it had (NaT beside durations)
-        if df[column].dtype != object and out[column].dtype == object:
-            cells = out[column]
-            out[column] = cells.where(cells.notna(), None).astype(df[column].dtype)
-    return out.sort_index(kind="stable")
-
-
 def patch_local_adjusted_envelopes(
     df: pd.DataFrame, residuals, drop_empty: bool = True, riders: bool = True
 ) -> pd.DataFrame:
@@ -1701,7 +1679,18 @@ def patch_local_adjusted_envelopes(
             patch_local_adjusted_envelopes(x, residuals, drop_empty, riders)
             for x in parts
         ]
-        return join_replayed(outs, df)
+        # a kind left alone keeps its dtype
+        out = pd.concat([x for x in outs if len(x)] or outs[:1])
+        if (empty := out.get(_PATCH_LOCAL_EMPTY)) is not None:
+            # a kind whose replay marked no row empty has none
+            out[_PATCH_LOCAL_EMPTY] = empty.fillna(False).astype(bool)
+        for column in out.columns.intersection(df.columns):
+            # a column one dtype held before the split holds it again, so a
+            # row stating no step keeps the null it had (NaT beside durations)
+            if df[column].dtype != object and out[column].dtype == object:
+                cells = out[column]
+                out[column] = cells.where(cells.notna(), None).astype(df[column].dtype)
+        return out.sort_index(kind="stable")
     source = df
     df = df.copy(deep=False)
     tracker = _SampleTracker(source)

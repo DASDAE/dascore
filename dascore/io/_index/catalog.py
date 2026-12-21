@@ -44,7 +44,6 @@ from dascore.backends import (
 from dascore.compat import UPath
 from dascore.config import config_context, get_config
 from dascore.constants import (
-    _DASCORE_DIR,
     PROGRESS_LEVELS,
     SOURCE_ATTRS,
     WARN_LEVELS,
@@ -65,17 +64,16 @@ from dascore.io._index.query import (
     CoordExists,
     InvalidSpoolQueryError,
     Query,
-    UndecidedLabels,
     resolve_query,
 )
 from dascore.io._index.schema import SPOOL_LATE_RENAMES
 from dascore.io.core import FiberIO, _resolve_read_spool, _resolve_snap
 from dascore.utils._text_labels import (
-    LabelCuts,
     as_labels,
+    check_positions,
     label_cuts,
-    split_labels,
     with_label_cuts,
+    without_labels,
 )
 from dascore.utils.identity import (
     _PathAttrs,
@@ -91,7 +89,6 @@ from dascore.utils.misc import (
 from dascore.utils.paths import coerce_to_local_path, is_local_path, is_memory_uri
 from dascore.utils.pd import _is_number
 from dascore.utils.time import to_float, to_int, to_timedelta64
-from dascore.warnings import DASCoreWarning
 
 if TYPE_CHECKING:
     from dascore.core.coords import BaseCoord
@@ -645,8 +642,6 @@ class _CatalogRevision:
     # A root and all its views share this; it guards the revision counter
     # and every cache keyed on it.
     lock: RLock = field(default_factory=RLock, repr=False, compare=False)
-    # the sources read for their labels, which the views share
-    files: dict = field(default_factory=dict, repr=False, compare=False)
 
     def __getstate__(self) -> dict:
         """Pickle the revision without its process-local lock."""
@@ -655,7 +650,7 @@ class _CatalogRevision:
     def __setstate__(self, state: dict) -> None:
         """Restore the revision with a fresh process-local lock."""
         self.value = state["value"]
-        self.lock, self.files = RLock(), {}
+        self.lock = RLock()
 
 
 @dataclass
@@ -699,7 +694,9 @@ def _rides_the_envelopes(value) -> bool:
     """True when a coord selector is one `adjust_segments` folds in."""
     # A unit-bearing range arrives as a `_CanonicalRange`, which
     # `_adjust_unit_segments` folds in per row unit.
-    return getattr(value, "magnitudes", None) is not None or is_range(value)
+    # Labels are not, but `with_label_cuts` marks the rows they may cut.
+    ranged = getattr(value, "magnitudes", None) is not None or is_range(value)
+    return ranged or as_labels(value) is not None
 
 
 def _residual_cuts_unmarked_rows(residuals) -> bool:
@@ -896,34 +893,6 @@ def _hintable_names(residuals) -> set[str]:
     return out - barred
 
 
-def _dims_of(df: pd.DataFrame, name: str) -> set[str]:
-    """The dimensions a coordinate lies along in any row."""
-    stated = df.get(f"_{name}_dims", pd.Series(dtype=object)).dropna().unique()
-    return {x for dims in stated for x in dims.split(",")}
-
-
-def _countable_residuals(df: pd.DataFrame, residuals) -> tuple[tuple, set[str]]:
-    """
-    The ranges whose ends the rows can tell, and the coordinates with others.
-
-    Positions and relative bounds count from what an earlier selection by
-    label left along the dimension, which only the patch can say.
-    """
-    cut, uncounted, out = set(), set(), []
-    for residual in residuals:
-        by_label, ranges = split_labels((residual,))
-        for coords, samples, relative in ranges:
-            if samples or relative:
-                lost = {x for x in coords if cut & _dims_of(df, x)}
-                uncounted |= lost
-                coords = {x: y for x, y in coords.items() if x not in lost}
-            if coords:
-                out.append((coords, samples, relative))
-        for name in (x for coords, _, _ in by_label for x in coords):
-            cut |= _dims_of(df, name)
-    return tuple(out), uncounted
-
-
 def _source_envelopes(df: pd.DataFrame, residuals) -> dict[str, pd.Series]:
     """
     Each hintable coordinate's envelope, before any selection trims it.
@@ -935,10 +904,8 @@ def _source_envelopes(df: pd.DataFrame, residuals) -> dict[str, pd.Series]:
     so the untrimmed values are kept aside here while they are still
     true. Relative selections keep them too, as planning's sample grid.
     """
-    _, uncounted = _countable_residuals(df, residuals)
-    _, residuals = split_labels(residuals)
     names = _hintable_names(residuals) | {x for c, _, r in residuals if r for x in c}
-    if not (names := names - uncounted):
+    if not names:
         return {}
     # A coordinate riding a dimension is trimmed by a selection on that
     # dimension, and the reverse; the envelopes follow that only as a
@@ -997,7 +964,8 @@ class PatchCatalog:
         self._syncer = syncer
         self._queries = tuple(queries)
         self._residuals = tuple(residuals)
-        self._by_label, self.range_residuals = split_labels(self._residuals)
+        # those the envelopes can follow
+        self._ranges = without_labels(self._residuals)
         # presentation specs (D2): an order override ("attr"|"coord",
         # name, ascending) and/or an ordered patch-id membership
         self._order = order
@@ -1014,8 +982,6 @@ class PatchCatalog:
         self._load_cache = _RevisionCache()
         self._item_read_revision = -1
         self._live_cache = _RevisionCache()
-        # whether labels cut some row (see `residuals`)
-        self._cutting = _RevisionCache()
         # Source records for rebuilding an in-memory backend (set by
         # __getstate__ so pickled catalogs survive losing the connection).
         self._rebuild_records: tuple = ()
@@ -1360,7 +1326,7 @@ class PatchCatalog:
         interleaved multi-patch file — so ordinary archives keep
         record-grain transfer and its same-source deduplication.
         """
-        if self.residuals or self._order is not None:
+        if self._residuals or self._order is not None:
             return True
         if self._default_order is None:
             return False
@@ -1380,31 +1346,14 @@ class PatchCatalog:
 
         Each is a ``(coords, samples, relative)`` tuple: the coordinate
         selectors SQL could not answer exactly, whether they index samples,
-        and whether their bounds are relative to each patch. Selections by
-        label are left out where none of them cuts a row, so a view of whole
-        patches is just those patches; telling that realizes the relation.
+        and whether their bounds are relative to each patch. Labels which
+        leave every row whole are left out, which realizes the relation.
         """
-        return self._residuals if self.cuts_labels else self.range_residuals
-
-    @property
-    def cuts_labels(self) -> bool:
-        """Whether a selection by label takes samples from some row."""
-        if not self._by_label:
-            return False
-        with self._revision.lock:
-            if self._cutting.get(self._revision.value) is None:
-                self._load_df()
-            return self._cutting.get(self._revision.value)
-
-    @property
-    def label_names(self) -> set[str]:
-        """The coordinates of which labels are selected."""
-        return {x for coords, _, _ in self._by_label for x in coords}
-
-    @property
-    def files(self) -> dict:
-        """Where to keep the files read for their coordinates, which labels share."""
-        return self._revision.files if self._by_label else {}
+        if self._ranges is self._residuals or label_cuts(
+            self._load_df(), self._residuals
+        ):
+            return self._residuals
+        return self._ranges
 
     @property
     def syncer(self):
@@ -1501,8 +1450,6 @@ class PatchCatalog:
             self._df_cache.clear()
             self._load_cache.clear()
             self._live_cache.clear()
-            self._cutting.clear()
-            self._revision.files.clear()
 
     def _cold_live_values(self) -> tuple | None:
         """
@@ -1583,10 +1530,7 @@ class PatchCatalog:
         )
         labels = [k for k, v in query.coords.items() if as_labels(v) is not None]
         if labels and (samples or relative):
-            msg = (
-                f"Coordinates {labels} are selected by label, which takes "
-                "neither samples nor relative."
-            )
+            msg = f"samples=True and relative=True can't select {labels} by label."
             raise InvalidSpoolQueryError(msg)
         if samples:
             if query.attrs:
@@ -1686,32 +1630,21 @@ class PatchCatalog:
                     if str(c).startswith("_") and str(c).endswith(_SOURCE_SUFFIX)
                 ]
             )
-            cuts = self._label_cuts(df) if self._by_label else None
-            df = df[cuts.kept[cuts.groups]] if cuts else df
-            if sources := _source_envelopes(df, self._residuals):
+            check_positions(df, self._residuals)
+            if sources := _source_envelopes(df, self._ranges):
                 df = df.assign(**sources)
             # Circular import: chunk planning also uses the catalog.
             from dascore.utils._chunk_plan import (  # noqa: PLC0415
-                join_replayed,
                 patch_local_adjusted_envelopes,
             )
 
-            args = dict(drop_empty=False, riders=riders)
-            ranges, uncounted = _countable_residuals(df, self._residuals)
-            if uncounted and cuts:
-                # a row no label cuts counts as before
-                cut = cuts.groups[df.index].map(lambda x: bool(cuts.left[x]))
-                parts = ((df[~cut], self.range_residuals), (df[cut], ranges))
-                parts = [patch_local_adjusted_envelopes(*x, **args) for x in parts]
-                df = join_replayed(parts, df)
-            else:
-                df = patch_local_adjusted_envelopes(df, self.range_residuals, **args)
-            df = self._clipped_to_runs(df)
-            df = with_label_cuts(df, cuts) if cuts else df
-            df = _forget_what_a_trim_invalidates(df, self.range_residuals)
-            # only judging labels needs their number
-            counts = [x for x in df if str(x)[0] == "_" and str(x).endswith("_count")]
-            df = df.drop(columns=counts).reset_index(drop=True)
+            df = patch_local_adjusted_envelopes(
+                df, self._ranges, drop_empty=False, riders=riders
+            )
+            df = with_label_cuts(self._clipped_to_runs(df), self._residuals)
+            df = _forget_what_a_trim_invalidates(df, self._ranges).reset_index(
+                drop=True
+            )
             # after every step which drops rows, so it follows the rows kept
             df = _without_unstated_attrs(df, self.backend)
             # the index drops blanks, so a stamp's column may be partial or absent
@@ -1721,49 +1654,13 @@ class PatchCatalog:
                 df[name] = filled.astype(dtype)
             # Re-read the revision: bootstrapping the backend above can
             # bump it, and this frame reflects the state after that.
-            cutting = bool(cuts and cuts.lost)
-            self._cutting.set(cutting, self._revision.value)
             return cache.set(df, self._revision.value)
-
-    def _label_cuts(self, df: pd.DataFrame) -> LabelCuts:
-        """What selections by label keep of the rows, read where none can tell."""
-        known = len(self.files)
-        cuts = label_cuts(df, self._residuals, self.resolver, self.files)
-        if count := len(self.files) - known:
-            names = ", ".join(map(repr, sorted(self.label_names)))
-            msg = (
-                f"Selecting {names} read the labels of {count} file(s), "
-                "since the index holds only the smallest and largest label of each "
-                "patch, in text order."
-            )
-            warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
-        return cuts
-
-    def _labels_may_empty(self) -> bool:
-        """
-        Whether labels may leave a row SQL kept holding no sample.
-
-        The index can't tell labels it doesn't hold, nor which samples two
-        selections along one dimension share.
-        """
-        chosen = [(k, v) for coords, _, _ in self._by_label for k, v in coords.items()]
-        names = [x for coords, _, _ in self._residuals for x in coords]
-        if chosen and len(names) > 1:
-            dims = self.backend.coord_spans()
-            count = Counter(y for x in names for y in dims[x])
-            if any(count[y] > 1 for x, _ in chosen for y in dims[x]):
-                return True
-        undecided = (Query(coords={k: UndecidedLabels(v)}) for k, v in chosen)
-        return any(
-            self.backend.count([*self._queries, x], patch_rows=self._ids)
-            for x in undecided
-        )
 
     def _trimmed_names(self) -> set[str]:
         """The coordinates a value range trims, which may end in a hole."""
         return {
             name
-            for coords, samples, relative in self.range_residuals
+            for coords, samples, relative in self._ranges
             if not (samples or relative)
             for name in coords
         }
@@ -1805,7 +1702,7 @@ class PatchCatalog:
         another's dimension in any patch may share one.
         """
         ranges: dict[str, list] = {}
-        for coords, samples, relative in self.range_residuals:
+        for coords, samples, relative in self._ranges:
             for name, value in () if samples or relative else coords.items():
                 ranges.setdefault(name, []).append(value)
         if len(ranges) > 1 and set(ranges) & self.backend.associated_coord_names():
@@ -1840,7 +1737,7 @@ class PatchCatalog:
     def _drops_sql_rows(self) -> bool:
         """Whether the relation can drop rows SQL kept, so positions need it."""
         relative = any(rel and not samples for _, samples, rel in self._residuals)
-        return relative or self._labels_may_empty() or self._ranges_may_empty()
+        return relative or self._ranges_may_empty()
 
     def _requires_full_relation(self) -> bool:
         """Keep exact positional filtering for regex and complex coordinate trims."""
@@ -1850,7 +1747,7 @@ class PatchCatalog:
             for value in query.attrs.values()
         ):
             return True
-        for coords, samples, relative in self.range_residuals:
+        for coords, samples, relative in self._residuals:
             if (
                 samples
                 or relative
@@ -1860,11 +1757,7 @@ class PatchCatalog:
                 )
             ):
                 return True
-        return (
-            self._runs_may_trim()
-            or self._labels_may_empty()
-            or self._ranges_may_empty()
-        )
+        return self._runs_may_trim() or self._ranges_may_empty()
 
     def __len__(self) -> int:
         with self._revision.lock:
@@ -1886,12 +1779,8 @@ class PatchCatalog:
                 elif patch_local:
                     return len(self._load_df())
             # A range landing in a hole, or holding no sample, drops a row SQL
-            # kept, and so do labels none of which a patch holds.
-            if (
-                self._runs_may_trim()
-                or self._labels_may_empty()
-                or self._ranges_may_empty()
-            ):
+            # kept.
+            if self._runs_may_trim() or self._ranges_may_empty():
                 return len(self._load_df())
             # Otherwise SQL candidacy already accounts for every drop, so the
             # count matches len(to_df()) without projecting or pivoting.
@@ -1988,10 +1877,10 @@ class PatchCatalog:
         # Only a file read gets narrower; data in memory or from a plan
         # keeps the selection it was given.
         if is_memory_uri(path) or any(path.startswith(p) for p in plans):
-            return self.residuals, self.residuals
-        names = _hintable_names(self.residuals)
+            return self._residuals, self._residuals
+        names = _hintable_names(self._residuals)
         hints, exact = [], []
-        for coords, samples, relative in self.residuals:
+        for coords, samples, relative in self._residuals:
             hint, values = {}, {}
             for name in set(coords) & names if samples else ():
                 envelope = row.get(_source_column(name))
@@ -2015,7 +1904,7 @@ class PatchCatalog:
 
     def _source_coords(self, row: Mapping, names: set[str]) -> dict:
         """Rebuild each hintable coordinate as the row had it untrimmed."""
-        once = Counter(name for coords, _, _ in self.residuals for name in coords)
+        once = Counter(name for coords, _, _ in self._residuals for name in coords)
         out = {}
         for name in names:
             envelope = row.get(_source_column(name))

@@ -78,6 +78,7 @@ from dascore.io._index.schema import (
     quote,
 )
 from dascore.units import convert_units
+from dascore.utils._text_labels import may_hold_label
 from dascore.utils.identity import hive_data_id
 
 # Structural columns whose ns-integer storage maps to pandas time types.
@@ -213,6 +214,9 @@ class SQLiteIndexBackend:
         self._con.execute("PRAGMA foreign_keys = ON")
         self._con.execute("PRAGMA busy_timeout = 30000")
         self._con.create_function("hive_data_id", 2, hive_data_id, deterministic=True)
+        self._con.create_function(
+            "may_hold_label", 3, may_hold_label, deterministic=True
+        )
         # A read-only index refuses every write, schema creation included.
         if read_only:
             self._con.execute("PRAGMA query_only = ON")
@@ -578,14 +582,6 @@ class SQLiteIndexBackend:
         with self._lock:
             sql = "SELECT max_time_span FROM meta_data"
             return self._con.execute(sql).fetchone()[0]
-
-    def _text_defs(self) -> list[tuple]:
-        """Each text definition's row, smallest and largest label, and length."""
-        sql = "SELECT coord_row, min_str, max_str, length FROM coord_defs "
-        sql += "WHERE value_kind = 'str'"
-        return self._cached(
-            ("text_defs",), lambda: [tuple(x) for x in self._con.execute(sql)]
-        )
 
     def _attr_meta(self) -> pd.DataFrame:
         # a frame of its own, copied under the lock: a shared frame is not
@@ -1133,7 +1129,6 @@ class SQLiteIndexBackend:
                 order_by=order_by,
                 patch_rows=patch_rows,
                 time_span=self._time_span(),
-                texts=self._text_defs,
             )
             df = self._fetch_df(sql, params)
         df, attr_columns = self._flatten(df, attr_meta)
@@ -1169,7 +1164,6 @@ class SQLiteIndexBackend:
                 patch_rows=patch_rows,
                 ids_only=True,
                 time_span=self._time_span(),
-                texts=self._text_defs,
             )
             if not residuals:
                 if limit is not None or offset:
@@ -1195,7 +1189,6 @@ class SQLiteIndexBackend:
                 count=True,
                 patch_rows=patch_rows,
                 time_span=self._time_span(),
-                texts=self._text_defs,
             )
             if not residuals:  # one integer: no frame needed
                 return int(self._con.execute(sql, _adapt(params)).fetchone()[0])
@@ -1472,7 +1465,7 @@ class SQLiteIndexBackend:
             "cd.value_kind, pc.dtype, cd.is_relative, cd.units, cd.is_exact, "
             "cd.min_float, cd.max_float, cd.step_float, "
             "cd.min_int, cd.max_int, cd.step_int, cd.min_str, cd.max_str, "
-            "cd.direction, cd.length FROM patch_coords pc "
+            "cd.direction FROM patch_coords pc "
             "JOIN coord_defs cd ON cd.coord_row = pc.coord_row"
         )
         most = len(ids) * 4 >= self._patch_count()
@@ -1538,10 +1531,6 @@ class SQLiteIndexBackend:
             stated = out["patch_row"].map(units).astype(object)
             out[f"_{name}_units"] = stated.where(stated.notna(), None)
             kinds = set(group["value_kind"])
-            if "str" in kinds:  # with the ends, it often tells the labels
-                counts = group["length"].to_numpy(float, na_value=np.nan)
-                counts = dict(zip(pids, counts))
-                out[f"_{name}_count"] = out["patch_row"].map(counts)
             # the patch rows state the ends of an absolute time...
             if name == "time":
                 # ...but relative-time and numeric-time patches leave them
@@ -1794,23 +1783,16 @@ class SQLiteIndexBackend:
 
     def coord_dims_map(self) -> dict[str, str]:
         """Return each coord name's dims string (first observed wins)."""
-        out: dict[str, str] = {}
-        for name, dims in self._coord_dims():
-            out.setdefault(name, dims)
-        return out
+        return dict(self._cached(("coord_dims_map",), self._coord_dims_map))
 
-    def coord_spans(self) -> dict[str, set[str]]:
-        """Return every dimension each coord name lies along in some patch."""
-        out: dict[str, set[str]] = {}
-        for name, dims in self._coord_dims():
-            out.setdefault(name, set()).update(x for x in dims.split(",") if x)
-        return out
-
-    def _coord_dims(self) -> list[tuple[str, str]]:
-        """Return each distinct pair of a coord name and its dims (cached)."""
+    def _coord_dims_map(self) -> dict[str, str]:
         # `+` as in associated_coord_names: one table scan
-        sql = "SELECT DISTINCT +coord_name, coord_dims FROM patch_coords"
-        return self._cached(("coord_dims",), lambda: list(self._con.execute(sql)))
+        sql = "SELECT DISTINCT +coord_name AS coord_name, coord_dims FROM patch_coords"
+        df = self._fetch_df(sql)
+        out: dict[str, str] = {}
+        for name, dims in zip(df["coord_name"], df["coord_dims"]):
+            out.setdefault(str(name), str(dims))
+        return out
 
 
 # The definitions holding several runs, which a partial index lists.

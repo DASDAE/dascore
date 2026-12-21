@@ -122,14 +122,18 @@ def file_source_coords(resolver, row, files=None, scan=True):
                 progress=None,
                 snap=snap,
             )
-        # The index stores no key for most sources of one patch.
-        alone = {"": payloads[0].coords} if len(payloads) == 1 else {}
-        files[key] = alone | {
-            str(payload._source.key): payload.coords
+        by_key = {
+            str(payload._source.key): payload
             for payload in payloads
             if payload._source is not None
         }
-    return files[key].get(str(row.get("source_patch_key") or ""))
+        files[key] = (payloads, by_key)
+    payloads, by_key = files[key]
+    source_key = str(row.get("source_patch_key") or "")
+    # The index stores no key for most sources of one patch.
+    alone = payloads[0] if not source_key and len(payloads) == 1 else None
+    payload = by_key.get(source_key, alone)
+    return None if payload is None else payload.coords
 
 
 def _select_manager(coords, residuals):
@@ -247,9 +251,7 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
         for dim in [x for x in planned if x in coords.coord_map]:
             native = coords.coord_map[dim].units
             unit = member.get(f"_{dim}_units") if dim == plan.dim else None
-            # no range cuts a text dimension
-            text = isinstance(member.get(f"{dim}_min"), str)
-            if member.get("_modified") and not text:
+            if member.get("_modified"):
                 low, high = member.get(f"{dim}_min"), member.get(f"{dim}_max")
                 if native is not None and unit is not None and not pd.isnull(unit):
                     if str(native) != str(unit):

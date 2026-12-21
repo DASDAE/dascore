@@ -4,10 +4,9 @@ State the coordinates a view's selections cut as its patches load them.
 A selection waits until a patch loads, so a view's rows keep the identities
 of their sources' coordinates, which say nothing of the samples kept. Plans
 group patches by those identities, so planning restates the cut ones here,
-and a view groups its patches as it would the patches it loads. A coordinate
-comes from its patch in memory, from the index where its identity confirms what
-the index rebuilds, or from labels read already. No file is read but where
-labels were selected, one for all patches of the same coordinates.
+and a view groups its patches as it would the patches it loads. No file is
+read: a coordinate comes from its patch in memory, from the index where its
+identity confirms what the index rebuilds, or from labels read already.
 """
 
 from __future__ import annotations
@@ -21,7 +20,6 @@ from dascore.core.coordmanager import get_coord_manager
 from dascore.exceptions import DASCoreError
 from dascore.io._index.catalog import _residual_cuts_unmarked_rows
 from dascore.utils._chunk_plan import (
-    CUT_KEY,
     _alike,
     _forget,
     _held_coord,
@@ -69,8 +67,7 @@ def with_cut_coords(
     if not catalog.residuals or working.empty:
         return base, working
     ids = working[key].to_numpy()
-    files = {} if files is None else files
-    cuts = _Cuts(working, dim, catalog, ids, read or {}, files)
+    cuts = _Cuts(working, dim, catalog, ids, read or {}, files or {})
     axes = sorted(cuts.axes() - {dim})
     for axis in axes:
         cuts.restate(axis)
@@ -113,7 +110,7 @@ class _Cuts:
 
     def __init__(self, rows, dim, catalog, ids, read, files):
         self.rows, self.dim, self.catalog, self.ids = rows, dim, catalog, ids
-        self.read, self.files, self.scan = read, files, False
+        self.read, self.files = read, files
         self.residuals = catalog.residuals
         # every coordinate the rows identify, and where each row holds it
         self.names = [x for x in _identified_coords(rows) if f"_{x}_dims" in rows]
@@ -124,8 +121,7 @@ class _Cuts:
         self.selected = [x for x in self.names if x in named]
         # the rows a selection may cut; samples do not mark the rows they cut
         self.cut = np.ones(len(rows), dtype=bool)
-        unmarked = _residual_cuts_unmarked_rows(catalog.range_residuals)
-        if "_modified" in rows and not unmarked:
+        if "_modified" in rows and not _residual_cuts_unmarked_rows(self.residuals):
             self.cut = rows["_modified"].fillna(False).to_numpy(dtype=bool)
         # each coordinate's restated columns, and the rows riders are unknown in
         self.columns: dict[str, dict[str, np.ndarray]] = {}
@@ -152,10 +148,6 @@ class _Cuts:
         unsure = np.any([pd.isnull(x) for x in keys], axis=0)
         codes, firsts = _alike([*keys, np.where(unsure, rows, -1)])
         firsts = rows[firsts]
-        # only the files tell which labels are left, where several may be equal
-        whole = np.unique(self.keys[axis][on[axis] & ~self.cut].astype(str))
-        by_label = self.catalog.label_names.intersection(chosen)
-        self.scan = bool(by_label) and len(firsts) + len(whole) > 1
         stored, loads = self._stored(firsts), []
         for row in firsts:
             names = [x for x in on if on[x][row]]
@@ -223,7 +215,7 @@ class _Cuts:
             coords = {x: _indexed_coord(stored, x, self.keys[x][row]) for x in names}
             coords = {x: y for x, y in coords.items() if y is not None}
         if not needed <= set(coords):
-            manager = _source_manager(resolver, stored, self.files, scan=self.scan)
+            manager = _source_manager(resolver, stored, self.files, scan=False)
             held = {} if manager is None else manager.coord_map
             coords = {x: held[x] for x in names if x in held}
         return coords if needed <= set(coords) else {}
@@ -255,7 +247,7 @@ class _Cuts:
                 ends = [str(self.rows[f"{name}_{x}"].iloc[row]) for x in ("min", "max")]
                 stated = self.keys[name][row]
                 parts += ends if pd.isnull(stated) else [stated]
-        return f"{CUT_KEY}{'|'.join(parts)}"
+        return f"cut:{'|'.join(parts)}"
 
     def _set(self, name, column, rows, which, values) -> None:
         """Set each of ``rows`` of a column of ``name`` to the value it is told."""
