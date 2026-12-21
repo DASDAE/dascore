@@ -157,7 +157,7 @@ from dascore.utils._explicit_ranges import (
     looks_explicit,
 )
 from dascore.utils._shared_snap import shared_snap
-from dascore.utils._text_labels import as_labels
+from dascore.utils._text_labels import as_labels, label_cuts
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
@@ -877,8 +877,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Reads the labels of each named coordinate (by default, each of
         `unresolved_coords`) for the
         rows which state its range unknown, from their sources and without
-        their data, warning how many files it read. Returns this spool
-        where no row states one unknown.
+        their data, warning how many files it read. Leaves out the patches a
+        selection left without samples, if it reads any of these. Returns
+        this spool where no row states one unknown.
 
         Parameters
         ----------
@@ -902,15 +903,21 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             raise CoordError(msg)
         df = self._df.reset_index(drop=True)
         files, read = {}, {}
-        for name in names or self.unresolved_coords:
-            for index in np.flatnonzero(unknown_riders(df, name)):
+        lost = [(x, unknown_riders(df, x)) for x in names or self.unresolved_coords]
+        # a dimension labels cut states what it held before
+        for dims, rows in label_cuts(df, self._catalog.residuals).items():
+            lost += [(x, rows) for x in dims.split(",")]
+        for name, rows in lost:
+            for index in np.flatnonzero(rows):
                 row = df.iloc[index].to_dict()
                 if (coord := self._read_coord(row, name, None, files)) is not None:
                     read.setdefault(int(index), {})[name] = coord
         if not read:
             return self
         _warn_read({x for y in read.values() for x in y}, files)
-        return self._new_from_catalog(self._materialize_lossy(snapped=read))
+        out = self._new_from_catalog(self._materialize_lossy(snapped=read))
+        kept = [all(map(len, read.get(x, {}).values())) for x in range(len(df))]
+        return out if all(kept) else out[np.array(kept)]
 
     def get_unread_sources(self) -> list[Path | UPath]:
         """

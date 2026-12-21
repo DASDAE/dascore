@@ -72,6 +72,7 @@ from dascore.utils._text_labels import (
     as_labels,
     check_positions,
     label_cuts,
+    label_names,
     with_label_cuts,
     without_labels,
 )
@@ -203,7 +204,10 @@ def apply_exact_residuals(patch: dc.Patch, residuals) -> dc.Patch:
     do, and nothing to record: the reader already gave the loaded patch
     the id of the window it read.
     """
+    by_label = label_names(residuals)
     for coords, samples, relative in residuals:
+        if by_label and not patch.size:  # nothing is left to cut
+            break
         coord_map = patch.coords.coord_map
         usable = {
             k: express_range_for_coord(v, coord_map[k])
