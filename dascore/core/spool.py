@@ -157,7 +157,7 @@ from dascore.utils._explicit_ranges import (
     looks_explicit,
 )
 from dascore.utils._shared_snap import shared_snap
-from dascore.utils._text_labels import as_labels, label_cuts, label_names
+from dascore.utils._text_labels import as_labels, label_cuts
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
@@ -1378,6 +1378,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             [`Spool.cut`](`dascore.Spool.cut`) joins each row's pieces.
             Array ranges do not support ``samples=True`` or
             ``relative=True``. Attribute selectors retain their usual meaning.
+            A text coordinate takes a label, a list or array of labels, a
+            glob, or a compiled pattern, as `Patch.select` does. A patch
+            holding several labels, none of them selected, may count in the
+            spool and load empty.
 
         Notes
         -----
@@ -1635,8 +1639,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             msg = (
                 f"{sorted(coords)} name coordinates of the patches "
                 "themselves, which unselect cannot take: removing a range "
-                "means cutting every patch into the pieces outside it "
-                "rather than choosing between patches. Select the ranges "
+                "or labels means cutting every patch into the pieces left "
+                "rather than choosing between patches. Select what "
                 "to keep instead, or use Patch.unselect on each patch. The "
                 "coordinates an inventory defines along the fiber are "
                 "different -- removing one of those chooses channels."
@@ -2704,8 +2708,14 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         into a derived catalog (tables only — no patch data is loaded);
         `PatchCatalog.transfer_is_lossy` is what knows which those are.
         """
+        self = self._with_labels_cut()
         catalog = self._catalog
         return self._materialize_lossy() if catalog.transfer_is_lossy() else catalog
+
+    def _with_labels_cut(self) -> Self:
+        """The spool, with what labels cut read, for a derived catalog to state."""
+        cuts = label_cuts(self._df, self._catalog.residuals)
+        return self.load_coords() if cuts else self
 
     def _materialize_lossy(
         self, stamp=None, dtypes=None, snapped=None, held=None, **merge
@@ -3519,6 +3529,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> moved = starts[1] - starts[0]
         >>> assert moved.abs().max() == np.timedelta64(3, "ms")
         """
+        self = self._with_labels_cut()
         kwargs = dict(step=step, max_shift=max_shift)
         if shared is not False:
             if len(coords) != 1 or reverse:
@@ -3573,9 +3584,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         if residuals:
             cut = catalog.backend.query(patch_rows=list(sources))
             sources = {x["_patch_row"]: x for x in cut.to_dict("records")}
-        # only its source tells what labels, or a coordinate riding a dimension, cut
+        # only its source tells what a coordinate riding a dimension cuts
         every = {x for row in dims.unique() for x in row.split(",")}
-        rides = label_names(residuals) or any(set(x) - every for x, _, _ in residuals)
+        rides = any(set(x) - every for x, _, _ in residuals)
         kind = _kind_codes(rows, _resolve_group_attrs(None, rows.columns))
         coords, kinds, names = {}, {}, {}
         for index, key in enumerate(rows["_patch_row"]):
@@ -3589,10 +3600,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             else:
                 read = None if rides else dim
                 manager = _source_manager(catalog.resolver, row, files, read)
-            manager = _select_manager(manager, residuals)
-            if 0 in manager.shape:
+            coord = _select_manager(manager, residuals).coord_map[dim]
+            if not len(coord):
                 continue
-            coords[index] = coord = manager.coord_map[dim]
+            coords[index] = coord
             units = (f"_{x}_units" for x in dims[index].split(","))
             units = [str(row.get(x) or "") for x in ("data_units", *units)]
             kinds[index] = (kind[index], dims[index], str(coord.units), *units)
