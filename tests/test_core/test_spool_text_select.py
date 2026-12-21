@@ -14,7 +14,8 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import InvalidSpoolQueryError, ParameterError
+from dascore.exceptions import InvalidSpoolQueryError
+from dascore.utils._text_labels import may_hold_label
 from dascore.utils.misc import suppress_warnings
 from dascore.warnings import DASCoreWarning
 
@@ -129,6 +130,10 @@ class TestLoads:
         out = dc.spool(patch).select(channel=query)
         assert len(out) == bool(patch.select(channel=query).size)
 
+    def test_no_last_label(self):
+        """A coordinate which states no last label is left to its patch."""
+        assert may_hold_label('"HHZ"', "HHE", None)
+
     def test_order(self, spool, patches):
         """Selections apply in the order made, also to a patch one emptied."""
         steps = ({"channel": "HHN"}, {"depth": (2, 9)}, {"station": "B", "x": (0, 2)})
@@ -138,6 +143,22 @@ class TestLoads:
                 out = out.select(**step)
             expected = [x.select(**step) for x in expected if x.size]
         assert _held(out) == _held(expected) != []
+
+    def test_after_a_range(self):
+        """Nor does a range which emptied a patch as it loaded."""
+        uneven = _traces("A.HHE", "A.HHZ", "B.HHZ", x=[0, 1, 4])
+        patches = [uneven, _traces("A.HHE", "B.HHZ", t0=4, x=[2, 3])]
+        out = dc.spool(patches).select(channel="HHZ", x=(2, 3))
+        out = out.select(station="B", x=(0, 5))
+        expected = _held([patches[1].select(channel="HHZ")])
+        assert _held(out) == _held(out.concatenate(time=None)) == expected
+
+    def test_plan_again(self):
+        """Joining the windows of a plan anew keeps the cut."""
+        patches = [_traces("A.HHE", "A.HHZ", "B.HHZ", t0=x) for x in (0, 4)]
+        parts = dc.spool(patches).chunk(time=2).select(name="A.HHZ")
+        (out,) = parts.chunk(time=None)
+        assert out.shape == (1, 8) and out.get_array("name").tolist() == ["A.HHZ"]
 
     def test_views(self, spool):
         """Plans and windows of a spool are cut by their labels too."""
@@ -281,5 +302,5 @@ class TestRefused:
 
     def test_unselect(self, spool):
         """Removing labels would cut the patches."""
-        with pytest.raises((InvalidSpoolQueryError, ParameterError), match="or labels"):
+        with pytest.raises(InvalidSpoolQueryError, match="or labels"):
             spool.unselect(channel="HHZ")

@@ -49,7 +49,7 @@ def without_labels(residuals) -> tuple:
 def label_query(labels: str | list[str] | re.Pattern) -> str:
     """The labels or pattern as `may_hold_label` takes them."""
     if isinstance(labels, re.Pattern):
-        labels = {"pattern": labels.pattern, "flags": labels.flags}
+        return json.dumps({"pattern": labels.pattern, "flags": labels.flags})
     return json.dumps(labels)
 
 
@@ -68,14 +68,14 @@ def _tests(query: str) -> tuple[Callable, Callable]:
     return names.__contains__, lambda low, high: any(low <= x <= high for x in names)
 
 
-def may_hold_label(query: str, low: str | None, high: str | None) -> bool:
+def may_hold_label(query: str, low: str, high: str | None) -> bool:
     """
     Whether a coordinate from ``low`` to ``high`` may hold a selected label.
 
     The index's queries call it. It is exact where the ends are equal, and
-    true where they are unknown.
+    true where the last is unknown.
     """
-    if low is None:
+    if high is None:
         return True
     matches, near = _tests(query)
     return bool(matches(low) if low == high else near(low, high))

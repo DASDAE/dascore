@@ -917,7 +917,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         _warn_read({x for y in read.values() for x in y}, files)
         out = self._new_from_catalog(self._materialize_lossy(snapped=read))
         kept = [all(map(len, read.get(x, {}).values())) for x in range(len(df))]
-        return out if all(kept) else out[np.array(kept)]
+        return out if all(kept) else out[np.array(kept)]  # ty: ignore[invalid-return-type]
 
     def get_unread_sources(self) -> list[Path | UPath]:
         """
