@@ -257,7 +257,8 @@ class Interpolate(PatchProcessor):
         if np.asarray(samples_num).dtype.kind not in "biufc":
             # Text or objects: let scipy refuse them, as it did unplanned.
             _interp(coord_num, coord_num, samples_num, 0, self.kind)
-        coord_new = dc.core.get_coord(data=samples, snap=True)
+        units = cm.coord_map[dim].units
+        coord_new = dc.core.get_coord(data=samples, snap=True, units=units)
         # evaluated at the labels the samples become, which the released
         # snap may move
         samples_num = to_int(coord_new.values)
@@ -390,7 +391,8 @@ class Resample(PatchProcessor):
         cm = meta.coords.drop_associated(dim, "Resampling")
         # The dtype scipy's FFT computes in, at least single precision.
         dtype = _float_dtype(meta.dtype, np.float32)
-        out = meta.new(coords=cm._update_grid(dim, **{dim: new_coord}), dtype=dtype)
+        new = dc.core.get_coord(data=new_coord, units=coord.units)
+        out = meta.new(coords=cm._update_grid(dim, **{dim: new}), dtype=dtype)
         plan = {"axis": axis, "num": num, "coord": None, "samples": None}
         # Interpolate if new sampling rate is not very close to desired sampling rate.
         if not self.samples and not np.isclose(new_len, num):
