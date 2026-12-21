@@ -282,7 +282,8 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
             merge_dim = recovered[0].dim_map[plan.dim][0]
             _, kwargs = _split_coord_merge_kwargs(plan.merge_kwargs)
             coords = _get_merged_coord(merge_dim, recovered, warn=False, **kwargs)
-    coords = pa.on_stretch_grid(coords, plan.dim, rows[0])
+    dim = plan.merge_kwargs.get("shared", plan.dim)  # the one a shared snap moved
+    coords = pa.on_stretch_grid(coords, dim, rows[0])
     if (snap := plan.merge_kwargs.get("snap")) is not None:  # as the patch loads
         names = [x for x in snap[0] or coords.dims if x in coords.dims]
         with suppress_warnings(UserWarning):  # warned as it loads

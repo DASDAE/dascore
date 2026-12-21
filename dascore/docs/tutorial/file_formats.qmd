@@ -83,7 +83,7 @@ DASCore reads, but does not write, NetCDF files in the XDAS layout. Each signal,
 
 MiniSEED, SAC and seismic ASDF files read as `(seed_id, time)` patches with one row per trace. The label of a row is its network, station, location and channel codes, such as `UU.AR.01.HHZ`, with blank codes left blank (`UU.AR..HHZ`). Each code is also a coordinate along `seed_id` (`network`, `station`, `location`, `channel`), as is `source_id`, the identifier the file states. Traces of one file share a patch where their network, location, channel, times and rate agree; SAC files hold one trace each.
 
-Since the labels tell traces apart, `chunk` joins the files of each trace and never mixes two. `concatenate` then stacks the traces whose times agree, whatever their station or channel, so HHZ and HNZ share a patch:
+Since the labels tell traces apart, `chunk` joins the files of each trace and never mixes two. `concatenate` then stacks the traces whose times agree, whatever their station or channel, so HHZ and HNZ share a patch (traces started at different fractions of a sample [go on one grid first](spool.qmd#patches-started-at-different-fractions-of-a-sample)):
 
 ```python
 spool = dc.spool("path/to/seismic/files")

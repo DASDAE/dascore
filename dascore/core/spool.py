@@ -114,6 +114,7 @@ from dascore.utils._chunk_plan import (
     _drop_emptied,
     _drop_patch_local_empty,
     _ensure_patch_row,
+    _kind_codes,
     _narrow,
     _precision,
     _resolve_group_attrs,
@@ -148,11 +149,14 @@ from dascore.utils._display import (
 )
 from dascore.utils._explicit_ranges import (
     ExplicitRanges,
+    _one_coordinate,
+    _row_coordinate,
     _select_manager,
     _source_manager,
     explicit_windows,
     looks_explicit,
 )
+from dascore.utils._shared_snap import shared_snap
 from dascore.utils._text_labels import as_labels
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
@@ -2718,7 +2722,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         catalog = self._catalog
         return self._materialize_lossy() if catalog.transfer_is_lossy() else catalog
 
-    def _materialize_lossy(self, stamp=None, dtypes=None, snapped=None, **merge):
+    def _materialize_lossy(
+        self, stamp=None, dtypes=None, snapped=None, held=None, **merge
+    ):
         """
         Bake residual trims and presentation order into a derived catalog.
 
@@ -2727,6 +2733,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         with trimmed envelopes as the output envelopes and the trims
         themselves re-applied at load through the plan resolver. `stamp`
         maps attrs to record on every output, `dtypes` their presented dtypes.
+        `held` is the columns members keep beside their rows'.
         """
         from dascore.io._index.planned import derived_catalog  # noqa: PLC0415
 
@@ -2743,6 +2750,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 "output_id": ids,
                 "_patch_row": working.get("_patch_row", pd.Series(dtype=object)).values,
                 "_modified": False,
+                **(held or {}),
             }
         )
         plan = ChunkPlan(outputs, members, "", None, {})
@@ -3460,32 +3468,98 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         return self._new_from_catalog(catalog)
 
     def snap_coords(
-        self, *coords, reverse: bool = False, step=None, max_shift=None
+        self, *coords, reverse: bool = False, step=None, max_shift=None, shared=False
     ) -> Self:
         """
-        Lazily snap each patch alone, as `Patch.snap_coords` does as it loads.
+        Lazily snap each patch's coordinates, alone or onto one shared grid.
 
-        Takes `Patch.snap_coords`' arguments. Planning reads the coordinate
-        of each patch the index states no step or a descending one for
-        (every patch, given `step` or `reverse`), to state the snapped one,
-        so a `max_shift` it breaks raises here.
+        By default each patch is snapped alone, as `Patch.snap_coords` does,
+        as it loads. Planning reads the coordinate of each patch the index
+        states no step or a descending one for (every patch, given `step` or
+        `reverse`), to state the snapped one, so a `max_shift` it breaks
+        raises here.
+
+        With `shared`, patches which started at different fractions of a step
+        are put on one grid, so that `concatenate` can join them along another
+        dimension. Only labels move: no sample is resampled, dropped or added.
+
+        Parameters
+        ----------
+        *coords
+            As for [`Patch.snap_coords`](`dascore.Patch.snap_coords`); with
+            `shared`, exactly one dimension.
+        reverse
+            As for `Patch.snap_coords`; not with `shared`.
+        step
+            As for `Patch.snap_coords`. With `shared`, the grid's step, which
+            may also be a `fractions.Fraction` (of seconds, for time); by
+            default it is the roundest step any patch of the group states.
+        max_shift
+            If given, raise rather than move any label further than this many
+            steps.
+        shared
+            If True, patches of one kind, with the same dimensions and units
+            and steps within `dascore.config.sampling_group_tolerance`, share a
+            grid, which runs through the first labels of as many of them as
+            possible. Any other value but False is a label the grid runs
+            through instead, inside the data or not; with `step` as well, it
+            puts spools snapped apart on one grid.
+
+        Notes
+        -----
+        With `shared`:
+
+        - Each patch's first label goes to the nearest position of the grid (the
+          earlier of two equally near) and its samples follow one step apart. So
+          a patch on the grid's step moves by up to half a step, and two patches
+          by up to one step against each other. How far each moved is the
+          difference of `time_min` before and after. Where that matters, as it
+          does for correlation or beamforming, put the samples themselves on one
+          grid first with [`Patch.interpolate`](`dascore.Patch.interpolate`).
+        - Patches which are descending, in several segments or without a step
+          raise, as do those whose own step differs from the grid's by more than
+          `dascore.config.max_shift` steps over the patch; the error names each.
+          A patch of one sample takes the grid's step.
 
         Examples
         --------
+        >>> import numpy as np
         >>> import dascore as dc
         >>> spool = dc.spool([dc.get_example_patch("wacky_dim_coords_patch")])
         >>> snapped = spool.snap_coords("time")
         >>> assert snapped[0].get_coord("time").evenly_sampled
+        >>>
+        >>> # Join two nodes, the second started 0.3 samples after the first.
+        >>> patches, step = [], np.timedelta64(10, "ms")
+        >>> for name, late in {"a": 0, "b": 3}.items():
+        ...     start = np.datetime64("2024-01-01", "ns") + np.timedelta64(late, "ms")
+        ...     time = dc.get_coord(start=start, step=step, shape=100)
+        ...     coords = {"node": np.array([name]), "time": time}
+        ...     data = np.random.rand(1, 100)
+        ...     patches.append(dc.Patch(data=data, coords=coords, dims=tuple(coords)))
+        >>> nodes = dc.spool(patches)
+        >>> aligned = nodes.snap_coords("time", shared=True)
+        >>> (patch,) = aligned.concatenate(node=None)
+        >>> assert patch.shape == (2, 100)
+        >>>
+        >>> # How far each patch moved.
+        >>> starts = [x.get_contents()["time_min"] for x in (nodes, aligned)]
+        >>> moved = starts[1] - starts[0]
+        >>> assert moved.abs().max() == np.timedelta64(3, "ms")
         """
+        kwargs = dict(step=step, max_shift=max_shift)
+        if shared is not False:
+            if len(coords) != 1 or reverse:
+                msg = "shared snaps one dimension, given by name, and cannot reverse it"
+                raise ParameterError(f"{msg}.")
+            return self._snap_shared(*coords, shared=shared, **kwargs)
         rows, files = self._df.reset_index(drop=True), self._catalog.files
         resolver, residuals = self._catalog.resolver, self._catalog.residuals
-        kwargs = dict(reverse=reverse, step=step, max_shift=max_shift)
+        kwargs = dict(reverse=reverse, **kwargs)
         dims = rows["dims"].fillna("").astype(str).str.split(",")
         snapped: dict[int, dict] = {}
         for dim in coords or sorted({x for row in dims for x in row if x}):
-            if f"{dim}_step" not in rows:
-                msg = f"Coordinate {dim!r} is not a dimension of this spool."
-                raise CoordError(msg)
+            self._check_dimension(rows, dim)
             # only labels change, and a descending grid, which a snap sorts,
             # unless a step or a reversal is asked for
             steps = rows[f"{dim}_step"]
@@ -3501,6 +3575,71 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                     manager = manager.snap(dim, **kwargs)[0]
                 snapped.setdefault(int(index), {})[dim] = manager.coord_map[dim]
         catalog = self._materialize_lossy(snapped=snapped, snap=(coords, kwargs))
+        return self._new_from_catalog(catalog)
+
+    @staticmethod
+    def _check_dimension(rows: pd.DataFrame, dim: str) -> None:
+        """Raise if no patch of a relation has the dimension."""
+        if f"{dim}_step" not in rows:
+            msg = f"Coordinate {dim!r} is not a dimension of this spool."
+            raise CoordError(msg)
+
+    def _snap_shared(self, dim: str, **kwargs) -> Self:
+        """Put each patch's ``dim`` on its group's grid (see `shared_snap`)."""
+        # Circular import: patch assembly reads files through the I/O framework.
+        from dascore.utils.patch_assembly import (  # noqa: PLC0415
+            coord_at_stored_unit,
+            on_stretch_grid,
+        )
+
+        rows, files = self._df.reset_index(drop=True), {}
+        self._check_dimension(rows, dim)
+        dims = rows["dims"].fillna("").astype(str)
+        catalog, residuals = self._catalog, self._catalog.residuals
+        # a row cut by a selection says less of its grid than its source's does
+        sources = {x["_patch_row"]: x for x in rows.to_dict("records")}
+        if residuals:
+            cut = catalog.backend.query(patch_rows=list(sources))
+            sources = {x["_patch_row"]: x for x in cut.to_dict("records")}
+        # only its source tells what a coordinate riding a dimension cuts
+        every = {x for row in dims.unique() for x in row.split(",")}
+        rides = any(set(x) - every for x, _, _ in residuals)
+        kind = _kind_codes(rows, _resolve_group_attrs(None, rows.columns))
+        coords, kinds, names = {}, {}, {}
+        for index, key in enumerate(rows["_patch_row"]):
+            if dim not in dims[index].split(","):
+                continue
+            row = sources[key]
+            coord = None if rides else _row_coordinate(row, dim)
+            if coord is not None:
+                coord = coord_at_stored_unit(coord, row, dim) or coord
+                manager = _one_coordinate(dim, coord)
+            else:
+                read = None if rides else dim
+                manager = _source_manager(catalog.resolver, row, files, read)
+            coord = _select_manager(manager, residuals).coord_map[dim]
+            if not len(coord):
+                continue
+            coords[index] = coord
+            units = (f"_{x}_units" for x in dims[index].split(","))
+            units = [str(row.get(x) or "") for x in ("data_units", *units)]
+            kinds[index] = (kind[index], dims[index], str(coord.units), *units)
+            path = str(row["source_path"] or "")
+            where = f", in {path}" if path and "://" not in path else ""
+            start = rows[f"{dim}_min"][index]
+            names[index] = f"spool[{index}], from {start}{where}"
+        column = f"_{dim}_stretch"
+        stretches = shared_snap(coords, kinds, names, **kwargs)
+        held = [stretches.get(x) for x in range(len(rows))]
+        snapped = {}
+        for index, coord in coords.items():  # stated as it will load
+            manager = _one_coordinate(dim, coord)
+            manager = on_stretch_grid(manager, dim, {column: held[index]})
+            snapped[index] = {dim: manager.coord_map[dim]}
+        held = pd.Series(held, dtype=object)
+        catalog = self._materialize_lossy(
+            snapped=snapped, held={column: held}, shared=dim
+        )
         return self._new_from_catalog(catalog)
 
     @compose_docstring(experimental=experimental_note)
