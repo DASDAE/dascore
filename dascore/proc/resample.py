@@ -417,8 +417,9 @@ class Resample(PatchProcessor):
         new = dc.core.get_coord(data=new_coord, units=coord.units)
         out = meta.new(coords=cm._update_grid(dim, **{dim: new}), dtype=dtype)
         plan = {"axis": axis, "num": num, "coord": None, "samples": None}
-        # Interpolate if new sampling rate is not very close to desired sampling rate.
-        if not self.samples and not np.isclose(new_len, num):
+        # Interpolate unless the length asked for is within a small part of a
+        # sample of a whole number, however long the record.
+        if not self.samples and abs(new_len - num) > 1e-6:
             labels = out.get_coord(dim)
             new_coord = np.arange(labels[0], labels[-1], new_step)
             interp = Interpolate(kind=self.interp_kind, **{dim: new_coord})
