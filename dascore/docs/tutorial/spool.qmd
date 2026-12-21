@@ -168,6 +168,38 @@ joined = dc.spool([earlier, later]).concatenate(time=None)
 
 Patches that cannot concatenate remain in separate output groups. Values are ordered along the concatenated dimension when it has a step; otherwise spool order is retained. Other coordinates must agree, while coordinates along the concatenated dimension are joined. For conflicting non-coordinate attributes, `conflict=` can raise (the default), drop them, or keep the first value.
 
+## Patches started at different fractions of a sample
+
+Recorders which share a sampling rate seldom start at the same fraction of a sample, so no label of one is a label of another and `concatenate` keeps their patches apart. [`Spool.snap_coords`](`dascore.Spool.snap_coords`) with `shared=True` puts them on one grid first, moving each patch's labels to the nearest positions. The data are left as they are.
+
+```{python}
+start = np.datetime64("2024-01-01", "ns")
+
+
+def make_node(name, late):
+    """Return 10 s of one node at 100 Hz, started some milliseconds late."""
+    first = start + np.timedelta64(late, "ms")
+    time = dc.get_coord(start=first, step=np.timedelta64(10, "ms"), shape=1000)
+    coords = {"node": np.array([name]), "time": time}
+    data = np.random.default_rng(late).random((1, 1000))
+    return dc.Patch(data=data, coords=coords, dims=("node", "time"))
+
+
+nodes = dc.spool([make_node("a", 0), make_node("b", 3), make_node("c", 8)])
+assert len(nodes.concatenate(node=None)) == 3
+
+aligned = nodes.snap_coords("time", shared=True)
+moved = aligned.get_contents()["time_min"] - nodes.get_contents()["time_min"]
+assert moved.abs().max() == np.timedelta64(3, "ms")
+
+# c now starts a sample after the others, so one range is cut from all
+both = (start + np.timedelta64(1, "s"), start + np.timedelta64(9, "s"))
+all_nodes = aligned.select(time=both).concatenate(node=None)[0]
+assert all_nodes.shape == (3, 801)
+```
+
+A patch whose step is the grid's moves by up to half a sample, so two such patches by up to one sample against each other; a patch whose clock drifts a little moves further at its far end, within `dascore.config.max_shift` steps more. Where that matters, as it does for correlation or beamforming, use [`Patch.interpolate`](`dascore.Patch.interpolate`) to put the samples themselves on one grid first. Spools snapped apart, such as one for each day, line up if each is given the same label and step: `snap_coords("time", shared="2024-01-01", step=0.01)`.
+
 # Loading into memory
 
 [`Spool.load`](`dascore.core.spool.Spool.load`) reads every patch and returns a spool of in-memory patches, the way xarray's `load` does. The bytes the arrays take are estimated from the spool contents first and compared with the memory available, so a spool which will not fit raises `InsufficientMemoryError` before anything is read rather than failing part way. A patch whose size cannot be told from its metadata counts nothing. The check needs `psutil`; without it the read goes ahead unchecked.

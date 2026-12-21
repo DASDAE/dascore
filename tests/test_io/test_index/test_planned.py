@@ -9,6 +9,7 @@ import pickle
 import re
 from contextlib import contextmanager
 
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -735,11 +736,11 @@ class TestWindowedReads:
     """
 
     @staticmethod
-    def _part(node, number, dtype="float32", **attrs):
+    def _part(node, number, dtype="float32", late=0, **attrs):
         """Return one of the four parts, of 50 samples, of a node's record."""
         # Odd parts are off the grid by a fraction of a step, so that joining
         # them to the others moves their labels.
-        first = 50 * number + 0.2 * (number % 2)
+        first = 50 * number + 0.2 * (number % 2) + late
         data = np.random.default_rng([node, number]).random((3, 50)) * 100
         patch = dc.Patch(
             data=data.astype(dtype),
@@ -878,6 +879,60 @@ class TestWindowedReads:
         patch = spool.select(time=(_at(10), _at(19)))[0]
         assert not reads
         assert patch.load().data.size == sum(reads) == 30
+
+    @pytest.fixture(scope="class")
+    def late_files(self, tmp_path_factory):
+        """Three nodes in four files each, each started late by its own fraction."""
+        parts = [
+            self._part(node, part, late=late)
+            for node, late in enumerate((0.1, 0.4, 0.55))
+            for part in range(4)
+        ]
+        return self._in_files(parts, tmp_path_factory.mktemp("late_nodes"))
+
+    @staticmethod
+    def _shared_cube(spool):
+        """Return the nodes joined in time, put on one grid, then joined in one."""
+        snapped = spool.chunk(time=None).snap_coords("time", shared=True)
+        return snapped.sort("seed_id").concatenate(seed_id=None)
+
+    @pytest.mark.parametrize("joined", [True, False])
+    @pytest.mark.parametrize(
+        "window", [(10, 20), (10.5, 20.4), (48, 103), (None, 3)], ids=str
+    )
+    def test_shared_snap(self, late_files, reads, window, joined):
+        """A window of nodes put on one grid reads its samples alone."""
+        time = tuple(x if x is None else _at(x) for x in window)
+
+        def derive(spool):
+            snapped = spool.snap_coords("time", shared=True)
+            return (self._shared_cube(spool) if joined else snapped).select(time=time)
+
+        self._assert_windowed(late_files, derive, reads)
+
+    def test_shared_snap_lazy(self, late_files, reads):
+        """So does one of lazy nodes, when it is loaded."""
+        window = (_at(10.5), _at(20.5))
+        (expected,) = self._shared_cube(late_files).select(time=window)
+        reads.clear()
+        (patch,) = self._shared_cube(late_files.set_backend("lazy")).select(time=window)
+        assert not reads
+        loaded = patch.load()
+        assert loaded.data.size == sum(reads) == 90
+        assert loaded == expected
+
+    def test_shared_snap_planned_unopened(self, late_files, monkeypatch):
+        """The index states the nodes' grids, so planning opens no file."""
+        opened, init = [], h5py.File.__init__
+
+        def counted(self, *args, **kwargs):
+            opened.append(args)
+            init(self, *args, **kwargs)
+
+        monkeypatch.setattr(h5py.File, "__init__", counted)
+        cube = self._shared_cube(dc.spool(late_files.spool_path))
+        assert len(cube.get_contents()) == 1 and not opened
+        assert cube[0].shape == (9, 200) and opened
 
     def test_members_in_other_units(self, tmp_path, reads):
         """A member converted to its neighbour's units needs no more read."""

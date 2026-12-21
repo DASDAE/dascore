@@ -651,8 +651,11 @@ def _regridded(coords: CoordManager, attrs, dim: str, row: Mapping):
     if _same_labels(coord, coords.coord_map[dim]):
         return placed, attrs
     # The labels themselves: a grid's own id also says which stretch it
-    # was cut from, which the labels may not show.
-    labels = [encode(x.values) for x in _label_blocks(coord)]
+    # was cut from, which the labels may not show unless a whole step apart.
+    if (grid := coord._grid) is not None and grid.step_den == 1:
+        labels = coord.data_id
+    else:
+        labels = [encode(x.values) for x in _label_blocks(coord)]
     params = {"dim": dim, "dtype": str(coord.dtype), "units": coord.units}
     operation = operation_id("Regrid", params | {"labels": labels})
     return placed, stamp(attrs, [attrs], operation)
