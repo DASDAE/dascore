@@ -192,6 +192,19 @@ class TestDecimate:
         decimated_none = patch.decimate(time=10, filter_type=None)
         assert not np.any(pd.isnull(decimated_none.data))
 
+    @pytest.mark.parametrize("filter_type", ("iir", "fir"))
+    def test_float_32_filtered_in_double(self, filter_type):
+        """Single data with an offset decimate as double does, to rounding."""
+        noise = np.random.default_rng(0).normal(size=200_000)
+        step = np.timedelta64(1, "ms")
+        time = dc.to_datetime64("2026-01-01") + np.arange(noise.size) * step
+        single = dc.Patch((1000 + noise).astype("float32"), {"time": time}, ("time",))
+        double = single.new(data=single.data.astype("float64"))
+        out = single.decimate(time=100, filter_type=filter_type)
+        expected = double.decimate(time=100, filter_type=filter_type).data
+        assert out.dtype == np.float32
+        assert np.allclose(out.data, expected, rtol=0, atol=1e-3)
+
     def test_decimate_small_dimension(self, random_patch):
         """Ensure decimation raises helpful error on small dimensions."""
         small_patch = random_patch.select(distance=(0, 10), samples=True)
