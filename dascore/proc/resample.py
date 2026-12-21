@@ -184,6 +184,16 @@ def _interpolate_associated(cm, dim, coord_num, samples_num, kind) -> dict:
     return out
 
 
+def _count_from_first(coord_num, samples_num):
+    """Return both positions counted from the first label, when int64 holds them."""
+    origin = int(coord_num[0])
+    every = np.concatenate([coord_num, samples_num])
+    info = np.iinfo(np.int64)
+    if info.min <= int(every.min()) - origin and int(every.max()) - origin <= info.max:
+        return coord_num - origin, samples_num - origin
+    return coord_num, samples_num
+
+
 class Interpolate(PatchProcessor):
     """
     Set coordinates of patch along a dimension using interpolation.
@@ -264,8 +274,7 @@ class Interpolate(PatchProcessor):
         if dtype_time_like(cm.coord_map[dim].dtype) and len(coord_num):
             # scipy makes these nanoseconds floats, 256 ns apart in this
             # century; counted from the first label they keep every one.
-            origin = coord_num[0]
-            coord_num, samples_num = coord_num - origin, samples_num - origin
+            coord_num, samples_num = _count_from_first(coord_num, samples_num)
         updates = {dim: (cm.dim_map[dim], coord_new)}
         updates |= _interpolate_associated(cm, dim, coord_num, samples_num, self.kind)
         plan = {"axis": axis, "coord": coord_num, "samples": samples_num}

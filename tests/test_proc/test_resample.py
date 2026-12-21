@@ -145,6 +145,13 @@ class TestInterpolate:
         out = patch.interpolate(time=time)
         assert np.allclose(out.data, noise)
 
+    def test_time_centuries_away(self):
+        """A time too far to count from the first label still finds its sample."""
+        time = dc.to_datetime64(["2026-01-01", "2026-01-02"])
+        patch = dc.Patch(np.array([1.0, 2.0]), {"time": time}, ("time",))
+        out = patch.interpolate(time=dc.to_datetime64(["1700-01-01"]), kind="nearest")
+        assert out.data.tolist() == [1.0]
+
 
 class TestDecimate:
     """Ensure Patch can be decimated."""
