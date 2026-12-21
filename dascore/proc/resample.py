@@ -261,6 +261,11 @@ class Interpolate(PatchProcessor):
         # evaluated at the labels the samples become, which the released
         # snap may move
         samples_num = to_int(coord_new.values)
+        if dtype_time_like(cm.coord_map[dim].dtype) and len(coord_num):
+            # scipy makes these nanoseconds floats, 256 ns apart in this
+            # century; counted from the first label they keep every one.
+            origin = coord_num[0]
+            coord_num, samples_num = coord_num - origin, samples_num - origin
         updates = {dim: (cm.dim_map[dim], coord_new)}
         updates |= _interpolate_associated(cm, dim, coord_num, samples_num, self.kind)
         plan = {"axis": axis, "coord": coord_num, "samples": samples_num}

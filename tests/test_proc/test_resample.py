@@ -136,6 +136,15 @@ class TestInterpolate:
         out = holed_patch.interpolate(time=np.array([70.0, 80.0]))
         assert np.allclose(out.data, [[11 / 41, 21 / 41]])
 
+    def test_times_kept_to_the_nanosecond(self):
+        """Samples come back at their own labels at 1 MHz. See #1855."""
+        noise = np.random.default_rng(0).normal(size=10_000)
+        step = np.timedelta64(1_000, "ns")
+        time = dc.to_datetime64("2026-01-01") + np.arange(noise.size) * step
+        patch = dc.Patch(noise, {"time": time}, ("time",))
+        out = patch.interpolate(time=time)
+        assert np.allclose(out.data, noise)
+
 
 class TestDecimate:
     """Ensure Patch can be decimated."""
