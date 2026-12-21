@@ -615,6 +615,10 @@ class Patch(NamespaceOwner, PatchMeta):
             self
         )
 
+    def unstack(self, *, fill_value: Any = np.nan, **kwargs) -> Self:
+        """Split a dimension into several, by coordinates along it."""
+        return dascore.proc.coords.Unstack(fill_value=fill_value, **kwargs).run(self)
+
     def transpose(self, *dims) -> Self:
         """Transpose the data array to any dimension order."""
         return dascore.proc.coords.Transpose(dims=dims).run(self)

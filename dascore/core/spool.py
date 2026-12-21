@@ -114,7 +114,6 @@ from dascore.utils._chunk_plan import (
     _drop_emptied,
     _drop_patch_local_empty,
     _ensure_patch_row,
-    _names_dim,
     _narrow,
     _precision,
     _resolve_group_attrs,
@@ -129,6 +128,7 @@ from dascore.utils._chunk_plan import (
     stack_plans,
     subdivision_pieces,
     unknown_riders,
+    unseen_cuts,
     window_plan,
     with_labels,
     with_runs,
@@ -2810,64 +2810,69 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # the index holds only the ends of a coordinate with no step, so a
         # plan needing its labels reads them
         key = "_index_row" if "_index_row" in working.columns else "_patch_row"
-        files, names, held, count = self._catalog.files, set(), {}, 0
-
-        def read(row, name):
-            nonlocal count
-            names.add(name)
-            known = len(files)
-            held[row[key], name] = coord = self._read_coord(row, name, key, files)
-            count += len(files) - known
-            return coord
-
+        files, held = self._catalog.files, {}
+        known = len(files)
+        read = self._label_reader(key, files, held)
         # a member a selection emptied holds nothing to plan
         selected = {x for coords, _, _ in self._catalog.range_residuals for x in coords}
         working = _drop_emptied(working, selected, read)
         if dim is not None:  # patches group by what they load, not by their sources
+            mine = len(files) - known
             args = (working, dim, files, key, held)
             base, working = self._with_cut_coords(base.loc[working.index], *args)
-        # a sample or relative selection resolves against the whole patch at
-        # load, so its runs cannot be planned apart
-        local = any(s or r for _, s, r in self._catalog.residuals)
-        for name in (dim, *cut_dims) if cut and dim is not None and not local else ():
-            working = self._with_runs(working, name, modified=True)
+            known = len(files) - mine  # it warns of those it read
+        for name in (dim, *cut_dims) if dim is not None else ():
+            working = self._with_runs(working, name, read, modified=True, whole=not cut)
         if labels and dim is not None:
             working = with_labels(working, dim, partial(read, name=dim))
-        _warn_read(names, count)
+        names = {name for _, name in held}
+        _warn_read(names, len(files) - known, cut=self._catalog.cuts_labels)
         base = base[base["_patch_row"].isin(working["_patch_row"])]
         return base.reset_index(drop=True), working.reset_index(drop=True)
 
-    def _with_runs(self, df: pd.DataFrame, dim: str, modified=False) -> pd.DataFrame:
+    def _with_runs(self, df, dim: str, read=None, modified=False, whole=False):
         """
         The relation with each patch cut at the gaps between its segments.
 
         The index states a coordinate's runs (see
         `dascore.utils._chunk_plan.with_runs`); one stored
-        without them, past `max_index_runs`, is read from its source.
+        without them, past `max_index_runs`, or cut by a selection it can't
+        follow (`unseen_cuts`), is read from its source, by ``read`` if
+        given. ``whole`` leaves the patches in one piece, with the ends of
+        what the selections keep of them.
         """
+        from dascore.io._index.planned import cut_before_plans  # noqa: PLC0415
+
         if df.empty or "_patch_row" not in df.columns:
             return df
-        catalog, files = self._catalog, self._catalog.files
-        residuals, key, known = catalog.residuals, "_index_row", len(files)
-        key = key if key in df.columns else "_patch_row"
+        catalog, capped = self._catalog, {}
+        # a given reader counts its own files
+        files = {} if read else catalog.files
+        known = len(files)
+        key = "_index_row" if "_index_row" in df.columns else "_patch_row"
         indexed = catalog.backend.coord_runs(dim, df[key].dropna().unique())
-        if any(samples or relative for _, samples, relative in residuals):
-            # a sample or relative selection resolves against the loaded
-            # coordinate, which the stored runs do not know, so it is read
-            indexed = dict.fromkeys(indexed)
-        # nor does any row know which samples a selection by label left
-        restated = set()
-        if catalog.cuts_labels and (low := f"{dim}_min") in df:
-            cells = [f"_{x}_dims" for x in catalog.label_names]
-            along = [_names_dim(df[x], dim) for x in cells if x in df]
-            cut = df[df["_modified"] & np.any(along, axis=0)]
-            number = [not isinstance(x, str) for x in cut[low]]  # text has no runs
-            restated = set(cut[key][number])
-        indexed |= dict.fromkeys(restated)
-        read = partial(self._read_coord, name=dim, key=key, files=files)
-        out = with_runs(df, dim, indexed, read, modified, key, restated)
-        if restated:
-            _warn_read([dim], len(files) - known, cut=True)
+        planned = cut_before_plans(catalog, dim)
+        unseen = unseen_cuts(df, dim, catalog.residuals, indexed, key, planned)
+        if whole:  # an uncut patch states its ends already
+            cut = df.get("_modified", pd.Series(False, index=df.index)).fillna(False)
+            cut = set(df.loc[cut.astype(bool), key])
+            indexed = {x: y for x, y in indexed.items() if x in cut}
+        indexed |= dict.fromkeys(unseen)
+        read = read or self._label_reader(key, files)
+
+        def held(row):
+            if row[key] not in unseen:
+                return self._read_coord(row, dim, key, capped)
+            if (coord := read(row, dim)) is None:
+                msg = (
+                    f"Cannot tell which {dim!r} labels a selection keeps: a "
+                    "patch's coordinate metadata is unavailable."
+                )
+                raise MissingPatchError(msg)
+            return coord
+
+        out = with_runs(df, dim, indexed, held, modified, key, whole)
+        _warn_read([dim], len(files) - known, cut=catalog.cuts_labels)
         return out
 
     def _with_cut_coords(self, base, working, dim, files, key="_patch_row", read=None):
@@ -2878,6 +2883,29 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         out = with_cut_coords(base, working, dim, self._catalog, key, read, files)
         _warn_read(self._catalog.label_names, len(files) - known, cut=True)
         return out
+
+    def _label_reader(self, key: str, files: dict, held: dict | None = None):
+        """
+        What reads a row's coordinate as `_read_coord` does, once for equal ones.
+
+        ``held`` takes each coordinate it gives, by the row's ``key`` and name.
+        """
+        from dascore.utils._cut_coords import cut_source  # noqa: PLC0415
+
+        held, alike = {} if held is None else held, {}
+        selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
+        # a planned row may state a member's identity, not that of what it loads
+        plain = not getattr(self._catalog.resolver, "plan_entries", dict)()
+
+        def read(row, name):
+            if (place := (row[key], name)) not in held:
+                source = (plain and cut_source(row, name, selected)) or place
+                if source not in alike:
+                    alike[source] = self._read_coord(row, name, key, files)
+                held[place] = alike[source]
+            return held[place]
+
+        return read
 
     def _read_coord(self, row, name: str, key: str | None, files: dict):
         """
@@ -3071,7 +3099,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         [`get_gap_edges`](`dascore.utils.gaps.get_gap_edges`) finds the
         gaps in the values of a coordinate already loaded; this method
-        reads only the index and never loads data.
+        never loads data, and reads only the index unless a selection cut a
+        coordinate whose labels it doesn't hold.
 
         Examples
         --------
@@ -3159,7 +3188,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         [`get_gap_edges`](`dascore.utils.gaps.get_gap_edges`) finds the
         gaps in the values of a coordinate already loaded; this method
-        reads only the index and never loads data.
+        never loads data, and reads only the index unless a selection cut a
+        coordinate whose labels it doesn't hold.
 
         Examples
         --------
@@ -3299,8 +3329,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         its labels as recorded. So does a stretch needing a fractional step
         under 100 ticks, the only one kept for want of a grid: time
         stretches of any practical length get a grid. The index holds only
-        the ends of a coordinate with no step, so planning windows over it
-        reads its labels from each source, with a warning.
+        the ends of a coordinate with no step, so planning windows over it,
+        or any chunk once a selection cuts it, reads its labels from each
+        source, with a warning.
 
         Data-size chunks measure only the data array and round sample counts down.
         Mixed dtypes are sized after promotion.

@@ -545,6 +545,18 @@ class TestFilesRead:
         for spool in (files, dc.spool(patch)):
             view = spool.select(zone=["aa", "b"]).select(**counted)
             _assert_same(view, [expected])
+            with suppress_warnings(DASCoreWarning):
+                joined = view.concatenate(distance=None)
+                _assert_same(joined, dc.spool(expected).concatenate(distance=None))
+
+    def test_members_which_do_not_fit(self):
+        """Labels of a concatenation which can't load raise as loading does."""
+        coords = {"distance": np.arange(3.0), "zone": ("distance", ["a", "b", "a"])}
+        one = dc.Patch(np.zeros(3), coords=coords, dims=("distance",))
+        two = one.update_coords(depth=("distance", np.arange(3.0)))
+        view = dc.spool([two, one]).concatenate(distance=None).select(zone="a")
+        with pytest.raises(CoordMergeError, match="'depth'"):
+            view[0]
 
     @pytest.mark.parametrize("bounds", [(2.5, 9), (-2, None)])
     def test_range_after_positions(self, tmp_path, bounds):

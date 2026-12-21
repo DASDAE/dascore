@@ -88,6 +88,26 @@ def with_cut_coords(
     return base, working
 
 
+def cut_source(row, name: str, selected) -> tuple | None:
+    """
+    What identifies the coordinates a row's ``name`` is cut and grouped with.
+
+    Rows agreeing on it load equal coordinates on each dimension that
+    selections of ``selected`` cut, so one file tells for all. A dimension
+    whose coordinates all have a step needs no file. None where a row doesn't
+    identify one of them.
+    """
+    named = [x[1:-8] for x in row.index if str(x).endswith("_def_key")]
+    dims = {x: row.get(f"_{x}_dims") for x in named}
+    on = {x: y for x, y in dims.items() if y == dims.get(name)}
+    for axis in {dims.get(x) for x in selected} - {None}:
+        there = {x: y for x, y in dims.items() if y == axis}
+        if any(pd.isnull(row.get(f"{x}_step")) for x in there):
+            on |= there
+    keys = [row.get(f"_{x}_def_key") for x in (name, *on)]
+    return None if pd.isnull(keys).any() else (name, *on.items(), *keys)
+
+
 class _Cuts:
     """The coordinates a view's selections cut, restated one dimension at a time."""
 

@@ -383,3 +383,51 @@ class Window(ChunkContract):
         if type(self).apply is Window.apply:
             return _relative(box, needed)
         return box, needed
+
+
+@dataclass(frozen=True)
+class Cells(ChunkContract):
+    """
+    One axis of the input is split over several of the output, a row to a cell.
+
+    An output chunk needs the rows of its cells, from the first to the last,
+    whichever cells the rows between them go to. The kernel takes `rows` as a
+    keyword, counted from the first row it is given.
+
+    Parameters
+    ----------
+    axis
+        The axis of the input which is split.
+    rows
+        An integer array over the axes it is split into: the row in each
+        cell, negative where the cell is empty.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from dascore._lazy.contract import Cells
+    >>> # Three rows over two by two cells, the last of which is empty.
+    >>> cells = Cells(0, np.array([[0, 1], [2, -1]]))
+    >>> box = (slice(1, 2), slice(0, 2), slice(5, 9))
+    >>> assert cells.needs(box, (3, 100)) == (slice(2, 3), slice(5, 9))
+    """
+
+    axis: int
+    rows: Any
+
+    def needs(self, box: Box, shape: tuple[int, ...]) -> Box:
+        """Return the box with the rows its cells span in place of its cells."""
+        rows = self._rows(box)
+        kept = rows[rows >= 0]
+        # One row if all are empty: a step before may refuse an empty array.
+        low, high = (int(kept.min()), int(kept.max())) if kept.size else (0, 0)
+        after = box[self.axis + rows.ndim :]
+        return (*box[: self.axis], slice(low, high + 1), *after)
+
+    def apply(self, run: Callable[..., Any], data, box: Box, needed: Box):
+        """Return the box, made from the rows it needs."""
+        return run(data, rows=self._rows(box) - needed[self.axis].start)
+
+    def _rows(self, box: Box):
+        """Return the rows of a box's cells."""
+        return self.rows[box[self.axis : self.axis + self.rows.ndim]]

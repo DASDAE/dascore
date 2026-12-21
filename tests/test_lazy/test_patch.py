@@ -9,7 +9,7 @@ import dascore as dc
 from dascore._lazy.contract import Pointwise
 from dascore._lazy.recipe import Recipe
 from dascore.core.source import ArraySource
-from dascore.exceptions import LazyOperationError
+from dascore.exceptions import LazyOperationError, ParameterError
 from dascore.utils.array_api import backend_name
 from dascore.utils.identity import operation_context
 from dascore.utils.patch import stack_patches
@@ -229,3 +229,55 @@ class TestOtherReaders:
         patch = dc.Patch(data=recipe, coords=coords, dims=("x", "ft_time"))
         with pytest.raises(LazyOperationError, match="specplot"):
             patch.viz.specplot(show=False)
+
+
+_TO_CUBE = {"distance": ("line", "position")}
+
+
+class TestUnstack:
+    """A cube reads only the rows and samples a window of it needs."""
+
+    @staticmethod
+    def _with_lines(patch):
+        """Put the rows on lines of seven, the last of which lacks some."""
+        rows = np.arange(patch.shape[0])
+        line, position = ("distance", rows // 7), ("distance", rows % 7)
+        return patch.update_coords(distance=rows * 1.0, line=line, position=position)
+
+    def test_reads_nothing(self, gone_lazy, stored_float):
+        """The cube is described without its file, as the one in memory is."""
+        cube = self._with_lines(gone_lazy).abs().unstack(**_TO_CUBE)
+        eager = self._with_lines(stored_float).abs().unstack(**_TO_CUBE)
+        assert backend_name(cube.data) == "lazy"
+        assert cube.shape == eager.shape == (43, 7, 2000)
+        assert cube.coords == eager.coords
+
+    @pytest.mark.parametrize(
+        ("window", "read"),
+        (
+            ({"time": (5, 9)}, (300, 4)),
+            ({"line": (2, 3)}, (7, 2000)),
+            ({"line": (2, 4), "position": (3, 4), "time": (5, 9)}, (8, 4)),
+            ({"line": (42, 43), "position": (6, 7), "time": (5, 9)}, (1, 4)),
+        ),
+        ids=("time", "line", "position", "empty"),
+    )
+    def test_window_reads_itself(self, lazy, stored_float, reads, window, read):
+        """A window reads its samples, of its rows and those between them."""
+        cube = self._with_lines(lazy).abs().unstack(**_TO_CUBE)
+        loaded = cube.select(**window, samples=True).load()
+        assert [x.shape for x in reads] == [read]
+        eager = self._with_lines(stored_float).abs().unstack(**_TO_CUBE)
+        expected = eager.select(**window, samples=True)
+        assert np.array_equal(loaded.data, expected.data, equal_nan=True)
+
+    def test_unfit_fill_is_refused_unread(self):
+        """Integers with an empty cell raise at the call, not at the load."""
+        recipe = Recipe.from_source(stored((3, 5), dtype=np.int32))
+        coords = {"distance": np.arange(3.0), "time": np.arange(5)}
+        patch = dc.Patch(data=recipe, coords=coords, dims=("distance", "time"))
+        line, position = ("distance", [0, 0, 1]), ("distance", [0, 1, 1])
+        patch = patch.update_coords(line=line, position=position)
+        with pytest.raises(ParameterError, match="fill_value=0"):
+            patch.unstack(**_TO_CUBE)
+        assert patch.unstack(**_TO_CUBE, fill_value=0).dtype == np.int32
