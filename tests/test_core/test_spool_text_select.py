@@ -1,0 +1,285 @@
+"""
+Selecting a spool's patches by the labels of a text coordinate.
+
+The index holds the smallest and largest label of each, which settles the
+patches with one label. The others are cut as they load, so these check that
+a spool gives what its patches do and states nothing false before that.
+"""
+
+from __future__ import annotations
+
+import re
+
+import numpy as np
+import pytest
+
+import dascore as dc
+from dascore.exceptions import InvalidSpoolQueryError, ParameterError
+from dascore.utils.misc import suppress_warnings
+from dascore.warnings import DASCoreWarning
+
+
+def _traces(*names, t0=0, x=None):
+    """A patch of traces, one per "station.channel" name, with four times."""
+    stations, channels = zip(*(n.split(".") for n in names), strict=True)
+    x = np.arange(len(names)) if x is None else x
+    coords = {
+        "x": np.asarray(x, dtype=float),
+        "time": np.arange(4.0) + t0,
+        "name": ("x", list(names)),
+        "station": ("x", list(stations)),
+        "channel": ("x", list(channels)),
+        "depth": ("x", np.arange(len(names)) * 2.0),
+    }
+    data = np.arange(len(names) * 4.0).reshape(-1, 4) + 100 * t0
+    return dc.Patch(data=data, coords=coords, dims=("x", "time"))
+
+
+def _write(patches, path):
+    """A directory spool of the patches, one file each."""
+    path.mkdir()
+    for num, patch in enumerate(patches):
+        patch.io.write(path / f"{num}.h5", "dasdae")
+    return dc.spool(path).update(progress=None)
+
+
+def _held(patches):
+    """What each patch with samples holds, in an order of its own."""
+    names = ("time", "x", "name", "depth")
+    return sorted(
+        [*(p.get_array(n).tolist() for n in names), np.asarray(p.data).tolist()]
+        for p in patches
+        if p.size
+    )
+
+
+@pytest.fixture(scope="module")
+def patches():
+    """Patches of several channels and of one, and two no label selects."""
+    numbers = _traces("A.HHE", "B.HHE", t0=12)
+    return [
+        _traces("A.HHE", "A.HHZ", "B.HHE", "B.HHZ"),
+        _traces("A.HHE", "B.HHZ", "C.HHN", "C.HHZ", t0=4),
+        _traces("A.HHE", "B.HHN", "C.HHZ", t0=8),
+        _traces("A.HHZ", "B.HHZ", t0=8),
+        _traces("A.BHZ", t0=8),
+        numbers.update_coords(channel=("x", np.arange(2))),
+        numbers.update_coords(channel=None),
+    ]
+
+
+@pytest.fixture(scope="module", params=["memory", "directory", "union"])
+def spool(request, patches, tmp_path_factory):
+    """The patches in memory, in files, and some in each."""
+    if request.param == "memory":
+        return dc.spool(patches)
+    folder = tmp_path_factory.mktemp("text_select") / "files"
+    files = _write(patches[::2] if request.param == "union" else patches, folder)
+    return files if request.param == "directory" else dc.spool(patches[1::2]) + files
+
+
+@pytest.fixture(scope="module")
+def cut(spool):
+    """A selection which cuts the first two patches, and empties the third."""
+    return spool.select(name=["A.HHZ", "B.HHZ"], time=(0, 11))
+
+
+@pytest.fixture(scope="module")
+def loaded(cut):
+    """The patches the cut view loads, less the empty one."""
+    return dc.spool([x for x in cut if x.size])
+
+
+class TestLoads:
+    """A spool gives what selecting each of its patches does."""
+
+    selections = (
+        {"channel": "HHZ"},
+        {"channel": "HH*"},
+        {"channel": "HH[EN]"},
+        {"channel": "X*"},
+        {"channel": []},
+        {"channel": re.compile("z$|e", re.IGNORECASE)},
+        {"channel": np.array(["HHE", "HHZ", "none"])},
+        {"channel": "HHZ", "time": (2, 9)},
+        {"channel": "HHZ", "x": (1, 3)},
+        {"channel": "HHE", "station": ["A", "C"]},
+    )
+
+    @pytest.mark.parametrize("selection", selections, ids=str)
+    def test_select(self, spool, patches, selection):
+        """The same samples and labels, and no patch without the text."""
+        text = [x for x in patches[:5] if x.select(**selection).size]
+        out = spool.select(**selection)
+        assert _held(out) == _held([x.select(**selection) for x in text])
+        assert len(text) <= len(out) == len(out.get_contents()) <= 5
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            *("HHZ", "hhz", "HH[XZ]", "HH[^XZ]", "HH[X-Z]", "H?Z", "*", "HH", "[H"),
+            *(re.compile("hh"), re.compile("hh", re.IGNORECASE), re.compile("Z$")),
+            *(re.compile("h h z", re.I | re.X), re.compile("^HZ"), ["HHE", "HHZ"]),
+        ],
+        ids=str,
+    )
+    def test_one_label(self, query):
+        """The index matches a lone label as its patch does."""
+        patch = _traces("A.HHZ", "B.HHZ")
+        out = dc.spool(patch).select(channel=query)
+        assert len(out) == bool(patch.select(channel=query).size)
+
+    def test_order(self, spool, patches):
+        """Selections apply in the order made, also to a patch one emptied."""
+        steps = ({"channel": "HHN"}, {"depth": (2, 9)}, {"station": "B", "x": (0, 2)})
+        out, expected = spool, patches[:5]
+        for step in steps:
+            with suppress_warnings(DASCoreWarning):
+                out = out.select(**step)
+            expected = [x.select(**step) for x in expected if x.size]
+        assert _held(out) == _held(expected) != []
+
+    def test_views(self, spool):
+        """Plans and windows of a spool are cut by their labels too."""
+        with suppress_warnings(DASCoreWarning):
+            spool = spool.select(time=(0, 7))
+            for source in (
+                spool.concatenate(x=None),
+                spool.select(name="A*").chunk(time=2),
+                spool.select(time=np.array([[0, 2], [1, 5]])),
+            ):
+                expected = [x.select(name="A.HHZ") for x in source]
+                assert _held(source.select(name="A.HHZ")) == _held(expected) != []
+
+    def test_emptied_spool(self, spool):
+        """Labels select nothing from a spool other selections emptied."""
+        with suppress_warnings(DASCoreWarning):
+            empty = spool.select(name="A.HHZ").select(depth=(100, 200))
+        assert len(empty) == len(empty.select(channel="HHZ")) == 0
+
+
+class TestOneChannelFiles:
+    """Files of one channel each are settled by the index."""
+
+    @pytest.fixture()
+    def patches(self):
+        """Two channels of two stations, in two times."""
+        ids = ("A.HHE", "A.HHZ", "B.HHE", "B.HHZ")
+        return [_traces(x, t0=t0) for t0 in (0, 4) for x in ids]
+
+    def test_exact_unread(self, patches, tmp_path):
+        """Length, contents, ids and plans are exact with no file to open."""
+        spool = _write(patches, tmp_path / "files")
+        for path in (tmp_path / "files").glob("*.h5"):
+            path.unlink()
+        expected = dc.spool([x for x in patches if x.get_array("channel")[0] == "HHZ"])
+        for query in ("HHZ", "*Z", ["HHZ", "none"], re.compile("Z")):
+            out = spool.select(channel=query)
+            assert len(out) == 4
+            names = ["name_min", "x_min", "x_max", "time_min", "data_id"]
+            rows = [x.get_contents()[names].sort_values(names) for x in (out, expected)]
+            assert rows[0].values.tolist() == rows[1].values.tolist()
+            assert out.unresolved_coords == ()
+            assert len(out.select(station="A").chunk(time=None)) == 1
+
+    def test_positions(self, patches):
+        """Samples count from the whole patch, which no label cuts."""
+        out = dc.spool(patches).select(channel="HHZ").select(x=(0, 1), samples=True)
+        assert [x.shape for x in out] == [(1, 4)] * 4
+
+
+class TestCutPatches:
+    """What a view states, and plans, of patches holding several labels."""
+
+    def test_empty_patch(self, cut):
+        """One without the labels counts, and loads empty without harm."""
+        shapes = sorted(x.shape for x in cut)
+        assert shapes == [(0, 4), (1, 4), (2, 4), (2, 4)]
+        assert sorted(cut.map(lambda x: x.shape)) == shapes
+        assert len(cut) == len(cut.get_contents()) == 4
+
+    def test_contents(self, cut):
+        """The coordinates cut are unknown, and the dimension keeps its range."""
+        assert {"name", "station", "channel", "depth"} <= {*cut.unresolved_coords}
+        df = cut.get_contents()
+        assert df[["name_min", "depth_max", "x_step"]].isna().all(axis=None)
+        assert df["x_min"].tolist() == [0] * 4 and sorted(df["x_max"]) == [1, 2, 3, 3]
+
+    def test_load_coords(self, cut, loaded):
+        """Reading them states what is left, and leaves out the empty patch."""
+        with suppress_warnings(DASCoreWarning):
+            known = cut.load_coords()
+        assert known.unresolved_coords == () and _held(known) == _held(loaded)
+        names = ["name_min", "name_max", "x_min", "x_max", "depth_min", "time_min"]
+        rows = [x.get_contents()[names].sort_values(names) for x in (known, loaded)]
+        assert rows[0].values.tolist() == rows[1].values.tolist()
+
+    @pytest.mark.parametrize(
+        "plan",
+        [
+            lambda x: x.chunk(time=None),
+            lambda x: x.chunk(time=3, keep_partial=True),
+            lambda x: x.chunk(x=2, keep_partial=True),
+            lambda x: x.concatenate(time=None),
+            lambda x: x.concatenate(x=None),
+            lambda x: x.fill_gaps(time=2),
+            lambda x: x.snap_coords("time", shared=True),
+            lambda x: (x[:2] + x[2:]).concatenate(x=None),
+            lambda x: (x[:2] + x[2:]).select(x=(0, 1), samples=True),
+            lambda x: x.snap_coords("x").select(depth=(1, None), samples=True),
+        ],
+    )
+    def test_plans(self, cut, loaded, plan):
+        """Plans go by the labels left, as those of the loaded patches do."""
+        with suppress_warnings(DASCoreWarning):
+            assert _held(plan(cut)) == _held(plan(loaded)) != []
+
+    def test_reports(self, cut, loaded):
+        """Reports along the dimension cut measure what is left."""
+        with suppress_warnings(DASCoreWarning):
+            for report in ("get_coverage", "get_gaps"):
+                ends = [
+                    getattr(x, report)("x")[["x_min", "x_max"]].values.tolist()
+                    for x in (cut, loaded)
+                ]
+                assert sorted(ends[0]) == sorted(ends[1])
+
+
+class TestRefused:
+    """What can't be answered raises, with advice."""
+
+    @pytest.mark.parametrize("how", ["samples", "relative"])
+    def test_flags(self, spool, how):
+        """Labels are neither positions nor distances."""
+        with pytest.raises(InvalidSpoolQueryError, match="by label"):
+            spool.select(channel="HHZ", **{how: True})
+
+    @pytest.mark.parametrize("how", ["samples", "relative"])
+    def test_counting_after(self, spool, patches, how):
+        """What labels leave of a dimension is unknown, so nothing counts in it."""
+        picked, first = spool.select(channel="HHZ"), {"x": (0, 1), how: True}
+        with pytest.raises(InvalidSpoolQueryError, match="Select by label last"):
+            list(picked.select(**first))
+        expected = [x.select(channel="HHZ") for x in patches[:4]]
+        expected = _held([x.select(**first) for x in expected])
+        with suppress_warnings(DASCoreWarning):
+            assert _held(picked.load_coords().select(**first)) == expected
+            # a coordinate along it is read first
+            assert _held(picked.select(depth=(0, 1), samples=True)) != []
+
+    def test_counting_elsewhere(self, spool):
+        """Another dimension is counted, and so is any before the labels."""
+        time = spool.select(channel="HHZ").select(time=(0, 2), samples=True)
+        assert {x.shape[1] for x in time} == {2}
+        first = spool.select(x=(1, 3), samples=True).select(channel="HHZ")
+        assert sorted(x.shape[0] for x in first if x.size) == [1, 1, 1, 1]
+
+    def test_numbers(self, spool):
+        """A label selects no numeric coordinate."""
+        with pytest.raises(InvalidSpoolQueryError, match="text coordinates only"):
+            spool.select(depth="HHZ")
+
+    def test_unselect(self, spool):
+        """Removing labels would cut the patches."""
+        with pytest.raises((InvalidSpoolQueryError, ParameterError), match="or labels"):
+            spool.unselect(channel="HHZ")

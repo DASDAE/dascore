@@ -1507,6 +1507,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 relative=False,
                 **other_kwargs,
             )
+            base = base._with_labels_cut()
             explicit_catalog = ExplicitSelectCatalog(base._catalog, explicit)
             return base._new_from_catalog(explicit_catalog), unjudged
         if self._inventory is None:

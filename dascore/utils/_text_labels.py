@@ -111,7 +111,7 @@ def check_positions(df: pd.DataFrame, residuals) -> None:
                 msg = (
                     f"Cannot select {name!r} with samples=True or relative=True after "
                     "a selection by label which may cut the same dimension. Select by "
-                    "label last, or on each patch with Spool.map."
+                    "label last, or call Spool.load_coords between the two."
                 )
                 raise InvalidSpoolQueryError(msg)
 
