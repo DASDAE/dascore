@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import struct
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
 from itertools import groupby
@@ -102,6 +102,8 @@ class _TraceGroupKey:
     start_ns: int
     sample_rate: float
     sample_count: int
+    # Which recording of its sources, where a file holds them more than once.
+    repeat: int = 0
 
 
 # Cached, as every record of a file asks for the step of the same few rates.
@@ -283,6 +285,28 @@ def _group_segments(
     return sorted(groups, key=lambda x: _row_order(x[1][0]))
 
 
+def _split_repeats(groups):
+    """
+    Split each group so that it holds a source once.
+
+    A file may hold a source twice over one time, as files of overlapping
+    event windows do. The nth recording of a source goes to the nth group.
+    """
+    out = []
+    for key, group in groups:
+        seen, parts = {}, {}
+        for trace in group:
+            num = seen[trace.source_id] = seen.get(trace.source_id, -1) + 1
+            parts.setdefault(num, []).append(trace)
+        out.extend((replace(key, repeat=num), part) for num, part in parts.items())
+    return out
+
+
+def _get_mseed_groups(segments: Sequence[_SourceTrace]):
+    """Return MiniSEED's compatible groups, each holding a source once."""
+    return _split_repeats(_group_segments(segments))
+
+
 def _allocate_rows(
     traces: Sequence[_T2], windows
 ) -> tuple[Sequence[_T2], slice, np.ndarray]:
@@ -297,9 +321,10 @@ def _source_patch_key(group_key: _TraceGroupKey) -> str:
     """Return a stable source patch ID for a MiniSEED group."""
     source_key = ".".join((group_key.network, group_key.location, group_key.channel))
     rate_key = format(group_key.sample_rate, ".17g")
+    repeat = f":{group_key.repeat}" if group_key.repeat else ""
     return (
         f"v{group_key.format_version}:{source_key}:"
-        f"{group_key.start_ns}:{rate_key}:{group_key.sample_count}"
+        f"{group_key.start_ns}:{rate_key}:{group_key.sample_count}{repeat}"
     )
 
 
@@ -376,7 +401,7 @@ def _scan_patches(path, pymseed) -> list[dc.PatchMeta]:
 
 def _metadata_from_summaries(all_segments) -> list[dc.PatchMeta]:
     """Build metadata without repeating the record scan."""
-    groups = _group_segments(all_segments)
+    groups = _get_mseed_groups(all_segments)
     return [_metadata_from_segments(key, segments) for key, segments in groups]
 
 
