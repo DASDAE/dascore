@@ -47,16 +47,11 @@ def without_labels(residuals) -> tuple:
 
 
 def left_to_cut(selectors: Mapping, residuals, coords) -> dict:
-    """
-    The selectors of coordinates a manager holds which have samples to cut.
-
-    Labels may leave a dimension none, along which nothing else selects.
-    """
-    held = {k: v for k, v in selectors.items() if k in coords.coord_map}
-    if not label_names(residuals):
-        return held
-    empty = {x for x, size in zip(coords.dims, coords.shape, strict=True) if not size}
-    return {k: v for k, v in held.items() if not empty & {*coords.dim_map[k]}}
+    """The selectors a manager holds, less those along a dimension labels emptied."""
+    sizes = zip(coords.dims, coords.shape, strict=True)
+    empty = {x for x, size in sizes if not size} if label_names(residuals) else set()
+    held = coords.dim_map
+    return {k: v for k, v in selectors.items() if k in held and not empty & {*held[k]}}
 
 
 def label_query(labels: str | list[str] | re.Pattern) -> str:

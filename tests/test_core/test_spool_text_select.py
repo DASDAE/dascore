@@ -115,6 +115,31 @@ class TestLoads:
         assert _held(out) == _held([x.select(**selection) for x in text])
         assert len(text) <= len(out) == len(out.get_contents()) <= 5
 
+    def test_order_and_ids(self, spool):
+        """The patches keep their order, and have the ids of their own cuts."""
+        spool = spool.select(time=(0, 11))
+        steps = ({"time": (1, 9)}, {"name": ["A.HHZ", "B.HHZ"]}, {"station": "B"})
+        out, expected = spool, list(spool)
+        for step in steps:
+            with suppress_warnings(DASCoreWarning):
+                out = out.select(**step)
+            expected = [x.select(**step) for x in expected]
+        out, expected = ([x for x in y if x.size] for y in (out, expected))
+        assert len(out) == 3 and out == expected
+        assert [x.attrs.data_id for x in out] == [x.attrs.data_id for x in expected]
+
+    def test_emptied_patch(self):
+        """A patch labels emptied is still cut along its other dimensions."""
+        patch = _traces("A.HHE", "A.HHZ")
+        spool, expected = dc.spool(patch), patch
+        for step in ({"channel": "HHN"}, {"time": (1, 2)}):
+            spool, expected = spool.select(**step), expected.select(**step)
+        (out,) = spool
+        assert out.shape == (0, 2) and out == expected
+        assert out.attrs.data_id == expected.attrs.data_id
+        row = spool.get_contents().iloc[0]
+        assert [row["time_min"], row["time_max"]] == out.get_array("time").tolist()
+
     @pytest.mark.parametrize(
         "query",
         [
@@ -264,6 +289,35 @@ class TestCutPatches:
                     for x in (cut, loaded)
                 ]
                 assert sorted(ends[0]) == sorted(ends[1])
+
+
+class TestEquality:
+    """Spools are equal if labels left the same samples."""
+
+    plans = (
+        lambda x: x,
+        lambda x: x.load_coords(),
+        lambda x: x.chunk(time=None),
+        lambda x: x.concatenate(time=None),
+    )
+
+    @pytest.mark.parametrize("dim", ["x", "name"])
+    @pytest.mark.parametrize("plan", plans)
+    def test_same_ends(self, tmp_path, dim, plan):
+        """Labels with the same ends, and others between, are told apart."""
+        names = ("A.HHE", "B.HHE", "C.HHE", "D.HHE")
+        patches = [_traces(*names, t0=x).set_dims(x=dim) for x in (0, 4)]
+        queries = ([*names[:2], names[3]], "[ABD]*", [names[0], *names[2:]])
+        with suppress_warnings(DASCoreWarning):
+            for spool in (dc.spool(patches), _write(patches, tmp_path / "files")):
+                one, same, other = (plan(spool.select(name=x)) for x in queries)
+                assert one == same == dc.spool(list(one))
+                assert one != other and one != dc.spool(list(other))
+
+    def test_empty_patches(self, cut, loaded):
+        """A view equals what it loads, less its empty patches."""
+        with suppress_warnings(DASCoreWarning):
+            assert len(cut) > len(loaded) and cut == loaded
 
 
 class TestRefused:
