@@ -828,7 +828,7 @@ class TestSeedIds:
         patches = list(dc.read(folder / "a.mseed"))
         assert [x.shape for x in patches] == [(1, 10), (1, 10)]
         assert [x.data[0, 0] for x in patches] == [0, 1]
-        assert len({x._source.key for x in patches}) == 2
+        assert len({x.summary.source_patch_key for x in patches}) == 2
         # The overlap merges, as others do, and the next file joins it.
         merged = dc.spool(folder).update(progress=None).chunk(time=None)
         assert [x.shape for x in merged] == [(1, 20)]
