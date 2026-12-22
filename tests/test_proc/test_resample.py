@@ -88,6 +88,11 @@ class TestInterpolate:
         time = patch.coords.coord_map["time"]
         assert time.evenly_sampled and time.sorted
 
+    def test_units_kept(self, random_patch):
+        """The interpolated dimension keeps its units. See #1857."""
+        out = random_patch.interpolate(distance=np.arange(3, 50, 0.5))
+        assert out.get_coord("distance").units == m
+
     def test_associated_coords_interpolated(self, random_patch_many_coords):
         """A numeric coord on the dim is interpolated with it. See #1041."""
         patch = random_patch_many_coords
@@ -404,6 +409,13 @@ class TestResample:
         new2 = random_patch.resample(distance=1 / 5 * (1 / m))
         new3 = random_patch.resample(distance=5)
         assert new1 == new2 == new3
+
+    @pytest.mark.parametrize("kwargs", ({"distance": 2.0}, {"distance": 2.2}))
+    def test_units_kept(self, random_patch, kwargs):
+        """The resampled dimension keeps its units, interpolated or not. See #1857."""
+        out = random_patch.resample(**kwargs)
+        assert out.get_coord("distance").units == m
+        assert isinstance(out.pass_filter(distance=(None, 10 * m)), dc.Patch)
 
     def test_resample_docs(self, random_patch):
         """Ensure docstring examples runs."""
