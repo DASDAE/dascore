@@ -158,7 +158,7 @@ from dascore.utils._explicit_ranges import (
     explicit_windows,
     looks_explicit,
 )
-from dascore.utils._shared_snap import shared_ranges, shared_snap
+from dascore.utils._shared_snap import grids_of, shared_ranges, shared_snap
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
@@ -3547,8 +3547,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             msg = f"Coordinate {dim!r} is not a dimension of this spool."
             raise CoordError(msg)
 
-    def _row_coords(self, group=None) -> tuple:
-        """The rows, their dims and kinds, and what reads one's coordinate as loaded."""
+    def _row_coords(self) -> tuple:
+        """The rows, their dims, and what reads one's coordinate as it loads."""
         # Circular import: patch assembly reads files through the I/O framework.
         from dascore.utils.patch_assembly import coord_at_stored_unit  # noqa: PLC0415
 
@@ -3563,7 +3563,6 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # only its source tells what a coordinate riding a dimension cuts
         every = {x for row in dims.unique() for x in row.split(",")}
         rides = any(set(x) - every for x, _, _ in residuals)
-        kind = _kind_codes(rows, _resolve_group_attrs(group, rows.columns))
 
         def coord_of(index, dim):
             row = sources[rows["_patch_row"][index]]
@@ -3576,14 +3575,15 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 manager = _source_manager(catalog.resolver, row, files, read)
             return _select_manager(manager, residuals).coord_map[dim]
 
-        return rows, dims, kind, coord_of
+        return rows, dims, coord_of
 
     def _snap_shared(self, dim: str, **kwargs) -> Self:
         """Put each patch's ``dim`` on its group's grid (see `shared_snap`)."""
         from dascore.utils.patch_assembly import on_stretch_grid  # noqa: PLC0415
 
-        rows, dims, kind, coord_of = self._row_coords()
+        rows, dims, coord_of = self._row_coords()
         self._check_dimension(rows, dim)
+        kind = _kind_codes(rows, _resolve_group_attrs(None, rows.columns))
         coords, kinds, names = {}, {}, {}
         for index, row in enumerate(rows.to_dict("records")):
             if dim not in dims[index].split(","):
@@ -3616,21 +3616,29 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         """Pad patches joined along ``name`` to the range each group shares."""
         from dascore.proc.coords import _fill_scalar  # noqa: PLC0415 (circular)
 
-        rows, dims, kind, coord_of = self._row_coords(group)
+        rows, dims, coord_of = self._row_coords()
         coords, snapped, held = {}, {}, {}
         full = rows["_data_size"].ne(0).fillna(True)  # an empty patch adds no range
         for index, names in enumerate(dims.str.split(",")):
             found = {x: coord_of(index, x) for x in names if x not in ("", name)}
             if full[index] and all(map(len, found.values())):
                 coords[index] = found
-        ranges = shared_ranges(coords, list(zip(kind, dims)))
+        grids = grids_of({(i, x): y for i in coords for x, y in coords[i].items()})
+        # planned as if each had the range of its whole grid, to pad only what joins
+        keys = [{f"_{x}_def_key": str(grids[i, x]) for x in coords[i]} for i in coords]
+        ends = [f"{x}_{y}" for _, x in grids for y in ("min", "max", "step")]
+        part = rows.loc[list(coords)].drop(columns=ends, errors="ignore")
+        part = part.assign(**pd.DataFrame(keys, part.index), _patch_row=part.index)
+        kwargs = {"conflict": "keep_first", "group": group, name: None}
+        members = build_concat_plan(part, **kwargs).members.groupby("output_id")
+        ranges = shared_ranges(coords, grids, members["_patch_row"].agg(list))
         for dim, specs in ranges.items():
             held[f"_{dim}_stretch"] = pd.Series(specs, dtype=object).reindex(rows.index)
             beside = [x for x in rows if x.endswith("_dims") and x != f"_{dim}_dims"]
             for index, spec in specs.items():
                 coord, row = coords[index][dim], rows.loc[index]
                 grid = stretch_coordinate(spec, coord.units)
-                snapped.setdefault(index, {})[dim] = grid
+                snapped.setdefault(index, dict(coords[index]))[dim] = grid
                 if len(grid) == len(coord):
                     continue
                 _fill_scalar(fill_value, row["_dtype"] or float)  # raises if it can't

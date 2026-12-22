@@ -114,7 +114,11 @@ def _drift(count: int, own: Fraction, step: Fraction, coord) -> str | None:
 def _stretch(coord: BaseCoord, first: Fraction, step: Fraction, count=None) -> tuple:
     """A coordinate's samples at positions from ``first``, as `_{dim}_stretch` says."""
     count, dtype, den = count or len(coord), coord.dtype, 0
-    if dtype.kind == "f":
+    tick = _exact(np.array(1, steps := dtype.str.replace("M", "m")))
+    if tick > 1 and not (first % tick or step % tick):  # whole in its own time unit
+        start, phase = np.int64(first / tick).view(dtype), 0
+        width = np.int64(step / tick).view(steps)
+    elif dtype.kind == "f":
         start, width, phase = dtype.type(float(first)), dtype.type(float(step)), 0
     else:
         dtype = f"{dtype.kind}8[ns]" if dtype.kind in "mM" else dtype
@@ -194,7 +198,7 @@ def shared_snap(
     return out
 
 
-def _grids_of(coords: Mapping) -> dict[Hashable, tuple]:
+def grids_of(coords: Mapping) -> dict:
     """What coordinates on one grid share, a label and the step last, or an identity."""
     out, grids = {}, {}
     ranked = sorted(coords, key=lambda x: _roundness(to_float(coords[x].step or 0)))
@@ -221,19 +225,10 @@ def _grids_of(coords: Mapping) -> dict[Hashable, tuple]:
     return out
 
 
-def shared_ranges(coords: Mapping[int, Mapping[str, BaseCoord]], kinds: list):
-    """
-    For each dimension, the stretch of grid holding a whole group, by patch.
-
-    A group is of one kind, each dimension on one grid or equal in all of it; a
-    dimension equal in all of it is left out.
-    """
-    flat = {(x, dim): y for x, held in coords.items() for dim, y in held.items()}
-    grids, groups, out = _grids_of(flat), {}, {}
-    for index, held in coords.items():
-        key = (kinds[index], *(grids[index, x] for x in held))
-        groups.setdefault(key, []).append(index)
-    for rows in groups.values():
+def shared_ranges(coords: Mapping[int, Mapping[str, BaseCoord]], grids, groups):
+    """For each dimension, the stretch of grid which holds a patch's whole group."""
+    out = {}
+    for rows in groups:
         for dim in coords[rows[0]]:
             held = [coords[x][dim] for x in rows]
             if len({x.data_id for x in held}) > 1:

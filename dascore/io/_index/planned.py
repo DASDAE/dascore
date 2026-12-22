@@ -1232,8 +1232,10 @@ class PlanResolver(PatchResolver):
             for name in patch.dims if "pad" in merge else ():
                 if isinstance(spec := member.get(f"_{name}_stretch"), tuple):
                     grid = stretch_coordinate(spec, patch.get_coord(name).units)
-                    patch = fill_on_grid(patch, name, grid, merge["pad"])
-                    patch = _on_stretch_grid(patch, name, member)
+                    if len(grid) == len(patch.get_coord(name)):  # nothing to fill
+                        patch = _on_stretch_grid(patch, name, member)
+                    else:
+                        patch = fill_on_grid(patch, name, grid, merge["pad"])
         elif self.mode == "concat":
             # the plan decided what fits together; assembly executes it
             # each member trimmed as the plan cut it, as assembly trims one
@@ -1705,11 +1707,12 @@ def derived_catalog(
         filled=_fill_held(outputs, trims, name) if fills and len(trims) else None,
     )
     outputs = _with_windowed_dims(outputs, aux_info, name)
+    padded = snapped if "pad" in merge_kwargs and snapped else ()
     records = _output_records(
         outputs,
         token,
         aux_info=aux_info,
-        sizes={} if "pad" in merge_kwargs else _whole_member_sizes(trims, sources),
+        sizes=_whole_member_sizes(trims[~trims["output_id"].isin(padded)], sources),
         plan_dim=name,
     )
     if parent is not None and "_index_row" in sources.columns:

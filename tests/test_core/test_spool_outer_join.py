@@ -15,6 +15,7 @@ T0 = np.datetime64("2024-01-01T00:00:00", "ns")
 STEP = 10_000_000  # ns
 FIBER = np.arange(400) * 0.1  # its slices state steps differing in the last place
 THIRDS = get_coord(start=T0, step=Fraction(1, 300), shape=20_000)
+MICROS = (T0 + np.arange(20) * np.timedelta64(STEP, "ns")).astype("M8[us]")
 
 
 def _time(first, count=10, step=STEP):
@@ -62,6 +63,7 @@ CASES = {
     "one_rate": [_station("a"), _station("b", 90 * STEP, 20), _station("c", -2 * STEP)],
     "odd_step": [_station("a", 0, 50, 333), _station("b", 21 * 333, 5, 333)],
     "third_of_a_ns": [_station("a", time=THIRDS[:50]), _station("b", time=THIRDS[-5:])],
+    "microseconds": [_station("a", time=MICROS), _station("b", time=MICROS[3:8])],
     "integers": [_station("a", dtype="int32"), _station("b", 3 * STEP, dtype="int32")],
     "two_dimensions": [_station(x, y, distance=z) for x, y, z in TWO],
     "float32_labels": [_station(x, distance=np.float32(z * 10.2)) for x, _, z in TWO],
@@ -93,6 +95,7 @@ class TestOuterJoin:
         assert patch.attrs.data_id == joined[0].attrs.data_id
         for dim in patch.dims[1:]:
             coord = patch.get_coord(dim)
+            assert coord.dtype == patches[0].get_coord(dim).dtype
             stated = [row[f"{dim}_{x}"] for x in ("min", "max", "step")]
             assert stated == [coord.min(), coord.max(), coord.step]
 
@@ -137,6 +140,29 @@ class TestKeptApart:
         _check(ours, near)
         _check(theirs, others)
         assert ours.shape[1] == 11  # the others' range plays no part
+
+    def test_two_roundings_of_a_label(self):
+        """Integers join where the labels differ in rounding only: nothing is filled."""
+        fibers = zip("ab", (FIBER[3:13], get_coord(start=0.3, step=0.1, shape=10)))
+        patches = [_station(x, distance=y, dtype="int32") for x, y in fibers]
+        assert len(dc.spool(patches).concatenate(seed_id=None)) == 2
+        (patch,) = _outer(patches)
+        _check(patch, patches)
+        assert patch.data.dtype == np.int32
+
+    @pytest.mark.parametrize("label", ["other_units", "text", "time"])
+    def test_left_apart_is_unchanged(self, label):
+        """What the exact join keeps apart by its units or labels isn't padded."""
+        others = {"other_units": get_coord(data=[1.0], units="s"), "time": [T0]}
+        other = others.get(label, [label])
+        fibers = [get_coord(data=[x], units="m") for x in (0.0, 1.0)]
+        patches = [_station("a", x * STEP, distance=y) for x, y in enumerate(fibers)]
+        patches.append(_station("a", 5 * STEP, distance=other, dtype="int32"))
+        exact = dc.spool(patches).concatenate(distance=None)
+        outer = dc.spool(patches).concatenate(distance=None, join="outer")
+        assert [x.shape for x in outer] == [(1, 11, 2), (1, 10, 1)]
+        assert outer[1].equals(exact[2], only_required_attrs=False)
+        assert outer.get_contents()["data_size"][1] == 10
 
     def test_other_kinds(self):
         """Patches of another kind or fiber aren't padded for these."""
