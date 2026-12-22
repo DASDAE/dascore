@@ -27,7 +27,7 @@ An attribute named for units, such as `data_units` or any other name ending in `
 
 Coordinates are selected by range: a `(start, stop)` tuple or slice, with `None` or `...` for an open end. A range open at both ends means no filter, like `None`, so it keeps patches that lack the coordinate.
 
-Scalars, value lists, and boolean sample masks have no exact meaning across a whole spool, so they raise. Apply them per patch with `spool.map(lambda p: p.select(...))`. A boolean array over patches, `spool[mask]`, still picks patches.
+A text coordinate is selected by its labels; see [Selecting by label](#selecting-by-label). Other scalars and value lists, and boolean sample masks, have no exact meaning across a whole spool, so they raise. Apply them per patch with `spool.map(lambda p: p.select(...))`. A boolean array over patches, `spool[mask]`, still picks patches.
 
 **Units.** The index stores each coordinate in the units its file used, so bare numbers mean the coordinate's own units, just as in `Patch.select`. Quantities convert to whatever units each patch uses. In an archive where files state different units for one coordinate, a bare range therefore picks a different physical interval per file; pass a quantity to mean one interval. Archives mixing patches with and without units work in one selection, because the exact trim is worked out per patch.
 
@@ -63,6 +63,30 @@ The spool's contents follow such a trim before anything loads: selecting on one 
 
 Attribute filters, including on `data_id`, always match what the index says of each whole patch, not ids generated when a selected patch loads.
 
+## Selecting by label
+
+A text coordinate takes a label, a list or array of labels, a glob, or a compiled regular expression, which match as in `Patch.select`. Tuples and slices stay ranges. Patches without the coordinate, or holding numbers under its name, are left out. `samples=True`, `relative=True` and `unselect` refuse labels.
+
+The index holds the smallest and largest label of each text coordinate. Where they are equal, as for files of one channel each, the selection is exact and opens no file. A patch holding several labels is left out if none of those asked for lies between its ends, and is cut as it loads otherwise. If none matches then, the patch still counts in `len` and the contents, and loads empty.
+
+Until it loads, such a patch states its riders unknown and its whole range along the dimension, as [below](#riders). Plans read its labels and leave it out if it is empty. `get_coverage` and `get_gaps` along another dimension don't, so they count it, and may keep apart patches which would join. `load_coords` settles this: it reads the labels and leaves out the empty patches. `samples=True` and `relative=True` can't count along a dimension labels may have cut, and raise: select by label last, or call `load_coords` between the two.
+
+```{python}
+import numpy as np
+
+import dascore as dc
+
+def traces(*names):
+    """A patch of traces named by station and channel."""
+    channels = ("trace", [x.split(".")[1] for x in names])
+    coords = {"trace": list(names), "channel": channels, "time": np.arange(10)}
+    return dc.Patch(np.zeros((len(names), 10)), coords=coords, dims=("trace", "time"))
+
+spool = dc.spool([traces("A.HHE", "B.HHZ"), traces("A.HHZ"), traces("A.HHE", "B.HHN")])
+view = spool.select(channel="HHZ")
+assert [x.get_array("trace").tolist() for x in view] == [["B.HHZ"], ["A.HHZ"]]
+```
+
 ## Riders
 
 A rider is a coordinate along a dimension other than the dimension's own, such as latitude and longitude along a fiber's distance. A selection or a chunk window that cuts a dimension cuts its riders by the same samples, and the view states each rider as follows:
@@ -75,10 +99,11 @@ A cut the index can't place on the samples states every rider it cuts unknown, s
 
 `Spool.unresolved_coords` names the coordinates some row states unknown, and reads nothing. `Spool.load_coords` returns a view stating them exactly. It reads their labels, without the data, from each file a row with one comes from, and warns how many files it read; a spool of patches in memory reads them from its patches without warning. With nothing unknown, it reads nothing and returns the same spool. A fill's output holding filled samples keeps its riders unknown, since their labels are known only once it loads.
 
-Three operations read what they need first:
+Four operations read what they need first:
 
 - a selection on a rider some row states unknown, which keeps and drops patches by the labels they hold; plans then leave out a patch it empties, as for any rider with no step;
 - spool `==`, so a view equals the spool of the patches it loads;
+- a union (`+`), `snap_coords`, or an array of ranges, of a view labels may have cut;
 - `chunk`, `cut`, `fill_gaps`, `concatenate`, `get_gaps` and `get_coverage` along a dimension cut by a selection the index can't place on the samples, which join and measure patches by the labels they keep (see [Chunking a view](spool_chunking.qmd#chunking-a-view)).
 
 Nothing else reads them: `len`, `get_contents`, selections and chunks on other coordinates, and loading, which reads the labels anyway.

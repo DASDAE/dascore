@@ -1497,6 +1497,17 @@ class TestSelectPartlyHeldCoord:
         # channel 15 is at y = 40.005 exactly, and picks include both ends
         assert self._extents(out) == [("bare", 15, 60), ("held", 15, 49)]
 
+    @pytest.mark.parametrize("near", [True, False])
+    def test_labels(self, patch, inventory, near):
+        """Labels too: a holding patch by its own, the other by the fiber's."""
+        distance = (100, 200) if near else (200, 299)
+        held = patch.select(distance=distance).update_attrs(tag="held")
+        held = held.enrich(inventory, attrs=False, coords=("coupling",))
+        spool = dc.spool([held, patch.update_attrs(tag="bare")])
+        out = spool.attach_inventory(inventory).select(coupling="tr*")
+        expected = [("bare", 0, 150), ("held", 100, 150)]
+        assert self._extents(out) == expected[: 1 + near]
+
     def test_window_without_holders(self, spool):
         """A window dropping every holding row leaves the fiber to judge."""
         windowed = spool.enrich(attrs=False, coords=("y",))

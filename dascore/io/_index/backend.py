@@ -78,6 +78,7 @@ from dascore.io._index.schema import (
     quote,
 )
 from dascore.units import convert_units
+from dascore.utils._text_labels import may_hold_label
 from dascore.utils.identity import hive_data_id
 
 # Structural columns whose ns-integer storage maps to pandas time types.
@@ -213,6 +214,9 @@ class SQLiteIndexBackend:
         self._con.execute("PRAGMA foreign_keys = ON")
         self._con.execute("PRAGMA busy_timeout = 30000")
         self._con.create_function("hive_data_id", 2, hive_data_id, deterministic=True)
+        self._con.create_function(
+            "may_hold_label", 3, may_hold_label, deterministic=True
+        )
         # A read-only index refuses every write, schema creation included.
         if read_only:
             self._con.execute("PRAGMA query_only = ON")
@@ -1640,6 +1644,11 @@ class SQLiteIndexBackend:
         )
         params = [json.dumps([int(x) for x in patch_rows]), name]
         return {int(x) for x in self._fetch_df(sql, params)["value"]}
+
+    def text_coord_names(self) -> set[str]:
+        """Return every coord name some patch holds as text."""
+        rows = self._coord_rows()
+        return {str(x) for x, y in rows.items() if "str" in y["value_kind"]}
 
     def associated_coord_names(self) -> set[str]:
         """Return every coord name some patch holds on a dimension not its own.

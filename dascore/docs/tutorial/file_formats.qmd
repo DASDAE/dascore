@@ -96,6 +96,19 @@ one_station = patch.select(seed_id="UU.AR.*")
 
 Labels are text, so `select` takes a label, a pattern or an array of labels rather than a range; `samples=True` selects rows by position. An ASDF trace's `tag` attribute is its waveform tag, such as `raw_data`, which keeps raw and processed traces apart.
 
+Stations which recorded different stretches of time join with `join="outer"`, which pads each to the range of them all (with NaN by default):
+
+```python
+patch = (
+    spool.select(time=("2024-01-01", "2024-01-02"))
+    .chunk(time=None)
+    .snap_coords("time", shared=True)
+    .concatenate(seed_id=None, join="outer", fill_value=0)[0]
+)
+```
+
+Select the time first, as here: a selection of the joined patch loads every trace whole. `chunk` comes before the join as well, or each file would be a row padded to the full range. A trace with a gap still gives two rows of one label; [`Spool.fill_gaps`](`dascore.Spool.fill_gaps`) in place of `chunk` joins them.
+
 [`Patch.unstack`](`dascore.Patch.unstack`) splits the rows by station and channel, which gives an array of three dimensions:
 
 ```python

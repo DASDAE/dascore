@@ -82,6 +82,7 @@ from dascore.utils._chunk_plan import (
     stretch_coordinate,
     unknown_riders,
 )
+from dascore.utils._text_labels import label_names
 from dascore.utils.attrs import _is_missing
 from dascore.utils.gaps import RunRecord
 from dascore.utils.hdf5 import H5Reader
@@ -1244,9 +1245,9 @@ class PlanResolver(PatchResolver):
 
         Data in memory may be of any library, a remote file is reopened without
         its store's options, a file decoded to be opened would be decoded again
-        for its window, and a snap reads all of what it is given.
+        for its window, and a snap or a pad reads all of what it is given.
         """
-        if self.merge_kwargs.get("snap") is not None:
+        if {"snap", "pad"} & set(self.merge_kwargs):
             return frozenset()
         paths = self.member_rows["source_path"].map(_row_str)
         # live patches, plans and remote files are named by URIs
@@ -1280,6 +1281,13 @@ class PlanResolver(PatchResolver):
                 patch = _on_stretch_grid(patch, shared, member)
             if (snap := merge.get("snap")) is not None:
                 patch = patch.snap_coords(*snap[0], **snap[1])
+            for name in patch.dims if "pad" in merge else ():
+                if isinstance(spec := member.get(f"_{name}_stretch"), tuple):
+                    grid = stretch_coordinate(spec, patch.get_coord(name).units)
+                    if len(grid) == len(patch.get_coord(name)):  # nothing to fill
+                        patch = _on_stretch_grid(patch, name, member)
+                    else:
+                        patch = fill_on_grid(patch, name, grid, merge["pad"])
         elif self.mode == "concat":
             # the plan decided what fits together; assembly executes it
             # each member trimmed as the plan cut it, as assembly trims one
@@ -1759,11 +1767,12 @@ def derived_catalog(
     )
     outputs = _with_windowed_dims(outputs, aux_info, name)
     outputs, settled = _with_exact_grids(outputs, trims, sources, name)
+    padded = snapped if "pad" in merge_kwargs and snapped else ()
     records = _output_records(
         outputs,
         token,
         aux_info=aux_info,
-        sizes=_whole_member_sizes(trims, sources),
+        sizes=_whole_member_sizes(trims[~trims["output_id"].isin(padded)], sources),
         planned={name, *settled},
     )
     if parent is not None and "_index_row" in sources.columns:
@@ -1962,7 +1971,10 @@ def collapse_working_df(catalog: PatchCatalog) -> pd.DataFrame | None:
     # quietly drop the ones it added.
     if resolver.merge_kwargs.get("fill_value") is not None:
         return None
-    if any(samples or relative for _, samples, relative in catalog.residuals):
+    # Members state nothing of which samples labels leave them.
+    if any(samples or relative for _, samples, relative in catalog.residuals) or (
+        label_names(catalog.residuals)
+    ):
         return None
     dim, members = resolver.dim, resolver.member_rows
     # Members with no step were joined where they overlapped, which their

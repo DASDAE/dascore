@@ -91,7 +91,7 @@ sources = diverse.select(acquisition_key={"DAS2.R2D1..RAW", "DAS3.R2D1..RAW"})
 glob_tags = diverse.select(tag="some*")
 ```
 
-Coordinate selections both discard patches outside the range and trim intersecting patches. Attribute selections only filter rows. Collections, globs, and compiled regular expressions are accepted for string metadata. A glob means what SQLite's `GLOB` means, since that is what the index applies: `*` and `?` are wildcards, `[abc]` is a character class, and `[^abc]` negates one.
+Coordinate selections both discard patches outside the range and trim intersecting patches. A text coordinate is selected by its labels: one, a list of them, a glob, or a compiled regular expression (see [Selecting by label](../notes/spool_selection.qmd#selecting-by-label)). Attribute selections only filter rows. Collections, globs, and compiled regular expressions are accepted for string metadata. A glob means what SQLite's `GLOB` means, since that is what the index applies: `*` and `?` are wildcards, `[abc]` is a character class, and `[^abc]` negates one.
 
 ```{python}
 import re
@@ -107,7 +107,7 @@ regex_tags = diverse.select(tag=re.compile(r"^some"))
 not_tagged = diverse.unselect(tag="some_tag")
 ```
 
-Patch coordinates are excluded because complementing an interior range would split every patch; use [`Patch.unselect`](`dascore.Patch.unselect`) for that. Inventory coordinates are allowed; see [Inventory](inventory.qmd).
+Patch coordinates are excluded because complementing a range or labels would split patches; use [`Patch.unselect`](`dascore.Patch.unselect`) for that. Inventory coordinates are allowed; see [Inventory](inventory.qmd).
 
 # Chunking
 
@@ -196,6 +196,10 @@ assert moved.abs().max() == np.timedelta64(3, "ms")
 both = (start + np.timedelta64(1, "s"), start + np.timedelta64(9, "s"))
 all_nodes = aligned.select(time=both).concatenate(node=None)[0]
 assert all_nodes.shape == (3, 801)
+
+# or each is padded with NaN to the range of them all
+(padded,) = aligned.concatenate(node=None, join="outer")
+assert padded.shape == (3, 1001)
 ```
 
 A patch whose step is the grid's moves by up to half a sample, so two such patches by up to one sample against each other; a patch whose clock drifts a little moves further at its far end, within `dascore.config.max_shift` steps more. Where that matters, as it does for correlation or beamforming, use [`Patch.interpolate`](`dascore.Patch.interpolate`) to put the samples themselves on one grid first. Spools snapped apart, such as one for each day, line up if each is given the same label and step: `snap_coords("time", shared="2024-01-01", step=0.01)`.

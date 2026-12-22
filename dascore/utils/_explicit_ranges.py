@@ -12,6 +12,7 @@ import pandas as pd
 from dascore.config import config_context
 from dascore.exceptions import ParameterError
 from dascore.units import Quantity, convert_units
+from dascore.utils._text_labels import left_to_cut
 from dascore.utils.misc import express_range_for_coord, suppress_warnings
 
 
@@ -141,8 +142,7 @@ def _select_manager(coords, residuals):
     for selectors, samples, relative in residuals:
         usable = {
             name: express_range_for_coord(value, coords.coord_map[name])
-            for name, value in selectors.items()
-            if name in coords.coord_map
+            for name, value in left_to_cut(selectors, residuals, coords).items()
         }
         if usable:
             coords, _ = coords.select(samples=samples, relative=relative, **usable)
@@ -291,6 +291,10 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
         names = [x for x in snap[0] or coords.dims if x in coords.dims]
         with suppress_warnings(UserWarning):  # warned as it loads
             coords = coords.snap(*names, **snap[1])[0]
+    for dim in coords.dims if "pad" in plan.merge_kwargs else ():
+        if isinstance(spec := rows[0].get(f"_{dim}_stretch"), tuple):
+            grid = pa.stretch_coordinate(spec, coords.coord_map[dim].units)
+            coords = coords._update_grid(dim, **{dim: grid})
     if plan.merge_kwargs.get("fill_value") is None or plan.dim not in coords.dims:
         return _project_manager(coords, requested_projection)
     # A filled output takes its grid from the output, not its anchor.

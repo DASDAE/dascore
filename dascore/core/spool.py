@@ -97,6 +97,7 @@ from dascore.core.inventory_loader import BLESSED_NAME, carries_inventory
 from dascore.core.patch import _is_lazy
 from dascore.exceptions import (
     CoordError,
+    CoordMergeError,
     InsufficientMemoryError,
     InvalidInventoryError,
     InvalidSpoolError,
@@ -127,6 +128,7 @@ from dascore.utils._chunk_plan import (
     build_subdivision_plan,
     coalesce_runs,
     stack_plans,
+    stretch_coordinate,
     subdivision_pieces,
     unknown_riders,
     unseen_cuts,
@@ -156,7 +158,8 @@ from dascore.utils._explicit_ranges import (
     explicit_windows,
     looks_explicit,
 )
-from dascore.utils._shared_snap import shared_snap
+from dascore.utils._shared_snap import grids_of, shared_ranges, shared_snap
+from dascore.utils._text_labels import as_labels, label_cuts, label_names
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
@@ -666,7 +669,20 @@ def _same_rows(one: Spool, two: Spool) -> bool:
         near = (apart <= slack) & ~(apart >= step[:, None] / 2)
         if not (same | near).all():
             return False
-    return True
+    return not _other_labels(one._df, two._df)
+
+
+def _other_labels(one: pd.DataFrame, two: pd.DataFrame) -> bool:
+    """Whether the ids of a text coordinate differ, as its ends may not."""
+    from dascore.io._index.ingest import def_key_data_id  # noqa: PLC0415
+
+    keys = {x for x in map(str, one) if x[0] == "_" and x.endswith("_def_key")}
+    for key in keys & {*two}:
+        text = one[f"{key[1:-8]}_min"].map(lambda x: isinstance(x, str)).to_numpy(bool)
+        ids = [[def_key_data_id(y) for y in x[key][text]] for x in (one, two)]
+        if any(None not in x and x[0] != x[1] for x in zip(*ids, strict=True)):
+            return True
+    return False
 
 
 def _warn_read(names, files: dict) -> None:
@@ -876,8 +892,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Reads the labels of each named coordinate (by default, each of
         `unresolved_coords`) for the
         rows which state its range unknown, from their sources and without
-        their data, warning how many files it read. Returns this spool
-        where no row states one unknown.
+        their data, warning how many files it read. Leaves out the patches a
+        selection left without samples, if it reads any of these. Returns
+        this spool where no row states one unknown.
 
         Parameters
         ----------
@@ -901,15 +918,21 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             raise CoordError(msg)
         df = self._df.reset_index(drop=True)
         files, read = {}, {}
-        for name in names or self.unresolved_coords:
-            for index in np.flatnonzero(unknown_riders(df, name)):
+        lost = [(x, unknown_riders(df, x)) for x in names or self.unresolved_coords]
+        # a dimension labels cut states what it held before
+        for dims, rows in label_cuts(df, self._catalog.residuals).items():
+            lost += [(x, rows) for x in dims.split(",")]
+        for name, rows in lost:
+            for index in np.flatnonzero(rows):
                 row = df.iloc[index].to_dict()
                 if (coord := self._read_coord(row, name, None, files)) is not None:
                     read.setdefault(int(index), {})[name] = coord
         if not read:
             return self
         _warn_read({x for y in read.values() for x in y}, files)
-        return self._new_from_catalog(self._materialize_lossy(snapped=read))
+        out = self._new_from_catalog(self._materialize_lossy(snapped=read))
+        kept = [all(map(len, read.get(x, {}).values())) for x in range(len(df))]
+        return out if all(kept) else out[np.array(kept)]  # ty: ignore[invalid-return-type]
 
     def get_unread_sources(self) -> list[Path | UPath]:
         """
@@ -1370,6 +1393,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             [`Spool.cut`](`dascore.Spool.cut`) joins each row's pieces.
             Array ranges do not support ``samples=True`` or
             ``relative=True``. Attribute selectors retain their usual meaning.
+            A text coordinate takes a label, a list or array of labels, a
+            glob, or a compiled pattern, as `Patch.select` does. A patch
+            holding several labels, none of them selected, may count in the
+            spool and load empty.
 
         Notes
         -----
@@ -1431,6 +1458,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             if k in riders and v is not None and v is not ... and not _fully_open(v)
         }
         plans = names and getattr(catalog.resolver, "plan_entries", dict)()
+        if not plans:  # labels cut each patch as it loads
+            names = {x for x in names if as_labels(bounds[x]) is None}
         if not (names and (catalog.residuals or plans)):
             return self
         unknown = names & set(self.unresolved_coords)
@@ -1474,6 +1503,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 _coords=query.coords,
                 kwargs=query.kwargs,
             )
+            coords = {k: v for k, v in coords.items() if as_labels(v) is None}
             explicit = explicit_windows(coords)
         if explicit:
             if samples or relative:
@@ -1492,6 +1522,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 relative=False,
                 **other_kwargs,
             )
+            base = base._with_labels_cut()
             explicit_catalog = ExplicitSelectCatalog(base._catalog, explicit)
             return base._new_from_catalog(explicit_catalog), unjudged
         if self._inventory is None:
@@ -1624,8 +1655,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             msg = (
                 f"{sorted(coords)} name coordinates of the patches "
                 "themselves, which unselect cannot take: removing a range "
-                "means cutting every patch into the pieces outside it "
-                "rather than choosing between patches. Select the ranges "
+                "or labels means cutting every patch into the pieces left "
+                "rather than choosing between patches. Select what "
                 "to keep instead, or use Patch.unselect on each patch. The "
                 "coordinates an inventory defines along the fiber are "
                 "different -- removing one of those chooses channels."
@@ -2693,8 +2724,16 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         into a derived catalog (tables only — no patch data is loaded);
         `PatchCatalog.transfer_is_lossy` is what knows which those are.
         """
+        self = self._with_labels_cut()
         catalog = self._catalog
         return self._materialize_lossy() if catalog.transfer_is_lossy() else catalog
+
+    def _with_labels_cut(self) -> Self:
+        """The spool, with what labels cut read, for a derived catalog to state."""
+        # without a label, this must not realize the relation
+        residuals = self._catalog.residuals
+        cuts = label_names(residuals) and label_cuts(self._df, residuals)
+        return self.load_coords() if cuts else self
 
     def _materialize_lossy(
         self, stamp=None, dtypes=None, snapped=None, held=None, **merge
@@ -3508,6 +3547,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> moved = starts[1] - starts[0]
         >>> assert moved.abs().max() == np.timedelta64(3, "ms")
         """
+        self = self._with_labels_cut()
         kwargs = dict(step=step, max_shift=max_shift)
         if shared is not False:
             if len(coords) != 1 or reverse:
@@ -3545,16 +3585,12 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             msg = f"Coordinate {dim!r} is not a dimension of this spool."
             raise CoordError(msg)
 
-    def _snap_shared(self, dim: str, **kwargs) -> Self:
-        """Put each patch's ``dim`` on its group's grid (see `shared_snap`)."""
+    def _row_coords(self) -> tuple:
+        """The rows, their dims, and what reads one's coordinate as it loads."""
         # Circular import: patch assembly reads files through the I/O framework.
-        from dascore.utils.patch_assembly import (  # noqa: PLC0415
-            coord_at_stored_unit,
-            on_stretch_grid,
-        )
+        from dascore.utils.patch_assembly import coord_at_stored_unit  # noqa: PLC0415
 
         rows, files = self._df.reset_index(drop=True), {}
-        self._check_dimension(rows, dim)
         dims = rows["dims"].fillna("").astype(str)
         catalog, residuals = self._catalog, self._catalog.residuals
         # a row cut by a selection says less of its grid than its source's does
@@ -3565,12 +3601,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # only its source tells what a coordinate riding a dimension cuts
         every = {x for row in dims.unique() for x in row.split(",")}
         rides = any(set(x) - every for x, _, _ in residuals)
-        kind = _kind_codes(rows, _resolve_group_attrs(None, rows.columns))
-        coords, kinds, names = {}, {}, {}
-        for index, key in enumerate(rows["_patch_row"]):
-            if dim not in dims[index].split(","):
-                continue
-            row = sources[key]
+
+        def coord_of(index, dim):
+            row = sources[rows["_patch_row"][index]]
             coord = None if rides else _row_coordinate(row, dim)
             if coord is not None:
                 coord = coord_at_stored_unit(coord, row, dim) or coord
@@ -3578,8 +3611,22 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             else:
                 read = None if rides else dim
                 manager = _source_manager(catalog.resolver, row, files, read)
-            coord = _select_manager(manager, residuals).coord_map[dim]
-            if not len(coord):
+            return _select_manager(manager, residuals).coord_map[dim]
+
+        return rows, dims, coord_of
+
+    def _snap_shared(self, dim: str, **kwargs) -> Self:
+        """Put each patch's ``dim`` on its group's grid (see `shared_snap`)."""
+        from dascore.utils.patch_assembly import on_stretch_grid  # noqa: PLC0415
+
+        rows, dims, coord_of = self._row_coords()
+        self._check_dimension(rows, dim)
+        kind = _kind_codes(rows, _resolve_group_attrs(None, rows.columns))
+        coords, kinds, names = {}, {}, {}
+        for index, row in enumerate(rows.to_dict("records")):
+            if dim not in dims[index].split(","):
+                continue
+            if not len(coord := coord_of(index, dim)):
                 continue
             coords[index] = coord
             units = (f"_{x}_units" for x in dims[index].split(","))
@@ -3601,6 +3648,45 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         catalog = self._materialize_lossy(
             snapped=snapped, held={column: held}, shared=dim
         )
+        return self._new_from_catalog(catalog)
+
+    def _pad_shared(self, name: str, fill_value, group) -> Self:
+        """Pad patches joined along ``name`` to the range each group shares."""
+        from dascore.proc.coords import _fill_scalar  # noqa: PLC0415 (circular)
+
+        rows, dims, coord_of = self._row_coords()
+        coords, snapped, held = {}, {}, {}
+        full = rows["_data_size"].ne(0).fillna(True)  # an empty patch adds no range
+        for index, names in enumerate(dims.str.split(",")):
+            found = {x: coord_of(index, x) for x in names if x not in ("", name)}
+            if full[index] and all(map(len, found.values())):
+                coords[index] = found
+        grids = grids_of({(i, x): y for i in coords for x, y in coords[i].items()})
+        # planned as if each had the range of its whole grid, to pad only what joins
+        keys = [{f"_{x}_def_key": str(grids[i, x]) for x in coords[i]} for i in coords]
+        ends = [f"{x}_{y}" for _, x in grids for y in ("min", "max", "step")]
+        part = rows.loc[list(coords)].drop(columns=ends, errors="ignore")
+        part = part.assign(**pd.DataFrame(keys, part.index), _patch_row=part.index)
+        kwargs = {"conflict": "keep_first", "group": group, name: None}
+        members = build_concat_plan(part, **kwargs).members.groupby("output_id")
+        ranges = shared_ranges(coords, grids, members["_patch_row"].agg(list))
+        for dim, specs in ranges.items():
+            held[f"_{dim}_stretch"] = pd.Series(specs, dtype=object).reindex(rows.index)
+            beside = [x for x in rows if x.endswith("_dims") and x != f"_{dim}_dims"]
+            for index, spec in specs.items():
+                coord, row = coords[index][dim], rows.loc[index]
+                grid = stretch_coordinate(spec, coord.units)
+                snapped.setdefault(index, dict(coords[index]))[dim] = grid
+                if len(grid) == len(coord):
+                    continue
+                _fill_scalar(fill_value, row["_dtype"] or float)  # raises if it can't
+                if riders := [x[1:-5] for x in beside if dim in str(row[x]).split(",")]:
+                    msg = f"Cannot pad along {dim!r}: drop the coordinates {riders}, "
+                    raise CoordMergeError(msg + "which run along it, first.")
+        if not ranges:
+            return self
+        pad = dict(fill_value=fill_value, tolerance=GapTolerance(np.inf))
+        catalog = self._materialize_lossy(snapped=snapped, held=held, pad=pad)
         return self._new_from_catalog(catalog)
 
     @compose_docstring(experimental=experimental_note)
@@ -3843,6 +3929,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         *,
         conflict: CONFLICT = "raise",
         group: str | Sequence[str] | None = None,
+        join: Literal["exact", "outer"] = "exact",
+        fill_value: Any = np.nan,
         **kwargs,
     ) -> Self:
         """
@@ -3866,6 +3954,13 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         group
             Attributes which partition patches into separate outputs,
             instead of the config option `patch_kind_attrs`.
+        join
+            With "exact", patches whose other dimensions differ stay apart. With
+            "outer", those of different ranges join if they are on one ascending
+            grid (see [`snap_coords`](`dascore.Spool.snap_coords`)): each is
+            padded to the range of them all. It takes only `None` patches.
+        fill_value
+            What `join="outer"` pads with. Data which can't hold it raise here.
         **kwargs
             One keyword naming the dimension and the number of patches per
             output; `None` puts every patch of a partition in one output. A
@@ -3885,9 +3980,17 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> patch = dc.get_example_patch()
         >>> stacked = dc.spool([patch, patch.new()]).concatenate(wave_rank=None)
         >>> assert stacked[0].shape[stacked[0].get_axis("wave_rank")] == 2
+        >>>
+        >>> # Pad patches of different ranges with NaN, so that they join.
+        >>> late = dc.spool([patch, patch.select(time=(9, None), samples=True)])
+        >>> padded = late.concatenate(wave_rank=None, join="outer")
+        >>> assert len(padded) == 1 and len(late.concatenate(wave_rank=None)) == 2
 
         Notes
         -----
+        - With `join="outer"`, select and `chunk` first: every patch, however
+          short, is padded to the full range, which `get_contents` shows, and is
+          loaded whole. A coordinate along a padded dimension raises.
         - [`Spool.chunk`](`dascore.Spool.chunk`) performs a similar
           operation but accounts for coordinate values.
         """
@@ -3901,6 +4004,14 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             )
             warnings.warn(msg, DeprecationWarning, stacklevel=2)
         dim = next(iter(kwargs), None)
+        if join == "outer" and list(kwargs.values()) in ([None], [...]):
+            # patches a selection emptied are dropped, as they are below
+            full = self._restrict_to_rows(self._plan_frames()[1]["_patch_row"])
+            padded = full._pad_shared(*kwargs, fill_value=fill_value, group=group)
+            return padded.concatenate(conflict=conflict, group=group, **kwargs)
+        if join != "exact":
+            msg = "join must be 'exact', or 'outer' with every patch in one output, eg "
+            raise ParameterError(msg + 'concatenate(node=None, join="outer").')
         # each patch joins whole, its segments kept
         source_rows, working = self._plan_frames(dim, runs=False)
         plan = build_concat_plan(working, conflict=conflict, group=group, **kwargs)
