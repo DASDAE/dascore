@@ -97,6 +97,7 @@ from dascore.core.inventory_loader import BLESSED_NAME, carries_inventory
 from dascore.core.patch import _is_lazy
 from dascore.exceptions import (
     CoordError,
+    CoordMergeError,
     InsufficientMemoryError,
     InvalidInventoryError,
     InvalidSpoolError,
@@ -3613,6 +3614,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
     def _pad_shared(self, name: str, fill_value, group) -> Self:
         """Pad patches joined along ``name`` to the range each group shares."""
+        from dascore.proc.coords import _fill_scalar  # noqa: PLC0415 (circular)
+
         rows, dims, kind, coord_of = self._row_coords(group)
         coords, snapped, held = {}, {}, {}
         full = rows["_data_size"].ne(0).fillna(True)  # an empty patch adds no range
@@ -3623,9 +3626,17 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         ranges = shared_ranges(coords, list(zip(kind, dims)))
         for dim, specs in ranges.items():
             held[f"_{dim}_stretch"] = pd.Series(specs, dtype=object).reindex(rows.index)
+            beside = [x for x in rows if x.endswith("_dims") and x != f"_{dim}_dims"]
             for index, spec in specs.items():
-                grid = stretch_coordinate(spec, coords[index][dim].units)
+                coord, row = coords[index][dim], rows.loc[index]
+                grid = stretch_coordinate(spec, coord.units)
                 snapped.setdefault(index, {})[dim] = grid
+                if len(grid) == len(coord):
+                    continue
+                _fill_scalar(fill_value, row["_dtype"] or float)  # raises if it can't
+                if riders := [x[1:-5] for x in beside if dim in str(row[x]).split(",")]:
+                    msg = f"Cannot pad along {dim!r}: drop the coordinates {riders}, "
+                    raise CoordMergeError(msg + "which run along it, first.")
         if not ranges:
             return self
         pad = dict(fill_value=fill_value, tolerance=GapTolerance(np.inf))
@@ -3903,7 +3914,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             grid (see [`snap_coords`](`dascore.Spool.snap_coords`)): each is
             padded to the range of them all. It takes only `None` patches.
         fill_value
-            What `join="outer"` pads with.
+            What `join="outer"` pads with. Data which can't hold it raise here.
         **kwargs
             One keyword naming the dimension and the number of patches per
             output; `None` puts every patch of a partition in one output. A
@@ -3933,7 +3944,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         -----
         - With `join="outer"`, select and `chunk` first: every patch, however
           short, is padded to the full range, which `get_contents` shows, and is
-          loaded whole.
+          loaded whole. A coordinate along a padded dimension raises.
         - [`Spool.chunk`](`dascore.Spool.chunk`) performs a similar
           operation but accounts for coordinate values.
         """
@@ -3952,6 +3963,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             full = self._restrict_to_rows(self._plan_frames()[1]["_patch_row"])
             padded = full._pad_shared(*kwargs, fill_value=fill_value, group=group)
             return padded.concatenate(conflict=conflict, group=group, **kwargs)
+        if join != "exact":
+            msg = "join must be 'exact', or 'outer' with every patch in one output, eg "
+            raise ParameterError(msg + 'concatenate(node=None, join="outer").')
         # each patch joins whole, its segments kept
         source_rows, working = self._plan_frames(dim, runs=False)
         plan = build_concat_plan(working, conflict=conflict, group=group, **kwargs)

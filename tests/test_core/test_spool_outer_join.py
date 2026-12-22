@@ -9,6 +9,7 @@ import pytest
 
 import dascore as dc
 from dascore.core.coords import get_coord
+from dascore.exceptions import CoordMergeError, ParameterError
 
 T0 = np.datetime64("2024-01-01T00:00:00", "ns")
 STEP = 10_000_000  # ns
@@ -156,3 +157,24 @@ class TestKeptApart:
         cut = dc.spool(patches).select(time=(10, None), samples=True)
         (patch,) = cut.concatenate(seed_id=None, join="outer")
         _check(patch, [x.select(time=(10, None), samples=True) for x in patches[1:]])
+
+    @pytest.mark.parametrize("dtype", ["float64", "int64"])
+    def test_coordinate_along_a_dimension(self, dtype):
+        """It raises at the call, by name, but only where padding is needed."""
+        kwargs = {"dtype": dtype, "riders": {"heat": ("time", np.ones(10, dtype))}}
+        patches = [_station(x, y, **kwargs) for x, y in zip("abc", (0, 0, STEP))]
+        exact = dc.spool(patches[:2]).concatenate(seed_id=None)
+        assert _outer(patches[:2]) == exact  # nor is NaN refused for integers
+        with pytest.raises(CoordMergeError, match="heat"):
+            _outer(patches, fill_value=0)
+        assert len(_outer([x.drop_coords("heat") for x in patches], fill_value=0)) == 1
+
+    def test_refused_arguments(self):
+        """A fill the data can't hold, another join and a number of patches raise."""
+        spool = dc.spool(CASES["integers"])
+        with pytest.raises(ParameterError, match=r"fill_value=0.*cast"):
+            spool.concatenate(seed_id=None, join="outer")
+        with pytest.raises(ParameterError, match="join must be"):
+            spool.concatenate(seed_id=None, join="inner")
+        with pytest.raises(ParameterError, match="every patch in one"):
+            spool.concatenate(seed_id=2, join="outer", fill_value=0)
