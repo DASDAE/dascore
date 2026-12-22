@@ -1236,6 +1236,48 @@ class TestContentsStateWhatLoads:
         for view in (view.select(**second), view.chunk(time=3 * step).select(**second)):
             self._assert_states(view, list(view), ("distance", "lat"))
 
+    @pytest.mark.parametrize("kind", ["range", "positions", "offset", "rider"])
+    @pytest.mark.parametrize("second", ["none", "range", "positions", "offset"])
+    @pytest.mark.parametrize("first", [1, 4])
+    def test_fractional_rate_after_other_chunk(self, first, second, kind):
+        """A chunk along distance keeps the 1024 Hz grid of a record cut before."""
+        time = dc.get_coord(start=np.datetime64("2020-01-01"), step=(1, 1024), shape=16)
+        shot = ("time", np.arange(16.0))
+        coords = {"distance": np.arange(4.0), "time": time, "shot": shot}
+        data = np.arange(64.0).reshape(4, 16)
+        patch = dc.Patch(data, coords, ("distance", "time"))
+        labels, step = time.values, np.timedelta64(976_562, "ns")
+
+        def cut(how, num):
+            """One cut that leaves out the first ``num`` samples and the last."""
+            if how == "rider":
+                return {"shot": (num, 14)}
+            if how == "range":
+                return {"time": (labels[num], labels[14])}
+            if how == "positions":
+                return {"time": (num, -1), "samples": True}
+            return {"time": (num * step, -step), "relative": True}
+
+        selects = [cut(kind, first)] + ([] if second == "none" else [cut(second, 6)])
+        view, loaded = dc.spool([patch]).select(**selects[0]), [patch]
+        view = view.chunk(distance=2.0, keep_partial=True)
+        for select in selects:
+            loaded = [x.select(**select) for x in loaded]
+        view = view.select(**selects[1]) if len(selects) > 1 else view
+        held = loaded[0].data[0]
+        assert [x.data[0].tolist() for x in view] == [
+            held.tolist(),
+            (held + 32).tolist(),
+        ]
+        self._assert_states(view, list(view), ("time",))
+        # every sample once, on the labels of the record
+        chunks = list(view.chunk(time=3 * step, keep_partial=True))
+        got = np.concatenate([x.data[0] for x in chunks])
+        assert np.array_equal(np.sort(got), np.concatenate([held, held + 32]))
+        for chunk in chunks:
+            at = chunk.data[0].astype(int) % 16
+            assert np.array_equal(chunk.get_array("time"), labels[at])
+
     @pytest.mark.parametrize("chunked", [False, True])
     @pytest.mark.parametrize("name", ["distance", "lat"])
     @pytest.mark.parametrize("past", [0, 1e-13, -1e-13, 3e-7, -3e-7])

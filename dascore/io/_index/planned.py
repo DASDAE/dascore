@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import secrets
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import replace
 from functools import cache, cached_property, partial
 from pathlib import Path
@@ -68,6 +68,7 @@ from dascore.units import convert_units, get_quantity
 from dascore.utils._chunk_plan import (
     _SOURCE_COLUMNS,
     PIECE_COLUMNS,
+    _carry_grids,
     _concatenated_steps,
     _Cut,
     _cut_to_samples,
@@ -674,6 +675,33 @@ def _with_windowed_dims(outputs: pd.DataFrame, aux_info, plan_dim: str):
     return outputs
 
 
+def _with_exact_grids(outputs, members, sources, plan_dim: str):
+    """
+    State the fractional grid of the samples left along each other dimension.
+
+    A row cut in time keeps its source's grid, and its own first label is a
+    whole tick, which doesn't say where on that grid it lies. A grid that has
+    the row's ends is the row's own. Returns the outputs and the dimensions
+    settled so.
+    """
+    first = members[["output_id", "_patch_row"]].drop_duplicates("output_id")
+    settled = set()
+    for col in [x for x in outputs if x.startswith("_") and x.endswith("_grid")]:
+        name = col[1 : -len("_grid")]
+        ends = [f"{name}_min", f"{name}_max"]
+        if name == plan_dim or not {*ends, col} <= set(sources):
+            continue
+        own = outputs[col]
+        fractional = own.map(lambda x: isinstance(x, tuple) and x[1] > 1)
+        if sources[ends[0]].dtype.kind in "mM" and fractional.any():
+            fits = [grid_fits(*x) for x in zip(own, *(outputs[x] for x in ends))]
+            held = first.merge(outputs[["output_id", *ends]], on="output_id")
+            outputs = _carry_grids(outputs, held, sources, name)
+            outputs = outputs.assign(**{col: own.where(fits, outputs[col])})
+            settled.add(name)
+    return outputs, settled
+
+
 def _cell_key(value):
     """A cell as a cache key: a float by its bits, so -0.0 is not 0.0."""
     return value.hex() if isinstance(value, float) else (type(value), value)
@@ -707,13 +735,14 @@ def _output_records(
     token: str,
     aux_info: Mapping[int, Mapping[str, Mapping]] | None = None,
     sizes: Mapping[int, int] | None = None,
-    plan_dim: str | None = None,
+    planned: Set[str] = frozenset(),
 ) -> list[SourceRecord]:
     """
     Convert plan output rows into ingestible source records.
 
     ``sizes`` names the outputs whose sample count is known (see
-    `_whole_member_sizes`); every other output states none.
+    `_whole_member_sizes`); every other output states none. ``planned``
+    names the dimensions whose grids are the outputs' own.
     """
     sizes = sizes or {}
     records = []
@@ -740,7 +769,7 @@ def _output_records(
         aux = aux_info.get(output_id, {})
         coords = []
         for name in dim_names:
-            record = _record_once(coord_cache, row, name, planned=name == plan_dim)
+            record = _record_once(coord_cache, row, name, planned=name in planned)
             if record is not None:
                 coords.append(record)
         # auxiliary (non-dimension) coordinates remain on the assembled
@@ -1729,12 +1758,13 @@ def derived_catalog(
         filled=_fill_held(outputs, trims, name) if fills and len(trims) else None,
     )
     outputs = _with_windowed_dims(outputs, aux_info, name)
+    outputs, settled = _with_exact_grids(outputs, trims, sources, name)
     records = _output_records(
         outputs,
         token,
         aux_info=aux_info,
         sizes=_whole_member_sizes(trims, sources),
-        plan_dim=name,
+        planned={name, *settled},
     )
     if parent is not None and "_index_row" in sources.columns:
         concat = mode == "concat"
