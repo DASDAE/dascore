@@ -1065,6 +1065,169 @@ class TestRangeOnRider:
         assert (row.time_min, row.time_max) == (labels[5], labels[9])
 
 
+class TestContentsStateWhatLoads:
+    """Contents state what each coordinate's own ``select`` keeps, however chained."""
+
+    NAMES = ("time", "shot", "distance", "lat", "chainage")
+
+    @pytest.fixture(scope="class")
+    def patches(self):
+        """
+        Three patches in a row, each with coordinates riding both dimensions.
+
+        ``time`` runs at 1024 Hz, whose step is no whole nanosecond, ``distance`` by a
+        float32 tenth, and ``chainage`` by nothing regular.
+        """
+        out, chainage = [], np.cumsum([0, 1, 0.3, 2, 0.5, 1, 0.2])
+        for num, size in enumerate((12, 9, 15)):
+            start = np.datetime64("2020-01-01", "ns") + np.timedelta64(num, "s")
+            time = dc.get_coord(start=start, step=(1, 1024), shape=(size,))
+            coords = {
+                "distance": (0.3 + 0.1 * np.arange(7)).astype(np.float32),
+                "time": time,
+                "shot": ("time", 40 - 2 * np.arange(size) + num),
+                "lat": ("distance", 40 + 0.01 * np.arange(7)),
+                "chainage": ("distance", chainage),
+            }
+            data = np.arange(7.0 * size).reshape(7, size) + 1000 * num
+            out.append(dc.Patch(data=data, coords=coords, dims=("distance", "time")))
+        return out
+
+    @pytest.fixture(scope="class", params=["memory", "files"])
+    def spool(self, request, patches, tmp_path_factory):
+        """The patches in memory and in files."""
+        if request.param == "memory":
+            return dc.spool(patches)
+        path = tmp_path_factory.mktemp("state_what_loads")
+        for num, patch in enumerate(patches):
+            dc.write(patch, path / f"{num}.h5", "DASDAE")
+        return dc.spool(path).update(progress=None).sort("time")
+
+    @staticmethod
+    def _random_selection(rng, patches):
+        """Arguments of a selection by value, offset or position."""
+        name = str(rng.choice(["time", "shot", "distance", "lat"]))
+        form = rng.integers(3)
+        if form == 0:
+            low, high = sorted(rng.integers(-3, 10, 2).tolist())
+            return {name: (low, high), "samples": True}
+        values = patches[rng.integers(3)].get_array(name)
+        if form == 1:
+            return {name: tuple(np.sort(rng.choice(values, 2, replace=False)))}
+        span = dc.to_timedelta64(0.004) if name == "time" else np.ptp(values) / 3
+        offset = rng.random() * span
+        bounds = [(offset, None), (None, -offset), (offset, -offset)]
+        return {name: bounds[rng.integers(3)], "relative": True}
+
+    @staticmethod
+    def _loaded(patches, selections):
+        """The patches selected one by one, but for those left empty."""
+        for kwargs in selections:
+            patches = [x.select(**kwargs) for x in patches]
+            patches = [x for x in patches if x.size]
+        return patches
+
+    def _assert_states(self, view, loaded, names=NAMES):
+        """The view's contents state the ends of the coordinates of ``loaded``."""
+        contents = view.get_contents()
+        # a selection of positions keeps the patches it empties
+        contents = contents[[bool(x.size) for x in view]]
+        assert len(contents) == len(loaded)
+        for name in names if loaded else ():
+            ends = contents[[f"{name}_min", f"{name}_max"]].to_numpy().tolist()
+            coords = [x.get_coord(name) for x in loaded]
+            expected = pd.DataFrame([(x.min(), x.max()) for x in coords])
+            assert ends == expected.to_numpy().tolist()
+
+    @pytest.mark.parametrize(
+        "selections",
+        [
+            # the second range falls between samples
+            [{"lat": (40.01, 40.05)}, {"distance": (0.45, 0.75)}],
+            [{"distance": (0.35, 0.85)}, {"lat": (40.015, 40.045)}],
+            # offsets count from the samples the first selection left
+            [{"shot": (20, 35)}, {"time": (0.001, -0.001), "relative": True}],
+            [{"lat": (40.01, None)}, {"distance": (0.1, None), "relative": True}],
+        ],
+    )
+    def test_two_selections(self, spool, patches, selections):
+        """The second selection counts from the samples the first one keeps."""
+        view = spool
+        for kwargs in selections:
+            view = view.select(**kwargs)
+        names = self.NAMES[:4]
+        self._assert_states(view, self._loaded(patches, selections), names)
+
+    def test_random_selections(self, spool, patches):
+        """Contents, patches and chunks are those of the patches selected alone."""
+        rng = np.random.default_rng(3)
+        for _ in range(40):
+            picks = [self._random_selection(rng, patches) for _ in range(3)]
+            view, loaded = spool, self._loaded(patches, picks)
+            for kwargs in picks:
+                view = view.select(**kwargs)
+            self._assert_states(view, loaded, self.NAMES[:4])
+            kept = [x for x in view if x.size]
+            assert all(x.equals(y) for x, y in zip(kept, loaded, strict=True))
+            if loaded:
+                step = loaded[0].get_coord("time").step
+                kwargs = {"time": 3 * step, "keep_partial": True}
+                chunks = [list(x.chunk(**kwargs)) for x in (view, dc.spool(loaded))]
+                assert all(x.equals(y) for x, y in zip(*chunks, strict=True))
+
+    @pytest.mark.parametrize("first", ["whole", "range"])
+    @pytest.mark.parametrize("kind", ["half", "tenth", "float32", "1024 Hz"])
+    @pytest.mark.parametrize("sign", [1, -1])
+    def test_range_between_chunks(self, kind, sign, first):
+        """A range on the pieces of a chunk keeps the labels of the data."""
+        start, count = np.datetime64("2020-01-01", "ns"), sign * np.arange(24)
+        labels = {
+            "half": dc.get_coord(data=20.3 + count * 0.5),
+            "tenth": dc.get_coord(data=5 + count * 0.1),
+            "float32": dc.get_coord(data=(5 + count * 0.1).astype(np.float32)),
+            "1024 Hz": dc.get_coord(start=start, step=(sign, 1024), shape=(24,)),
+        }[kind]
+        step, values = np.abs(labels.step), np.sort(labels.values)
+        coords = {"x": labels, "depth": ("x", np.arange(24) * 0.3)}
+        # each sample holds its position
+        spool = dc.spool([dc.Patch(np.arange(24.0), coords=coords, dims=("x",))])
+        if first == "range":
+            spool = spool.select(depth=(0.5, 6.5))
+        view = spool.chunk(x=4 * step, keep_partial=True)
+        view = view.select(x=(values[5] + step / 3, values[19] + step / 3))
+        _assert_as_loaded(view, "chunk", {"x": 2 * step})
+        chunks = list(view.chunk(x=2 * step, keep_partial=True))
+        held = np.concatenate([x.data for x in chunks]).astype(int)
+        assert np.array_equal(np.sort(labels.values[held]), values[6:20])
+        got = np.concatenate([x.get_array("x") for x in chunks])
+        close = dc.to_timedelta64(0) if kind == "1024 Hz" else 1e-6
+        assert (np.abs(got - labels.values[held]) <= close).all()
+
+    @pytest.mark.parametrize("dtype", ["float32", "float64"])
+    def test_chunk_of_one_sample(self, dtype):
+        """A range keeping one sample of narrow labels leaves it to a chunk."""
+        labels = (5 + 0.1 * np.arange(24)).astype(dtype)
+        patch = dc.Patch(np.arange(24.0), coords={"x": labels}, dims=("x",))
+        view = dc.spool([patch]).select(x=(5.47, 5.53))
+        assert [x.data.tolist() for x in view.chunk(x=0.2, keep_partial=True)] == [[5]]
+
+    def test_positions_on_uneven_coordinate(self, spool, patches):
+        """Positions are placed on a coordinate whose labels only its file holds."""
+        kwargs = {"chainage": (1, 4), "samples": True}
+        view = spool.select(**kwargs)
+        self._assert_states(view, self._loaded(patches, [kwargs]), self.NAMES[:4])
+        assert view.unresolved_coords == ("chainage",)
+
+    # the second is wider than any patch
+    @pytest.mark.parametrize("bounds, relative", [((1, None), True), ((0, 99), False)])
+    def test_range_on_emptied_patch(self, spool, bounds, relative):
+        """A range of a patch that earlier positions emptied leaves it out."""
+        view = spool.select(shot=(9, 12), samples=True)
+        assert len(view) == 3
+        view = view.select(shot=bounds, relative=relative)
+        assert len(view) == len(view.get_contents()) == len(list(view)) == 2
+
+
 class TestDurationBounds:
     """A duration coordinate reads bounds as `Patch.select` does (#1704)."""
 

@@ -69,10 +69,12 @@ from dascore.utils._chunk_plan import (
     _SOURCE_COLUMNS,
     PIECE_COLUMNS,
     _concatenated_steps,
+    _Cut,
+    _cut_to_samples,
     _ensure_patch_row,
     _forget,
     _own_dtypes,
-    _SampleTracker,
+    _Windows,
     grid_fits,
     patch_local_adjusted_envelopes,
     stretch_coordinate,
@@ -376,6 +378,7 @@ def _trim_to_member_windows(
             # positional, as the frames' indexes differ. A member stating no
             # unit (stored as null, never "") takes the window as planned;
             # a stated one only in the plan's own unit.
+            whole[f"_{name}_units"] = native
             native = pd.Series(native.to_numpy(), dtype=object)
             planned = pd.Series(planned.to_numpy(), dtype=object)
             same = (native.isna() | native.eq(planned)).to_numpy()
@@ -391,9 +394,13 @@ def _trim_to_member_windows(
                 whole[column] = joined[column].mask(use, joined[source])
     if not windows:
         return cut
-    tracker = _SampleTracker(whole)
-    tracker.follow_values(whole, cut, dict.fromkeys(windows), False, {})
-    return tracker.trim(cut, windows)
+    cuts = []
+    for name in windows:
+        lows, highs = (cut[f"{name}_{x}"].to_numpy() for x in ("min", "max"))
+        ends = (whole[f"{name}_{x}"].to_numpy() for x in ("min", "max"))
+        moved = np.any([x != y for x, y in zip((lows, highs), ends)], axis=0)
+        cuts.append(_Cut({name: _Windows(lows, highs)}, False, False, moved))
+    return _cut_to_samples(whole, cut, cuts)[0]
 
 
 def _fill_held(outputs: pd.DataFrame, members: pd.DataFrame, dim: str):

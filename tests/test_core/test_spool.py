@@ -1799,17 +1799,13 @@ class TestSelectSharedDimensionHoldsWhatLoads:
         assert len(one.select(distance=(40, 45)).get_contents()) == 0
 
     @pytest.mark.parametrize("second", [(15, -15), (30, None)])
-    def test_relative_after_a_bound_in_doubt(self, second):
-        """A relative cut counts from whichever sample the bound left first."""
+    def test_relative_after_a_bound_near_a_sample(self, second):
+        """A relative cut counts from the sample the bound left first."""
         spool = self._spool(distance=lambda x: x * 1.0, sensor=lambda x: 1000.0 + 2 * x)
-        # 9.999998 sits within three float allowances of sample 10, which may
-        # or may not be kept as far as the envelopes can tell
+        # within three float allowances of sample 10
         out = spool.select(distance=(9.999998, 40))
         out = out.select(distance=second, relative=True)
-        # the sensor samples kept are in doubt, so unknown until read
-        _assert_contents_hold_patches(out, ["distance"])
-        assert out.unresolved_coords == ("sensor",)
-        _assert_contents_hold_patches(out.load_coords(), ["sensor"])
+        _assert_contents_match_patches(out, ["distance", "sensor"])
 
     def test_patch_without_the_rider(self):
         """A patch lacking the rider leaves its neighbours' rows their own."""

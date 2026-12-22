@@ -21,6 +21,7 @@ import math
 import numbers
 import warnings
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
 from fractions import Fraction
@@ -38,7 +39,7 @@ from dascore.core.coords import (
     _GRID_ULPS,
     _MIN_FRACTION_TICKS,
     Grid,
-    _in_calendar_unit,
+    _grid_coord,
     _linspace_labels,
     get_coord,
 )
@@ -46,6 +47,7 @@ from dascore.exceptions import (
     ChunkError,
     CoordError,
     CoordMergeError,
+    DASCoreError,
     InvalidSpoolQueryError,
     MissingPatchError,
     ParameterError,
@@ -57,7 +59,6 @@ from dascore.units import (
     get_byte_count,
     get_quantity,
     is_data_size,
-    is_percent,
 )
 from dascore.utils._explicit_ranges import (
     ExplicitRanges,
@@ -478,263 +479,6 @@ def _adjust_absolute_envelopes(df, coords):
     return df
 
 
-def _relative_bound(mins, maxs, value, open_values, units=None):
-    """
-    Resolve one patch-local relative bound for every relation row.
-
-    Returns values, whether projection failed, and the fixed origin if known.
-    """
-    is_quantity = hasattr(value, "units")
-    if value is None or value is Ellipsis:
-        return open_values, False, None
-    if not is_quantity and np.ndim(value) == 0 and pd.isnull(value):
-        return open_values, False, None
-    try:
-        was_percent = is_percent(value)
-        sign = value.magnitude if is_quantity else to_float(value)
-        if np.ndim(sign):
-            return open_values, True, None
-        reference = mins if sign >= 0 else maxs
-        time_like = is_datetime64(mins) or is_timedelta64(mins)
-        if not np.isfinite(sign) and time_like:
-            # A non-finite offset becomes NaT, which `Patch.select` ignores,
-            # so the patch loads whole and the envelope stays open. A numeric
-            # coordinate takes the infinity literally and the arithmetic
-            # below already says so: +inf from the start selects nothing.
-            return open_values, False, None
-        if was_percent:
-            offset = (value.magnitude / 100) * (maxs - mins)
-        elif is_quantity:
-            target_units = "s" if time_like else units
-            if target_units is None or pd.isnull(target_units) or target_units == "":
-                raise UnitError("Cannot project a quantity without coordinate units.")
-            magnitude = convert_units(value.magnitude, target_units, value.units)
-            offset = to_timedelta64(magnitude) if time_like else magnitude
-        elif time_like and _in_calendar_unit(np.asarray(value).dtype):
-            # Envelopes in nanoseconds can't add a year or month by the
-            # calendar, so the loaded coordinate places it.
-            return open_values, True, None
-        elif time_like:
-            offset = to_timedelta64(value)
-        else:
-            offset = value
-        origin = None if was_percent else ("min" if sign >= 0 else "max")
-        return reference + offset, False, origin
-    except (NotImplementedError, TypeError, UnitError, ValueError):
-        # Keep the source envelope as a candidacy superset. The loaded
-        # coordinate remains authoritative and applies the exact selection.
-        return open_values, True, None
-
-
-def _relative_endpoints(df, source, previous, names):
-    """Recover sampled endpoints before resolving another relative window."""
-    # Circular import: patch assembly imports the index and its plan utilities.
-    from dascore.utils.patch_assembly import coord_from_row  # noqa: PLC0415
-
-    uncertain = {}
-    previous_names = {name for coords, _, _ in previous for name in coords}
-    if not previous_names:
-        return df, uncertain
-    # Relative projections flag every trim or unresolved window. Rows known
-    # to load whole still use their source origins, including associated axes.
-    whole = set()
-    if "_modified" in df and all(r and not s for _, s, r in previous):
-        whole = set(df.index[~df["_modified"]])
-    for name in names:
-        selections = [(c[name], s, r) for c, s, r in previous if name in c]
-        cols = [f"{name}_min", f"{name}_max"]
-        if not set(cols).issubset(df.columns):
-            continue
-        unknown = set()
-        for index in df.index:
-            if index in whole:
-                continue
-            row = source.loc[index]
-            dims = set(str(row.get("dims", "")).split(","))
-            if "dims" in row and (name not in dims or previous_names - dims):
-                # Selecting an associated coordinate can trim another axis;
-                # envelopes do not describe that relationship sample by sample.
-                unknown.add(index)
-                continue
-            if not selections:
-                continue
-            unit = row.get(f"_{name}_units")
-            units = unit if isinstance(unit, str) and unit else None
-            coord = coord_from_row(row, name, units=units)
-            if coord is None:
-                # An irregular envelope does not say which sample an earlier
-                # trim reached. Do not reject its patch using guessed endpoints.
-                unknown.add(index)
-                continue
-            for selection, samples, relative in selections:
-                if not len(coord):
-                    break
-                selection = express_range_for_coord(selection, coord)
-                coord, _ = coord.select(selection, samples=samples, relative=relative)
-            if not len(coord):
-                if _PATCH_LOCAL_EMPTY not in df:
-                    df[_PATCH_LOCAL_EMPTY] = False
-                df.loc[index, _PATCH_LOCAL_EMPTY] = True
-            else:
-                df.loc[index, cols] = coord.min(), coord.max()
-        uncertain[name] = unknown
-    return df, uncertain
-
-
-def _adjust_relative_envelopes(df, coords, uncertain):
-    """Project patch-local relative ranges onto relation envelopes."""
-    if "_data_size" in df:
-        df = df[df["_data_size"].ne(0).fillna(True)]
-    for name, value in coords.items():
-        cols = [f"{name}_min", f"{name}_max"]
-        if not set(cols).issubset(df.columns) or not is_range(value):
-            df["_modified"] = True
-            continue
-        dtype_col = f"_{name}_coord_dtype"
-        if dtype_col in df:
-            # Index arithmetic cannot prove a no-op at narrower precision.
-            # Leave size and identity unknown until the patch is selected.
-            df["_modified"] = df.get("_modified", False) | df[dtype_col].isin(
-                ("float16", "float32")
-            )
-        unit_col = f"_{name}_units"
-        group_cols = [c for c in (unit_col, dtype_col) if c in df.columns]
-        grouped = (
-            df.groupby(group_cols, dropna=False, sort=False, observed=True)
-            if group_cols
-            else [(None, df)]
-        )
-        pieces = []
-        for _, sub in grouped:
-            mins, maxs = (sub[c] for c in cols)
-            # Relative arithmetic must round as the loaded coordinate does:
-            # widening a float32 bound can turn one selected sample into an
-            # inverted window and wrongly remove the patch.
-            dtype = sub[dtype_col].iloc[0] if dtype_col in sub else None
-            if isinstance(dtype, str) and dtype in ("float16", "float32"):
-                mins, maxs = mins.astype(dtype), maxs.astype(dtype)
-            lo, hi = value
-            unit = sub[unit_col].iloc[0] if unit_col in sub else None
-            units = None if unit is None or pd.isnull(unit) or unit == "" else str(unit)
-            left, left_unresolved, left_origin = _relative_bound(
-                mins, maxs, lo, mins, units
-            )
-            right, right_unresolved, right_origin = _relative_bound(
-                mins, maxs, hi, maxs, units
-            )
-            unresolved = mins.isna() | maxs.isna()
-            unresolved |= sub.index.isin(uncertain.get(name, ()))
-            if left_unresolved or right_unresolved:
-                unresolved |= True
-            # Fixed offsets from the same endpoint can cross even when an
-            # earlier trim left that endpoint unknown. Shrinking an envelope
-            # also cannot rescue a crossed minimum-to-maximum fixed window.
-            # Floating-point offsets must remain distinct after rounding.
-            same_origin = left_origin is not None and left_origin == right_origin
-            min_to_max = left_origin == "min" and right_origin == "max"
-            crossed = (left > right) & (same_origin or min_to_max)
-            if pd.api.types.is_float_dtype(left):
-                extent = np.maximum(left.abs(), right.abs()) + (maxs - mins).abs()
-                roundoff = 4 * np.finfo(left.dtype).eps * extent
-                crossed &= (left - right) > roundoff
-            new_min = left.mask(unresolved, mins)
-            new_max = right.mask(unresolved, maxs)
-            # Test before clipping so an entirely out-of-range window is not
-            # resurrected as a one-sample envelope.
-            keep = (new_min <= new_max) & (new_min <= maxs) & (new_max >= mins)
-            keep |= unresolved
-            keep &= ~crossed
-            if _PATCH_LOCAL_EMPTY in sub:
-                keep &= ~sub[_PATCH_LOCAL_EMPTY]
-            # Preserve whole-source metadata for relative no-ops. Unknown
-            # projections still cannot claim that the source loads whole.
-            sub["_modified"] = (
-                sub.get("_modified", False)
-                | unresolved
-                | ~keep
-                | (new_min > mins)
-                | (new_max < maxs)
-            )
-            for col, end in zip(cols, (new_min, new_max), strict=True):
-                end = end.clip(lower=mins, upper=maxs)
-                # held as float64 again: a plan starts a patch just past the
-                # last one's end, which a narrower column rounds back to it
-                sub[col] = end.astype(np.float64) if end.dtype.kind == "f" else end
-            pieces.append(sub[keep])
-        df = pd.concat(pieces).sort_index() if pieces else df.iloc[:0]
-    return df
-
-
-def _float_samples(rows: pd.DataFrame, name: str, ends) -> tuple[list, np.ndarray]:
-    """
-    The float64 labels a row keeps inside ``ends``, as `Grid.labels` makes them.
-
-    Loading takes a bound within twice the float allowance of a label, in
-    the dtype the labels are stored in, as that label (`_onto_grid`), so
-    each end first moves out by that and one allowance more, for rounding:
-    a label in that margin may or may not load, and is kept. The labels are
-    those of the grid the index records for the row's source
-    (`_recorded_samples`), short of its precision (`_sharp`). Otherwise the
-    grid is the row's own where it is whole, else its source envelope's,
-    which only float64 labels restate: a label between its ends is rebuilt,
-    so it moves out as a rider's does (`_outward`) unless the grid needs no
-    rounding. Integer labels are exact. Returns each end's labels and the
-    rows with such a grid.
-    """
-    blank = pd.Series(None, index=rows.index, dtype=object)
-    whole = ~rows.get("_modified", blank).fillna(False).astype(bool).to_numpy()
-    envelope = rows.get(f"_{name}_source_envelope", blank)
-    low, high = (
-        np.where(
-            whole,
-            rows[f"{name}_{x}"].to_numpy(dtype=np.float64),
-            envelope.map(
-                lambda y, x=x: y.get(f"{name}_{x}") if isinstance(y, dict) else None
-            ).to_numpy(dtype=np.float64),
-        )
-        for x in ("min", "max")
-    )
-    step = rows[f"{name}_step"].to_numpy(dtype=np.float64)
-    stored = rows.get(f"_{name}_coord_dtype", blank).astype(str)
-    dtypes = rows.get(f"_{name}_coord_dtype", blank).to_numpy(dtype=object)
-    units, source = (rows.get(f"_{name}_{x}", blank) for x in ("units", "units_source"))
-    grids = rows.get(f"_{name}_grid", blank).to_numpy(dtype=object)
-    fraction = np.array([isinstance(x, tuple) and x[1] > 1 for x in grids], dtype=bool)
-    recorded = np.array([isinstance(x, Grid) for x in grids], dtype=bool)
-    recorded &= _sharp(step, dtypes, low, high, _grid_scales(grids))
-    fit = np.isfinite(low + high + step) & (step != 0)
-    fit &= ~(fraction | (source.notna() & (source != units))).to_numpy()
-    sure = fit & recorded
-    allowance = _precision(False, np.abs(step), _narrow(rows, name), low, high)
-    allowance = np.where(stored.str.match("u?int"), 0, allowance)
-    origin, last = np.where(step > 0, low, high), np.where(step > 0, high, low)
-    with np.errstate(invalid="ignore", divide="ignore"):  # rows with no grid
-        count = np.rint((high - low) / np.abs(step)) + 1
-        # one sample has no spacing to count by, and labels stored narrower
-        # than float64 are rounded copies of the grid's
-        rebuilt = (count > 1) & ~stored.isin(("float16", "float32")).to_numpy()
-        spacing = (last - origin) / (count - 1)
-        loose = np.ones(len(rows), dtype=bool)  # placed from their grids below
-        loose[~sure] = ~_exact_grids(*(x[~sure] for x in (origin, step, count, dtypes)))
-        scales = np.maximum(np.abs(low), np.abs(high))
-        got = []
-        for end, sign in zip(ends, (-1, 1), strict=True):
-            at = (end + sign * 3 * allowance - origin) / spacing
-            # the label at or inside the end, whichever way the grid runs
-            k = np.where((sign < 0) == (spacing > 0), np.ceil(at), np.floor(at))
-            k = np.clip(k, 0, count - 1)  # a margin past the grid's ends
-            label = np.where(k == count - 1, last, k * spacing + origin)
-            inner = loose & (k > 0) & (k < count - 1)
-            wide = _outward(label, scales, step, dtypes, sign)
-            got.append(np.where(inner, wide, label))
-    if sure.any():
-        ends = [x[sure] for x in ends]
-        found = _recorded_samples(grids[sure], ends, 3 * allowance[sure])
-        for out, labels in zip(got, found, strict=True):
-            out[sure] = labels
-    return got, fit & (recorded | rebuilt)
-
-
 def _sharp(steps, dtypes, *values) -> np.ndarray:
     """
     Whether each float grid's labels are known well inside half a step.
@@ -798,109 +542,13 @@ def _grid_labels(terms, positions) -> np.ndarray:
     return out
 
 
-def _grid_frame(grids):
-    """Each row's float grid's terms, last position, and first and last labels."""
-    terms, last = _float_terms(grids), np.array([x.count - 1 for x in grids])
-    first, final = _grid_labels(terms, np.stack([0 * last, last], axis=1)).T
-    return terms, last, first, final
-
-
 def _nearest_labels(grids, values) -> np.ndarray:
     """The label of each row's float `Grid` nearest each of ``values``."""
-    terms, last, first, final = _grid_frame(grids)
+    terms, last = _float_terms(grids), np.array([x.count - 1 for x in grids])
+    first, final = _grid_labels(terms, np.stack([0 * last, last], axis=1)).T
     with np.errstate(invalid="ignore", divide="ignore"):
         at = np.nan_to_num((np.asarray(values) - first) * last / (final - first))
     return _grid_labels(terms, np.clip(np.rint(at), 0, last)[:, None])[:, 0]
-
-
-def _recorded_samples(grids, ends, margins) -> list[np.ndarray]:
-    """
-    The least and greatest labels of each row's float `Grid` inside ``ends``.
-
-    Each end first moves out by its row's margin. Labels come from
-    `Grid.labels`, so they are the ones the row's file holds; a row with
-    none inside states its least label past its greatest (inf and -inf).
-    """
-    lows, highs = (np.asarray(x, dtype=np.float64) for x in ends)
-    lows, highs = lows - margins, highs + margins
-    terms, last, first, final = _grid_frame(grids)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        at = [(x - first) * last / (final - first) for x in (lows, highs)]
-    at = np.sort(np.nan_to_num(np.array(at)), axis=0)
-    # the first and last positions inside are within a sample of these
-    picks = []
-    for base, pick in zip((np.ceil(at[0]), np.floor(at[1])), (np.min, np.max)):
-        tried = np.clip(base[:, None] + np.arange(-1, 2), 0, last[:, None])
-        labels = _grid_labels(terms, tried)
-        inside = (labels >= lows[:, None]) & (labels <= highs[:, None])
-        fill = (last + 1)[:, None] if pick is np.min else -1
-        picks.append(pick(np.where(inside, tried, fill), axis=1))
-    held = picks[0] <= picks[1]
-    kept = _grid_labels(terms, np.clip(np.stack(picks, axis=1), 0, last[:, None]))
-    kept = np.sort(kept, axis=1)
-    out = [np.full(len(lows), np.inf), np.full(len(lows), -np.inf)]
-    out[0][held], out[1][held] = kept[held, 0], kept[held, 1]
-    return out
-
-
-def _snap_to_samples(source, before, after, coords, uncertain) -> pd.DataFrame:
-    """
-    Move the ends a range selection drew onto the samples each row keeps.
-
-    A bound between two samples is no label, so a row states the first and
-    last samples inside it, which loading keeps (#1127): on its lattice
-    (`_sample_lattices`) for ticks, on its grid (`_float_samples`) for
-    floats. An end stays the bound where neither is known, an exact
-    fractional grid was trimmed before (its phase and origin may part), a
-    relative selection cut it without knowing where, or its float labels
-    are stored narrower than float64 (they rebuild only to their rounding).
-    A row holding no sample inside is dropped, since it loads none. Samples
-    are placed by ``source``, the rows before any selection.
-    """
-    for name in coords:
-        cols = [f"{name}_min", f"{name}_max"]
-        if after.empty or not {*cols, f"{name}_step"}.issubset(after.columns):
-            continue
-        ends = [after[x].to_numpy() for x in cols]
-        if (kind := ends[0].dtype.kind) not in "fiuMm":  # labels have no lattice
-            continue
-        rows, was = source.loc[after.index], before.loc[after.index]
-        moved = [x != was[y].to_numpy() for x, y in zip(ends, cols, strict=True)]
-        cut = (moved[0] | moved[1]) & ~rows.index.isin(list(uncertain.get(name, ())))
-        if not cut.any():
-            continue
-        rows, part = rows[cut], [x[cut] for x in ends]
-        if kind == "f":
-            got, fit = _float_samples(rows, name, part)
-        else:
-            base, stride, den, phase, *_ = _sample_lattices(rows, name)
-            modified = rows.get("_modified", pd.Series(False, index=rows.index))
-            fit = (stride > 0) & ~((den > 1) & modified.fillna(False).to_numpy(bool))
-            unit = f"{kind}8[ns]" if kind in "Mm" else part[0].dtype
-            ticks = [x.astype(unit).view(np.int64) for x in part]
-            grid = (base, np.where(stride > 0, stride, 1), den, phase)
-            got = [
-                _lattice_label(ticks[0], grid),
-                _lattice_label(ticks[1] + 1, grid, before=True),
-            ]
-            got = [x.view(unit).astype(part[0].dtype) for x in got]
-        new = [
-            np.where(fit & y[cut], x, e)
-            for x, y, e in zip(got, moved, part, strict=True)
-        ]
-        ends = [x.copy() for x in ends]
-        for end, snapped in zip(ends, new, strict=True):
-            end[cut] = snapped
-        held = np.ones(len(after), dtype=bool)
-        held[np.flatnonzero(cut)[new[0] > new[1]]] = False  # no sample inside
-        after = after.assign(**dict(zip(cols, ends, strict=True)))[held]
-    return after
-
-
-# What a row's samples on one dimension are known to be, as a selection
-# is replayed: not yet selected, followed position by position, or lost
-# to a selection the relation could not follow.
-_UNTOUCHED, _FOLLOWED, _LOST = 0, 1, 2
 
 
 def _set_cells(frame, column, rows, values) -> None:
@@ -911,11 +559,10 @@ def _set_cells(frame, column, rows, values) -> None:
     frame[column] = cells
 
 
-def _grid_terms(coord) -> tuple | None:
-    """The exact grid a relation row states for a coordinate; None for labels."""
-    if not isinstance(run := coord.runs[0], Grid):
-        return None
-    return (*run.canonical()[1:], len(coord))
+def _grid_terms(coord) -> tuple | Grid:
+    """The grid a relation row states for a coordinate on one."""
+    run = coord._grid
+    return (*run.canonical()[1:], len(coord)) if run.exact else run
 
 
 def _alike(columns) -> tuple[np.ndarray, np.ndarray]:
@@ -932,14 +579,35 @@ def _alike(columns) -> tuple[np.ndarray, np.ndarray]:
     return codes, np.unique(codes, return_index=True)[1]
 
 
+def _source_on_grid(row: Mapping, name: str, dtype, units):
+    """The whole source of a row already trimmed, or None if it doesn't say."""
+    grid = row[f"_{name}_grid"]
+    if isinstance(grid, Grid):
+        return get_coord(runs=(grid,), dtype=dtype, units=units)
+    # an exact grid counts from a label only the source's own ends state
+    source = row.get(f"_{name}_source_envelope")
+    source = source if isinstance(source, dict) else {}
+    low, grid = (source.get(x) for x in (f"{name}_min", f"_{name}_grid"))
+    if low is None or not isinstance(grid, tuple):
+        return None
+    *terms, count = grid
+    num, den, phase = terms
+    # a descending grid starts at its greatest label
+    back = (phase + (count - 1) * num) // den if num < 0 else 0
+    kind, start = np.dtype(dtype).kind, int(to_int(low)) - back
+    if kind in "mM":
+        start = np.int64(start).view(f"{kind}8[ns]")
+    return _grid_coord(terms, units, start=start, shape=(count,))
+
+
 def _held_coord(row: Mapping, name: str):
     """
     The samples of ``name`` a relation row holds, or None if it cannot say.
 
     A plan member holds the part of its source inside its bounds, selected
-    as loading selects it; any other row holds the coordinate its envelope
-    and grid state. A row already trimmed keeps its source's grid, which
-    its envelope no longer ends on, and so states no coordinate.
+    as loading selects it, and so does a row already trimmed, which keeps its
+    source's grid; any other row holds the coordinate its envelope and grid
+    state. A trimmed row not saying where that grid starts states none.
     """
     # Circular import: patch assembly imports the index and its plan utilities.
     from dascore.utils.patch_assembly import (  # noqa: PLC0415
@@ -951,136 +619,327 @@ def _held_coord(row: Mapping, name: str):
     unit = row.get(f"_{name}_units")
     units = unit if isinstance(unit, str) and unit else None
     if (coord := _cut_coord(row, name, units)) is None:
-        # a frame hands times back as pandas scalars, which `grid_fits` refuses
-        start, stop = (_as_numpy(row.get(f"{name}_{x}")) for x in ("min", "max"))
-        grid = row.get(f"_{name}_grid")
-        ticks = _value_family(start) not in ("number", "text")
-        if isinstance(grid, tuple) and ticks and not grid_fits(grid, start, stop):
-            return None
-        coord = _sized_coord(row, name, units=units)
+        # a frame hands times back as pandas scalars, and integers as floats
+        grid, stored = (row.get(f"_{name}_{x}") for x in ("grid", "coord_dtype"))
+        low, high = (_as_numpy(row.get(f"{name}_{x}")) for x in ("min", "max"))
+        if isinstance(stored, str) and np.dtype(stored).kind in "iu":
+            low, high = int(low), int(high)
+        dtype = np.asarray(low).dtype
+        if not isinstance(grid, tuple | Grid) or grid_fits(grid, low, high, dtype):
+            coord = _sized_coord(row, name, units=units)
+        elif (coord := _source_on_grid(row, name, stored or dtype, units)) is not None:
+            coord = coord.select((low, high))[0]
     return None if coord is None or coord._partial else coord
 
 
-class _Held(NamedTuple):
-    """The coordinate each row of a relation holds of one name."""
-
-    # each row's group; rows alike in what they hold share one
-    codes: np.ndarray
-    # each group's coordinate, None where the row cannot say
-    coords: list
-    # each row's sample count, -1 where the row cannot say
-    sizes: np.ndarray
-    # how far each row's labels sit past its group's; None when rows are
-    # grouped by their labels themselves, and so sit nowhere past them
-    shift: np.ndarray | None
-
-
-def _held_coords(source, name) -> _Held:
+def _known_coord(row: Mapping, name: str):
     """
-    `_held_coord` for every row of ``source``, rebuilt once per group.
+    The very labels a row's patch holds of ``name``, or None.
 
-    Rows alike in every value the coordinate is rebuilt from share one.
-    On a datetime or timedelta coordinate alike means alike counted from
-    the row's own start, so an archive of files that differ only in when
-    they start rebuilds one coordinate, and each row's labels are its
-    group's shifted by the difference in start.
+    Ticks rebuild exactly, counted in the unit their file stores. Floats do
+    in the dtype they are stored in, from the grid the index records or one
+    needing no rounding even in float32, in which some float64 labels are
+    computed. Any other coordinate is known by its ends alone.
     """
-    low, high = f"{name}_min", f"{name}_max"
+    # Circular import: patch assembly imports the index and its plan utilities.
+    from dascore.utils.patch_assembly import (  # noqa: PLC0415
+        _units_converted,
+        coord_at_stored_unit,
+    )
+
+    stepless = pd.isnull(row.get(f"{name}_step"))
+    held = not (stepless or _units_converted(row, name))
+    coord = _held_coord(row, name) if held else None
+    if coord is None or (grid := coord._grid) is None:
+        return None
+    stored = row.get(f"_{name}_coord_dtype")
+    stored = np.dtype(stored) if isinstance(stored, str) else coord.dtype
+    if coord.dtype.kind in "iumM":
+        same = stored == coord.dtype
+        return coord if same else coord_at_stored_unit(coord, row, name)
+    kind = np.float16 if stored == np.float16 else np.float32
+    plain = Grid(kind(grid.origin), kind(grid.step_num), 0, grid.count)
+    exact = (plain.origin, plain.step_num) == (grid.origin, grid.step_num)
+    exact = exact and plain._float_arithmetic_exact()
+    if isinstance(cell := row.get(f"_{name}_grid"), Grid):
+        past = grid.labels(0, np.float64) - cell.labels(0, np.float64)
+        at = round(float(past / grid.step_num))
+        exact |= cell.sliced(at, 1, grid.count) == grid
+    if stored.kind != "f" or not exact:
+        return None
+    return get_coord(runs=(grid,), dtype=stored, units=coord.units)
+
+
+def _held_codes(source: pd.DataFrame, name: str) -> tuple[np.ndarray, Any, list[str]]:
+    """
+    Group the rows alike in all their coordinate ``name`` is rebuilt from.
+
+    Rows of a datetime or timedelta coordinate are alike counted from their
+    own starts, so an archive of files differing only in when they start is
+    one group. Returns each row's group, its start (None where rows group by
+    the labels themselves), and the columns the coordinate is rebuilt from.
+    """
+    low, high, origin = f"{name}_min", f"{name}_max", f"_{name}_source_envelope"
     private = ("grid", "coord_dtype", "units", "units_source", "src_low")
     private += ("src_high", "src_step")
     columns = [low, high, f"{name}_step", *(f"_{name}_{x}" for x in private)]
     columns = [c for c in columns if c in source]
     keys = {c: source[c].to_numpy() for c in columns}
-    labels = [c for c in (low, high, f"_{name}_src_low", f"_{name}_src_high")]
+    if origin in source:  # where the grid of a row already trimmed starts
+        held = [x if isinstance(x, dict) else {} for x in source[origin]]
+        starts = pd.Series([x.get(low) for x in held], dtype=object)
+        keys[origin] = starts.astype(source[low].dtype).to_numpy()
+        keys["grid"] = [x.get(f"_{name}_grid") for x in held]
+        keys["grid"] = pd.Series(keys["grid"], dtype=object).to_numpy()
+        columns.append(origin)
+    labels = (low, high, origin, f"_{name}_src_low", f"_{name}_src_high")
     labels = [c for c in labels if c in keys]
-    start, shift = keys[low], None
-    if start.dtype.kind in "mM" and all(keys[c].dtype == start.dtype for c in labels):
-        keys.update({c: keys[c] - start for c in labels})
-        shift = start
-    codes, firsts = _alike(list(keys.values()))
-    if shift is not None:
-        shift = shift - shift[firsts][codes]
-    rows = zip(*(source[c].iloc[firsts].tolist() for c in columns), strict=True)
-    coords = [_held_coord(dict(zip(columns, row, strict=True)), name) for row in rows]
-    sizes = np.array([-1 if x is None else len(x) for x in coords], dtype=np.int64)
-    return _Held(codes, coords, sizes[codes], shift)
+    first, start = keys[low], None
+    if first.dtype.kind in "mM" and all(keys[c].dtype == first.dtype for c in labels):
+        with suppress(OverflowError):  # a span longer than nanoseconds count
+            keys.update({c: keys[c] - first for c in labels})
+            start = first
+    return _alike(list(keys.values()))[0], start, columns
 
 
-def _sliced(lo, hi, start, stop):
-    """The first and last positions a Python slice keeps of ``lo`` through ``hi``."""
-    size = hi - lo + 1
-    ends = []
-    for index, default in ((start, 0), (stop, size)):
-        if index is None:
-            ends.append(default)
-        elif index >= 0:
-            ends.append(np.minimum(index, size))
-        else:
-            ends.append(np.maximum(size + index, 0))
-    return lo + ends[0], lo + ends[1] - 1
+class _Windows(NamedTuple):
+    """A range which differs row by row."""
+
+    lows: np.ndarray
+    highs: np.ndarray
 
 
-def _span(coord, low, high, narrow=False) -> tuple[int, int, int, int]:
+class _Cut(NamedTuple):
+    """One selection, and which rows of a relation it may cut."""
+
+    coords: Mapping
+    samples: bool
+    relative: bool
+    rows: np.ndarray
+
+    def at(self, row: int) -> _Cut:
+        """The selection as one row has it."""
+        coords = {
+            x: (y.lows[row], y.highs[row]) if isinstance(y, _Windows) else y
+            for x, y in self.coords.items()
+        }
+        return self._replace(coords=coords)
+
+    def keys(self, name: str, rows, start) -> list[np.ndarray]:
+        """
+        What ``rows`` holding equal coordinates must share to be cut alike.
+
+        Only an absolute range tells equal coordinates with other starts apart.
+        """
+        if name not in self.coords or self.samples or self.relative:
+            return []
+        if isinstance(value := self.coords[name], _Windows):
+            return [x[rows] if start is None else x[rows] - start for x in value]
+        if start is None:
+            return []
+        return [np.where(self.rows[rows], start, np.array("NaT", start.dtype))]
+
+
+class _Kept(NamedTuple):
+    """What selections keep of the coordinates a row holds along a dimension."""
+
+    # the least and greatest label of each coordinate they can be told for
+    ends: dict
+    # the grid of each coordinate whose row states one
+    grids: dict
+    # whether these are the samples that load; if not, those are among them
+    sure: bool
+    # whether every sample is kept
+    whole: bool
+    # whether a range, not only sample positions, cut any
+    trimmed: bool
+    # whether none is kept, and whether a range left none or was asked of none
+    empty: bool
+    gone: bool
+
+
+def _range_ends(ends: tuple, units, value, relative: bool) -> tuple | None:
     """
-    The first and last positions of ``coord`` with labels in a value range.
+    A range's bounds inside a coordinate's ``ends``, all that is known of it.
 
-    Given twice: the widest span rounding allows, then the narrowest. A
-    float label is known only to rounding, so a bound within three float
-    allowances of one may or may not keep it, as the selected coordinate's
-    own ends take it (`_float_samples`), in float32 where ``narrow`` says
-    the labels are stored so, and never past a read's pad; time and
-    integer labels are exact and the two agree. None leaves an end open.
-    An empty span has its first position past its last.
+    None where they can't be placed. A range holding nothing has its lower
+    bound past its upper.
     """
+    try:
+        coord = get_coord(data=np.array(ends), units=units)
+        value = express_range_for_coord(value, coord)
+        low, high = coord._get_slice_tuple(value, relative=relative)
+        # a coordinate ignores the NaT an infinite offset makes
+        low, high = (None if pd.isnull(x) else x for x in (low, high))
+        if low is None or high is None or low <= high:
+            low = ends[0] if low is None else max(low, ends[0])
+            high = ends[1] if high is None else min(high, ends[1])
+    except (DASCoreError, NotImplementedError, TypeError, ValueError):
+        return None
+    return low, high
+
+
+def _kept_samples(row: Mapping, names, axis: str, cuts) -> _Kept:
+    """
+    What ``cuts`` keep of the coordinates ``names`` a row holds along ``axis``.
+
+    Each coordinate's own ``select`` decides, one after another as a
+    coordinate manager applies them, and cuts them all by the same samples.
+    A selection on a coordinate known by its ends alone cuts samples nothing
+    here can name, so nothing after it counts from either end.
+    """
+    held = {x: _known_coord(row, x) for x in names}
+    sizes = [len(x) for x in (held.get(axis), *held.values()) if x is not None]
+    held = {x: y for x, y in held.items() if y is not None and len(y) == sizes[0]}
+    size = sizes[0] if sizes else 0
+    kept, bounds, stands = range(size), {}, {axis}
+    sure, trimmed, gone = True, False, False
+    for coords, samples, relative, _ in cuts:
+        for name in sorted(set(names).intersection(coords)):
+            whole = sure and len(kept) == size
+            if gone or (size and not kept):
+                gone |= not samples
+            elif (name in held or (samples and held)) and (
+                sure or not (samples or relative)
+            ):
+                # positions are the same on every coordinate of the dimension
+                coord = held.get(name) or next(iter(held.values()))
+                coord = coord if whole else coord[kept.start : kept.stop]
+                value = express_range_for_coord(coords[name], coord)
+                try:
+                    index = coord.select(value, samples=samples, relative=relative)[1]
+                except (DASCoreError, TypeError, ValueError):
+                    index, sure = slice(None), False
+                left = kept[index]
+                if len(left) < len(kept) or not sure:
+                    trimmed, stands = trimmed or not samples, {axis, name}
+                kept, gone = left, not (left or samples)
+            else:
+                old, new = bounds.get(name, _row_ends(row, name)), None
+                if name not in held and not samples and (whole or not relative):
+                    units = row.get(f"_{name}_units")
+                    new = _range_ends(old, units, coords[name], relative)
+                    if new == old:
+                        continue  # it keeps every label
+                    if new is not None:
+                        bounds[name], gone = new, new[0] > new[1]
+                sure, trimmed = False, trimmed or not samples
+                stands = {axis} if new is None else {axis, name}
+    empty = gone or bool(size and not kept)
+    if empty or not size:
+        return _Kept(bounds, {}, sure, sure and not empty, trimmed, empty, gone)
+    edges, stop = [kept[0], kept[-1]], kept.stop
+    ends = {x: tuple(np.sort(y._get_index_values(edges))) for x, y in held.items()}
+    ends = {x: y for x, y in (bounds | ends).items() if sure or x in stands}
+    stated = [x for x in held if isinstance(row.get(f"_{x}_grid"), tuple | Grid)]
+    grids = {x: _grid_terms(held[x][kept.start : stop]) for x in stated}
+    whole = sure and len(kept) == size
+    return _Kept(ends, grids, sure, whole, trimmed, False, False)
+
+
+def _row_ends(row: Mapping, name: str) -> tuple:
+    """A row's least and greatest label of ``name``, rounded as its file's are."""
     # Circular import: patch assembly imports the index and its plan utilities.
     from dascore.utils.patch_assembly import _as_numpy  # noqa: PLC0415
 
-    low, high = (None if pd.isnull(x) else _as_numpy(x) for x in (low, high))
-    pads = [0]
-    if np.asarray(coord.min()).dtype.kind == "f":
-        step = abs(to_float(coord.step))
-        allowance = _precision(False, step, narrow, coord.min(), coord.max())[()]
-        pad = np.fmin(3 * allowance, _READ_PAD * step)
-        pads = [pad, -pad]
-    out = []
-    for pad in pads:
-        first = low if low is None or not pad else low - pad
-        last = high if high is None or not pad else high + pad
-        if first is not None and last is not None and first > last:
-            out += [1, 0]
+    ends = np.array([_as_numpy(row[f"{name}_{x}"]) for x in ("min", "max")])
+    stored = row.get(f"_{name}_coord_dtype")
+    if isinstance(stored, str) and np.dtype(stored).kind == ends.dtype.kind in "fmM":
+        ends = ends.astype(stored)
+    return tuple(ends)
+
+
+def _cut_to_samples(source, out, cuts, riders=True):
+    """
+    State in ``out`` the samples ``cuts`` keep of each row of ``source``.
+
+    The rows are the same patches, ``out`` with the bounds of its ranges. A
+    bound stands where the index can't rebuild the coordinate it cuts; the
+    dimension's own then keeps its range, and riders are unknown
+    (`unknown_riders`). Rows alike, counted from their own starts where the
+    cuts allow, are cut once. ``riders`` False leaves those only the last cut
+    trims as they are. Returns the frame and, for each row, whether a range
+    cut it, whether it holds no sample and whether a range left it none.
+    """
+    named = {x for cut in cuts for x in cut.coords}
+    dims = {str(c)[1:-5]: source[c] for c in source if str(c).endswith("_dims")}
+    # a frame stating no dimensions has each coordinate on its own
+    dims |= {x: pd.Series(x, source.index) for x in named - set(dims)}
+    dims = {
+        x: y.to_numpy(dtype=object) for x, y in dims.items() if f"{x}_min" in source
+    }
+    out, flags = out.copy(deep=False), np.zeros((3, len(source)), dtype=bool)
+    cells = [y for x in sorted(named & set(dims)) for y in pd.unique(dims[x])]
+    for axis in dict.fromkeys(x for x in cells if isinstance(x, str)):
+        on = {x: y == axis for x, y in dims.items() if (y == axis).any()}
+        here = [x for x in cuts if not on.keys().isdisjoint(x.coords)]
+        if not riders and here[0] is cuts[-1]:
+            on = {x: y for x, y in on.items() if x in here[0].coords}
+        hit = [
+            x.rows & np.any([on[y] for y in x.coords if y in on], axis=0) for x in here
+        ]
+        rows = np.flatnonzero(np.any(hit, axis=0))
+        if not len(rows):
             continue
-        start, stop, _ = coord.select((first, last))[1].indices(len(coord))
-        out += [start, stop - 1]
-    return tuple(out * (2 // len(pads)))
-
-
-def _relative_span(
-    coord, value, lows, highs, narrow=False
-) -> tuple[int, int, int, int]:
-    """
-    `_span` of a relative range on a coordinate kept from ``coord``.
-
-    ``lows`` and ``highs`` hold the first and last positions the row may
-    have kept. A relative bound counts from the kept coordinate's own
-    ends, so each pairing is tried, and the answer spans them all. Any
-    pairing that keeps nothing makes the span empty: the row may be.
-    """
-    found = []
-    for lo in sorted(set(lows)):
-        for hi in sorted(set(highs)):
-            kept = coord[int(lo) : int(hi) + 1]
-            range_ = express_range_for_coord(value, kept)
-            low, high = kept._get_slice_tuple(range_, relative=True)
-            if low is not None and high is not None and low > high:
-                return 1, 0, 1, 0
-            span = _span(coord, low, high, narrow)
-            found.append(
-                (max(span[0], lo), min(span[1], hi), max(span[2], lo), min(span[3], hi))
-            )
-    if any(x[0] > x[1] for x in found):
-        return 1, 0, 1, 0
-    firsts, lasts, in_firsts, in_lasts = zip(*found, strict=True)
-    return min(firsts), max(lasts), max(in_firsts), min(in_lasts)
+        part, keys, starts, columns = source.iloc[rows], [], {}, []
+        for name in on:
+            codes, starts[name], own = _held_codes(part, name)
+            keys.append(np.where(on[name][rows], codes, -1))
+            keys += [y for x in here for y in x.keys(name, rows, starts[name])]
+            columns += own
+        codes, firsts = _alike([*keys, *(x.rows[rows] for x in here)])
+        records = zip(*(part[c].iloc[firsts].tolist() for c in columns), strict=True)
+        loads = []
+        for first, record in zip(rows[firsts], records, strict=True):
+            names = [x for x in on if on[x][first]]
+            active = [x.at(first) for x in here if x.rows[first]]
+            row = dict(zip(columns, record, strict=True))
+            loads.append(_kept_samples(row, names, axis, active))
+        for flag, kind in zip(flags, ("trimmed", "empty", "gone")):
+            flag[rows] |= np.array([getattr(x, kind) for x in loads])[codes]
+        ranged = {x for y in here if not y.samples for x in y.coords}
+        for name in on:
+            mine, start = on[name][rows], starts[name]
+            told = [name in x.ends for x in loads]
+            # a cut the index can't follow leaves riders in doubt
+            doubt = [
+                name != axis and not (y or x.whole or x.empty)
+                for x, y in zip(loads, told, strict=True)
+            ]
+            for unknown, lost in enumerate(([x.empty for x in loads], doubt)):
+                if (lost := np.array(lost)[codes] & mine).any():
+                    _forget(out, name, out.index[rows[lost]], identity=bool(unknown))
+            which = np.flatnonzero(told)
+            place = np.full(len(loads), -1)
+            place[which] = np.arange(len(which))
+            at = np.flatnonzero((place[codes] >= 0) & mine)
+            if not len(at):
+                continue
+            picks = place[codes[at]]
+            for num, end in enumerate(("min", "max")):
+                got = np.array([loads[x].ends[name][num] for x in which])[picks]
+                if start is not None:  # each row counts from its own start
+                    got = got.astype(start.dtype) + (
+                        start[at] - start[firsts[codes[at]]]
+                    )
+                column = out[f"{name}_{end}"].to_numpy(copy=True)
+                column[rows[at]] = got
+                out[f"{name}_{end}"] = column
+            # one cut by a range keeps its source's, where the row says that starts
+            starts_at = {f"_{name}_source_envelope", f"_{name}_src_low"}
+            stays = name in ranged and not starts_at.isdisjoint(source)
+            if (grid := f"_{name}_grid") in out and not stays:
+                exact = [x for x in at if name in loads[codes[x]].grids]
+                terms = [loads[codes[x]].grids[name] for x in exact]
+                _set_cells(out, grid, out.index[rows[exact]], terms)
+        if "," in axis:  # it trims several dimensions, by samples no row says
+            cut = rows[~np.array([x.whole for x in loads])[codes]]
+            for name in dims.keys() - on.keys():
+                rides = np.isin(
+                    dims[name][cut], [x for x in axis.split(",") if x != name]
+                )
+                _forget(out, name, out.index[cut[rides]])
+    return out, *flags
 
 
 def _outward(values, scales, steps, dtypes, sign) -> np.ndarray:
@@ -1133,432 +992,10 @@ def _exact_grids(origins, steps, counts, dtypes) -> np.ndarray:
     return out
 
 
-def _as_dtype(values, dtype, sign) -> np.ndarray:
-    """Envelope ends cast to a narrower float column, rounded outward."""
-    if not (dtype.kind == "f" and values.dtype.kind == "f"):
-        return values
-    cast = values.astype(dtype)
-    inside = (cast.astype(np.float64) - values) * sign < 0
-    out = np.nextafter(cast, np.asarray(sign * np.inf, dtype=dtype))
-    return np.where(inside, out, cast)
-
-
-class _Kept:
-    """
-    Which of the samples each row held on one dimension it still holds.
-
-    Positions count into the coordinate the row held before any
-    selection. ``lo`` and ``hi`` are the first and last sample kept at
-    the widest, ``in_lo`` and ``in_hi`` at the narrowest; they differ
-    where float rounding leaves an end sample in doubt, and the narrowest
-    is empty (``in_lo`` past ``in_hi``) where it leaves none certain.
-    """
-
-    def __init__(self, count: int):
-        self.status = np.full(count, _UNTOUCHED, dtype=np.int8)
-        self.size, self.lo, self.hi, self.in_lo, self.in_hi = (
-            np.zeros(count, dtype=np.int64) for _ in range(5)
-        )
-        # rows a selection moved since the envelopes were last trimmed, and
-        # rows it cut but could not follow
-        self.moved = np.zeros(count, dtype=bool)
-        self.blind = np.zeros(count, dtype=bool)
-
-    def lose(self, rows) -> None:
-        """Stop following ``rows``, which a selection cut where it can't say."""
-        self.status[rows] = _LOST
-        self.blind[rows] = True
-
-    def narrow(self, rows, lo, hi, in_lo, in_hi) -> None:
-        """Keep, of ``rows``, the samples inside the spans given."""
-        self.lo[rows] = np.maximum(self.lo[rows], lo)
-        self.hi[rows] = np.minimum(self.hi[rows], hi)
-        self.in_lo[rows] = np.maximum(self.in_lo[rows], in_lo)
-        self.in_hi[rows] = np.minimum(self.in_hi[rows], in_hi)
-        gone = self.lo[rows] > self.hi[rows]
-        # a row that may hold nothing is left to the selected coordinate
-        self.lose(rows[gone])
-        self.moved[rows[~gone]] = True
-
-
-class _SampleTracker:
-    """
-    Follow the samples each row keeps as selections are replayed.
-
-    `Patch.select` on a coordinate cuts every coordinate on its dimension
-    by the same samples. An envelope cannot carry that from one
-    coordinate to another: it may sit on a query bound between samples,
-    or be a superset. So the samples themselves are followed, by position,
-    wherever the selected coordinate rebuilds from its row (see
-    `_held_coord`), and each coordinate on the dimension takes its ends
-    from the positions kept. Where a selection cannot be followed the
-    dimension is lost for that row: its envelopes stay as they are, which
-    is a superset, and nothing is counted from them again.
-
-    Rows are positions in ``source``, the relation before any selection.
-    """
-
-    def __init__(self, source: pd.DataFrame):
-        self.source = source
-        names = {
-            str(c)[1 : -len(end)]
-            for c in source.columns
-            for end in ("_dims", "_grid")
-            if str(c).startswith("_") and str(c).endswith(end)
-        }
-        ends = ("_min", "_max")
-        names = {x for x in names if {x + e for e in ends}.issubset(source.columns)}
-        self.names = sorted(names)
-        # a frame stating no dimensions has each coordinate on its own
-        own = {x: np.full(len(source), x, dtype=object) for x in self.names}
-        self.dims = {
-            x: source[f"_{x}_dims"].to_numpy(dtype=object)
-            if f"_{x}_dims" in source
-            else own[x]
-            for x in self.names
-        }
-        self.kept: dict[str, _Kept] = {}
-        self._held: dict[str, _Held] = {}
-        self._watched: dict[str, bool] = {}
-
-    def rows(self, index) -> np.ndarray:
-        """The rows of ``source`` the labels of ``index`` name."""
-        return self.source.index.get_indexer(index)
-
-    def held(self, name) -> _Held:
-        """The coordinate each row holds of ``name``, rebuilt once."""
-        if name not in self._held:
-            self._held[name] = _held_coords(self.source, name)
-        return self._held[name]
-
-    def watched(self, name) -> bool:
-        """
-        Whether selecting ``name`` moves anything but its own envelope.
-
-        It does where another coordinate shares its dimension, where it
-        spans several, or where it is on an exact grid, whose labels a
-        sample selection reads from the samples kept. Most selections are
-        on a dimension nothing else is on, and are not followed at all.
-        """
-        if name not in self.dims:
-            return False
-        if name not in self._watched:
-            mine = self.dims[name]
-            held = pd.notna(mine)
-            others = (self.dims[x] for x in self.names if x != name)
-            shared = any((x[held] == mine[held]).any() for x in others)
-            several = any("," in str(x) for x in pd.unique(mine[held]))
-            grid = self.source.get(f"_{name}_grid")
-            # most rows state no grid, so only the stated cells are tested
-            exact = grid is not None and any(
-                isinstance(x, tuple) for x in grid[grid.notna()]
-            )
-            self._watched[name] = shared or several or exact
-        return self._watched[name]
-
-    def _parts(self, name, rows):
-        """Yield each dimensions cell ``name`` has in ``rows``, with its rows."""
-        cells = self.dims[name][rows]
-        for cell in pd.unique(cells):
-            if isinstance(cell, str):
-                yield cell, rows[cells == cell]
-
-    def _state(self, key) -> _Kept:
-        return self.kept.setdefault(key, _Kept(len(self.source)))
-
-    def lose(self, name, rows) -> None:
-        """Record a selection on ``name`` that ``rows`` cannot be followed through."""
-        if not self.watched(name):
-            return
-        for cell, part in self._parts(name, rows):
-            for key in cell.split(","):
-                self._state(key).lose(part)
-
-    def lost(self, name, rows) -> np.ndarray:
-        """Whether an earlier selection on its dimension left each row unfollowed."""
-        out = np.zeros(len(rows), dtype=bool)
-        if name in self.dims:
-            cells = self.dims[name][rows]
-            for key, state in self.kept.items():
-                out |= (cells == key) & (state.status[rows] == _LOST)
-        return out
-
-    def _followed(self, name, rows, sure=False):
-        """
-        Yield each dimension's state with the rows ``name`` can move on it.
-
-        A row is followed from its first selection, and only while the
-        selected coordinate rebuilds and is as long as the dimension; the
-        rest of ``rows`` are lost. ``sure`` also loses rows with no sample
-        certain, which a count from either end cannot start from.
-        """
-        if not self.watched(name):
-            return
-        held = self.held(name)
-        for cell, part in self._parts(name, rows):
-            if "," in cell:  # a coordinate on several dimensions trims each
-                self.lose(name, part)
-                continue
-            state = self._state(cell)
-            new = part[state.status[part] == _UNTOUCHED]
-            state.status[new], state.size[new] = _FOLLOWED, held.sizes[new]
-            state.lo[new] = state.in_lo[new] = 0
-            state.hi[new] = state.in_hi[new] = held.sizes[new] - 1
-            told = (state.status[part] == _FOLLOWED) & (held.sizes[part] > 0)
-            told &= held.sizes[part] == state.size[part]
-            if sure:
-                told &= state.in_lo[part] <= state.in_hi[part]
-            state.lose(part[~told])
-            if told.any():
-                yield state, part[told]
-
-    def by_samples(self, name, rows, value) -> None:
-        """Replay a selection of ``name`` by sample positions onto ``rows``."""
-        for state, part in self._followed(name, rows, sure=True):
-            firsts, lasts = zip(
-                *(
-                    _sliced(lo[part], hi[part], *value)
-                    for lo in (state.lo, state.in_lo)
-                    for hi in (state.hi, state.in_hi)
-                ),
-                strict=True,
-            )
-            firsts, lasts = np.array(firsts), np.array(lasts)
-            # a count from either end shifts with the end it counts from
-            empty = (lasts < firsts).any(axis=0)
-            state.lo[part], state.in_lo[part] = firsts.min(axis=0), firsts.max(axis=0)
-            state.hi[part], state.in_hi[part] = lasts.max(axis=0), lasts.min(axis=0)
-            state.lose(part[empty])
-            state.moved[part[~empty]] = True
-
-    def by_bounds(self, name, rows, lows, highs) -> None:
-        """
-        Replay a selection of ``name`` by value onto ``rows``.
-
-        ``lows`` and ``highs`` are the row's new envelope ends, null where
-        the selection left that end alone.
-        """
-        held, narrow = self.held(name), _narrow(self.source, name)
-        place = np.full(len(self.source), -1)
-        place[rows] = np.arange(len(rows))
-        for state, part in self._followed(name, rows):
-            ends = [x[place[part]] for x in (lows, highs)]
-            if held.shift is not None:
-                ends = [x - held.shift[part] for x in ends]
-            codes, firsts = _alike([held.codes[part], *ends])
-            spans = [
-                _span(
-                    held.coords[held.codes[part[x]]],
-                    ends[0][x],
-                    ends[1][x],
-                    narrow[part[x]],
-                )
-                for x in firsts
-            ]
-            state.narrow(part, *(np.array(x)[codes] for x in zip(*spans, strict=True)))
-
-    def by_relative(self, name, rows, value) -> None:
-        """Replay a relative selection of ``name`` onto ``rows``."""
-        held, narrow = self.held(name), _narrow(self.source, name)
-        for state, part in self._followed(name, rows, sure=True):
-            ranges = [x[part] for x in (state.lo, state.in_lo, state.hi, state.in_hi)]
-            codes, firsts = _alike([held.codes[part], *ranges])
-            spans = [
-                _relative_span(
-                    held.coords[held.codes[part[x]]],
-                    value,
-                    (ranges[0][x], ranges[1][x]),
-                    (ranges[2][x], ranges[3][x]),
-                    narrow[part[x]],
-                )
-                for x in firsts
-            ]
-            state.narrow(part, *(np.array(x)[codes] for x in zip(*spans, strict=True)))
-
-    def follow_values(self, before, after, coords, relative, uncertain) -> None:
-        """
-        Replay a selection by value, from the envelopes it left.
-
-        A row is selected where its envelope moved. ``uncertain`` names,
-        by coordinate, the rows a relative selection trimmed without
-        knowing where.
-        """
-        shared = after.index.intersection(before.index)
-        was, now = before.index.get_indexer(shared), after.index.get_indexer(shared)
-        rows = self.rows(shared)
-        for name, value in coords.items():
-            if not self.watched(name):
-                continue
-            cols = [f"{name}_min", f"{name}_max"]
-            old = [before[c].to_numpy()[was] for c in cols]
-            new = [after[c].to_numpy()[now] for c in cols]
-            moved = [x != y for x, y in zip(old, new, strict=True)]
-            blind = np.isin(shared, list(uncertain.get(name, ())))
-            self.lose(name, rows[blind])
-            cut = (moved[0] | moved[1]) & ~blind
-            cut &= ~(pd.isnull(new[0]) | pd.isnull(new[1]))
-            if not cut.any():
-                continue
-            if relative:
-                self.by_relative(name, rows[cut], value)
-                continue
-            # an end the selection left alone bounds nothing: the envelope
-            # there may be a superset of the samples held
-            ends = [
-                pd.Series(x[cut]).mask(~y[cut]).to_numpy()
-                for x, y in zip(new, moved, strict=True)
-            ]
-            self.by_bounds(name, rows[cut], *ends)
-
-    def ends(self, name, state, rows):
-        """
-        The ends of what ``rows`` keep of ``name``.
-
-        Returns each row's least and greatest label, the coordinates kept
-        and which of them each row keeps. A float label is moved outward
-        to allow for rounding (`_outward`), except at an end of what the
-        row first held, where the row's own envelope states it, or on a
-        grid needing no rounding (`_exact_grids`).
-        """
-        held, source = self.held(name), self.source
-        codes, firsts = _alike([held.codes[rows], state.lo[rows], state.hi[rows]])
-        kept = [
-            held.coords[held.codes[x]][int(state.lo[x]) : int(state.hi[x]) + 1]
-            for x in rows[firsts]
-        ]
-        mins = np.array([x.min() for x in kept])[codes]
-        maxs = np.array([x.max() for x in kept])[codes]
-        # a row's own labels say whether it needs the allowance, not the array's
-        floats = np.array([x.dtype.kind == "f" for x in kept], dtype=bool)[codes]
-        if held.shift is not None:
-            mins, maxs = mins + held.shift[rows], maxs + held.shift[rows]
-        elif floats.any():
-            steps = to_float(source[f"{name}_step"].to_numpy()[rows])
-            dtypes = source.get(f"_{name}_coord_dtype", pd.Series(index=source.index))
-            dtypes = dtypes.to_numpy(dtype=object)[rows]
-            first = state.lo[rows] == 0
-            last = state.hi[rows] == state.size[rows] - 1
-            # the least label is the first sample, or the last if descending
-            down = steps < 0
-            low = np.minimum(source[f"{name}_min"].to_numpy()[rows], mins)
-            high = np.maximum(source[f"{name}_max"].to_numpy()[rows], maxs)
-            scales = np.maximum(np.abs(low), np.abs(high))
-            # a grid cut from a longer one is exact as that one is
-            grids = [held.coords[held.codes[x]]._grid for x in rows[firsts]]
-            terms = [
-                (x.origin, x.step_num, x.parent_count or x.count) if x else [np.nan] * 3
-                for x in grids
-            ]
-            # labels on the grid the index records for the file are its own
-            cells = source.get(f"_{name}_grid", pd.Series(index=source.index))
-            cells = cells.to_numpy(dtype=object)[rows[firsts]]
-            recorded = [isinstance(y, Grid) and x == y for x, y in zip(grids, cells)]
-            origins, grid_steps, counts = np.array(terms, dtype=np.float64)[codes].T
-            floats &= ~_exact_grids(origins, grid_steps, counts, dtypes)
-            recorded = np.array(recorded, dtype=bool)[codes]
-            sharp = _sharp(steps, dtypes, low, high, _grid_scales(cells)[codes])
-            floats &= ~(recorded & sharp)
-            out_min = np.where(floats, _outward(mins, scales, steps, dtypes, -1), mins)
-            out_max = np.where(floats, _outward(maxs, scales, steps, dtypes, 1), maxs)
-            mins = np.where(np.where(down, last, first), low, out_min)
-            maxs = np.where(np.where(down, first, last), high, out_max)
-        return mins, maxs, kept, codes
-
-    def sample_ends(self, name, rows):
-        """
-        The ends of what ``rows`` keep of ``name`` after a selection moved them.
-
-        Returns the places in ``rows`` of the rows followed, with their
-        least and greatest labels, and their exact grids: None where an
-        end sample is in doubt, which a grid cannot state.
-        """
-        places, mins, maxs, grids = [], [], [], []
-        for cell, part in self._parts(name, rows) if self.watched(name) else ():
-            state = self.kept.get(cell)
-            if state is None:
-                continue
-            part = part[(state.status[part] == _FOLLOWED) & state.moved[part]]
-            if not len(part):
-                continue
-            low, high, kept, codes = self.ends(name, state, part)
-            sure = (state.lo[part] == state.in_lo[part]) & (
-                state.hi[part] == state.in_hi[part]
-            )
-            terms = {x: _grid_terms(kept[x]) for x in set(codes[sure])}
-            grids += [terms.get(x) if y else None for x, y in zip(codes, sure)]
-            places.append(np.flatnonzero(np.isin(rows, part)))
-            mins.append(low)
-            maxs.append(high)
-        if not places:
-            return np.array([], dtype=np.int64), None, None, []
-        return np.concatenate(places), np.concatenate(mins), np.concatenate(maxs), grids
-
-    def trim(self, after: pd.DataFrame, names, riders=True) -> pd.DataFrame:
-        """
-        Give each coordinate on a dimension a selection moved its new ends.
-
-        A coordinate the selection named keeps the envelope its own
-        selection drew, unless another on its dimension was named beside
-        it: then each is cut to the samples both keep. ``riders`` False
-        leaves the coordinates it did not name as they were. A rider is
-        unknown (`unknown_riders`) where the selection cut it but its labels
-        can't be placed, or the selection couldn't be followed at all.
-        """
-        for key, state in self.kept.items():
-            rows = np.flatnonzero(state.moved & (state.status == _FOLLOWED))
-            blind = np.flatnonzero(state.blind)
-            state.moved[:] = state.blind[:] = False
-            if not (len(rows) or len(blind)):
-                continue
-            on = [x for x in self.names if (self.dims[x][[*rows, *blind]] == key).any()]
-            named = [x for x in on if x in names]
-            # the rows keeping each of their samples
-            whole = (state.in_lo[rows] == 0) & (
-                state.in_hi[rows] == state.size[rows] - 1
-            )
-            for name in on:
-                if (name in named and len(named) < 2) or not (riders or name in named):
-                    continue
-                sizes = self.held(name).sizes[rows]
-                mine = self.dims[name][rows] == key
-                if name not in named and name != key:
-                    lost = rows[mine & (sizes != state.size[rows]) & ~whole]
-                    lost = np.r_[lost, blind[self.dims[name][blind] == key]]
-                    place = after.index.get_indexer(self.source.index[lost])
-                    _forget(after, name, after.index[place[place >= 0]])
-                part = rows[mine & (sizes == state.size[rows])]
-                place = after.index.get_indexer(self.source.index[part])
-                part, place = part[place >= 0], place[place >= 0]
-                if not len(part):
-                    continue
-                mins, maxs, kept, codes = self.ends(name, state, part)
-                cols = [f"{name}_min", f"{name}_max"]
-                if name in named:
-                    mins = np.maximum(mins, after[cols[0]].to_numpy()[place])
-                    maxs = np.minimum(maxs, after[cols[1]].to_numpy()[place])
-                    some = mins <= maxs
-                    part, place, mins, maxs = (
-                        x[some] for x in (part, place, mins, maxs)
-                    )
-                labels = after.index[place]
-                after.loc[labels, cols[0]] = _as_dtype(mins, after[cols[0]].dtype, -1)
-                after.loc[labels, cols[1]] = _as_dtype(maxs, after[cols[1]].dtype, 1)
-                if name in named or (col := f"_{name}_grid") not in after:
-                    continue
-                # an exact grid restates only samples known to the sample
-                sure = (state.lo[part] == state.in_lo[part]) & (
-                    state.hi[part] == state.in_hi[part]
-                )
-                grids = after[col].to_numpy()[place]
-                sure &= np.array([isinstance(x, tuple) for x in grids], dtype=bool)
-                terms = {x: _grid_terms(kept[x]) for x in set(codes[sure])}
-                _set_cells(after, col, labels[sure], [terms[x] for x in codes[sure]])
-        return after
-
-
-def _forget(frame: pd.DataFrame, name: str, rows) -> None:
-    """State ``name`` unknown on ``rows``: no range, step or identity."""
-    columns = [f"{name}_{x}" for x in ("min", "max", "step")] + [f"_{name}_def_key"]
+def _forget(frame: pd.DataFrame, name: str, rows, identity=True) -> None:
+    """State ``name`` unknown on ``rows``: no range, step or ``identity``."""
+    columns = [f"{name}_{x}" for x in ("min", "max", "step")]
+    columns += [f"_{name}_def_key"] if identity else []
     frame.loc[rows, [x for x in columns if x in frame]] = None
 
 
@@ -1670,10 +1107,6 @@ def patch_local_adjusted_envelopes(
     earlier selection still trims them, since a later one selects rows
     by them.
     """
-
-    def _usable_index(value) -> bool:
-        return value is None or isinstance(value, int | np.integer)
-
     if residuals and len(parts := _kind_parts(df)) > 1:
         # each kind replays alone, as a spool of that kind would
         outs = [
@@ -1692,105 +1125,36 @@ def patch_local_adjusted_envelopes(
                 cells = out[column]
                 out[column] = cells.where(cells.notna(), None).astype(df[column].dtype)
         return out.sort_index(kind="stable")
-    source = df
-    df = df.copy(deep=False)
-    tracker = _SampleTracker(source)
-    for position, (coords, samples, relative) in enumerate(residuals):
-        if not samples:
-            before, uncertain = df.copy(deep=False), {}
-            if relative:
-                df, uncertain = _relative_endpoints(
-                    df, source, residuals[:position], coords
-                )
-                df = _adjust_relative_envelopes(df, coords, uncertain)
-            else:
-                df = _adjust_absolute_envelopes(df, coords)
-            # only riders, or two coordinates cut to what both keep, need
-            # the samples followed
-            if riders or position < len(residuals) - 1 or len(coords) > 1:
-                tracker.follow_values(before, df, coords, relative, uncertain)
-                df = tracker.trim(df, coords)
-            df = _snap_to_samples(source, before, df, coords, uncertain)
-            continue
-        for name, value in coords.items():
-            cols = [f"{name}_min", f"{name}_max", f"{name}_step"]
-            rows = tracker.rows(df.index)
-            usable = set(cols).issubset(df.columns) and is_range(value)
-            usable = usable and all(_usable_index(x) for x in value)
-            if not usable or df[cols[2]].isna().all():  # no step to count by
-                tracker.lose(name, rows)
-                continue
-            lo_idx, hi_idx = value
-            mins, maxs, steps = (df[c] for c in cols)
-            # a dimension an earlier selection lost has no first sample to
-            # count from; its envelope stays a superset
-            lost = tracker.lost(name, rows)
-            tracker.by_samples(name, rows, value)
-            # Positions are patch-local sample indices with a stop-exclusive
-            # hi, so the last included position is hi - 1. Sample 0 sits at
-            # the envelope min for ascending coords and at the max for
-            # descending ones.
-            abs_steps = steps.abs()
-            descending = to_float(steps.values) < 0
-            with np.errstate(invalid="ignore", divide="ignore"):
-                ratio = to_float((maxs - mins).values) / to_float(abs_steps.values)
-            counts = pd.Series(np.round(ratio) + 1, index=df.index)
-
-            def _positions(idx, counts=counts, index=df.index):
-                """Per-row absolute positions (Python-slice clamping)."""
-                if idx is None:
-                    return None
-                if idx >= 0:
-                    return pd.Series(float(idx), index=index)
-                return (counts + idx).clip(lower=0)
-
-            lo_pos, hi_pos = _positions(lo_idx), _positions(hi_idx)
-            unresolved = steps.isna() | lost
-            for pos in (lo_pos, hi_pos):
-                if pos is not None:
-                    unresolved |= pos.isna()
-            lo_off = None if lo_pos is None else lo_pos * abs_steps
-            hi_off = None if hi_pos is None else (hi_pos - 1) * abs_steps
-            new_min = mins if lo_off is None else mins + lo_off
-            new_max = maxs if hi_off is None else mins + hi_off
-            desc_min = mins if hi_off is None else maxs - hi_off
-            desc_max = maxs if lo_off is None else maxs - lo_off
-            new_min = new_min.where(~descending, other=desc_min)
-            new_max = new_max.where(~descending, other=desc_max)
-            # unresolvable rows keep their envelope (candidacy superset)
-            new_min = new_min.mask(unresolved, mins)
-            new_max = new_max.mask(unresolved, maxs)
-            # A row whose samples are followed takes its ends from the ones
-            # it keeps: an envelope end may sit between samples, and on an
-            # exact grid samples need not be whole steps apart.
-            places, lows, highs, grids = tracker.sample_ends(name, rows)
-            if len(places):
-                labels = df.index[places]
-                new_min.loc[labels] = _as_dtype(lows, new_min.dtype, -1)
-                new_max.loc[labels] = _as_dtype(highs, new_max.dtype, 1)
-            if (col := f"_{name}_grid") in df and len(places):
-                old = df[col].to_numpy()[places]
-                exact = [
-                    isinstance(x, tuple) and y is not None
-                    for x, y in zip(old, grids, strict=True)
-                ]
-                grids = [x for x, keep in zip(grids, exact, strict=True) if keep]
-                _set_cells(df, col, labels[np.array(exact, dtype=bool)], grids)
-            # rows whose window is empty or lies entirely outside the
-            # patch contribute nothing; test before clipping so such
-            # windows are not resurrected as one-sample envelopes
-            keep = (new_min <= new_max) & (new_min <= maxs) & (new_max >= mins)
-            keep |= unresolved
-            df[cols[0]] = new_min.clip(lower=mins, upper=maxs)
-            df[cols[1]] = new_max.clip(lower=mins, upper=maxs)
-            if drop_empty:
-                df = df[keep]
-            else:
-                empty = ~keep & ~unresolved
-                df[cols] = df[cols].mask(empty)
-                df[_PATCH_LOCAL_EMPTY] = df.get(_PATCH_LOCAL_EMPTY, False) | empty
-        df = tracker.trim(df, coords, riders or position < len(residuals) - 1)
-    return df
+    source, hit, placed, given = df, [], False, df.get("_modified")
+    out = df.copy(deep=False)
+    for coords, samples, relative in residuals:
+        rows = pd.Series(True, index=out.index)
+        if relative and "_data_size" in out:
+            out = out[out["_data_size"].ne(0).fillna(True)]
+        elif not (samples or relative):
+            # a range leaves whole the rows it holds all of, but for those
+            # positions may have emptied, and drops those it holds none of
+            out = _adjust_absolute_envelopes(out.assign(_modified=False), coords)
+            rows = out["_modified"] | placed
+        placed |= samples
+        hit.append(rows)
+    hit = [x.reindex(out.index).to_numpy() for x in hit]
+    cuts = [_Cut(*x, rows=y) for x, y in zip(residuals, hit, strict=True)]
+    source = source.loc[out.index]
+    out, trimmed, empty, gone = _cut_to_samples(source, out, cuts, riders)
+    if not all(samples for _, samples, _ in residuals):
+        for name in {x for y in cuts if y.relative for x in y.coords}:
+            # size and identity stay unknown where labels are rounded that far
+            dtypes = source.get(f"_{name}_coord_dtype", pd.Series(index=source.index))
+            trimmed |= dtypes.isin(("float16", "float32")).to_numpy()
+            trimmed |= f"{name}_min" not in source
+        if given is not None:
+            trimmed |= given[out.index].fillna(False).to_numpy(dtype=bool)
+        out["_modified"] = trimmed
+    if any(samples for _, samples, _ in residuals) and not drop_empty:
+        out[_PATCH_LOCAL_EMPTY] = empty & ~gone
+        return out[~gone]
+    return out[~empty]
 
 
 def _drop_patch_local_empty(df: pd.DataFrame) -> pd.DataFrame:
@@ -1851,8 +1215,9 @@ def _holds_no_sample(rows: pd.DataFrame, name: str) -> np.ndarray:
         lows, highs = to_int(lows), to_int(highs)
     grid = (base, np.where(stride > 0, stride, 1), den, phase)
     if lows.dtype.kind == "f":  # positions: a bump on a large label rounds away
-        first = np.ceil((lows - base) / grid[1] - _GRID_SNAP_RTOL)
-        last = np.floor((highs - base) / grid[1] + _GRID_SNAP_RTOL)
+        slack = _precision(False, grid[1], _narrow(rows, name), lows, highs) / grid[1]
+        first = np.ceil((lows - base) / grid[1] - slack)
+        last = np.floor((highs - base) / grid[1] + slack)
     else:
         first = _lattice_label(lows, grid)
         last = _lattice_label(highs + 1, grid, before=True)
@@ -5136,9 +4501,12 @@ def build_subdivision_plan(df: pd.DataFrame, pieces, name: str) -> ChunkPlan:
     return _pieces_plan(df, positions, {name: (lows, highs)}, modified)
 
 
-def grid_fits(grid, low, high) -> bool:
-    """Whether an exact grid's first and last labels are the tick bounds given."""
-    if not isinstance(grid, tuple) or _value_family(low) in ("number", "text"):
+def grid_fits(grid, low, high, dtype=None) -> bool:
+    """Whether a grid's first and last labels, floats in ``dtype``, are the bounds."""
+    if isinstance(grid, Grid):
+        return sorted(grid.labels([0, grid.count - 1], dtype)) == [low, high]
+    whole = isinstance(low, int) or _value_family(low) not in ("number", "text")
+    if not isinstance(grid, tuple) or not whole:
         return False
     num, den, phase, count = grid
     start, end = (int(to_int(x)) for x in ((high, low) if num < 0 else (low, high)))
