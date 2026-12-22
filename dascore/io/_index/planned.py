@@ -1194,9 +1194,9 @@ class PlanResolver(PatchResolver):
 
         Data in memory may be of any library, a remote file is reopened without
         its store's options, a file decoded to be opened would be decoded again
-        for its window, and a snap reads all of what it is given.
+        for its window, and a snap or a pad reads all of what it is given.
         """
-        if self.merge_kwargs.get("snap") is not None:
+        if {"snap", "pad"} & set(self.merge_kwargs):
             return frozenset()
         paths = self.member_rows["source_path"].map(_row_str)
         # live patches, plans and remote files are named by URIs
@@ -1230,6 +1230,13 @@ class PlanResolver(PatchResolver):
                 patch = _on_stretch_grid(patch, shared, member)
             if (snap := merge.get("snap")) is not None:
                 patch = patch.snap_coords(*snap[0], **snap[1])
+            for name in patch.dims if "pad" in merge else ():
+                if isinstance(spec := member.get(f"_{name}_stretch"), tuple):
+                    grid = stretch_coordinate(spec, patch.get_coord(name).units)
+                    if len(grid) == len(patch.get_coord(name)):  # nothing to fill
+                        patch = _on_stretch_grid(patch, name, member)
+                    else:
+                        patch = fill_on_grid(patch, name, grid, merge["pad"])
         elif self.mode == "concat":
             # the plan decided what fits together; assembly executes it
             # each member trimmed as the plan cut it, as assembly trims one
@@ -1506,6 +1513,7 @@ def _with_source_range(sources: pd.DataFrame, name: str, residuals) -> pd.DataFr
         # still places the samples of a plan over the members.
         low = _with_source_range(sources, name, ()).get(columns[0])
         if low is not None:
+            low = low.to_frame(f"{name}_min")
             sources = _with_grid_origins(sources, name, low)
         return sources.drop(columns=columns, errors="ignore")
     if set(columns).issubset(sources.columns):
@@ -1524,9 +1532,9 @@ def _with_source_range(sources: pd.DataFrame, name: str, residuals) -> pd.DataFr
     return sources.assign(**values)
 
 
-def _with_grid_origins(rows: pd.DataFrame, name: str, first: pd.Series) -> pd.DataFrame:
+def _with_grid_origins(rows: pd.DataFrame, name: str, whole) -> pd.DataFrame:
     """
-    The rows stating ``first`` as where their source's grid on ``name`` starts.
+    The rows stating where their source's grid on ``name`` starts, from ``whole``.
 
     The planner places a trimmed row's samples on that grid (see
     `_sample_lattices`); a row already stating where it starts keeps that.
@@ -1534,8 +1542,8 @@ def _with_grid_origins(rows: pd.DataFrame, name: str, first: pd.Series) -> pd.Da
     column = f"_{name}_source_envelope"
     held = rows.get(column, pd.Series(None, index=rows.index, dtype=object))
     origins = [
-        old if isinstance(old, dict) or pd.isnull(new) else {f"{name}_min": new}
-        for new, old in zip(first.to_numpy(), held.to_numpy(), strict=True)
+        old if isinstance(old, dict) or pd.isnull(new[f"{name}_min"]) else new
+        for new, old in zip(whole.to_dict("records"), held.to_numpy(), strict=True)
     ]
     return rows.assign(**{column: pd.Series(origins, index=rows.index, dtype=object)})
 
@@ -1550,14 +1558,20 @@ def with_untrimmed_origins(
     (`_modified`) but leaves their labels on ``dim`` their source's own,
     so each row's first label there still places its samples. A plan's
     output counts too, as it does whole: a selection's envelope ends on
-    the samples it keeps (#1127).
+    the samples it keeps (#1127). A selection on another coordinate along
+    ``dim`` moved that label, and maybe the grid counting from it, so both
+    come from the index.
     """
     residuals = catalog.residuals
     if not residuals or dim is None or f"{dim}_min" not in rows.columns:
         return rows
+    whole, columns = rows, [f"{dim}_min", f"_{dim}_grid"]
     if dim in _trimmed_dims(residuals, catalog.backend.coord_dims_map()):
-        return rows
-    return _with_grid_origins(rows, dim, rows[f"{dim}_min"])
+        if f"_{dim}_source_envelope" in rows.columns:
+            return rows
+        ids = rows["_patch_row"].tolist()
+        whole = catalog.backend.query(patch_rows=ids).set_index("_patch_row").loc[ids]
+    return _with_grid_origins(rows, dim, whole[whole.columns.intersection(columns)])
 
 
 def derived_catalog(
@@ -1701,11 +1715,12 @@ def derived_catalog(
         filled=_fill_held(outputs, trims, name) if fills and len(trims) else None,
     )
     outputs = _with_windowed_dims(outputs, aux_info, name)
+    padded = snapped if "pad" in merge_kwargs and snapped else ()
     records = _output_records(
         outputs,
         token,
         aux_info=aux_info,
-        sizes=_whole_member_sizes(trims, sources),
+        sizes=_whole_member_sizes(trims[~trims["output_id"].isin(padded)], sources),
         plan_dim=name,
     )
     if parent is not None and "_index_row" in sources.columns:

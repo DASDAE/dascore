@@ -251,8 +251,9 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
         for dim in [x for x in planned if x in coords.coord_map]:
             native = coords.coord_map[dim].units
             unit = member.get(f"_{dim}_units") if dim == plan.dim else None
-            if member.get("_modified"):
-                low, high = member.get(f"{dim}_min"), member.get(f"{dim}_max")
+            low, high = member.get(f"{dim}_min"), member.get(f"{dim}_max")
+            # no range cuts text, so its range is always the whole extent
+            if member.get("_modified") and not isinstance(low, str):
                 if native is not None and unit is not None and not pd.isnull(unit):
                     if str(native) != str(unit):
                         low, high = (
@@ -290,6 +291,10 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
         names = [x for x in snap[0] or coords.dims if x in coords.dims]
         with suppress_warnings(UserWarning):  # warned as it loads
             coords = coords.snap(*names, **snap[1])[0]
+    for dim in coords.dims if "pad" in plan.merge_kwargs else ():
+        if isinstance(spec := rows[0].get(f"_{dim}_stretch"), tuple):
+            grid = pa.stretch_coordinate(spec, coords.coord_map[dim].units)
+            coords = coords._update_grid(dim, **{dim: grid})
     if plan.merge_kwargs.get("fill_value") is None or plan.dim not in coords.dims:
         return _project_manager(coords, requested_projection)
     # A filled output takes its grid from the output, not its anchor.
