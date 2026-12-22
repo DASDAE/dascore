@@ -12,6 +12,7 @@ import pandas as pd
 from dascore.config import config_context
 from dascore.exceptions import ParameterError
 from dascore.units import Quantity, convert_units
+from dascore.utils._text_labels import left_to_cut
 from dascore.utils.misc import express_range_for_coord, suppress_warnings
 
 
@@ -141,8 +142,7 @@ def _select_manager(coords, residuals):
     for selectors, samples, relative in residuals:
         usable = {
             name: express_range_for_coord(value, coords.coord_map[name])
-            for name, value in selectors.items()
-            if name in coords.coord_map
+            for name, value in left_to_cut(selectors, residuals, coords).items()
         }
         if usable:
             coords, _ = coords.select(samples=samples, relative=relative, **usable)

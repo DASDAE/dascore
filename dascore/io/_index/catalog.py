@@ -68,6 +68,14 @@ from dascore.io._index.query import (
 )
 from dascore.io._index.schema import SPOOL_LATE_RENAMES
 from dascore.io.core import FiberIO, _resolve_read_spool, _resolve_snap
+from dascore.utils._text_labels import (
+    as_labels,
+    check_positions,
+    label_cuts,
+    left_to_cut,
+    with_label_cuts,
+    without_labels,
+)
 from dascore.utils.identity import (
     _PathAttrs,
     _snap_names,
@@ -200,8 +208,7 @@ def apply_exact_residuals(patch: dc.Patch, residuals) -> dc.Patch:
         coord_map = patch.coords.coord_map
         usable = {
             k: express_range_for_coord(v, coord_map[k])
-            for k, v in coords.items()
-            if k in coord_map
+            for k, v in left_to_cut(coords, residuals, patch.coords).items()
         }
         if usable:
             called = dict(usable)
@@ -687,7 +694,9 @@ def _rides_the_envelopes(value) -> bool:
     """True when a coord selector is one `adjust_segments` folds in."""
     # A unit-bearing range arrives as a `_CanonicalRange`, which
     # `_adjust_unit_segments` folds in per row unit.
-    return getattr(value, "magnitudes", None) is not None or is_range(value)
+    # Labels are not, but `with_label_cuts` marks the rows they may cut.
+    ranged = getattr(value, "magnitudes", None) is not None or is_range(value)
+    return ranged or as_labels(value) is not None
 
 
 def _residual_cuts_unmarked_rows(residuals) -> bool:
@@ -955,6 +964,8 @@ class PatchCatalog:
         self._syncer = syncer
         self._queries = tuple(queries)
         self._residuals = tuple(residuals)
+        # those the envelopes can follow
+        self._ranges = without_labels(self._residuals)
         # presentation specs (D2): an order override ("attr"|"coord",
         # name, ascending) and/or an ordered patch-id membership
         self._order = order
@@ -1335,9 +1346,14 @@ class PatchCatalog:
 
         Each is a ``(coords, samples, relative)`` tuple: the coordinate
         selectors SQL could not answer exactly, whether they index samples,
-        and whether their bounds are relative to each patch.
+        and whether their bounds are relative to each patch. Labels which
+        leave every row whole are left out, which realizes the relation.
         """
-        return self._residuals
+        if self._ranges is self._residuals or label_cuts(
+            self._load_df(), self._residuals
+        ):
+            return self._residuals
+        return self._ranges
 
     @property
     def syncer(self):
@@ -1488,6 +1504,10 @@ class PatchCatalog:
 
     # --- selection ------------------------------------------------------
 
+    def _takes_labels(self, name: str) -> bool:
+        """Whether labels may select a coordinate; an empty view states no kind."""
+        return name in self.backend.text_coord_names() or not len(self)
+
     def select(
         self,
         *,
@@ -1507,10 +1527,15 @@ class PatchCatalog:
         query = resolve_query(
             self.backend.attr_names() | SOURCE_ATTRS,
             self.backend.coord_names(),
+            self._takes_labels,
             _attrs=_attrs,
             _coords=_coords,
             **kwargs,
         )
+        labels = [k for k, v in query.coords.items() if as_labels(v) is not None]
+        if labels and (samples or relative):
+            msg = f"samples=True and relative=True can't select {labels} by label."
+            raise InvalidSpoolQueryError(msg)
         if samples:
             if query.attrs:
                 msg = (
@@ -1551,7 +1576,7 @@ class PatchCatalog:
         the rows itself keeps the trim on the rows which hold them.
         """
         picked = self.select(_coords=_coords)
-        return self._view(self._queries, picked.residuals)
+        return self._view(self._queries, picked._residuals)
 
     # --- realization ------------------------------------------------------
 
@@ -1609,7 +1634,8 @@ class PatchCatalog:
                     if str(c).startswith("_") and str(c).endswith(_SOURCE_SUFFIX)
                 ]
             )
-            if sources := _source_envelopes(df, self._residuals):
+            check_positions(df, self._residuals)
+            if sources := _source_envelopes(df, self._ranges):
                 df = df.assign(**sources)
             # Circular import: chunk planning also uses the catalog.
             from dascore.utils._chunk_plan import (  # noqa: PLC0415
@@ -1617,10 +1643,10 @@ class PatchCatalog:
             )
 
             df = patch_local_adjusted_envelopes(
-                df, self._residuals, drop_empty=False, riders=riders
+                df, self._ranges, drop_empty=False, riders=riders
             )
-            df = self._clipped_to_runs(df)
-            df = _forget_what_a_trim_invalidates(df, self._residuals).reset_index(
+            df = with_label_cuts(self._clipped_to_runs(df), self._residuals)
+            df = _forget_what_a_trim_invalidates(df, self._ranges).reset_index(
                 drop=True
             )
             # after every step which drops rows, so it follows the rows kept
@@ -1638,7 +1664,7 @@ class PatchCatalog:
         """The coordinates a value range trims, which may end in a hole."""
         return {
             name
-            for coords, samples, relative in self._residuals
+            for coords, samples, relative in self._ranges
             if not (samples or relative)
             for name in coords
         }
@@ -1680,7 +1706,7 @@ class PatchCatalog:
         another's dimension in any patch may share one.
         """
         ranges: dict[str, list] = {}
-        for coords, samples, relative in self._residuals:
+        for coords, samples, relative in self._ranges:
             for name, value in () if samples or relative else coords.items():
                 ranges.setdefault(name, []).append(value)
         if len(ranges) > 1 and set(ranges) & self.backend.associated_coord_names():

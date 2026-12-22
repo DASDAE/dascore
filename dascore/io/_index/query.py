@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import operator
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import NamedTuple
@@ -31,6 +31,7 @@ from dascore.exceptions import (
 from dascore.io._index.ingest import TypedValue, typed_value
 from dascore.io._index.schema import PatchRow, glob_expr, quote
 from dascore.units import convert_units, get_quantity
+from dascore.utils._text_labels import as_labels, label_query
 from dascore.utils.misc import glob_to_regex, is_range
 from dascore.utils.misc import stated_units as _normalize_unit
 from dascore.utils.pd import resolve_selector_namespaces
@@ -633,6 +634,14 @@ def build_coord_clause(
     ``time_span`` is the index's `max_time_span`, which bounds where an
     absolute-time overlap can start.
     """
+    if (labels := as_labels(value)) is not None:
+        where.add(
+            "p.patch_row IN (SELECT patch_row FROM patch_coords WHERE coord_name = ? "
+            "AND coord_row IN (SELECT coord_row FROM coord_defs WHERE "
+            "value_kind = 'str' AND may_hold_label(?, min_str, max_str)))",
+            *(name, label_query(labels)),
+        )
+        return
     rows = coord_meta.named(name)
     if isinstance(value, CoordExists):
         _add_exists_clause(where, rows, name, value)
@@ -647,7 +656,7 @@ def build_coord_clause(
         takes = kinds | {"num"} if "time" in kinds else kinds
         kind, lo, hi, typed_values = _range_bounds(value, takes)
     else:
-        # Scalars, value membership, and boolean masks have no exact
+        # Numbers, their membership, and boolean masks have no exact
         # patch-level meaning spool-wide; resolve_query rejects them
         # before SQL composition, so only a hand-built Query can reach
         # this.
@@ -913,6 +922,7 @@ def apply_residuals(
 def resolve_query(
     attr_names: set[str],
     coord_names: set[str],
+    takes_labels: Callable[[str], bool] = lambda name: False,
     /,
     _attrs=None,
     _coords=None,
@@ -922,7 +932,8 @@ def resolve_query(
     Resolve bare kwargs into a Query: attrs first, then coords.
 
     Implements section 1 of the selector spec; raises on unknown names or
-    names supplied in more than one namespace. The name sets are
+    names supplied in more than one namespace. ``takes_labels`` tells if
+    labels and patterns may select a coordinate. The name sets are
     positional-only because every remaining keyword is a user's selector,
     and an attr happening to be called `coord_names` is theirs to select on.
     """
@@ -937,12 +948,14 @@ def resolve_query(
 
         Coordinates select by range — a (start, stop) tuple or slice
         with None/... open ends (a 2-element list is the legacy range
-        form) — or by a patch-local boolean mask. Scalars and value
+        form) — and text ones by label or pattern. Other scalars and
         membership have no exact patch-level meaning and raise here,
         eagerly, rather than failing when a patch is materialized.
         """
         if value is None or value is Ellipsis:
             return value
+        if (labels := as_labels(value)) is not None and takes_labels(name):
+            return labels
         is_bool_array = (isinstance(value, np.ndarray) and value.dtype == np.bool_) or (
             isinstance(value, list)
             and value
@@ -973,7 +986,8 @@ def resolve_query(
         msg = (
             f"Coordinate {name!r} accepts range selectors (a (start, stop) "
             "tuple or slice, None/... for open ends); scalar, membership, "
-            f"and boolean-mask values are not supported. Got {value!r}."
+            f"and boolean-mask values are not supported. Got {value!r}. "
+            "Labels and patterns select text coordinates only."
         )
         raise InvalidSpoolQueryError(msg)
 

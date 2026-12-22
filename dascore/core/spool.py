@@ -159,6 +159,7 @@ from dascore.utils._explicit_ranges import (
     looks_explicit,
 )
 from dascore.utils._shared_snap import grids_of, shared_ranges, shared_snap
+from dascore.utils._text_labels import as_labels, label_cuts, label_names
 from dascore.utils.chunk import ChunkPlan
 from dascore.utils.concurrency import _prefetch
 from dascore.utils.docs import compose_docstring, experimental_note
@@ -668,7 +669,20 @@ def _same_rows(one: Spool, two: Spool) -> bool:
         near = (apart <= slack) & ~(apart >= step[:, None] / 2)
         if not (same | near).all():
             return False
-    return True
+    return not _other_labels(one._df, two._df)
+
+
+def _other_labels(one: pd.DataFrame, two: pd.DataFrame) -> bool:
+    """Whether the ids of a text coordinate differ, as its ends may not."""
+    from dascore.io._index.ingest import def_key_data_id  # noqa: PLC0415
+
+    keys = {x for x in map(str, one) if x[0] == "_" and x.endswith("_def_key")}
+    for key in keys & {*two}:
+        text = one[f"{key[1:-8]}_min"].map(lambda x: isinstance(x, str)).to_numpy(bool)
+        ids = [[def_key_data_id(y) for y in x[key][text]] for x in (one, two)]
+        if any(None not in x and x[0] != x[1] for x in zip(*ids, strict=True)):
+            return True
+    return False
 
 
 def _warn_read(names, files: dict) -> None:
@@ -878,8 +892,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Reads the labels of each named coordinate (by default, each of
         `unresolved_coords`) for the
         rows which state its range unknown, from their sources and without
-        their data, warning how many files it read. Returns this spool
-        where no row states one unknown.
+        their data, warning how many files it read. Leaves out the patches a
+        selection left without samples, if it reads any of these. Returns
+        this spool where no row states one unknown.
 
         Parameters
         ----------
@@ -903,15 +918,21 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             raise CoordError(msg)
         df = self._df.reset_index(drop=True)
         files, read = {}, {}
-        for name in names or self.unresolved_coords:
-            for index in np.flatnonzero(unknown_riders(df, name)):
+        lost = [(x, unknown_riders(df, x)) for x in names or self.unresolved_coords]
+        # a dimension labels cut states what it held before
+        for dims, rows in label_cuts(df, self._catalog.residuals).items():
+            lost += [(x, rows) for x in dims.split(",")]
+        for name, rows in lost:
+            for index in np.flatnonzero(rows):
                 row = df.iloc[index].to_dict()
                 if (coord := self._read_coord(row, name, None, files)) is not None:
                     read.setdefault(int(index), {})[name] = coord
         if not read:
             return self
         _warn_read({x for y in read.values() for x in y}, files)
-        return self._new_from_catalog(self._materialize_lossy(snapped=read))
+        out = self._new_from_catalog(self._materialize_lossy(snapped=read))
+        kept = [all(map(len, read.get(x, {}).values())) for x in range(len(df))]
+        return out if all(kept) else out[np.array(kept)]  # ty: ignore[invalid-return-type]
 
     def get_unread_sources(self) -> list[Path | UPath]:
         """
@@ -1372,6 +1393,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             [`Spool.cut`](`dascore.Spool.cut`) joins each row's pieces.
             Array ranges do not support ``samples=True`` or
             ``relative=True``. Attribute selectors retain their usual meaning.
+            A text coordinate takes a label, a list or array of labels, a
+            glob, or a compiled pattern, as `Patch.select` does. A patch
+            holding several labels, none of them selected, may count in the
+            spool and load empty.
 
         Notes
         -----
@@ -1433,6 +1458,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             if k in riders and v is not None and v is not ... and not _fully_open(v)
         }
         plans = names and getattr(catalog.resolver, "plan_entries", dict)()
+        if not plans:  # labels cut each patch as it loads
+            names = {x for x in names if as_labels(bounds[x]) is None}
         if not (names and (catalog.residuals or plans)):
             return self
         unknown = names & set(self.unresolved_coords)
@@ -1476,6 +1503,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 _coords=query.coords,
                 kwargs=query.kwargs,
             )
+            coords = {k: v for k, v in coords.items() if as_labels(v) is None}
             explicit = explicit_windows(coords)
         if explicit:
             if samples or relative:
@@ -1494,6 +1522,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 relative=False,
                 **other_kwargs,
             )
+            base = base._with_labels_cut()
             explicit_catalog = ExplicitSelectCatalog(base._catalog, explicit)
             return base._new_from_catalog(explicit_catalog), unjudged
         if self._inventory is None:
@@ -1626,8 +1655,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             msg = (
                 f"{sorted(coords)} name coordinates of the patches "
                 "themselves, which unselect cannot take: removing a range "
-                "means cutting every patch into the pieces outside it "
-                "rather than choosing between patches. Select the ranges "
+                "or labels means cutting every patch into the pieces left "
+                "rather than choosing between patches. Select what "
                 "to keep instead, or use Patch.unselect on each patch. The "
                 "coordinates an inventory defines along the fiber are "
                 "different -- removing one of those chooses channels."
@@ -2695,8 +2724,16 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         into a derived catalog (tables only — no patch data is loaded);
         `PatchCatalog.transfer_is_lossy` is what knows which those are.
         """
+        self = self._with_labels_cut()
         catalog = self._catalog
         return self._materialize_lossy() if catalog.transfer_is_lossy() else catalog
+
+    def _with_labels_cut(self) -> Self:
+        """The spool, with what labels cut read, for a derived catalog to state."""
+        # without a label, this must not realize the relation
+        residuals = self._catalog.residuals
+        cuts = label_names(residuals) and label_cuts(self._df, residuals)
+        return self.load_coords() if cuts else self
 
     def _materialize_lossy(
         self, stamp=None, dtypes=None, snapped=None, held=None, **merge
@@ -3510,6 +3547,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> moved = starts[1] - starts[0]
         >>> assert moved.abs().max() == np.timedelta64(3, "ms")
         """
+        self = self._with_labels_cut()
         kwargs = dict(step=step, max_shift=max_shift)
         if shared is not False:
             if len(coords) != 1 or reverse:

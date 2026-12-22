@@ -78,6 +78,7 @@ from dascore.utils._chunk_plan import (
     stretch_coordinate,
     unknown_riders,
 )
+from dascore.utils._text_labels import label_names
 from dascore.utils.attrs import _is_missing
 from dascore.utils.gaps import RunRecord
 from dascore.utils.hdf5 import H5Reader
@@ -1918,7 +1919,10 @@ def collapse_working_df(catalog: PatchCatalog) -> pd.DataFrame | None:
     # quietly drop the ones it added.
     if resolver.merge_kwargs.get("fill_value") is not None:
         return None
-    if any(samples or relative for _, samples, relative in catalog.residuals):
+    # Members state nothing of which samples labels leave them.
+    if any(samples or relative for _, samples, relative in catalog.residuals) or (
+        label_names(catalog.residuals)
+    ):
         return None
     dim, members = resolver.dim, resolver.member_rows
     # Members with no step were joined where they overlapped, which their
