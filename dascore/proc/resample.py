@@ -21,18 +21,20 @@ from dascore.utils.array_api import (
 )
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import suppress_warnings
-from dascore.utils.patch import (
-    _refuse_segments,
-    get_dim_axis_value,
-    get_start_stop_step,
-)
+from dascore.utils.patch import _refuse_segments, get_dim_axis_value
 from dascore.utils.time import dtype_time_like, to_int, to_timedelta64
 
 scipy_decimate = lazy_import("scipy.signal", "decimate")
 
 
 def _apply_scipy_decimation(data, factor, ftype, axis):
-    """Apply decimation along an axis."""
+    """Apply decimation along an axis, filtering single precision in double."""
+    # scipy filters in the data's precision, and single precision loses a
+    # small signal on a large offset; filter in double, return single.
+    single = _is_single(data.dtype)
+    dtype = _single_or_double(data.dtype)
+    if single:
+        data = data.astype(np.result_type(data.dtype, np.float64))
     try:
         data = scipy_decimate(data, factor, ftype=ftype, axis=axis)
     except ValueError as e:
@@ -42,7 +44,7 @@ def _apply_scipy_decimation(data, factor, ftype, axis):
             f"exception was {e}"
         )
         raise FilterValueError(msg)
-    return data
+    return data.astype(dtype) if single else data
 
 
 # `copy` shadows pydantic's deprecated `BaseModel.copy`, which nothing calls.
@@ -78,6 +80,9 @@ class Decimate(_DecimateFields):
     -----
     - Uses `scipy.signal.decimate` when `filter_type` is specified; otherwise,
       takes every nth sample along the dimension.
+
+    - Single precision data are filtered in double precision and returned in
+      single, as filtering in single loses a small signal on a large offset.
 
     - If the decimation dimension is small, this can fail due to lack of
       padding values.
@@ -184,6 +189,16 @@ def _interpolate_associated(cm, dim, coord_num, samples_num, kind) -> dict:
     return out
 
 
+def _count_from_first(coord_num, samples_num):
+    """Return both positions counted from the first label, when int64 holds them."""
+    origin = int(coord_num[0])
+    every = np.concatenate([coord_num, samples_num])
+    info = np.iinfo(np.int64)
+    if info.min <= int(every.min()) - origin and int(every.max()) - origin <= info.max:
+        return coord_num - origin, samples_num - origin
+    return coord_num, samples_num
+
+
 class Interpolate(PatchProcessor):
     """
     Set coordinates of patch along a dimension using interpolation.
@@ -257,10 +272,15 @@ class Interpolate(PatchProcessor):
         if np.asarray(samples_num).dtype.kind not in "biufc":
             # Text or objects: let scipy refuse them, as it did unplanned.
             _interp(coord_num, coord_num, samples_num, 0, self.kind)
-        coord_new = dc.core.get_coord(data=samples, snap=True)
+        units = cm.coord_map[dim].units
+        coord_new = dc.core.get_coord(data=samples, snap=True, units=units)
         # evaluated at the labels the samples become, which the released
         # snap may move
         samples_num = to_int(coord_new.values)
+        if dtype_time_like(cm.coord_map[dim].dtype) and len(coord_num):
+            # scipy makes these nanoseconds floats, 256 ns apart in this
+            # century; counted from the first label they keep every one.
+            coord_num, samples_num = _count_from_first(coord_num, samples_num)
         updates = {dim: (cm.dim_map[dim], coord_new)}
         updates |= _interpolate_associated(cm, dim, coord_num, samples_num, self.kind)
         plan = {"axis": axis, "coord": coord_num, "samples": samples_num}
@@ -325,6 +345,8 @@ class Resample(PatchProcessor):
     - The resampled dimension keeps its first label and is evenly sampled at
       the requested sampling period; with `samples=True`, its step is the old
       step times the old length over the new one.
+    - The sampling period is a size: along falling labels, the new labels fall
+      by it.
     - The resulting Patch can be slightly shorter than the input Patch.
     - Coordinates associated with the resampled dimension are dropped because
       resampling cannot safely infer their new values. A `DASCoreWarning` names
@@ -380,6 +402,8 @@ class Resample(PatchProcessor):
             # nasty hack so that ints/floats get converted to seconds.
             if isinstance(step, np.timedelta64):
                 new_step = to_timedelta64(new_step)
+            # The period is a size; the new labels run the way the old ones do.
+            new_step = -abs(new_step) if coord.reverse_sorted else abs(new_step)
             new_len = meta.shape[axis] * (step / new_step)
         else:
             new_len = value
@@ -390,12 +414,13 @@ class Resample(PatchProcessor):
         cm = meta.coords.drop_associated(dim, "Resampling")
         # The dtype scipy's FFT computes in, at least single precision.
         dtype = _float_dtype(meta.dtype, np.float32)
-        out = meta.new(coords=cm._update_grid(dim, **{dim: new_coord}), dtype=dtype)
+        new = dc.core.get_coord(data=new_coord, units=coord.units)
+        out = meta.new(coords=cm._update_grid(dim, **{dim: new}), dtype=dtype)
         plan = {"axis": axis, "num": num, "coord": None, "samples": None}
         # Interpolate if new sampling rate is not very close to desired sampling rate.
         if not self.samples and not np.isclose(new_len, num):
-            start, stop, _ = get_start_stop_step(out, dim)
-            new_coord = np.arange(start, stop, new_step)
+            labels = out.get_coord(dim)
+            new_coord = np.arange(labels[0], labels[-1], new_step)
             interp = Interpolate(kind=self.interp_kind, **{dim: new_coord})
             out, interp_plan = interp._resolved(out)
             plan |= {"coord": interp_plan["coord"], "samples": interp_plan["samples"]}

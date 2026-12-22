@@ -1504,6 +1504,32 @@ class TestUnknownRiders:
         lat = patch.get_coord("lat")
         assert (row[1]["lat_min"], row[1]["lat_max"]) == (lat.min(), lat.max())
 
+    @pytest.mark.parametrize("labels", ("abcd", "cadb", "baba"))
+    @pytest.mark.parametrize("in_files", (False, True))
+    def test_concatenate_cut_labels(self, tmp_path, labels, in_files):
+        """Patches cut along text join there: sorted, unsorted or repeated."""
+        patches = []
+        for num in range(2):
+            coords = {
+                "station": np.array(list(labels)),
+                "num": ("station", np.arange(4.0) + 4 * num),
+                "net": ("station", np.array([f"{num}{x}" for x in "xywz"])),
+            }
+            patch = dc.Patch(np.arange(4.0), coords=coords, dims=("station",))
+            patches.append(patch)
+            if in_files:
+                patch.io.write(tmp_path / f"{num}.h5", "dasdae")
+        spool = dc.spool(tmp_path).update() if in_files else dc.spool(patches)
+        # keeps samples 1 to 3 of the first patch and 0 to 1 of the second
+        out = spool.select(num=(1, 5)).sort("num").concatenate(station=None)
+        assert out.unresolved_coords == ("net",)
+        ends = out.load_coords().get_contents()[["net_min", "net_max"]]
+        assert ends.values.tolist() == [["0w", "1y"]]
+        (patch,) = out
+        assert "".join(patch.get_array("station")) == labels[1:] + labels[:2]
+        assert patch.get_array("net").tolist() == ["0y", "0w", "0z", "1x", "1y"]
+        assert out == out[:]
+
     def test_unfollowed_selection(self):
         """A cut no row can follow leaves its riders unknown, never stepped."""
         coords = {

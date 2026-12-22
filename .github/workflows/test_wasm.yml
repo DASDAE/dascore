@@ -75,7 +75,7 @@ jobs:
   # native jobs run in full.
   test_wasm_suite:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # The toolchain that builds the xbuildenv is pinned alongside the runtime
       # so a new pyodide-build release cannot silently change the environment.

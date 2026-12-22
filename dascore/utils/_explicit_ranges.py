@@ -251,8 +251,9 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
         for dim in [x for x in planned if x in coords.coord_map]:
             native = coords.coord_map[dim].units
             unit = member.get(f"_{dim}_units") if dim == plan.dim else None
-            if member.get("_modified"):
-                low, high = member.get(f"{dim}_min"), member.get(f"{dim}_max")
+            low, high = member.get(f"{dim}_min"), member.get(f"{dim}_max")
+            # no range cuts text, so its range is always the whole extent
+            if member.get("_modified") and not isinstance(low, str):
                 if native is not None and unit is not None and not pd.isnull(unit):
                     if str(native) != str(unit):
                         low, high = (

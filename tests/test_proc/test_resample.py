@@ -88,6 +88,11 @@ class TestInterpolate:
         time = patch.coords.coord_map["time"]
         assert time.evenly_sampled and time.sorted
 
+    def test_units_kept(self, random_patch):
+        """The interpolated dimension keeps its units. See #1857."""
+        out = random_patch.interpolate(distance=np.arange(3, 50, 0.5))
+        assert out.get_coord("distance").units == m
+
     def test_associated_coords_interpolated(self, random_patch_many_coords):
         """A numeric coord on the dim is interpolated with it. See #1041."""
         patch = random_patch_many_coords
@@ -135,6 +140,22 @@ class TestInterpolate:
         """Values inside a hole come from the labels either side. See #1219."""
         out = holed_patch.interpolate(time=np.array([70.0, 80.0]))
         assert np.allclose(out.data, [[11 / 41, 21 / 41]])
+
+    def test_times_kept_to_the_nanosecond(self):
+        """Samples come back at their own labels at 1 MHz. See #1855."""
+        noise = np.random.default_rng(0).normal(size=10_000)
+        step = np.timedelta64(1_000, "ns")
+        time = dc.to_datetime64("2026-01-01") + np.arange(noise.size) * step
+        patch = dc.Patch(noise, {"time": time}, ("time",))
+        out = patch.interpolate(time=time)
+        assert np.allclose(out.data, noise)
+
+    def test_time_centuries_away(self):
+        """A time too far to count from the first label still finds its sample."""
+        time = dc.to_datetime64(["2026-01-01", "2026-01-02"])
+        patch = dc.Patch(np.array([1.0, 2.0]), {"time": time}, ("time",))
+        out = patch.interpolate(time=dc.to_datetime64(["1700-01-01"]), kind="nearest")
+        assert out.data.tolist() == [1.0]
 
 
 class TestDecimate:
@@ -191,6 +212,19 @@ class TestDecimate:
 
         decimated_none = patch.decimate(time=10, filter_type=None)
         assert not np.any(pd.isnull(decimated_none.data))
+
+    @pytest.mark.parametrize("filter_type", ("iir", "fir"))
+    def test_float_32_filtered_in_double(self, filter_type):
+        """Single data with an offset decimate as double does, to rounding."""
+        noise = np.random.default_rng(0).normal(size=200_000)
+        step = np.timedelta64(1, "ms")
+        time = dc.to_datetime64("2026-01-01") + np.arange(noise.size) * step
+        single = dc.Patch((1000 + noise).astype("float32"), {"time": time}, ("time",))
+        double = single.new(data=single.data.astype("float64"))
+        out = single.decimate(time=100, filter_type=filter_type)
+        expected = double.decimate(time=100, filter_type=filter_type).data
+        assert out.dtype == np.float32
+        assert np.allclose(out.data, expected, rtol=0, atol=1e-3)
 
     def test_decimate_small_dimension(self, random_patch):
         """Ensure decimation raises helpful error on small dimensions."""
@@ -392,6 +426,13 @@ class TestResample:
         new3 = random_patch.resample(distance=5)
         assert new1 == new2 == new3
 
+    @pytest.mark.parametrize("kwargs", ({"distance": 2.0}, {"distance": 2.2}))
+    def test_units_kept(self, random_patch, kwargs):
+        """The resampled dimension keeps its units, interpolated or not. See #1857."""
+        out = random_patch.resample(**kwargs)
+        assert out.get_coord("distance").units == m
+        assert isinstance(out.pass_filter(distance=(None, 10 * m)), dc.Patch)
+
     def test_resample_docs(self, random_patch):
         """Ensure docstring examples runs."""
         patch = random_patch
@@ -421,6 +462,32 @@ class TestResample:
         """Tests for resample rft axis. See #272."""
         out = random_patch.dft("time", real="time").resample(ft_time=1)
         assert isinstance(out, dc.Patch)
+
+    @pytest.fixture
+    def falling_sine(self):
+        """Two periods of a sine over 100 samples, along falling times."""
+        step = np.timedelta64(10, "ms")
+        time = dc.to_datetime64("2026-01-01") + np.arange(100) * step
+        data = np.sin(4 * np.pi * np.arange(100) * 0.01)
+        patch = dc.Patch(data, {"time": time}, ("time",))
+        return patch.sort_coords("time", reverse=True)
+
+    def test_falling_labels(self, falling_sine):
+        """Falling labels resample to falling labels. See #1854."""
+        out = falling_sine.resample(time=0.02)
+        coord = out.get_coord("time")
+        assert coord.step == -np.timedelta64(20, "ms")
+        assert coord[0] == falling_sine.get_coord("time")[0]
+        start = falling_sine.get_coord("time").min()
+        seconds = (out.get_array("time") - start) / np.timedelta64(1, "s")
+        assert np.allclose(out.data, np.sin(4 * np.pi * seconds))
+
+    @pytest.mark.parametrize("period", (0.015, -0.015))
+    def test_falling_labels_interpolated(self, falling_sine, period):
+        """The period is a size, interpolated along falling labels."""
+        out = falling_sine.resample(time=period)
+        assert out.get_coord("time").step == -np.timedelta64(15, "ms")
+        assert out.shape == (66,)
 
 
 class TestDecimateHoles:

@@ -27,6 +27,9 @@ vertical = patch.select(channel="HHZ")
 Two separate traces of one source, such as those either side of a gap, have
 the same label.
 
+Records at 0 Hz, such as a digitizer's log, have no times along ``time``, so
+they are left out with a warning naming their source.
+
 The codes follow the FDSN source identifier convention, where a SEED NSLC
 code maps to ``FDSN:<network>_<station>_<location>_<band>_<source>_<subsource>``.
 Band, source or subsource codes which are not one letter each keep their
@@ -74,6 +77,7 @@ from .utils import (
     _header_fields,
     _merge_summaries,
     _metadata_from_summaries,
+    _sampled_summaries,
     _scan_patches,
     _source_patch_key,
     _TraceSummary,
@@ -101,9 +105,7 @@ def _scan_read_records(resource, pymseed):
         return _merge_summaries(pending, summary)
 
     summaries = _coalesce_source_traces(
-        [header for header in headers if header.sample_count],
-        _can_merge_summaries,
-        merge,
+        _sampled_summaries(headers), _can_merge_summaries, merge
     )
     groups = {
         _source_patch_key(group): segments
