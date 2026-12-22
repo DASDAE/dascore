@@ -1505,6 +1505,7 @@ def _with_source_range(sources: pd.DataFrame, name: str, residuals) -> pd.DataFr
         # still places the samples of a plan over the members.
         low = _with_source_range(sources, name, ()).get(columns[0])
         if low is not None:
+            low = low.to_frame(f"{name}_min")
             sources = _with_grid_origins(sources, name, low)
         return sources.drop(columns=columns, errors="ignore")
     if set(columns).issubset(sources.columns):
@@ -1523,9 +1524,9 @@ def _with_source_range(sources: pd.DataFrame, name: str, residuals) -> pd.DataFr
     return sources.assign(**values)
 
 
-def _with_grid_origins(rows: pd.DataFrame, name: str, first: pd.Series) -> pd.DataFrame:
+def _with_grid_origins(rows: pd.DataFrame, name: str, whole) -> pd.DataFrame:
     """
-    The rows stating ``first`` as where their source's grid on ``name`` starts.
+    The rows stating where their source's grid on ``name`` starts, from ``whole``.
 
     The planner places a trimmed row's samples on that grid (see
     `_sample_lattices`); a row already stating where it starts keeps that.
@@ -1533,8 +1534,8 @@ def _with_grid_origins(rows: pd.DataFrame, name: str, first: pd.Series) -> pd.Da
     column = f"_{name}_source_envelope"
     held = rows.get(column, pd.Series(None, index=rows.index, dtype=object))
     origins = [
-        old if isinstance(old, dict) or pd.isnull(new) else {f"{name}_min": new}
-        for new, old in zip(first.to_numpy(), held.to_numpy(), strict=True)
+        old if isinstance(old, dict) or pd.isnull(new[f"{name}_min"]) else new
+        for new, old in zip(whole.to_dict("records"), held.to_numpy(), strict=True)
     ]
     return rows.assign(**{column: pd.Series(origins, index=rows.index, dtype=object)})
 
@@ -1550,19 +1551,19 @@ def with_untrimmed_origins(
     so each row's first label there still places its samples. A plan's
     output counts too, as it does whole: a selection's envelope ends on
     the samples it keeps (#1127). A selection on another coordinate along
-    ``dim`` moved that label, so it comes from the index.
+    ``dim`` moved that label, and maybe the grid counting from it, so both
+    come from the index.
     """
     residuals = catalog.residuals
     if not residuals or dim is None or f"{dim}_min" not in rows.columns:
         return rows
-    first = rows[f"{dim}_min"]
+    whole, columns = rows, [f"{dim}_min", f"_{dim}_grid"]
     if dim in _trimmed_dims(residuals, catalog.backend.coord_dims_map()):
         if f"_{dim}_source_envelope" in rows.columns:
             return rows
         ids = rows["_patch_row"].tolist()
-        whole = catalog.backend.query(patch_rows=ids).set_index("_patch_row")
-        first = whole.loc[ids, first.name]
-    return _with_grid_origins(rows, dim, first)
+        whole = catalog.backend.query(patch_rows=ids).set_index("_patch_row").loc[ids]
+    return _with_grid_origins(rows, dim, whole[whole.columns.intersection(columns)])
 
 
 def derived_catalog(

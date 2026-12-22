@@ -980,11 +980,11 @@ class TestRangeOnRider:
         return dc.spool(path).update()
 
     @staticmethod
-    def _assert_chunks(view, **kwargs):
+    def _assert_chunks(view, dim="time", **kwargs):
         """Chunks hold, and state, the samples chunks of the loaded patches do."""
         _assert_as_loaded(view, "chunk", kwargs)
         ends = [
-            x.chunk(**kwargs).get_contents()[["time_min", "time_max"]]
+            x.chunk(**kwargs).get_contents()[[f"{dim}_min", f"{dim}_max"]]
             for x in (view, dc.spool(list(view)))
         ]
         pd.testing.assert_frame_equal(*ends)
@@ -1004,17 +1004,50 @@ class TestRangeOnRider:
         view = spool.select(num=(3.0, 21.0))
         self._assert_chunks(view, time=4 * step, overlap=step)
 
-    def test_random_ranges(self, spool, labels):
-        """Ranges anywhere, on ``num`` alone or on the dimension after it."""
-        rng, step = np.random.default_rng(0), labels[1] - labels[0]
-        for num in range(12):
-            low, width = rng.uniform(5, 30), rng.uniform(4, 40)
-            view = spool.select(num=(low, low + width))
-            if num % 2:
-                view = view.select(time=(labels[2] + step / 4, labels[21] + step / 4))
-            samples, overlap = rng.integers(2, 6), rng.integers(0, 2)
-            kwargs = {"time": samples * step, "overlap": overlap * step}
-            self._assert_chunks(view, keep_partial=True, **kwargs)
+    def test_fractional_grid(self):
+        """Labels rounded to a tick lose no sample to where they are counted from."""
+        time = dc.get_coord(start=np.datetime64("2020-01-01"), step=(1, 1024), shape=12)
+        coords = {"time": time, "num": ("time", np.arange(12) * 2.0)}
+        patch = dc.Patch(data=np.arange(12), coords=coords, dims=("time",))
+        view = dc.spool([patch]).select(num=(0.5, 19.0))
+        out = view.chunk(time=2 / 1024, keep_partial=True)
+        assert [x.data.tolist() for x in out] == [[1, 2], [3, 4], [5, 6], [7, 8], [9]]
+
+    @pytest.mark.parametrize("on_disk", [False, True])
+    @pytest.mark.parametrize("sign", [1, -1])
+    @pytest.mark.parametrize("step", [(1, 1024), (1, 3), 0.1, 2])
+    def test_random_chains(self, step, sign, on_disk, tmp_path):
+        """Ranges and chunks do to a view what they do to its loaded patches."""
+        rng, data = np.random.default_rng(0), np.arange(24.0)
+        if isinstance(step, tuple):  # not whole nanoseconds
+            (num, den), start = step, np.datetime64("2020-01-01")
+            x = dc.get_coord(start=start, step=(sign * num, den), shape=24)
+            step = num / den
+        else:
+            x = dc.get_coord(data=5 + np.arange(24)[::sign] * step)
+        patches = []
+        for part in (slice(0, 12), slice(12, 24)):
+            coords = {"x": x[part], "num": ("x", data[part] * 2)}
+            patches.append(dc.Patch(data=data[part], coords=coords, dims=("x",)))
+        spool = dc.spool(patches)
+        if on_disk:
+            dc.write(spool, tmp_path / "patches.h5", "DASDAE")
+            spool = dc.spool(tmp_path).update()
+        low, span = x.min(), x.max() - x.min()
+        ranges = [
+            lambda view, a, b: view.select(num=(a * 46, b * 46)),
+            lambda view, a, b: view.select(x=(low + a * span, low + b * span)),
+            lambda view, *_: view.select(x=(1.4 * step, -1.6 * step), relative=True),
+        ]
+        for chain in ([0], [1], [0, 1], [1, 0], [2, 0]):
+            view = spool
+            for num in chain:
+                bounds = rng.uniform(0, 0.3), rng.uniform(0.7, 1)
+                view = ranges[num](view, *bounds)
+            first, second = rng.integers(2, 6, size=2) * step
+            self._assert_chunks(view, "x", x=first, keep_partial=True)
+            view = view.chunk(x=first, keep_partial=True)
+            _assert_as_loaded(view, "chunk", {"x": second, "keep_partial": True})
 
     def test_range_with_units(self):
         """A range on the dimension itself, given in units, repeats none either."""
