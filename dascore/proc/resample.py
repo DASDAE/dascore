@@ -32,7 +32,13 @@ scipy_decimate = lazy_import("scipy.signal", "decimate")
 
 
 def _apply_scipy_decimation(data, factor, ftype, axis):
-    """Apply decimation along an axis."""
+    """Apply decimation along an axis, filtering single precision in double."""
+    # scipy filters in the data's precision, and single precision loses a
+    # small signal on a large offset; filter in double, return single.
+    single = _is_single(data.dtype)
+    dtype = _single_or_double(data.dtype)
+    if single:
+        data = data.astype(np.result_type(data.dtype, np.float64))
     try:
         data = scipy_decimate(data, factor, ftype=ftype, axis=axis)
     except ValueError as e:
@@ -42,7 +48,7 @@ def _apply_scipy_decimation(data, factor, ftype, axis):
             f"exception was {e}"
         )
         raise FilterValueError(msg)
-    return data
+    return data.astype(dtype) if single else data
 
 
 # `copy` shadows pydantic's deprecated `BaseModel.copy`, which nothing calls.
@@ -78,6 +84,9 @@ class Decimate(_DecimateFields):
     -----
     - Uses `scipy.signal.decimate` when `filter_type` is specified; otherwise,
       takes every nth sample along the dimension.
+
+    - Single precision data are filtered in double precision and returned in
+      single, as filtering in single loses a small signal on a large offset.
 
     - If the decimation dimension is small, this can fail due to lack of
       padding values.
