@@ -2903,7 +2903,22 @@ get_coord(start=0.0, stop=20.0, step=1.0)
 
     def _slice_runs(self, indices: range) -> Self:
         """The coordinate holding the samples a range of positions names."""
-        return self._with_runs(self._window_runs(indices))
+        runs = self._window_runs(indices)
+        if runs and self._grid is not None and self._grid.exact:
+            return self._on_grid(runs[0])
+        return self._with_runs(runs)
+
+    def _on_grid(self, grid: Grid) -> Self:
+        """
+        The coordinate, one on an exact grid, on another its dtype holds.
+
+        Nothing is validated again, so thousands can be made at little cost.
+        """
+        step = grid.step(self.dtype)
+        update = {"runs": (grid,), "shape": (grid.count,), "step": step}
+        out = self.model_copy(update=update)
+        out._cache = {}  # a copy shares the original's
+        return out
 
     def _window_runs(self, indices: range) -> list:
         """The runs holding the samples a range of positions names, in order."""
