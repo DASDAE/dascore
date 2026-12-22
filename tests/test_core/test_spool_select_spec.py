@@ -1236,7 +1236,7 @@ class TestContentsStateWhatLoads:
         for view in (view.select(**second), view.chunk(time=3 * step).select(**second)):
             self._assert_states(view, list(view), ("distance", "lat"))
 
-    @pytest.mark.parametrize("kind", ["range", "positions", "offset", "rider"])
+    @pytest.mark.parametrize("kind", ["range", "positions", "offset", "rider", "chunk"])
     @pytest.mark.parametrize("second", ["none", "range", "positions", "offset"])
     @pytest.mark.parametrize("first", [1, 4])
     def test_fractional_rate_after_other_chunk(self, first, second, kind):
@@ -1250,6 +1250,8 @@ class TestContentsStateWhatLoads:
 
         def cut(how, num):
             """One cut that leaves out the first ``num`` samples and the last."""
+            if how == "chunk":  # none: the whole record is chunked twice
+                return {"distance": ...}
             if how == "rider":
                 return {"shot": (num, 14)}
             if how == "range":
@@ -1261,6 +1263,8 @@ class TestContentsStateWhatLoads:
         selects = [cut(kind, first)] + ([] if second == "none" else [cut(second, 6)])
         view, loaded = dc.spool([patch]).select(**selects[0]), [patch]
         view = view.chunk(distance=2.0, keep_partial=True)
+        if kind == "chunk":
+            view = view.chunk(distance=2.0, keep_partial=True)
         for select in selects:
             loaded = [x.select(**select) for x in loaded]
         view = view.select(**selects[1]) if len(selects) > 1 else view
