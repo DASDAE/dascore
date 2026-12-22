@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import secrets
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import replace
 from functools import cache, cached_property, partial
 from pathlib import Path
@@ -68,11 +68,15 @@ from dascore.units import convert_units, get_quantity
 from dascore.utils._chunk_plan import (
     _SOURCE_COLUMNS,
     PIECE_COLUMNS,
+    _carry_grids,
     _concatenated_steps,
+    _Cut,
+    _cut_to_samples,
     _ensure_patch_row,
     _forget,
     _own_dtypes,
-    _SampleTracker,
+    _Windows,
+    grid_between,
     grid_fits,
     patch_local_adjusted_envelopes,
     stretch_coordinate,
@@ -264,9 +268,14 @@ def _coord_record_from_row(
     key = row.get(f"_{name}_def_key")
     data_id = def_key_data_id(key)
     # the grid is the source's; once the def key (value identity) is gone,
-    # so are the values it described
+    # so are the values it described, but for the part of a float grid between
+    # the row's ends
     grid = row.get(f"_{name}_grid")
-    if not (data_id or (planned and grid_fits(grid, lo, hi))):
+    if isinstance(grid, Grid):
+        planned = True
+        if not grid_fits(grid, lo, hi, dtype):
+            grid = grid_between(grid, lo, hi)
+    if not (data_id or (planned and grid_fits(grid, lo, hi, dtype))):
         grid = None
     exact = {}
     if isinstance(grid, tuple):
@@ -377,6 +386,7 @@ def _trim_to_member_windows(
             # positional, as the frames' indexes differ. A member stating no
             # unit (stored as null, never "") takes the window as planned;
             # a stated one only in the plan's own unit.
+            whole[f"_{name}_units"] = native
             native = pd.Series(native.to_numpy(), dtype=object)
             planned = pd.Series(planned.to_numpy(), dtype=object)
             same = (native.isna() | native.eq(planned)).to_numpy()
@@ -392,9 +402,13 @@ def _trim_to_member_windows(
                 whole[column] = joined[column].mask(use, joined[source])
     if not windows:
         return cut
-    tracker = _SampleTracker(whole)
-    tracker.follow_values(whole, cut, dict.fromkeys(windows), False, {})
-    return tracker.trim(cut, windows)
+    cuts = []
+    for name in windows:
+        lows, highs = (cut[f"{name}_{x}"].to_numpy() for x in ("min", "max"))
+        ends = (whole[f"{name}_{x}"].to_numpy() for x in ("min", "max"))
+        moved = np.any([x != y for x, y in zip((lows, highs), ends)], axis=0)
+        cuts.append(_Cut({name: _Windows(lows, highs)}, False, False, moved))
+    return _cut_to_samples(whole, cut, cuts)[0]
 
 
 def _fill_held(outputs: pd.DataFrame, members: pd.DataFrame, dim: str):
@@ -492,12 +506,17 @@ def _aux_coord_info(
         # a gate can only be True when its column exists
         no_gate = np.zeros(len(output_ids), dtype=bool)
         keep, key_first = no_gate, None
-        grid_first = None
+        grid_first, one_grid, alike = None, no_gate, single
+        kinds = [None] * len(output_ids)
+        if (kind_col := f"_{name}_coord_dtype") in joined.columns:
+            kinds = grouped[kind_col].agg(["nunique", "first"])
+            kinds = kinds["first"].where(kinds["nunique"] == 1, None).to_numpy()
         if key_col in joined.columns:
             keep = grouped[key_col].nunique().to_numpy() == 1
             key_first = grouped[key_col].first().to_numpy()
             if grid_col in joined.columns:
                 grid_first = grouped[grid_col].first().to_numpy()
+                one_grid = grouped[grid_col].nunique(dropna=False).to_numpy() == 1
         keep = keep & (not trimmed)
         # a window cut the values the source's identity describes
         windowed = (joined[cmin] != whole[cmin]) | (joined[cmax] != whole[cmax])
@@ -586,12 +605,16 @@ def _aux_coord_info(
             key = key_first[index] if key_first is not None else None
             unit = unit_first[index] if unit_first is not None else None
             grid = grid_first[index] if grid_first is not None else None
+            # members alike state one float grid, though a window cut its samples
+            shared = alike[index] and one_grid[index] and isinstance(grid, Grid)
+            own = keep[index] or shared
             info = {
                 cmin: lows[index],
                 cmax: highs[index],
                 step_col: step if step_ok[index] else None,
                 key_col: key if keep[index] else None,
-                grid_col: grid if keep[index] else None,
+                grid_col: grid if own else None,
+                kind_col: kinds[index],
                 unit_col: unit if unit_ok[index] else None,
                 "dims": dims,
                 "windowed": bool(windowed[index]),
@@ -653,6 +676,33 @@ def _with_windowed_dims(outputs: pd.DataFrame, aux_info, plan_dim: str):
     return outputs
 
 
+def _with_exact_grids(outputs, members, sources, plan_dim: str):
+    """
+    State the fractional grid of the samples left along each other dimension.
+
+    A row cut in time keeps its source's grid, and its own first label is a
+    whole tick, which doesn't say where on that grid it lies. A grid that has
+    the row's ends is the row's own. Returns the outputs and the dimensions
+    settled so.
+    """
+    first = members[["output_id", "_patch_row"]].drop_duplicates("output_id")
+    settled = set()
+    for col in [x for x in outputs if x.startswith("_") and x.endswith("_grid")]:
+        name = col[1 : -len("_grid")]
+        ends = [f"{name}_min", f"{name}_max"]
+        if name == plan_dim or not {*ends, col} <= set(sources):
+            continue
+        own = outputs[col]
+        fractional = own.map(lambda x: isinstance(x, tuple) and x[1] > 1)
+        if sources[ends[0]].dtype.kind in "mM" and fractional.any():
+            fits = [grid_fits(*x) for x in zip(own, *(outputs[x] for x in ends))]
+            held = first.merge(outputs[["output_id", *ends]], on="output_id")
+            outputs = _carry_grids(outputs, held, sources, name)
+            outputs = outputs.assign(**{col: own.where(fits, outputs[col])})
+            settled.add(name)
+    return outputs, settled
+
+
 def _cell_key(value):
     """A cell as a cache key: a float by its bits, so -0.0 is not 0.0."""
     return value.hex() if isinstance(value, float) else (type(value), value)
@@ -686,13 +736,14 @@ def _output_records(
     token: str,
     aux_info: Mapping[int, Mapping[str, Mapping]] | None = None,
     sizes: Mapping[int, int] | None = None,
-    plan_dim: str | None = None,
+    planned: Set[str] = frozenset(),
 ) -> list[SourceRecord]:
     """
     Convert plan output rows into ingestible source records.
 
     ``sizes`` names the outputs whose sample count is known (see
-    `_whole_member_sizes`); every other output states none.
+    `_whole_member_sizes`); every other output states none. ``planned``
+    names the dimensions whose grids are the outputs' own.
     """
     sizes = sizes or {}
     records = []
@@ -719,7 +770,7 @@ def _output_records(
         aux = aux_info.get(output_id, {})
         coords = []
         for name in dim_names:
-            record = _record_once(coord_cache, row, name, planned=name == plan_dim)
+            record = _record_once(coord_cache, row, name, planned=name in planned)
             if record is not None:
                 coords.append(record)
         # auxiliary (non-dimension) coordinates remain on the assembled
@@ -1715,13 +1766,14 @@ def derived_catalog(
         filled=_fill_held(outputs, trims, name) if fills and len(trims) else None,
     )
     outputs = _with_windowed_dims(outputs, aux_info, name)
+    outputs, settled = _with_exact_grids(outputs, trims, sources, name)
     padded = snapped if "pad" in merge_kwargs and snapped else ()
     records = _output_records(
         outputs,
         token,
         aux_info=aux_info,
         sizes=_whole_member_sizes(trims[~trims["output_id"].isin(padded)], sources),
-        plan_dim=name,
+        planned={name, *settled},
     )
     if parent is not None and "_index_row" in sources.columns:
         concat = mode == "concat"

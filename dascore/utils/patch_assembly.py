@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 from itertools import accumulate
 from typing import Any
 
@@ -529,7 +530,19 @@ def coord_from_row(row: Mapping, dim: str, units=None):
             return coord
     if step < np.zeros((), dtype=np.asarray(step).dtype):
         return None
+    if np.asarray(lo).dtype == "M8[ns]" and np.asarray(step).dtype == "m8[ns]":
+        # by far the most common, and a plan rebuilds one for every file
+        first, last, tick = (int(x.astype(np.int64)) for x in (lo, hi, step))
+        if not (last - first) % tick:
+            grid = Grid(first, tick, 1, (last - first) // tick + 1)
+            return _time_coord(units)._on_grid(grid)
     return get_coord(start=lo, stop=hi + step, step=step, units=units)
+
+
+@cache
+def _time_coord(units):
+    """A coordinate of nanosecond times in ``units``, on any grid."""
+    return get_coord(start=np.datetime64(0, "ns"), step=(1, 1), shape=(2,), units=units)
 
 
 def _sized_coord(row: Mapping, dim: str, units=None):
