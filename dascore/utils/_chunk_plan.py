@@ -699,11 +699,11 @@ def _float_samples(rows: pd.DataFrame, name: str, ends) -> tuple[list, np.ndarra
     dtypes = rows.get(f"_{name}_coord_dtype", blank).to_numpy(dtype=object)
     units, source = (rows.get(f"_{name}_{x}", blank) for x in ("units", "units_source"))
     grids = rows.get(f"_{name}_grid", blank).to_numpy(dtype=object)
-    exact = np.array([isinstance(x, tuple) for x in grids], dtype=bool)
+    fraction = np.array([isinstance(x, tuple) and x[1] > 1 for x in grids], dtype=bool)
     recorded = np.array([isinstance(x, Grid) for x in grids], dtype=bool)
     recorded &= _sharp(step, dtypes, low, high, _grid_scales(grids))
     fit = np.isfinite(low + high + step) & (step != 0)
-    fit &= ~(exact | (source.notna() & (source != units))).to_numpy()
+    fit &= ~(fraction | (source.notna() & (source != units))).to_numpy()
     sure = fit & recorded
     allowance = _precision(False, np.abs(step), _narrow(rows, name), low, high)
     allowance = np.where(stored.str.match("u?int"), 0, allowance)
@@ -843,7 +843,7 @@ def _recorded_samples(grids, ends, margins) -> list[np.ndarray]:
     return out
 
 
-def _snap_to_samples(before, after, coords, uncertain) -> pd.DataFrame:
+def _snap_to_samples(source, before, after, coords, uncertain) -> pd.DataFrame:
     """
     Move the ends a range selection drew onto the samples each row keeps.
 
@@ -854,7 +854,8 @@ def _snap_to_samples(before, after, coords, uncertain) -> pd.DataFrame:
     fractional grid was trimmed before (its phase and origin may part), a
     relative selection cut it without knowing where, or its float labels
     are stored narrower than float64 (they rebuild only to their rounding).
-    A row holding no sample inside is dropped, since it loads none.
+    A row holding no sample inside is dropped, since it loads none. Samples
+    are placed by ``source``, the rows before any selection.
     """
     for name in coords:
         cols = [f"{name}_min", f"{name}_max"]
@@ -863,8 +864,8 @@ def _snap_to_samples(before, after, coords, uncertain) -> pd.DataFrame:
         ends = [after[x].to_numpy() for x in cols]
         if (kind := ends[0].dtype.kind) not in "fiuMm":  # labels have no lattice
             continue
-        rows = before.loc[after.index]
-        moved = [x != rows[y].to_numpy() for x, y in zip(ends, cols, strict=True)]
+        rows, was = source.loc[after.index], before.loc[after.index]
+        moved = [x != was[y].to_numpy() for x, y in zip(ends, cols, strict=True)]
         cut = (moved[0] | moved[1]) & ~rows.index.isin(list(uncertain.get(name, ())))
         if not cut.any():
             continue
@@ -1709,7 +1710,7 @@ def patch_local_adjusted_envelopes(
             if riders or position < len(residuals) - 1 or len(coords) > 1:
                 tracker.follow_values(before, df, coords, relative, uncertain)
                 df = tracker.trim(df, coords)
-            df = _snap_to_samples(before, df, coords, uncertain)
+            df = _snap_to_samples(source, before, df, coords, uncertain)
             continue
         for name, value in coords.items():
             cols = [f"{name}_min", f"{name}_max", f"{name}_step"]
@@ -4840,20 +4841,25 @@ def _sample_lattices(rows: pd.DataFrame, name: str):
     first, known = low, whole
     # a plan member keeps its source's range, in the source's units; a
     # source stating no step (one of segments, say) is not one grid
-    sources = []
+    sources, grids = [], rows.get(f"_{name}_grid", blank)
     if (source := rows.get(f"_{name}_src_low")) is not None:
         source = source.where(rows[f"_{name}_src_step"].notna())
-        sources.append(_in_row_units(source, rows, name, converted))
-    # a selected view keeps its envelope, in the row's units
+        sources.append((_in_row_units(source, rows, name, converted), grids))
+    # a selected view keeps its envelope, in the row's units, and the grid
+    # counting from it: the row's own may count from the samples it keeps
     if (envelope := rows.get(f"_{name}_source_envelope")) is not None:
-        pick = lambda x: x.get(f"{name}_min") if isinstance(x, dict) else None  # noqa
-        picked = envelope.map(pick)
+        picked, held = (
+            envelope.map(lambda x, y=y: x.get(y) if isinstance(x, dict) else None)
+            for y in (f"{name}_min", f"_{name}_grid")
+        )
         # integer labels hold a row stating no start as floats, as `_src_low` does
         lacking = low.dtype.kind in "iu" and picked.isna().any()
-        sources.append(picked.astype(np.float64 if lacking else low.dtype))
-    for source in sources:
-        usable = source.notna()
-        first, known = first.where(known | ~usable, source), known | usable
+        picked = picked.astype(np.float64 if lacking else low.dtype)
+        sources.append((picked, held.where(held.notna(), grids)))
+    for source, counted in sources:
+        kept = known | source.isna()
+        first, grids = first.where(kept, source), grids.where(kept, counted)
+        known = known | source.notna()
     steps = rows[f"{name}_step"]
     base, steps = first.to_numpy(), steps.fillna(steps.iloc[:0].sum() * 0)
     if base.dtype.kind in "Mm":  # nanosecond ticks, whatever the frame's unit
@@ -4863,7 +4869,7 @@ def _sample_lattices(rows: pd.DataFrame, name: str):
     if base.dtype.kind in "iu":  # integer labels sit on whole ticks
         stride = np.where(stride % 1 == 0, stride, 0).astype(np.int64)
     den, phase = np.ones(len(rows), np.int64), np.zeros(len(rows), np.int64)
-    codes, grids = pd.factorize(rows.get(f"_{name}_grid", blank))
+    codes, grids = pd.factorize(grids)
     for code, grid in enumerate(grids):
         if base.dtype.kind in "iu" and grid[1] > 1:  # an exact fractional grid
             num, step_den, offset, count = grid
@@ -5251,9 +5257,8 @@ def _carry_grids(outputs, members, sources, name):
     A whole-tick envelope cannot restate a fractional step, so a later plan
     over the output would cut on a drifting lattice. A grid's labels are
     ``(ideal + k * num) // den`` ticks; members on one lattice share num,
-    den and ideal origin modulo num. A grid counts only where its labels
-    end on the row's bounds (a trimmed row's do not) and its members hold
-    every sample.
+    den and ideal origin modulo num. A grid counts only where the row
+    states where it starts and its members hold every sample.
     """
     col, (low, high, _) = f"_{name}_grid", _dim_columns(outputs, name)
     fitted = outputs.get(f"_{name}_stretch", pd.Series(None, index=outputs.index))
@@ -5261,10 +5266,13 @@ def _carry_grids(outputs, members, sources, name):
     if col not in sources or fitted.all():
         return outputs
     lattice = {}  # source -> (num, den, ideal % |num|, ideal)
-    for pid, grid, lo, hi in zip(*(sources[x] for x in ("_patch_row", col, low, high))):
-        if grid_fits(grid, lo, hi):  # a trimmed row still states its source's
-            num, den, phase, _ = grid  # a descending grid starts at its max
-            ideal = int(to_int(hi if num < 0 else lo)) * den + phase
+    ticks = sources[low].dtype.kind in "mM"
+    starts = zip(*(x.tolist() for x in _sample_lattices(sources, name)[:4]))
+    for pid, grid, start in zip(sources["_patch_row"], sources[col], starts):
+        base, known, _, phase = start
+        if ticks and known and isinstance(grid, tuple):
+            num, den, *_ = grid
+            ideal = base * den + phase
             lattice[pid] = (num, den, ideal % abs(num), ideal)
     first, kinds, held = {}, {}, {}
     rows = zip(*(members[x] for x in ("output_id", "_patch_row", low, high)))
