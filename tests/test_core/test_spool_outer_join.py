@@ -78,17 +78,19 @@ class TestOuterJoin:
     def test_samples_and_contents(self, case, files, tmp_path):
         """Each sample is at its label, and the contents say so without the data."""
         patches, fill = CASES[case], 0 if case == "integers" else np.nan
-        spool = dc.spool(patches)
+        spool, paths = dc.spool(patches), []
         if files:
             for num, patch in enumerate(patches):
-                patch.io.write(tmp_path / "in" / f"{num}.h5", "DASDAE")
-            spool = dc.spool(tmp_path / "in").update(progress=None)
-            (tmp_path / "in").rename(tmp_path / "gone")  # so nothing can be read
+                paths.append(tmp_path / f"{num}.h5")
+                patch.io.write(paths[-1], "DASDAE")
+            spool = dc.spool(tmp_path).update(progress=None)
+        for path in paths:
+            path.rename(path.with_suffix(".gone"))  # so nothing can be read
         assert len(spool.concatenate(seed_id=None)) == len(patches)
         joined = spool.concatenate(seed_id=None, join="outer", fill_value=fill)
         (row,) = joined.get_contents().to_dict("records")
-        if files:
-            (tmp_path / "gone").rename(tmp_path / "in")
+        for path in paths:
+            path.with_suffix(".gone").rename(path)
         (patch,) = joined
         _check(patch, patches, fill)
         assert patch.data.dtype == patches[0].data.dtype
