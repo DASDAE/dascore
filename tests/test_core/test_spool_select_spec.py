@@ -1236,6 +1236,32 @@ class TestContentsStateWhatLoads:
         for view in (view.select(**second), view.chunk(time=3 * step).select(**second)):
             self._assert_states(view, list(view), ("distance", "lat"))
 
+    @pytest.mark.parametrize("chunked", [False, True])
+    @pytest.mark.parametrize("name", ["distance", "lat"])
+    @pytest.mark.parametrize("past", [0, 1e-13, -1e-13, 3e-7, -3e-7])
+    def test_ranges_meet_at_a_label(self, past, name, chunked):
+        """Two ranges to one label keep it, with a bound just past it too."""
+        time = dc.to_datetime64(np.arange(8))
+        coords = {
+            "time": time,
+            "distance": 0.1 * np.arange(10),
+            "lat": ("distance", 40 + 0.1 * np.arange(10)),
+        }
+        patch = dc.Patch(np.ones((8, 10)), coords, ("time", "distance"))
+        label = patch.get_array(name)[3]
+        ranges = [(label + 0.1 * past, None), (None, label)]
+        for first, second in (ranges, ranges[::-1]):
+            spool = dc.spool([patch])
+            spool = spool.chunk(time=dc.to_timedelta64(4)) if chunked else spool
+            view = spool.select(**{name: first}).select(**{name: second})
+            loaded = [x.select(**{name: first}).select(**{name: second}) for x in spool]
+            shapes = [(4, 1)] * 2 if chunked else [(8, 1)]
+            assert [x.shape for x in loaded] == shapes
+            self._assert_states(view, loaded, ("distance", "lat"))
+        # with none between them the patch goes
+        apart = spool.select(**{name: (label + 0.04, None)})
+        assert not len(apart.select(**{name: (None, label + 0.02)}))
+
     @pytest.mark.parametrize("dtype", ["float32", "float64"])
     def test_chunk_of_one_sample(self, dtype):
         """A range keeping one sample of narrow labels leaves it to a chunk."""

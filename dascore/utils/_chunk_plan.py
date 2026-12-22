@@ -1133,9 +1133,17 @@ def patch_local_adjusted_envelopes(
             out = out[out["_data_size"].ne(0).fillna(True)]
         elif not (samples or relative):
             # a range leaves whole the rows it holds all of, but for those
-            # positions may have emptied, and drops those it holds none of
-            out = _adjust_absolute_envelopes(out.assign(_modified=False), coords)
-            rows = out["_modified"] | placed
+            # positions may have emptied, and drops those it holds none of:
+            # none of the source's, as a bound of the range before can lie
+            # just past a label it keeps
+            cut = source.loc[out.index].assign(_modified=False)
+            cut = _adjust_absolute_envelopes(cut, coords)
+            out, rows = out.loc[cut.index], cut["_modified"] | placed
+            for end in (f"{x}_{y}" for x in coords for y in ("min", "max")):
+                if end in out:
+                    old, new = out[end], cut[end]
+                    inside = new > old if end.endswith("min") else new < old
+                    out = out.assign(**{end: old.where(~inside, new)})
         placed |= samples
         hit.append(rows)
     hit = [x.reindex(out.index).to_numpy() for x in hit]
