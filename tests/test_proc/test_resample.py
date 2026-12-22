@@ -447,6 +447,32 @@ class TestResample:
         out = random_patch.dft("time", real="time").resample(ft_time=1)
         assert isinstance(out, dc.Patch)
 
+    @pytest.fixture
+    def falling_sine(self):
+        """Two periods of a sine over 100 samples, along falling times."""
+        step = np.timedelta64(10, "ms")
+        time = dc.to_datetime64("2026-01-01") + np.arange(100) * step
+        data = np.sin(4 * np.pi * np.arange(100) * 0.01)
+        patch = dc.Patch(data, {"time": time}, ("time",))
+        return patch.sort_coords("time", reverse=True)
+
+    def test_falling_labels(self, falling_sine):
+        """Falling labels resample to falling labels. See #1854."""
+        out = falling_sine.resample(time=0.02)
+        coord = out.get_coord("time")
+        assert coord.step == -np.timedelta64(20, "ms")
+        assert coord[0] == falling_sine.get_coord("time")[0]
+        start = falling_sine.get_coord("time").min()
+        seconds = (out.get_array("time") - start) / np.timedelta64(1, "s")
+        assert np.allclose(out.data, np.sin(4 * np.pi * seconds))
+
+    @pytest.mark.parametrize("period", (0.015, -0.015))
+    def test_falling_labels_interpolated(self, falling_sine, period):
+        """The period is a size, interpolated along falling labels."""
+        out = falling_sine.resample(time=period)
+        assert out.get_coord("time").step == -np.timedelta64(15, "ms")
+        assert out.shape == (66,)
+
 
 class TestDecimateHoles:
     """Filtered decimation must not filter across a coordinate hole."""
