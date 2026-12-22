@@ -843,7 +843,7 @@ def _recorded_samples(grids, ends, margins) -> list[np.ndarray]:
     return out
 
 
-def _snap_to_samples(before, after, coords, uncertain) -> pd.DataFrame:
+def _snap_to_samples(source, before, after, coords, uncertain) -> pd.DataFrame:
     """
     Move the ends a range selection drew onto the samples each row keeps.
 
@@ -854,7 +854,8 @@ def _snap_to_samples(before, after, coords, uncertain) -> pd.DataFrame:
     fractional grid was trimmed before (its phase and origin may part), a
     relative selection cut it without knowing where, or its float labels
     are stored narrower than float64 (they rebuild only to their rounding).
-    A row holding no sample inside is dropped, since it loads none.
+    A row holding no sample inside is dropped, since it loads none. Samples
+    are placed by ``source``, the rows before any selection.
     """
     for name in coords:
         cols = [f"{name}_min", f"{name}_max"]
@@ -863,8 +864,8 @@ def _snap_to_samples(before, after, coords, uncertain) -> pd.DataFrame:
         ends = [after[x].to_numpy() for x in cols]
         if (kind := ends[0].dtype.kind) not in "fiuMm":  # labels have no lattice
             continue
-        rows = before.loc[after.index]
-        moved = [x != rows[y].to_numpy() for x, y in zip(ends, cols, strict=True)]
+        rows, was = source.loc[after.index], before.loc[after.index]
+        moved = [x != was[y].to_numpy() for x, y in zip(ends, cols, strict=True)]
         cut = (moved[0] | moved[1]) & ~rows.index.isin(list(uncertain.get(name, ())))
         if not cut.any():
             continue
@@ -1709,7 +1710,7 @@ def patch_local_adjusted_envelopes(
             if riders or position < len(residuals) - 1 or len(coords) > 1:
                 tracker.follow_values(before, df, coords, relative, uncertain)
                 df = tracker.trim(df, coords)
-            df = _snap_to_samples(before, df, coords, uncertain)
+            df = _snap_to_samples(source, before, df, coords, uncertain)
             continue
         for name, value in coords.items():
             cols = [f"{name}_min", f"{name}_max", f"{name}_step"]

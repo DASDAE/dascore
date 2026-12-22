@@ -955,6 +955,83 @@ class TestBoundBetweenSamples:
         assert chunked.get_contents()["time_min"].tolist() == [3.0, 6.0, 9.0]
 
 
+class TestRangeOnRider:
+    """A range on another coordinate of a dimension chunks as what it loads."""
+
+    @pytest.fixture(params=["float", "datetime"])
+    def labels(self, request):
+        """The labels of 24 samples, evenly spaced."""
+        if request.param == "float":
+            return np.arange(24) * 0.5
+        return np.datetime64("2020-01-01") + np.arange(24) * np.timedelta64(1000, "ms")
+
+    @pytest.fixture(params=["memory", "files"])
+    def spool(self, request, labels, tmp_path):
+        """Two contiguous patches, whose ``num`` rises two a sample."""
+        patches = []
+        for part in (slice(0, 12), slice(12, 24)):
+            num = np.arange(24)[part] * 2.0
+            coords = {"time": labels[part], "num": ("time", num)}
+            patches.append(dc.Patch(data=num, coords=coords, dims=("time",)))
+        spool = dc.spool(patches)
+        if request.param == "memory":
+            return spool
+        path = dc.examples.spool_to_directory(spool, path=tmp_path)
+        return dc.spool(path).update()
+
+    @staticmethod
+    def _assert_chunks(view, **kwargs):
+        """Chunks hold, and state, the samples chunks of the loaded patches do."""
+        _assert_as_loaded(view, "chunk", kwargs)
+        ends = [
+            x.chunk(**kwargs).get_contents()[["time_min", "time_max"]]
+            for x in (view, dc.spool(list(view)))
+        ]
+        pd.testing.assert_frame_equal(*ends)
+
+    def test_each_sample_once(self, spool, labels):
+        """Windows count from the first sample kept, repeating none."""
+        view = spool.select(num=(3.0, 11.0))
+        length = 3 * (labels[1] - labels[0])
+        out = view.chunk(time=length, keep_partial=True)
+        got = [x.get_array("time").tolist() for x in out]
+        assert got == [labels[2:5].tolist(), labels[5:6].tolist()]
+        self._assert_chunks(view, time=length, keep_partial=True)
+
+    def test_overlap(self, spool, labels):
+        """Windows share the samples of their overlap and no others."""
+        step = labels[1] - labels[0]
+        view = spool.select(num=(3.0, 21.0))
+        self._assert_chunks(view, time=4 * step, overlap=step)
+
+    def test_random_ranges(self, spool, labels):
+        """Ranges anywhere, on ``num`` alone or on the dimension after it."""
+        rng, step = np.random.default_rng(0), labels[1] - labels[0]
+        for num in range(12):
+            low, width = rng.uniform(5, 30), rng.uniform(4, 40)
+            view = spool.select(num=(low, low + width))
+            if num % 2:
+                view = view.select(time=(labels[2] + step / 4, labels[21] + step / 4))
+            samples, overlap = rng.integers(2, 6), rng.integers(0, 2)
+            kwargs = {"time": samples * step, "overlap": overlap * step}
+            self._assert_chunks(view, keep_partial=True, **kwargs)
+
+    def test_range_with_units(self):
+        """A range on the dimension itself, given in units, repeats none either."""
+        x = dc.get_coord(data=np.arange(12.0), units="m")
+        patch = dc.Patch(data=np.arange(12.0), coords={"x": x}, dims=("x",))
+        view = dc.spool([patch]).select(x=(2.5 * m, 10.5 * m))
+        _assert_as_loaded(view, "chunk", {"x": 3, "keep_partial": True})
+
+    def test_later_range_between_samples(self, spool, labels):
+        """A range on the dimension states the samples it keeps, not its bounds."""
+        step = labels[1] - labels[0]
+        bounds = labels[4] + step / 4, labels[9] + step / 4
+        view = spool.select(num=(3.0, 39.0)).select(time=bounds)
+        (row,) = view.get_contents().itertuples()
+        assert (row.time_min, row.time_max) == (labels[5], labels[9])
+
+
 class TestDurationBounds:
     """A duration coordinate reads bounds as `Patch.select` does (#1704)."""
 

@@ -1549,14 +1549,20 @@ def with_untrimmed_origins(
     (`_modified`) but leaves their labels on ``dim`` their source's own,
     so each row's first label there still places its samples. A plan's
     output counts too, as it does whole: a selection's envelope ends on
-    the samples it keeps (#1127).
+    the samples it keeps (#1127). A selection on another coordinate along
+    ``dim`` moved that label, so it comes from the index.
     """
     residuals = catalog.residuals
     if not residuals or dim is None or f"{dim}_min" not in rows.columns:
         return rows
+    first = rows[f"{dim}_min"]
     if dim in _trimmed_dims(residuals, catalog.backend.coord_dims_map()):
-        return rows
-    return _with_grid_origins(rows, dim, rows[f"{dim}_min"])
+        if f"_{dim}_source_envelope" in rows.columns:
+            return rows
+        ids = rows["_patch_row"].tolist()
+        whole = catalog.backend.query(patch_rows=ids).set_index("_patch_row")
+        first = whole.loc[ids, first.name]
+    return _with_grid_origins(rows, dim, first)
 
 
 def derived_catalog(
