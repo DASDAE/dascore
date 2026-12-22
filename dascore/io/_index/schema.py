@@ -34,6 +34,8 @@ from typing import NamedTuple, get_args, get_type_hints
 # when an index written by an older dascore would be read wrongly rather
 # than merely incompletely -- including when what a *stored value* means
 # changes, not only when a column does.
+# Version 48 gives each recording of a MiniSEED source a file holds twice over
+# one time a patch of its own, not two rows of one patch.
 # Version 47 reads MiniSEED, SAC and ASDF channels as seed_id text, with the
 # channel code in `channel`, not numbered 0, 1, 2.
 # Version 46 drops Febus A1 spectra previously indexed as strain-rate time series.
@@ -91,7 +93,7 @@ from typing import NamedTuple, get_args, get_type_hints
 # version 15 stored source coordinate and numeric attribute dtypes.
 # Earlier indexes lack the metadata required for reconstruction and are
 # rebuilt when opened.
-INDEX_VERSION = 47
+INDEX_VERSION = 48
 # Identity string so any tool can sanity-check what it opened.
 WHAT_IS_THIS = "dascore_spool_index"
 

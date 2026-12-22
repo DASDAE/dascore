@@ -24,9 +24,9 @@ patch = merged.concatenate(seed_id=None)[0]
 vertical = patch.select(channel="HHZ")
 ```
 
-A source a file holds twice over one time, as files of overlapping event
-windows do, gives a patch for each recording, so a patch holds each source
-once.
+A patch holds each source once. A source a file holds twice over one time, as
+files of overlapping event windows do, comes in several patches, which `chunk`
+merges.
 
 Two separate traces of one source, such as those either side of a gap, have
 the same label.
