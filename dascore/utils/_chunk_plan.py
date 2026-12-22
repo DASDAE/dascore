@@ -4618,6 +4618,38 @@ def stretch_coordinate(spec, units=None):
     return get_coord(runs=(run,), dtype=dtype, units=units)
 
 
+def _float_slices(outputs, members, sources, name) -> list:
+    """
+    The float grid labelling each output, None where no one grid does.
+
+    An output is labelled by its slice of its stretch's grid, or else keeps
+    the labels of its one source.
+    """
+    low, high, _ = _dim_columns(outputs, name)
+    specs = outputs.get(f"_{name}_stretch", pd.Series(None, index=outputs.index))
+    alone = members.drop_duplicates("output_id", keep=False)
+    alone = alone.set_index("output_id")["_patch_row"]
+    # a source of several rows (segments) has no one grid
+    cells = sources.drop_duplicates("_patch_row", keep=False)
+    cells = cells.set_index("_patch_row")[f"_{name}_grid"]
+    cells = alone.map(cells).reindex(outputs["output_id"])
+    out = []
+    for spec, grid, *ends in zip(specs, cells, outputs[low], outputs[high]):
+        if isinstance(spec, tuple):
+            origin, num, den, count, phase, first, size, _ = spec
+            grid = Grid(origin, num, den, count, phase=phase).sliced(first, 1, size)
+        elif spec is None and isinstance(grid, Grid) and grid.count > 1:
+            begin, end = grid.labels([0, grid.count - 1], np.float64)
+            at = (np.array(ends) - begin) / (end - begin) * (grid.count - 1)
+            first, last = np.sort(np.rint(at)).astype(int).tolist()
+            inside = 0 <= first and last < grid.count
+            grid = grid.sliced(first, 1, last - first + 1) if inside else None
+        else:
+            grid = None
+        out.append(grid)
+    return out
+
+
 def _carry_grids(outputs, members, sources, name):
     """
     Give outputs on one exact grid the grid of their samples.
@@ -4629,6 +4661,8 @@ def _carry_grids(outputs, members, sources, name):
     states where it starts and its members hold every sample.
     """
     col, (low, high, _) = f"_{name}_grid", _dim_columns(outputs, name)
+    if sources[low].dtype.kind == "f" and col in sources:
+        return outputs.assign(**{col: _float_slices(outputs, members, sources, name)})
     fitted = outputs.get(f"_{name}_stretch", pd.Series(None, index=outputs.index))
     fitted = fitted.notna().to_numpy()
     if col not in sources or fitted.all():

@@ -1175,7 +1175,7 @@ class TestContentsStateWhatLoads:
                 chunks = [list(x.chunk(**kwargs)) for x in (view, dc.spool(loaded))]
                 assert all(x.equals(y) for x, y in zip(*chunks, strict=True))
 
-    @pytest.mark.parametrize("first", ["whole", "range"])
+    @pytest.mark.parametrize("first", ["whole", "range", "positions"])
     @pytest.mark.parametrize("kind", ["half", "tenth", "float32", "1024 Hz"])
     @pytest.mark.parametrize("sign", [1, -1])
     def test_range_between_chunks(self, kind, sign, first):
@@ -1193,8 +1193,13 @@ class TestContentsStateWhatLoads:
         spool = dc.spool([dc.Patch(np.arange(24.0), coords=coords, dims=("x",))])
         if first == "range":
             spool = spool.select(depth=(0.5, 6.5))
+        elif first == "positions":
+            spool = spool.select(depth=(2, -2), samples=True)
         view = spool.chunk(x=4 * step, keep_partial=True)
         view = view.select(x=(values[5] + step / 3, values[19] + step / 3))
+        # a plan can't state the rider of members already cut
+        names = ("x", "depth") if first == "whole" else ("x",)
+        self._assert_states(view, list(view), names)
         _assert_as_loaded(view, "chunk", {"x": 2 * step})
         chunks = list(view.chunk(x=2 * step, keep_partial=True))
         held = np.concatenate([x.data for x in chunks]).astype(int)

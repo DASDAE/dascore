@@ -265,9 +265,10 @@ def _coord_record_from_row(
     key = row.get(f"_{name}_def_key")
     data_id = def_key_data_id(key)
     # the grid is the source's; once the def key (value identity) is gone,
-    # so are the values it described
+    # so are the values it described, but for a float grid still ending on them
     grid = row.get(f"_{name}_grid")
-    if not (data_id or (planned and grid_fits(grid, lo, hi))):
+    planned |= isinstance(grid, Grid)
+    if not (data_id or (planned and grid_fits(grid, lo, hi, dtype))):
         grid = None
     exact = {}
     if isinstance(grid, tuple):
@@ -499,6 +500,10 @@ def _aux_coord_info(
         no_gate = np.zeros(len(output_ids), dtype=bool)
         keep, key_first = no_gate, None
         grid_first = None
+        kinds = [None] * len(output_ids)
+        if (kind_col := f"_{name}_coord_dtype") in joined.columns:
+            kinds = grouped[kind_col].agg(["nunique", "first"])
+            kinds = kinds["first"].where(kinds["nunique"] == 1, None).to_numpy()
         if key_col in joined.columns:
             keep = grouped[key_col].nunique().to_numpy() == 1
             key_first = grouped[key_col].first().to_numpy()
@@ -592,12 +597,15 @@ def _aux_coord_info(
             key = key_first[index] if key_first is not None else None
             unit = unit_first[index] if unit_first is not None else None
             grid = grid_first[index] if grid_first is not None else None
+            # a window states the float grid of the samples it keeps
+            own = keep[index] or (single[index] and isinstance(grid, Grid))
             info = {
                 cmin: lows[index],
                 cmax: highs[index],
                 step_col: step if step_ok[index] else None,
                 key_col: key if keep[index] else None,
-                grid_col: grid if keep[index] else None,
+                grid_col: grid if own else None,
+                kind_col: kinds[index],
                 unit_col: unit if unit_ok[index] else None,
                 "dims": dims,
                 "windowed": bool(windowed[index]),
