@@ -75,6 +75,7 @@ from dascore.utils._chunk_plan import (
     _forget,
     _own_dtypes,
     _Windows,
+    grid_between,
     grid_fits,
     patch_local_adjusted_envelopes,
     stretch_coordinate,
@@ -265,9 +266,13 @@ def _coord_record_from_row(
     key = row.get(f"_{name}_def_key")
     data_id = def_key_data_id(key)
     # the grid is the source's; once the def key (value identity) is gone,
-    # so are the values it described, but for a float grid still ending on them
+    # so are the values it described, but for the part of a float grid between
+    # the row's ends
     grid = row.get(f"_{name}_grid")
-    planned |= isinstance(grid, Grid)
+    if isinstance(grid, Grid):
+        planned = True
+        if not grid_fits(grid, lo, hi, dtype):
+            grid = grid_between(grid, lo, hi)
     if not (data_id or (planned and grid_fits(grid, lo, hi, dtype))):
         grid = None
     exact = {}
@@ -499,7 +504,7 @@ def _aux_coord_info(
         # a gate can only be True when its column exists
         no_gate = np.zeros(len(output_ids), dtype=bool)
         keep, key_first = no_gate, None
-        grid_first = None
+        grid_first, one_grid, alike = None, no_gate, single
         kinds = [None] * len(output_ids)
         if (kind_col := f"_{name}_coord_dtype") in joined.columns:
             kinds = grouped[kind_col].agg(["nunique", "first"])
@@ -509,6 +514,7 @@ def _aux_coord_info(
             key_first = grouped[key_col].first().to_numpy()
             if grid_col in joined.columns:
                 grid_first = grouped[grid_col].first().to_numpy()
+                one_grid = grouped[grid_col].nunique(dropna=False).to_numpy() == 1
         keep = keep & (not trimmed)
         # a window cut the values the source's identity describes
         windowed = (joined[cmin] != whole[cmin]) | (joined[cmax] != whole[cmax])
@@ -597,8 +603,9 @@ def _aux_coord_info(
             key = key_first[index] if key_first is not None else None
             unit = unit_first[index] if unit_first is not None else None
             grid = grid_first[index] if grid_first is not None else None
-            # a window states the float grid of the samples it keeps
-            own = keep[index] or (single[index] and isinstance(grid, Grid))
+            # members alike state one float grid, though a window cut its samples
+            shared = alike[index] and one_grid[index] and isinstance(grid, Grid)
+            own = keep[index] or shared
             info = {
                 cmin: lows[index],
                 cmax: highs[index],

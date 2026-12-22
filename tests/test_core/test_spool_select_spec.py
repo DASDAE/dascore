@@ -1209,6 +1209,34 @@ class TestContentsStateWhatLoads:
         assert (np.abs(got - labels.values[held]) <= close).all()
 
     @pytest.mark.parametrize("dtype", ["float32", "float64"])
+    @pytest.mark.parametrize("length", [None, 4, 20])
+    @pytest.mark.parametrize(
+        "second",
+        [
+            {"distance": (0.25, 0.45)},
+            {"distance": (0.05, None), "relative": True},
+            {"distance": (1, 3), "samples": True},
+            {"lat": (40.03, None)},
+        ],
+    )
+    def test_cut_before_and_after_chunk(self, second, length, dtype):
+        """A chunk along time states the distances an earlier selection left."""
+        step, out = np.timedelta64(10, "ms"), []
+        distance = (0.1 * np.arange(8)).astype(dtype)
+        for num in range(3):
+            start = np.datetime64("2020-01-01", "ns") + num * 12 * step
+            coords = {
+                "distance": distance,
+                "time": dc.get_coord(start=start, step=step, shape=(12,)),
+                "lat": ("distance", 40 + 0.01 * np.arange(8)),
+            }
+            out.append(dc.Patch(np.ones((8, 12)), coords, ("distance", "time")))
+        length = None if length is None else length * step
+        view = dc.spool(out).select(distance=(0.16, 0.54)).chunk(time=length)
+        for view in (view.select(**second), view.chunk(time=3 * step).select(**second)):
+            self._assert_states(view, list(view), ("distance", "lat"))
+
+    @pytest.mark.parametrize("dtype", ["float32", "float64"])
     def test_chunk_of_one_sample(self, dtype):
         """A range keeping one sample of narrow labels leaves it to a chunk."""
         labels = (5 + 0.1 * np.arange(24)).astype(dtype)

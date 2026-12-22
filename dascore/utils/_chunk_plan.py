@@ -4513,6 +4513,18 @@ def grid_fits(grid, low, high, dtype=None) -> bool:
     return start + (phase + (count - 1) * num) // den == end
 
 
+def grid_between(grid: Grid, low, high) -> Grid | None:
+    """The part of a float grid from one of its labels to another, else None."""
+    if grid.count < 2 or pd.isnull(low) or pd.isnull(high):
+        return None
+    begin, end = grid.labels([0, grid.count - 1], np.float64)
+    at = (np.array([low, high]) - begin) / (end - begin) * (grid.count - 1)
+    first, last = np.sort(np.rint(at)).astype(int).tolist()
+    if first < 0 or last >= grid.count:
+        return None
+    return grid.sliced(first, 1, last - first + 1)
+
+
 def _lattice_span(lattice, low, high):
     """The first and last sample k a lattice labels inside [low, high] ticks."""
     num, den, _, ideal = lattice
@@ -4638,12 +4650,8 @@ def _float_slices(outputs, members, sources, name) -> list:
         if isinstance(spec, tuple):
             origin, num, den, count, phase, first, size, _ = spec
             grid = Grid(origin, num, den, count, phase=phase).sliced(first, 1, size)
-        elif spec is None and isinstance(grid, Grid) and grid.count > 1:
-            begin, end = grid.labels([0, grid.count - 1], np.float64)
-            at = (np.array(ends) - begin) / (end - begin) * (grid.count - 1)
-            first, last = np.sort(np.rint(at)).astype(int).tolist()
-            inside = 0 <= first and last < grid.count
-            grid = grid.sliced(first, 1, last - first + 1) if inside else None
+        elif spec is None and isinstance(grid, Grid):
+            grid = grid_between(grid, *ends)
         else:
             grid = None
         out.append(grid)
