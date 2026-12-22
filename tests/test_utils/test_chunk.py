@@ -10,6 +10,7 @@ import pytest
 
 import dascore as dc
 from dascore.core import get_coord
+from dascore.core.coords import Grid
 from dascore.exceptions import ChunkError, ParameterError, UnitError
 from dascore.utils._chunk_plan import (
     _PATCH_LOCAL_EMPTY,
@@ -20,6 +21,7 @@ from dascore.utils._chunk_plan import (
     build_coverage_frame,
     build_gap_frame,
     build_subdivision_plan,
+    grid_between,
     patch_local_adjusted_envelopes,
     subdivision_pieces,
 )
@@ -905,6 +907,27 @@ class TestCarryGrids:
             picked = coord.select((low, high))[0]
             expected = (*picked.runs[0].canonical()[1:], len(picked))
             assert out["_x_grid"].iloc[0] == expected
+
+
+class TestGridBetween:
+    """The part of a float grid between two of its labels."""
+
+    @pytest.mark.parametrize("step", [0.1, -0.1])
+    def test_part(self, step):
+        """Ends given low first name the labels between them, either way round."""
+        grid = Grid(5.0, step, 0, 40)
+        labels = grid.labels(np.arange(40), np.float64)
+        low, high = np.sort(labels[[7, 21]]).astype(np.float32)
+        out = grid_between(grid, low, high)
+        assert np.array_equal(out.labels(np.arange(15), np.float64), labels[7:22])
+
+    @pytest.mark.parametrize(
+        ("count", "low", "high"),
+        [(1, 0.0, 0.0), (9, np.nan, 0.3), (9, 0.3, None), (9, -0.2, 0.3), (9, 0.3, 1)],
+    )
+    def test_none(self, count, low, high):
+        """A grid of one label, an unknown end or one outside it gives none."""
+        assert grid_between(Grid(0.0, 0.1, 0, count), low, high) is None
 
 
 class TestHeldCoord:
