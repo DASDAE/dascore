@@ -136,6 +136,17 @@ def _with_dtype(meta, dtype):
     return (meta if dtype == meta.dtype else meta.new(dtype=dtype)), {}
 
 
+def _ratio_metadata(meta):
+    """
+    Return `meta` with the data units cancelled, where it states any.
+
+    Named rather than divided: units with an offset, as degC, do not divide.
+    """
+    if meta.attrs.data_units is None:
+        return meta
+    return meta.update_attrs(data_units="dimensionless")
+
+
 def _real_dtype_metadata(meta):
     """Return `meta` stating the real counterpart of its dtype; see `_with_dtype`."""
     return _with_dtype(meta, _result_dtype(meta.dtype, real=True))
@@ -685,7 +696,8 @@ class Normalize(PatchProcessor):
     By default each slice along `dim` is divided by a single norm of that
     whole slice. Giving a `window` divides each sample by the norm of a
     window centered on it instead, which is automatic gain control: late,
-    weak arrivals come up to the amplitude of early, strong ones.
+    weak arrivals come up to the amplitude of early, strong ones. The result
+    is a ratio, so stated data units become dimensionless.
 
     NaN values are ignored when computing the norm. They remain NaN in the
     output but do not affect any other sample. Slices, or windows, with a
@@ -733,6 +745,7 @@ class Normalize(PatchProcessor):
     >>> agc = patch.normalize(dim="time", norm="l2", window=251, samples=True)
     """
 
+    __version__ = "1.1"
     dim: str
     norm: str = "l2"
     window: Any | None = None
@@ -744,10 +757,10 @@ class Normalize(PatchProcessor):
     position_free = True
 
     def get_metadata(self, meta):
-        """Return the metadata as it is, the axis, and any window in samples."""
+        """Return a ratio's metadata, the axis, and any window in samples."""
         axis = meta.get_axis(self.dim)
         if self.window is None:
-            return meta, {"axis": axis}
+            return _ratio_metadata(meta), {"axis": axis}
         if self.norm == "bit":
             msg = (
                 "normalize(norm='bit') scales each sample by its own magnitude, "
@@ -765,7 +778,7 @@ class Normalize(PatchProcessor):
             require_evenly_sampled=False,
             enforce_lt_coord=True,
         )
-        return meta, {"axis": axis, "window": int(window.size[0])}
+        return _ratio_metadata(meta), {"axis": axis, "window": int(window.size[0])}
 
     def get_dtype(self, dtype):
         """Return the data made floats; scipy's windows widen half floats."""
@@ -1045,7 +1058,8 @@ class Standardize(PatchProcessor):
     The standard score of a sample x is calculated as:
 
     z = (x - u) / s
-    where u is the mean and s the standard deviation along `dim`.
+    where u is the mean and s the standard deviation along `dim`. It is a
+    ratio, so stated data units become dimensionless.
 
     NaN values are ignored when computing the mean and standard deviation. They
     remain NaN in the output but do not affect any other sample.
@@ -1070,6 +1084,7 @@ class Standardize(PatchProcessor):
     ```
     """
 
+    __version__ = "1.1"
     dim: str
 
     data_type = ""
@@ -1078,8 +1093,8 @@ class Standardize(PatchProcessor):
     position_free = True
 
     def get_metadata(self, meta):
-        """Return the metadata as it is, and the axis to standardize along."""
-        return meta, {"axis": meta.get_axis(self.dim)}
+        """Return a ratio's metadata, and the axis to standardize along."""
+        return _ratio_metadata(meta), {"axis": meta.get_axis(self.dim)}
 
     get_dtype = _makes_floats
 

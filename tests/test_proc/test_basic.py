@@ -344,6 +344,25 @@ class TestNormalize:
         assert np.issubdtype(out.data.dtype, np.floating)
         assert np.allclose(out.data, expected[norm])
 
+    @pytest.mark.parametrize("window", [None, 0.1])
+    def test_units_cancel(self, random_patch, window):
+        """A ratio of like data is dimensionless, even if its units do not divide."""
+        patch = random_patch.update_attrs(data_units="degC")
+        out = patch.normalize("time", window=window)
+        assert out.attrs.data_units == dc.get_quantity("dimensionless")
+
+    def test_norm_restores_units(self, random_patch):
+        """The normalized data times their norm are the data again."""
+        patch = random_patch.update_attrs(data_units="m/s")
+        out = patch.normalize("time", norm="max") * patch.abs().max("time")
+        assert out.attrs.data_units == patch.attrs.data_units
+        assert np.allclose(out.data, patch.data)
+
+    def test_unstated_units_stay_unstated(self, random_patch):
+        """Data whose units are not known are not said to have any."""
+        assert random_patch.attrs.data_units is None
+        assert random_patch.normalize("time").attrs.data_units is None
+
 
 class TestWindowedNormalize:
     """Tests for normalize over a moving window, which is gain control."""
@@ -881,6 +900,13 @@ class TestStandardize:
         assert np.allclose(
             np.round(np.mean(out.data, axis=axis, keepdims=True), decimals=1), 0.0
         )
+
+    def test_units_cancel(self, random_patch):
+        """A score is dimensionless, and unstated units stay unstated."""
+        patch = random_patch.update_attrs(data_units="m/s")
+        out = patch.standardize("time")
+        assert out.attrs.data_units == dc.get_quantity("dimensionless")
+        assert random_patch.standardize("time").attrs.data_units is None
 
 
 class TestPatchBroadcasting:
