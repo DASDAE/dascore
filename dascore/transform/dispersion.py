@@ -67,14 +67,18 @@ class DispersionPhaseShift(PatchProcessor):
 
     - The image depends only on distances relative to each other, so any
     origin works for a one-sided gather, but the wave must travel toward
-    increasing distance. For a gather whose wave travels toward lower
-    distance, negate the coordinate; for a two-sided gather, use the offset
-    from the source with `source_distance`. The new values carry
-    no units, so convert to metres first:
-    `p = patch.convert_units(distance="m")` then
-    `p.update_coords(distance=-p.get_array("distance"))`. Reversing the
-    patch with `flip` changes nothing, since it reverses the data and the
-    coordinate together.
+    increasing distance. For a wave toward lower distance, give the largest
+    distance as `source_distance` (Example 5); for a two-sided gather, give
+    the source's position. Reversing the patch with `flip` changes nothing,
+    since it reverses the data and the coordinate together.
+
+    - As a rule, trust wavelengths (velocity divided by frequency) from twice
+    the channel spacing up to the line's length, and on a fiber-optic cable
+    none below the gauge length. The image keeps none of these lengths, so
+    take them from the patch (Example 3).
+
+    - To image each window of a long record by itself, stack the windows with
+    [`Patch.window`](`dascore.Patch.window`) first (Example 4).
 
     Examples
     --------
@@ -99,6 +103,23 @@ class DispersionPhaseShift(PatchProcessor):
     cc_disp = cc.select(lag_time=(0, None)).dispersion_phase_shift(
         np.arange(100, 1500, 5), approx_freq=[5, 70]
     )
+
+    # Example 3 - The strongest velocity at each frequency, where the line, whose
+    # distances are in metres, resolves its wavelength
+    strongest = disp_patch.get_array("velocity")[disp_patch.data.argmax(axis=0)]
+    wavelength = strongest / disp_patch.get_array("frequency")
+    distance = patch.get_array("distance")
+    shortest, longest = 2 * np.diff(distance).max(), np.ptp(distance)
+    trusted = (wavelength > shortest) & (wavelength < longest)
+    curve = strongest[trusted]
+
+    # Example 4 - One image for each quarter of a second
+    velocities = np.arange(100, 1500, 10)
+    windows = patch.window(time=0.25, overlap=0).apply(np.asarray, mode="stack")
+    images = windows.dispersion_phase_shift(velocities, time_dim="time_offset")
+
+    # Example 5 - Image waves toward lower distance, as if from the far end
+    image = patch.dispersion_phase_shift(velocities, source_distance=distance.max())
     ```
     """
 
