@@ -287,10 +287,44 @@ class TestWhitenMetadata:
         window = spectrum.get_coord("ft_time").get_sample_count(5)
         amp = np.abs(spectrum.data)
         smooth = uniform_filter1d(amp, window, axis=axis, mode="wrap")
-        smooth = np.maximum(smooth, 0.5 * smooth.max())
+        smooth = np.maximum(smooth, 0.5 * smooth.max(axis=axis, keepdims=True))
         flat = amp / smooth * np.exp(1j * np.angle(spectrum.data))
         expected = spectrum.new(data=flat).idft()
         assert np.allclose(floored.data, expected.data)
+
+
+class TestWaterLevel:
+    """Each trace has its own water level, whatever else the patch holds."""
+
+    @pytest.fixture(params=["numpy", "dask"])
+    def patch(self, request):
+        """Three channels: noise, the same noise much quieter, and zeros."""
+        noise = np.random.default_rng(0).standard_normal(1_000)
+        data = np.stack([noise, noise / 1_000, noise * 0])
+        if request.param == "dask":
+            da = pytest.importorskip("dask.array")
+            data = da.from_array(data, chunks=(1, -1))
+        coords = {"distance": np.arange(3), "time": np.arange(1_000) / 100}
+        return dc.Patch(data=data, coords=coords, dims=("distance", "time"))
+
+    def test_quiet_beside_loud(self, patch):
+        """A quiet channel comes out as the loud one with its shape does."""
+        out = patch.whiten(smooth_size=1, water_level=0.01)
+        loud, quiet, _ = np.asarray(out.data)
+        assert np.allclose(quiet, loud)
+
+    def test_selected_channels(self, patch):
+        """Whitening some channels gives what whitening all of them gives."""
+        kwargs = {"smooth_size": 1, "water_level": 0.01}
+        some = {"distance": slice(1, None)}
+        out = patch.isel(**some).whiten(**kwargs)
+        expected = patch.whiten(**kwargs).isel(**some)
+        assert np.allclose(np.asarray(out.data), np.asarray(expected.data))
+
+    def test_zeros_stay_zeros(self, patch):
+        """A channel of zeros has no peak, yet nothing divides it by zero."""
+        out = patch.whiten(smooth_size=1, water_level=0.01)
+        assert np.all(np.asarray(out.data)[2] == 0)
 
 
 class TestWhitenOnDask:
