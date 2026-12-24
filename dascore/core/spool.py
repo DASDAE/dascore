@@ -2924,7 +2924,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         residuals, source = catalog.residuals, row
         if key is not None:
             rows = catalog.to_df()
-            (source,) = rows[rows["_patch_row"] == row[key]].to_dict("records")
+            (place,) = np.flatnonzero(rows["_patch_row"].to_numpy() == row[key])
+            source = rows.iloc[place].to_dict()
         # a selection on another coordinate needs that one to replay
         whole = any(set(x) - {name} for x, _, _ in residuals)
         projection = None if whole else name
