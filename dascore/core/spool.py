@@ -2966,6 +2966,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         group: str | Sequence[str] | None = None,
         on_missing_dim: Literal["raise", "drop"] = "raise",
         max_shift: float | None = None,
+        origin: numeric_types | timeable_types | None = None,
         **kwargs,
     ):
         """
@@ -3004,6 +3005,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         _, plan = self._build_chunk_plan(
             kwargs,
             overlap=overlap,
+            origin=origin,
             keep_partial=keep_partial,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3230,6 +3232,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         group: str | Sequence[str] | None = None,
         on_missing_dim: Literal["raise", "drop"] = "raise",
         max_shift: float | None = None,
+        origin: numeric_types | timeable_types | None = None,
         **kwargs,
     ) -> Self:
         """
@@ -3242,7 +3245,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             first patch. Negative values can be used to create gaps.
         keep_partial
             If True, keep the segments which are smaller than chunk size.
-            This often occurs because of data gaps or at end of chunks.
+            This often occurs because of data gaps or at end of chunks and,
+            with `origin`, at their start.
         snap_coords
             Deprecated and ignored from DASCore 1.0, with a warning: `chunk`
             always fits one grid to each stretch of joined patches. Use
@@ -3281,15 +3285,21 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             this and the precision labels are stored in. A plain number,
             0 <= max_shift < 0.5; None means `dascore.config.max_shift`
             (0.2). It bounds each seam, not how far labels move in total.
+        origin
+            The label to count windows from, given as in `select` (a number
+            is seconds since 1970 for times), so that patches which start at
+            different times share their windows. None (default) is the first
+            label of each stretch. No label moves.
         kwargs
             kwargs are used to specify the dimension along which to chunk, eg:
             `time=10` chunks along the time axis in 10 second increments.
-            Windows start at ``start + k * (length - overlap)`` from each
-            stretch's first label and are half-open, ``[start, start +
-            length)``, holding the samples whose labels on the stretch's
-            grid fall inside, so windows without overlap share no sample;
-            only a final partial window is dropped, unless
-            ``keep_partial=True`` or the stretch has no step.
+            Windows start at ``origin + k * (length - overlap)`` for whole
+            numbers ``k`` and are half-open, ``[start, start + length)``,
+            holding the samples whose labels on the stretch's grid fall
+            inside, so windows without overlap share no sample; only a
+            partial window at the end of a stretch or, with ``origin``, at its
+            start is dropped, unless ``keep_partial=True`` or the stretch has
+            no step.
             The value may also be a quantity: one of the coordinate's own
             units (`time=10 * s`) or a data size (`time=25 * megabytes`),
             which chunks so each patch's data array is about that large.
@@ -3309,6 +3319,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> spool = dc.get_example_spool("random_das")
         >>> # get spools with time duration of 10 seconds
         >>> time_chunked = spool.chunk(time=10, overlap=1)
+        >>> # count the windows from a given time, not from the first sample
+        >>> on_clock = spool.chunk(time=7, origin="2020-01-03T00:00:03")
         >>> # the same, with the units stated explicitly
         >>> unit_chunked = spool.chunk(time=10 * s)
         >>> # get patches whose data arrays are at most ~1 MB
@@ -3373,6 +3385,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         source_rows, plan = self._build_chunk_plan(
             kwargs,
             overlap=overlap,
+            origin=origin,
             keep_partial=keep_partial,
             tolerance=tolerance,
             max_shift=max_shift,
