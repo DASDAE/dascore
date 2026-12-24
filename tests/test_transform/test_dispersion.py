@@ -164,6 +164,31 @@ class TestDispersion:
         cut = patch.new(data=data).dispersion_phase_shift(vels, approx_resolution=2.5)
         assert not np.allclose(full.data, cut.data)
 
+    @pytest.mark.parametrize("nt", (50, 10_000))
+    def test_values(self, nt):
+        """Each value is the stack over the channels, however many frequencies."""
+        patch = get_example_patch("random_das", shape=(12, nt), time_step=0.002)
+        vels = np.linspace(200, 1500, 8)
+        out = patch.dispersion_phase_shift(vels)
+        spectrum = np.fft.fft(patch.data)[:, : nt // 2]
+        x, w = patch.get_array("distance"), 2 * np.pi * out.get_array("frequency")
+        phase = 1j * np.outer(x, w)
+        expected = [
+            abs(np.mean(np.exp(phase / v) * spectrum / abs(spectrum), axis=0))
+            for v in vels
+        ]
+        assert out.shape == (8, nt // 2)
+        assert abs(out.data - expected).max() < 2e-14
+
+    def test_one_frequency_and_a_list_of_velocities(self):
+        """An image of one frequency has the values of the whole image."""
+        patch = _plane_wave_patch(nt=100)
+        whole = patch.dispersion_phase_shift(np.array([400.0, 500.0, 600.0]))
+        one = patch.dispersion_phase_shift([400.0, 500.0, 600.0], approx_freq=(48, 52))
+        assert np.array_equal(one.get_array("frequency"), [50])
+        expected = whole.select(frequency=(48, 52)).data
+        assert abs(one.data - expected).max() < 2e-14
+
 
 class TestDispersionMetadata:
     """dispersion_phase_shift works out its result from metadata alone."""

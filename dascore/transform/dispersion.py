@@ -192,23 +192,23 @@ class DispersionPhaseShift(PatchProcessor):
         nchan = dist.size
         # Each channel's kept bins, channels first: (channel, *extras, frequency).
         # astype copies, so no channel's full spectrum outlives its turn.
-        fft_d = np.stack(
-            [
-                nft.fft(data[..., i, :], n=nf * step)[..., ::step].astype(complex)
-                for i in range(nchan)
-            ]
-        )
+        spectra = (nft.fft(data[..., i, :], n=nf * step) for i in range(nchan))
+        fft_d = np.stack([x[..., ::step][..., live].astype(complex) for x in spectra])
         if self.normalize == "phase":
             fft_d = np.divide(
                 fft_d, abs(fft_d), out=np.zeros_like(fft_d), where=abs(fft_d) != 0
             )
             fft_d[np.isnan(fft_d)] = 0
-        fft_d = fft_d[..., live]
-        preamb = (1j * np.outer(dist, w)).reshape(nchan, *[1] * (fft_d.ndim - 2), -1)
-        velocities = self.phase_velocities
-        out = np.empty((*fft_d.shape[1:-1], len(velocities), fft_d.shape[-1]))
-        for i, velocity in enumerate(velocities):
-            out[..., i, :] = abs(sum(np.exp(preamb / velocity) * fft_d))
+        # The frequencies are evenly spaced, so one factor turns the phases
+        # (channel, velocity) at each of them into those at the next.
+        delay = 1j * dist.astype(float)[:, None] / self.phase_velocities
+        turn = np.exp(np.ptp(w) / max(w.size - 1, 1) * delay)
+        out = np.empty((*fft_d.shape[1:-1], delay.shape[1], w.size))
+        for i, omega in enumerate(w):
+            if i % 100 == 0:  # afresh now and then, so rounding doesn't add up
+                phase = np.exp(omega * delay)
+            out[..., i] = abs(np.einsum("c...,cv->...v", fft_d[..., i], phase))
+            phase *= turn
         out /= nchan
         # Stacked in double, which the phase shifts need.
         return out.astype(self.get_dtype(data.dtype), copy=False)
