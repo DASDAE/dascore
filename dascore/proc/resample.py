@@ -214,6 +214,8 @@ class Interpolate(PatchProcessor):
             nearest - use the nearest sample for interpolation.
         If an int, it specifies the order of spline to use. EG 1 is a linear
             spline, 2 is quadratic, 3 is cubic, etc.
+        Linear interpolation weakens high frequencies. Use 5 to move a record by
+        part of a sample.
 
     **kwargs
         Used to specify dimension and interpolation values. Use a value of
@@ -223,6 +225,18 @@ class Interpolate(PatchProcessor):
     -----
     Uses `scipy.interpolate.interp1d`; see its documentation for interpolation
     details.
+
+    The default weakens high frequencies. Halfway between two samples, a wave of
+    0.2 times the sampling rate loses 19 % of its amplitude with `"linear"` and
+    0.05 % with `kind=5`. So move a record by part of a sample with `kind=5`, which
+    is good up to about 0.3 times the rate (1.3 % there, 16 % at 0.4). It takes two
+    to four times the CPU time of `"linear"` and needs at least six samples. As
+    with any order above 1, a single NaN in one channel makes every channel NaN.
+
+    For higher frequencies, raise the sampling rate first, with `n` the number of
+    samples in the record:
+    `patch.resample(time=4 * n, samples=True).interpolate(time=new, kind=5)`.
+    This is less exact near the ends of the record.
 
     Coordinates measured on the interpolated dimension are interpolated
     with it where they are numbers, and dropped otherwise: a label has
@@ -249,6 +263,8 @@ class Interpolate(PatchProcessor):
     >>> time_step = patch.get_coord("time").step
     >>> new_time = np.arange(time.min(), time.max(), 0.5 * time_step)
     >>> patch_uptime = patch.interpolate(time=new_time)
+    >>> # move the record by half a sample, and keep its high frequencies
+    >>> moved = patch.interpolate(time=time[:-1] + 0.5 * time_step, kind=5)
     >>> # interpolate unevenly sampled dim to evenly sampled
     >>> patch = dc.get_example_patch("wacky_dim_coords_patch")
     >>> patch_time_even = patch.interpolate(time=None)
@@ -331,7 +347,11 @@ class Resample(PatchProcessor):
         scipy.signal.resample for details. Only used if method == 'fft'.
     interp_kind
         The interpolation type if output of fourier resampling doesn't produce
-        exactly the right sampling rate.
+        exactly the right sampling rate. The default weakens high frequencies
+        (see [interpolate](`dascore.Patch.interpolate`)): a record of 60,001
+        samples resampled from 100 to 50 Hz loses 11 % of a wave of 7.5 Hz towards
+        its end, and 0.007 % with `interp_kind=5`. For whole factors, use
+        [decimate](`dascore.Patch.decimate`), which interpolates nothing.
     samples
         If true, the values in kwargs represent the number of samples along
         The specified dimension.

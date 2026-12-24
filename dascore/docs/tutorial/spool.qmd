@@ -202,7 +202,7 @@ assert all_nodes.shape == (3, 801)
 assert padded.shape == (3, 1001)
 ```
 
-A patch whose step is the grid's moves by up to half a sample, so two such patches by up to one sample against each other; a patch whose clock drifts a little moves further at its far end, within `dascore.config.max_shift` steps more. Where that matters, as it does for correlation or beamforming, use [`Patch.interpolate`](`dascore.Patch.interpolate`) to put the samples themselves on one grid first. Spools snapped apart, such as one for each day, line up if each is given the same label and step: `snap_coords("time", shared="2024-01-01", step=0.01)`.
+A patch whose step is the grid's moves by up to half a sample, so two such patches by up to one sample against each other; a patch whose clock drifts a little moves further at its far end, within `dascore.config.max_shift` steps more. Where that matters, as it does for correlation or beamforming, use [`Patch.interpolate`](`dascore.Patch.interpolate`) with `kind=5` to put the samples themselves on one grid first; its default weakens high frequencies. Spools snapped apart, such as one for each day, line up if each is given the same label and step: `snap_coords("time", shared="2024-01-01", step=0.01)`.
 
 # Loading into memory
 
