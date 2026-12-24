@@ -1888,6 +1888,15 @@ def stack_patches(
     units, the same dimensions, and equal coordinates other than
     `dim_vary`. The output carries the first patch's attributes.
 
+    Patches whose coordinates differ from the first patch's are left out,
+    with a warning. Where they differ only in the range of a numeric
+    coordinate on one grid (channels missing at an end), pad them and reduce
+    along a new dimension instead:
+    ``(joined,) = spool.concatenate(day=None, join="outer")``, then
+    ``joined.sum("day")`` or ``joined.mean("day")``, which skip the padding.
+    Patches that can't be padded this way (text labels, a channel missing in
+    the middle) stay apart, so unpack as shown and don't take ``[0]``.
+
     Parameters
     ----------
     patches
