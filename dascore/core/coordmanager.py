@@ -54,6 +54,7 @@ import numpy as np
 from pydantic import field_validator, model_validator
 from rich.text import Text
 
+from dascore.compat import is_array
 from dascore.constants import dascore_styles, select_values_description
 from dascore.core.coords import (
     BaseCoord,
@@ -211,13 +212,41 @@ def _shift_cell_edge(edge, delta):
     return edge.update(min=edge.min() + delta)
 
 
-def _resolve_selection(cm, kwargs, samples=False, relative=False, operation="select"):
-    """Resolve DASCore queries using the existing coordinate selection methods."""
+def _cut_mask(value, name, size, kept):
+    """
+    Return the values of a boolean mask on the samples other selectors kept.
+
+    A mask is as long as its coordinate was before any selection. Anything but a
+    mask is returned as it is.
+    """
+    if not is_array(value) or value.dtype.kind != "b":
+        return value
+    if value.shape != (size,):
+        raise IndexError(
+            f"Boolean mask for coordinate {name!r} has shape {value.shape}, "
+            f"expected {(size,)}."
+        )
+    return value[kept]
+
+
+def _resolve_selection(
+    cm, kwargs, sizes, kept, samples=False, relative=False, operation="select"
+):
+    """
+    Resolve DASCore queries using the existing coordinate selection methods.
+
+    `sizes` are the lengths of the dimensions before any selection, and `kept`
+    the positions along them which earlier queries left.
+    """
     reductions, selected = {}, {}
     for name, value in kwargs.items():
         coord = cm.coord_map[name]
         dims = cm.dim_map[name]
         _ensure_1d_coord(coord, name)
+        if operation == "select" and not samples:
+            dim = dims[0] if dims else None
+            size = sizes.get(dim, len(coord))
+            value = _cut_mask(value, name, size, kept.get(dim, slice(None)))
         new_coord, indexer = getattr(coord, operation)(
             value, relative=relative, samples=samples
         )
@@ -827,9 +856,8 @@ class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
         _indexers=None,
     ):
         """Resolve queries, then apply every selection through one indexing engine."""
-        original_sizes = (
-            dict(zip(self.dims, self.shape)) if _indexers is not None else {}
-        )
+        original_sizes = dict(zip(self.dims, self.shape))
+        _indexers = {} if _indexers is None else _indexers
         if relative or samples:
             self._check_multiple_relative(queries)
         groups = (
@@ -844,18 +872,23 @@ class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
                 indices, selected = group, {}
             else:
                 selected, indices = _resolve_selection(
-                    self, group, samples=samples, relative=relative, operation=operation
+                    self,
+                    group,
+                    original_sizes,
+                    _indexers,
+                    samples=samples,
+                    relative=relative,
+                    operation=operation,
                 )
             indices = {
                 dim: positional_indexer(value, len(self.coord_map[dim]))
                 for dim, value in indices.items()
             }
-            if _indexers is not None:
-                for dim, indexer in indices.items():
-                    previous = _indexers.get(dim, slice(None))
-                    _indexers[dim] = compose_indexers(
-                        original_sizes[dim], previous, indexer
-                    )
+            for dim, indexer in indices.items():
+                previous = _indexers.get(dim, slice(None))
+                _indexers[dim] = compose_indexers(
+                    original_sizes[dim], previous, indexer
+                )
             self, array = self._apply_indexers(indices, array, selected, drop=drop)
         return self, array
 
