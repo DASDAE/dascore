@@ -59,9 +59,17 @@ def _get_amp_envelope(data, axis, window_len, water_level):
     uni = uniform_filter1d(amp, window_len, axis=axis, mode="wrap")
     if water_level is not None:
         # Enforce water level to avoid instability in dividing small numbers
-        uni[uni < water_level * uni.max()] = water_level * uni.max()
+        np.maximum(uni, _water_floor(uni, axis, water_level), out=uni)
     smoothed_amp = amp / uni
     return smoothed_amp
+
+
+def _water_floor(smooth, axis, water_level):
+    """Return the least smoothed amplitude of each trace: a fraction of its peak."""
+    xp = array_namespace(smooth)
+    peak = xp.max(smooth, axis=axis, keepdims=True)
+    # A trace of zeros has no peak; divided by one, it stays zeros.
+    return xp.where(peak == 0, xp.ones_like(peak), water_level * peak)
 
 
 def _check_smooth(fft_coord, smooth_size, water_level):
@@ -107,7 +115,10 @@ class Whiten(PatchProcessor):
         units.
     water_level
         If used, float between 0 and 1 to stabilize frequencies with near
-        zero amplitude. Does nothing if smooth_size is None.
+        zero amplitude: the smoothed amplitudes of each trace are raised to
+        at least this fraction of the largest one in that trace, looking at
+        all frequencies, also those outside a range given in kwargs.
+        Does nothing if smooth_size is None.
         Values between 0.01 and 0.05 usually work well.
     **kwargs
         Used to specify the dimension range in transformed units (e.g, Hz)
@@ -142,7 +153,7 @@ class Whiten(PatchProcessor):
     >>> white_patch = patch.whiten(smooth_size=0.1, distance=None)
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     smooth_size: Any = None
     water_level: Any = None
 
@@ -210,7 +221,7 @@ class Whiten(PatchProcessor):
             amp = xp.abs(data)
             smooth = _wrapped_mean(amp, xp, window, axis)
             if self.water_level is not None:
-                floor = self.water_level * xp.max(smooth)
+                floor = _water_floor(smooth, axis, self.water_level)
                 smooth = xp.where(smooth < floor, floor, smooth)
             phases = phases * (amp / smooth)
         if env is not None:

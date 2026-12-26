@@ -115,4 +115,4 @@ td_patch = dft_white.idft()
 plot_time_and_frequency(td_patch);
 ```
 
-The `water_level` parameter stabilizes frequencies whose amplitudes are near zero.
+The `water_level` parameter stabilizes frequencies whose amplitudes are near zero: it raises the smoothed amplitudes of each trace to at least that fraction of the largest one in the trace.
