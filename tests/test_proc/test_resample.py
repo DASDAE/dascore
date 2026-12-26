@@ -412,6 +412,15 @@ class TestResample:
         out = random_patch.resample(distance=42, samples=True)
         assert len(out.coords.get_array("distance")) == 42
 
+    def test_period_kept_on_long_records(self):
+        """A long record gets the period asked for. See #1853."""
+        step = np.timedelta64(10, "ms")
+        time = dc.to_datetime64("2026-01-01") + np.arange(360_001) * step
+        patch = dc.Patch(np.zeros(time.size), {"time": time}, ("time",))
+        coord = patch.resample(time=0.02).get_coord("time")
+        assert coord.step == np.timedelta64(20, "ms")
+        assert (coord[-1] - time[0]) % coord.step == np.timedelta64(0, "ns")
+
     def test_resample_with_units_hz(self, random_patch):
         """Ensure resample works with units."""
         new1 = random_patch.resample(time=50 * Hz)
