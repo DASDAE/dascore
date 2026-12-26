@@ -49,3 +49,35 @@ template = patch.isel(distance=3).select(time=(0.45, 0.65), relative=True)
 corr = patch.correlate(other=template, lag_dim="time", normalize=True)
 corr.viz.waterfall();
 ```
+
+## Many sources
+
+A call with many sources holds every lag of every pair at once, also when `select` keeps only the short lags afterwards. With many channels and a long record, correlate one source at a time, keep the lags you need, and join the parts:
+
+```{python}
+parts = [
+    patch.correlate(distance=x).select(lag_time=(-0.5, 0.5), copy=True)
+    for x in patch.get_array("distance")
+]
+corr = dc.spool(parts).concatenate(source_distance=None)[0]
+```
+
+This gives the values and coordinates of one call with all the sources. `copy=True` is what frees the memory; without it, each part is a view which keeps every lag. The join warns that the histories differ, since each part's history names its own source.
+
+## Window after window
+
+The result has `lag_time` instead of `time`, so it does not say when the data were recorded. To follow a correlation through time, put the time of each window back with [`append_dims`](`dascore.Patch.append_dims`) and join the results along it, as in [Mapping](../tutorial/large_archives.qmd#mapping):
+
+```{python}
+def correlate_window(window):
+    """Correlate a window, and label the result with the window's start."""
+    corr = window.correlate(distance=0, samples=True)
+    return corr.append_dims(time=[window.get_coord("time").min()])
+
+
+record = dc.get_example_patch("random_das", shape=(4, 6_000), time_step=0.01)
+windows = dc.spool(record).chunk(time=10)
+corr = dc.spool(windows.map(correlate_window)).concatenate(time=None)[0]
+```
+
+The label is the start of the window, not its center as in [`stft`](`dascore.Patch.stft`). The windows must have the same length: `chunk` drops a shorter last one, and one kept with `keep_partial=True` has other lags and stays a patch of its own.

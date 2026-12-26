@@ -234,6 +234,11 @@ class Correlate(PatchProcessor):
     Correlation runs along ``lag_dim``. That dimension
     becomes a lag dimension prefixed with ``lag_``; for example, selecting a
     ``distance`` source transforms ``time`` into ``lag_time``.
+
+    Several sources hold every lag of every pair at once, and the result does
+    not say when the data were recorded. The
+    [correlation recipe](`dascore/docs/recipes/correlate.qmd`) shows how to
+    correlate many sources in less memory, and window after window.
     """
 
     __version__ = "1.3"
