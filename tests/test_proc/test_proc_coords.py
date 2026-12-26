@@ -993,6 +993,14 @@ class TestSelectOnOneDimension:
         with pytest.raises(CoordError, match="share a dimension"):
             patch.select(distance=bounds, a_rating=self.good)
 
+    def test_percentages_on_another_dimension(self, patch):
+        """Two coordinates of time do not matter to a percentage on distance."""
+        time = patch.get_array("time")
+        patch = patch.update_coords(count=("time", np.arange(len(time))))
+        half = {"distance": (50 * percent, None)}
+        out = patch.select(**half, time=(time[10], None), count=(None, 19))
+        assert out.equals(patch.select(**half).select(time=(time[10], time[19])))
+
     @pytest.mark.parametrize("mask", (good[:-1], good[:100], good[None]))
     @pytest.mark.parametrize("others", ({}, {"distance": (0, 99)}))
     def test_mask_of_another_length(self, patch, mask, others):

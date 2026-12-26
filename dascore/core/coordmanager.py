@@ -867,8 +867,8 @@ class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
         """Resolve queries, then apply every selection through one indexing engine."""
         original_sizes = dict(zip(self.dims, self.shape))
         _indexers = {} if _indexers is None else _indexers
-        if relative or samples or any(map(_in_percent, queries.values())):
-            self._check_multiple_relative(queries)
+        own = [x for x, v in queries.items() if relative or samples or _in_percent(v)]
+        self._check_multiple_relative(queries, own)
         groups = (
             [queries]
             if operation == "isel"
@@ -1021,13 +1021,14 @@ class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
                 raise PatchBroadcastError(msg)
         return self.update_coords(**new_coords)
 
-    def _check_multiple_relative(self, kwargs):
+    def _check_multiple_relative(self, kwargs, relative):
         """
-        Relative or sample queries cannot be performed multiple times on
-        the same dimension (since multiple coords can reference the same dim).
+        The relative or sample queries, named by `relative`, must be the only ones
+        on their dimension (since multiple coords can reference the same dim).
         """
-        used_dims = [self.dim_map[x] for x in kwargs if x in self.coord_map]
-        if len(set(used_dims)) < len(used_dims):
+        dims = {x: self.dim_map[x] for x in kwargs if x in self.coord_map}
+        used_dims = list(dims.values())
+        if any(used_dims.count(dims[x]) > 1 for x in relative if x in dims):
             msg = f"Cannot use {kwargs} for query; some coords share a dimension."
             raise CoordError(msg)
 
