@@ -3516,7 +3516,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
           by up to one step against each other. How far each moved is the
           difference of `time_min` before and after. Where that matters, as it
           does for correlation or beamforming, put the samples themselves on one
-          grid first with [`Patch.interpolate`](`dascore.Patch.interpolate`).
+          grid first with [`Patch.interpolate`](`dascore.Patch.interpolate`) and
+          `kind=5`, as its default weakens high frequencies.
         - Patches which are descending, in several segments or without a step
           raise, as do those whose own step differs from the grid's by more than
           `dascore.config.max_shift` steps over the patch; the error names each.
