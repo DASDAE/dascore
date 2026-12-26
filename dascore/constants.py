@@ -271,9 +271,9 @@ Any dimension name can be passed as key, and the values can be:
       `True` indicates values to keep. This form does not support
       `samples=True`.
 
-Several coordinates of one dimension can be used together (not with `samples` or
-`relative`). Each value is read on the coordinates as they were given, and the
-samples that all of them keep remain.
+Several coordinates of one dimension can be used together (not with `samples`,
+`relative` or percentages). Each value is read on the coordinates as they were
+given, and the samples that all of them keep remain.
 """
 
 check_behavior_description = """

@@ -27,7 +27,7 @@ from dascore.exceptions import (
     PatchError,
     UnknownCoordinateError,
 )
-from dascore.units import get_quantity
+from dascore.units import get_quantity, percent
 from dascore.utils.gaps import GapTolerance
 from dascore.utils.misc import suppress_warnings
 from dascore.warnings import DASCoreWarning
@@ -984,6 +984,14 @@ class TestSelectOnOneDimension:
         patch.io.write(path, "dasdae")
         out = dc.spool(path)[0].select(distance=(0, 99), rating=self.good)
         assert np.array_equal(out.data, patch.data[self.near & self.good])
+
+    @pytest.mark.parametrize(
+        "bounds", ((50 * percent, None), slice(None, 50 * percent))
+    )
+    def test_percentages_are_refused(self, patch, bounds):
+        """They are read on what is left of a coordinate, as relative values are."""
+        with pytest.raises(CoordError, match="share a dimension"):
+            patch.select(distance=bounds, a_rating=self.good)
 
     @pytest.mark.parametrize("mask", (good[:-1], good[:100], good[None]))
     @pytest.mark.parametrize("others", ({}, {"distance": (0, 99)}))

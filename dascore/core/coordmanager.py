@@ -80,6 +80,7 @@ from dascore.models import (
     frozen_dict_serializer,
     frozen_dict_validator,
 )
+from dascore.units import percent
 from dascore.utils._display import (
     RichRepr,
     Row,
@@ -227,6 +228,14 @@ def _cut_mask(value, name, size, kept):
             f"expected {(size,)}."
         )
     return value[kept]
+
+
+def _in_percent(value):
+    """Return True if a range has a bound in percent, so relative to its coordinate."""
+    if isinstance(value, slice):
+        value = (value.start, value.stop)
+    bounds = value if isinstance(value, tuple | list) else ()
+    return any(getattr(bound, "units", None) == percent for bound in bounds)
 
 
 def _resolve_selection(
@@ -858,7 +867,7 @@ class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
         """Resolve queries, then apply every selection through one indexing engine."""
         original_sizes = dict(zip(self.dims, self.shape))
         _indexers = {} if _indexers is None else _indexers
-        if relative or samples:
+        if relative or samples or any(map(_in_percent, queries.values())):
             self._check_multiple_relative(queries)
         groups = (
             [queries]
