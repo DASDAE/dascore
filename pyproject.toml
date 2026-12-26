@@ -57,7 +57,9 @@ dependencies = [
      # behavior; dascore is written against those rather than around them.
      "pandas>=3.0",
      "pooch>=1.3",  # retry_if_failed was added in 1.3
-     "pydantic>2.1",
+     # Older ones take `BaseModel.copy` for the default of a field named
+     # `copy`, and dascore can't be imported.
+     "pydantic>=2.12",
      # An inventory is authored as YAML, so reading one is not optional.
      "pyyaml",
      "rich",
