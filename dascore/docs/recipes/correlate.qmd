@@ -80,4 +80,4 @@ windows = dc.spool(record).chunk(time=10)
 corr = dc.spool(windows.map(correlate_window)).concatenate(time=None)[0]
 ```
 
-The label is the start of the window, not its center as in [`stft`](`dascore.Patch.stft`). The windows must have the same length: a shorter one has other lags, and stays a patch of its own.
+The label is the start of the window, not its center as in [`stft`](`dascore.Patch.stft`). The windows must have the same length: `chunk` drops a shorter last one, and one kept with `keep_partial=True` has other lags and stays a patch of its own.
