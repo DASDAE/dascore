@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tracemalloc
 import warnings
 
@@ -26,7 +27,7 @@ from dascore.exceptions import (
     PatchError,
     UnknownCoordinateError,
 )
-from dascore.units import get_quantity
+from dascore.units import get_quantity, percent
 from dascore.utils.gaps import GapTolerance
 from dascore.utils.misc import suppress_warnings
 from dascore.warnings import DASCoreWarning
@@ -935,6 +936,78 @@ class TestSelect:
         time = sub_patch.get_coord("time")
         assert time.step is not None
         assert time.step == orig.step
+
+
+class TestSelectOnOneDimension:
+    """Tests for selecting on several coordinates of one dimension."""
+
+    near = np.arange(300) < 100
+    good = np.arange(300) % 10 >= 5
+
+    @pytest.fixture()
+    def patch(self, random_patch):
+        """A patch with three more coordinates along distance."""
+        rating = np.arange(300) % 10
+        return random_patch.update_coords(
+            a_rating=("distance", rating),  # comes before distance in the alphabet
+            rating=("distance", rating),
+            place=("distance", np.where(self.near, "tunnel", "field")),
+        )
+
+    @pytest.mark.parametrize(
+        "query",
+        (
+            {"distance": (0, 99), "rating": (5, None)},
+            {"distance": near, "rating": (5, None)},
+            {"distance": (0, 99), "rating": good},
+            {"distance": near, "rating": good},
+            {"distance": (0, 99), "a_rating": good},
+            {"distance": near, "a_rating": good},
+            {"place": "tun*", "rating": good},
+            {"distance": near, "place": "tunnel", "rating": good},
+        ),
+    )
+    def test_samples_kept_by_all_remain(self, patch, query):
+        """Each value is read on the patch as given, whatever the names are."""
+        out = patch.select(**query)
+        assert out.equals(patch.select(distance=self.near & self.good))
+        assert np.array_equal(out.data, patch.data[self.near & self.good])
+
+    def test_nothing_left_for_the_mask(self, patch):
+        """A mask after a range that keeps nothing leaves nothing."""
+        out = patch.select(distance=(1_000, None), rating=self.good)
+        assert out.shape == (0, patch.shape[1])
+
+    def test_patch_from_file(self, patch, tmp_path):
+        """A patch whose data are not read yet selects the same samples."""
+        path = tmp_path / "patch.h5"
+        patch.io.write(path, "dasdae")
+        out = dc.spool(path)[0].select(distance=(0, 99), rating=self.good)
+        assert np.array_equal(out.data, patch.data[self.near & self.good])
+
+    @pytest.mark.parametrize(
+        "bounds", ((50 * percent, None), slice(None, 50 * percent))
+    )
+    def test_percentages_are_refused(self, patch, bounds):
+        """They are read on what is left of a coordinate, as relative values are."""
+        with pytest.raises(CoordError, match="share a dimension"):
+            patch.select(distance=bounds, a_rating=self.good)
+
+    def test_percentages_on_another_dimension(self, patch):
+        """Two coordinates of time do not matter to a percentage on distance."""
+        time = patch.get_array("time")
+        patch = patch.update_coords(count=("time", np.arange(len(time))))
+        half = {"distance": (50 * percent, None)}
+        out = patch.select(**half, time=(time[10], None), count=(None, 19))
+        assert out.equals(patch.select(**half).select(time=(time[10], time[19])))
+
+    @pytest.mark.parametrize("mask", (good[:-1], good[:100], good[None]))
+    @pytest.mark.parametrize("others", ({}, {"distance": (0, 99)}))
+    def test_mask_of_another_length(self, patch, mask, others):
+        """The error names the coordinate, the mask's shape and the right one."""
+        match = f"'rating'.*{re.escape(str(mask.shape))}.*{re.escape('(300,)')}"
+        with pytest.raises(IndexError, match=match):
+            patch.select(rating=mask, **others)
 
 
 class TestUnselect:

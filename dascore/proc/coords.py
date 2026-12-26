@@ -786,6 +786,11 @@ class Select(_Query):
     >>> new_time_5 = patch.select(time=time > time[2])
     >>> distance = patch.get_array("distance")
     >>> new_distance_3 = patch.select(distance=distance[1::2])
+    >>>
+    >>> # Two coordinates of one dimension; the samples that both keep remain.
+    >>> quality = distance % 10
+    >>> rated = patch.update_coords(quality=("distance", quality))
+    >>> near_and_good = rated.select(distance=(0, 99), quality=quality >= 5)
 
     Notes
     -----
@@ -1091,10 +1096,8 @@ class Unselect(_Query):
             selected[indexer] = True
             keep[dims[0]] = keep.get(dims[0], True) & ~selected
         # Kept as sample numbers along each dimension rather than as a mask
-        # per coordinate: coordinates sharing a dimension are applied in
-        # separate passes, so the second mask would meet an already trimmed
-        # axis, and a dimension carrying no values of its own takes samples
-        # where it would refuse an array.
+        # per coordinate: a dimension carrying no values of its own takes
+        # samples where it would refuse an array.
         # Typed as the selectors they are: each key is a coordinate name, so
         # the values never land on select's own bool fields.
         trims: dict[str, Any] = {

@@ -54,6 +54,7 @@ import numpy as np
 from pydantic import field_validator, model_validator
 from rich.text import Text
 
+from dascore.compat import is_array
 from dascore.constants import dascore_styles, select_values_description
 from dascore.core.coords import (
     BaseCoord,
@@ -79,6 +80,7 @@ from dascore.models import (
     frozen_dict_serializer,
     frozen_dict_validator,
 )
+from dascore.units import percent
 from dascore.utils._display import (
     RichRepr,
     Row,
@@ -211,13 +213,49 @@ def _shift_cell_edge(edge, delta):
     return edge.update(min=edge.min() + delta)
 
 
-def _resolve_selection(cm, kwargs, samples=False, relative=False, operation="select"):
-    """Resolve DASCore queries using the existing coordinate selection methods."""
+def _cut_mask(value, name, size, kept):
+    """
+    Return the values of a boolean mask on the samples other selectors kept.
+
+    A mask is as long as its coordinate was before any selection. Anything but a
+    mask is returned as it is.
+    """
+    if not is_array(value) or value.dtype.kind != "b":
+        return value
+    if value.shape != (size,):
+        raise IndexError(
+            f"Boolean mask for coordinate {name!r} has shape {value.shape}, "
+            f"expected {(size,)}."
+        )
+    return value[kept]
+
+
+def _in_percent(value):
+    """Return True if a range has a bound in percent, so relative to its coordinate."""
+    if isinstance(value, slice):
+        value = (value.start, value.stop)
+    bounds = value if isinstance(value, tuple | list) else ()
+    return any(getattr(bound, "units", None) == percent for bound in bounds)
+
+
+def _resolve_selection(
+    cm, kwargs, sizes, kept, samples=False, relative=False, operation="select"
+):
+    """
+    Resolve DASCore queries using the existing coordinate selection methods.
+
+    `sizes` are the lengths of the dimensions before any selection, and `kept`
+    the positions along them which earlier queries left.
+    """
     reductions, selected = {}, {}
     for name, value in kwargs.items():
         coord = cm.coord_map[name]
         dims = cm.dim_map[name]
         _ensure_1d_coord(coord, name)
+        if operation == "select" and not samples:
+            dim = dims[0] if dims else None
+            size = sizes.get(dim, len(coord))
+            value = _cut_mask(value, name, size, kept.get(dim, slice(None)))
         new_coord, indexer = getattr(coord, operation)(
             value, relative=relative, samples=samples
         )
@@ -827,11 +865,10 @@ class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
         _indexers=None,
     ):
         """Resolve queries, then apply every selection through one indexing engine."""
-        original_sizes = (
-            dict(zip(self.dims, self.shape)) if _indexers is not None else {}
-        )
-        if relative or samples:
-            self._check_multiple_relative(queries)
+        original_sizes = dict(zip(self.dims, self.shape))
+        _indexers = {} if _indexers is None else _indexers
+        own = [x for x, v in queries.items() if relative or samples or _in_percent(v)]
+        self._check_multiple_relative(queries, own)
         groups = (
             [queries]
             if operation == "isel"
@@ -844,18 +881,23 @@ class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
                 indices, selected = group, {}
             else:
                 selected, indices = _resolve_selection(
-                    self, group, samples=samples, relative=relative, operation=operation
+                    self,
+                    group,
+                    original_sizes,
+                    _indexers,
+                    samples=samples,
+                    relative=relative,
+                    operation=operation,
                 )
             indices = {
                 dim: positional_indexer(value, len(self.coord_map[dim]))
                 for dim, value in indices.items()
             }
-            if _indexers is not None:
-                for dim, indexer in indices.items():
-                    previous = _indexers.get(dim, slice(None))
-                    _indexers[dim] = compose_indexers(
-                        original_sizes[dim], previous, indexer
-                    )
+            for dim, indexer in indices.items():
+                previous = _indexers.get(dim, slice(None))
+                _indexers[dim] = compose_indexers(
+                    original_sizes[dim], previous, indexer
+                )
             self, array = self._apply_indexers(indices, array, selected, drop=drop)
         return self, array
 
@@ -979,13 +1021,14 @@ class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
                 raise PatchBroadcastError(msg)
         return self.update_coords(**new_coords)
 
-    def _check_multiple_relative(self, kwargs):
+    def _check_multiple_relative(self, kwargs, relative):
         """
-        Relative or sample queries cannot be performed multiple times on
-        the same dimension (since multiple coords can reference the same dim).
+        The relative or sample queries, named by `relative`, must be the only ones
+        on their dimension (since multiple coords can reference the same dim).
         """
-        used_dims = [self.dim_map[x] for x in kwargs if x in self.coord_map]
-        if len(set(used_dims)) < len(used_dims):
+        dims = {x: self.dim_map[x] for x in kwargs if x in self.coord_map}
+        used_dims = list(dims.values())
+        if any(used_dims.count(dims[x]) > 1 for x in relative if x in dims):
             msg = f"Cannot use {kwargs} for query; some coords share a dimension."
             raise CoordError(msg)
 
