@@ -288,6 +288,12 @@ class TestTransformBenchmarks:
         patch = example_patch
         patch.envelope(dim="time")
 
+    @pytest.mark.benchmark
+    def test_dispersion_phase_shift(self, example_patch):
+        """A dispersion image of 100 velocities and 360 frequencies."""
+        velocities = np.linspace(150, 1500, 100)
+        example_patch.dispersion_phase_shift(velocities, approx_freq=(5, 50))
+
 
 class TestVisualizationBenchmarks:
     """Benchmarks for patch visualization operations (or str repr)."""
