@@ -21,6 +21,7 @@ from dascore.core import get_coord, get_coord_manager
 from dascore.core.source import ArraySource
 from dascore.io.utils import windows_to_slices
 from dascore.utils.io import BinaryReader, LocalPath, read_exactly
+from dascore.utils.time import to_exact_fraction
 from dascore.warnings import DASCoreWarning
 
 _T = TypeVar("_T", bound="_TraceSummary")
@@ -113,8 +114,10 @@ def _step_ns(sample_rate: float) -> Fraction:
     if sample_rate == 0:
         msg = "MiniSEED sample rate cannot be zero."
         raise ValueError(msg)
-    # MiniSEED negative sample rates encode the sample period in seconds.
-    rate = Fraction(str(sample_rate))
+    # MiniSEED negative sample rates encode the sample period in seconds. A
+    # rate is the simple fraction it was rounded from, as 1/3 Hz is, if any,
+    # else its shortest decimal, as SAC's are.
+    rate = to_exact_fraction(sample_rate) or Fraction(str(sample_rate))
     return ONE_BILLION * (1 / rate if rate > 0 else abs(rate))
 
 

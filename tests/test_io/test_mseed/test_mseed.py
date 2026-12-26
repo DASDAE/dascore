@@ -533,6 +533,20 @@ class TestMiniSeedRead:
         assert time.step_exact == Fraction(1, 3000)
         assert time.coord_range() == np.timedelta64(10 * 10**9 // 3000, "ns")
 
+    @pytest.mark.parametrize(
+        ("version", "rate", "step"),
+        [(3, -3.0, Fraction(3)), (2, 33.3333, Fraction(3, 100))],
+        ids=["period_3s_v3", "third_of_100hz_v2"],
+    )
+    def test_rate_of_simple_fraction(self, tmp_path, version, rate, step):
+        """A rate stored as 1/3 Hz or 100/3 Hz gives an exact step. See #1829."""
+        path = _write_mseed(
+            tmp_path / "a.mseed", format_version=version, sample_rates=[rate] * 3
+        )
+        time = dc.read(path)[0].get_coord("time")
+        assert time.step_exact == step
+        assert len(dc.spool(path).get_contents()) == 1
+
     def test_trim_keeps_grid_and_boundary_sample(self, tmp_path):
         """Trimming at a whole second keeps that sample and the grid's phase."""
         pymseed = pytest.importorskip("pymseed")
