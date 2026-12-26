@@ -52,7 +52,7 @@ class ChunkPlan:
         The requested chunk length (None for merge mode).
     params
         Resolved parameters (group attrs, tolerances, max_shift, overlap,
-        keep_partial, conflict, on_missing_dim) — recorded, not referencing
+        origin, keep_partial, conflict, on_missing_dim) — recorded, not referencing
         config.
     trim_dims
         Dimensions besides `dim` a window plan trims (in `{dim}_min/max`).
@@ -79,6 +79,7 @@ def get_intervals(
     step=None,
     keep_partials=False,
     tail=None,
+    origin=None,
 ):
     """
     Create a range of values with optional overlaps.
@@ -102,6 +103,9 @@ def get_intervals(
     tail
         The gap past ``stop`` to the next sample if not ``step`` (an exact
         fractional grid); it only decides which windows are full.
+    origin
+        The value windows are counted from if not ``start``; the first is the
+        last to start at or before ``start``, full or not.
 
     Returns
     -------
@@ -129,6 +133,8 @@ def get_intervals(
     if length < step:
         msg = "Cant chunk when chunk length is shorter than one sample step."
         raise ChunkError(msg)
+    if origin is not None:
+        start = start - (start - origin) % (length - overlap)
     # A window is full when it ends no later than one step past the last
     # sample, to within the step's float rounding (see #474).
     top = stop + step * _GRID_SNAP_RTOL if isinstance(step, float) else stop

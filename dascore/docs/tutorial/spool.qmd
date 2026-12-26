@@ -123,6 +123,12 @@ bounded = spool.chunk(time=1 * megabytes)
 
 `overlap` accepts the same coordinate-unit, quantity, or data-size forms as the chunk length. `keep_partial=True` retains a shorter final window. Passing `time=None` asks DASCore to merge every contiguous compatible segment.
 
+Windows are counted from the first sample of each contiguous segment. `origin` counts them from a fixed time instead, so that every station, every day and both sides of a gap get the same windows. A number is seconds since 1970.
+
+```{python}
+on_clock = spool.chunk(time=7, origin="2020-01-03T00:00:03")
+```
+
 `chunk` takes lengths only. To request particular absolute windows, pass an `(n, 2)` array to `select` or `cut`. `select` returns each matching source piece separately; `cut` joins the pieces of each window as `chunk` joins patches, so a window crossing files gives one patch, and a gap leaves fragments labelled by the window's row. Rows stay in input order, including overlaps and duplicates, and a window running past the data keeps the samples it holds. Neither loads measurement arrays until a patch is asked for.
 
 ```{python}
