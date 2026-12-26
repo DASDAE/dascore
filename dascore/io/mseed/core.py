@@ -24,6 +24,10 @@ patch = merged.concatenate(seed_id=None)[0]
 vertical = patch.select(channel="HHZ")
 ```
 
+A patch holds each source once. A source a file holds twice over one time, as
+files of overlapping event windows do, comes in several patches, which `chunk`
+merges.
+
 Two separate traces of one source, such as those either side of a gap, have
 the same label.
 
@@ -73,7 +77,7 @@ from .utils import (
     _can_merge_summaries,
     _coalesce_source_traces,
     _detect_format,
-    _group_segments,
+    _get_mseed_groups,
     _header_fields,
     _merge_summaries,
     _metadata_from_summaries,
@@ -109,7 +113,7 @@ def _scan_read_records(resource, pymseed):
     )
     groups = {
         _source_patch_key(group): segments
-        for group, segments in _group_segments(summaries)
+        for group, segments in _get_mseed_groups(summaries)
     }
     return headers, summaries, groups
 

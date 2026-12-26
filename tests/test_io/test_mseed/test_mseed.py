@@ -853,9 +853,8 @@ class TestSeedIds:
         [
             (3, 10.0, [(1, 10), (1, 10)]),
             (0, 20.0, [(1, 10), (1, 10)]),
-            (0, 10.0, [(2, 10)]),
         ],
-        ids=["gap", "rates", "same_start_and_count"],
+        ids=["gap", "rates"],
     )
     def test_two_traces_of_one_source(self, tmp_path, second, rate, shapes):
         """Every trace is kept under its source's label, in one patch or two."""
@@ -880,6 +879,30 @@ class TestSeedIds:
         assert [y for x in patches for y in x.data[:, 0]] == [0, 1]
         # A merge along time neither closes the gap nor drops a trace.
         assert [x.shape for x in dc.spool(patches).chunk(time=None)] == shapes
+
+    def test_source_held_twice(self, tmp_path):
+        """Each recording of a source held twice is a patch. See #1864."""
+        start = 1_704_067_200_000_000_000
+        parts = [
+            _write_mseed(
+                tmp_path / f"{num}.part",
+                source_ids=["FDSN:UU_AR_01_H_H_Z"],
+                starts=[start + second * 1_000_000_000],
+                data_samples=[np.full(10, num, np.int32)],
+            ).read_bytes()
+            for num, second in enumerate((0, 0, 1))
+        ]
+        folder = tmp_path / "files"
+        folder.mkdir()
+        (folder / "a.mseed").write_bytes(parts[0] + parts[1])
+        (folder / "b.mseed").write_bytes(parts[2])
+        patches = list(dc.read(folder / "a.mseed"))
+        assert [x.shape for x in patches] == [(1, 10), (1, 10)]
+        assert [x.data[0, 0] for x in patches] == [0, 1]
+        assert len({x.summary.source_patch_key for x in patches}) == 2
+        # The overlap merges, as others do, and the next file joins it.
+        merged = dc.spool(folder).update(progress=None).chunk(time=None)
+        assert [x.shape for x in merged] == [(1, 20)]
 
     @pytest.mark.parametrize("value", [(1, 3), (1, None), 1, np.array([0, 1])], ids=str)
     def test_numbers_do_not_select(self, mseed_v3_path, value):
