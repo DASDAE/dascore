@@ -142,17 +142,21 @@ class TestDispersion:
         column = out.select(frequency=(49.9, 50.1)).squeeze()
         assert column.get_array("velocity")[np.argmax(column.data)] == 500.0
 
-    def test_negated_distance_images_left_going_wave(self):
-        """Negating distance images a wave travelling toward lower distance."""
+    def test_left_going_wave(self):
+        """The far end as source images a wave travelling toward lower distance."""
         patch = _plane_wave_patch(freq=50.0, velocity=500.0)
-        # The documented recipe, from a gather recorded in feet.
+        # A gather recorded in feet.
         left = patch.update(data=patch.data[::-1]).convert_units(distance="ft")
-        left = left.convert_units(distance="m")
-        dist = left.get_array("distance")
         vels = np.arange(400.0, 600.0, 1.0)
-        out = left.update_coords(distance=-dist).dispersion_phase_shift(vels)
+        far_end = left.get_array("distance").max()
+        out = left.dispersion_phase_shift(vels, source_distance=far_end)
         column = out.select(frequency=(49.9, 50.1)).squeeze()
         assert column.get_array("velocity")[np.argmax(column.data)] == 500.0
+        # Negating the coordinate, in metres, gives the same image.
+        left = left.convert_units(distance="m")
+        negated = left.update_coords(distance=-left.get_array("distance"))
+        same = negated.dispersion_phase_shift(vels)
+        np.testing.assert_allclose(out.data, same.data, atol=1e-12)
 
     def test_coarse_resolution_uses_whole_record(self):
         """A resolution coarser than 1/duration still reads every sample."""
@@ -271,6 +275,18 @@ class TestDispersionOptions:
             expected = patch.select(shot=i, samples=True).squeeze()
             expected = expected.dispersion_phase_shift(self.vels)
             np.testing.assert_allclose(out.data[i], expected.data)
+
+    def test_windows(self):
+        """Windows stacked in one patch give the image of each window."""
+        patch = get_example_patch("random_das", shape=(12, 200), time_step=0.002)
+        windows = patch.window(time=0.1, overlap=0).apply(np.asarray, mode="stack")
+        out = windows.dispersion_phase_shift(self.vels, time_dim="time_offset")
+        assert out.dims == ("time", "velocity", "frequency")
+        assert out.shape[0] == 4
+        for i in range(4):
+            window = patch.select(time=(50 * i, 50 * (i + 1)), samples=True)
+            expected = window.dispersion_phase_shift(self.vels)
+            assert abs(out.data[i] - expected.data).max() < 2e-14
 
     def test_nd_keeps_extra_coords(self, plane_wave):
         """Coordinates along only the extra dimensions survive."""
