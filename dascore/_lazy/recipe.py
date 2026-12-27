@@ -29,7 +29,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from types import MappingProxyType
 
 import numpy as np
@@ -157,6 +157,11 @@ class RecipeTable:
                 base = base.base
         object.__setattr__(self, "axes", MappingProxyType(dict(self.axes)))
 
+    def __reduce__(self):
+        """Pickle what the table is made from; making it freezes the arrays."""
+        *made, _axes, _ids = (getattr(self, x.name) for x in fields(self))
+        return RecipeTable, (*made, dict(self.axes))
+
     def _storage(self) -> list[np.ndarray]:
         """Return every array the table holds."""
         members = self.members
@@ -275,6 +280,10 @@ class Recipe:
         self._row = int(row)
         self._view: _View | None = None
         self._lock: threading.Lock | None = None
+
+    def __reduce__(self):
+        """Pickle this array alone, unread, not all which share its table."""
+        return Recipe, (RecipeTable.from_arrays([self]), 0)
 
     @classmethod
     def from_source(cls, source: ArraySource, base_uri: str = "") -> Recipe:
