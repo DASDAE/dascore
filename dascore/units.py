@@ -8,7 +8,7 @@ import shutil
 import warnings
 from collections.abc import Sequence
 from contextlib import suppress
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from threading import RLock
 from types import EllipsisType
@@ -101,6 +101,8 @@ def get_registry():
             ureg.define("Radian=radians")
             # define strain
             ureg.define("strain=[]=ϵ")
+            # Building without a disk cache keeps root units from before these.
+            ureg._cache.root_units.clear()
             ureg.preprocessors.append(_normalize_temperature)
             # allow multiplication with offset units.
             ureg.autoconvert_offset_to_baseunit = True
@@ -245,7 +247,11 @@ def get_factor_and_unit(
     if quant is None:
         return 1.0, None
     if simplify:
-        quant = quant.to_base_units()
+        base = quant.to_base_units()
+        # a level, as dB, has no factor and stays
+        with suppress(UnitError, DimensionalityError):
+            _get_conversion_factors(1, quant.units, 1, base.units)
+            quant = base
     return quant.magnitude, get_quantity_str(quant.units)
 
 
@@ -278,15 +284,25 @@ def units_match(units1: quantity_like, units2: quantity_like) -> bool:
     return quant1.units == quant2.units and quant1.magnitude == quant2.magnitude
 
 
-@cache
-def _get_conversion_factors(from_quant, to_quant) -> tuple[float, float, float]:
+@lru_cache(maxsize=None, typed=True)
+def _get_conversion_factors(from_mag, from_unit, to_mag, to_unit):
     """Get multiplicative and additive conversion factors."""
-    with _UNIT_LOCK:
+    with _UNIT_LOCK, np.errstate(divide="ignore"):
+        from_quant, to_quant = from_mag * from_unit, to_mag * to_unit
         add_mag = (0 * from_quant).to(0 * to_quant).magnitude
         # need to convert from and to units to deltas for proper conversion.
         from_delta = (1 * from_quant.units) - (from_quant.units * 0)
         to_delta = (1 * to_quant.units) - (to_quant.units * 0)
         mult_mag1 = from_delta.to(to_delta).magnitude
+        # A level (dB) follows a logarithm, which no factor and offset fit.
+        level = (20 * from_quant.units).to(to_quant.units).magnitude
+        if not np.isclose(level, 20 * mult_mag1 + add_mag, atol=0):
+            msg = (
+                f"Cannot convert {get_quantity_str(from_unit)} to "
+                f"{get_quantity_str(to_unit)}: a logarithmic unit converts only "
+                "to one with the same reference."
+            )
+            raise UnitError(msg)
         return mult_mag1 * from_quant.magnitude, add_mag, 1 / to_quant.magnitude
 
 
@@ -346,7 +362,10 @@ def conversion_factors(
     if units_match(from_units, to_units):
         return None
     try:
-        return _get_conversion_factors(from_units, to_units)
+        # by number and unit, as 1000 m equals 1 km but has other factors
+        return _get_conversion_factors(
+            from_units.magnitude, from_units.units, to_units.magnitude, to_units.units
+        )
     except DimensionalityError as e:
         raise UnitError(str(e))
 

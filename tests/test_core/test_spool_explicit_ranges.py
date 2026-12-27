@@ -2,6 +2,7 @@
 
 import pickle
 import threading
+import tracemalloc
 import warnings
 from dataclasses import replace
 from datetime import timedelta
@@ -1585,6 +1586,39 @@ def forms_spool(request, tmp_path_factory):
     path = tmp_path_factory.mktemp("forms")
     dc.examples.spool_to_directory(spool, path=path)
     return dc.spool(path).update(progress=None)
+
+
+class TestWindowMemory:
+    """Performance promises: what planning windows holds in memory at once."""
+
+    t0 = np.datetime64("2020-01-01", "ns")
+
+    def _peak(self, patches, windows):
+        """The most memory planning the windows took, and how many it gave."""
+        len(dc.spool(patches[:1]).select(time=windows[:1]))  # first-use caches
+        spool = dc.spool(patches)
+        spool.get_contents()
+        tracemalloc.start()
+        try:
+            return len(spool.select(time=windows)), tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    def _patch(self, time):
+        """A patch of one channel at these times."""
+        coords = {"time": time, "distance": [0]}
+        data = np.zeros((len(time), 1), "f4")
+        return dc.Patch(data=data, coords=coords, dims=("time", "distance"))
+
+    def test_many_patches_and_windows(self):
+        """Windows meet patches a block of pairs at a time."""
+        second = np.timedelta64(1, "s")
+        starts = self.t0 + np.arange(1_000) * 10 * second
+        patches = [self._patch(x + np.arange(3) * second) for x in starts]
+        windows = np.stack([starts, starts + second], axis=1)
+        count, peak = self._peak(patches, windows)
+        assert count == 1_000
+        assert peak < 25_000_000  # all pairs at once take 28 bytes each
 
 
 class TestWindowForms:

@@ -139,7 +139,7 @@ def normalize_range_forms(value):
 
 def _unit_spellings(value) -> list | None:
     """
-    A unit's forms as given and as attrs store it, or None for no unit.
+    A unit's forms as given and as attrs store it, as globs, or None for no unit.
 
     A unit object is given as its quantity, which an extra attr holding a
     quantity is indexed by. ``?`` and ``[`` are glob syntax no unit uses,
@@ -157,8 +157,8 @@ def _unit_spellings(value) -> list | None:
     if stored is None:
         return None
     if not isinstance(value, str):
-        return [quantity, stored]
-    return [value, stored] if value != stored else [stored]
+        return [quantity, stored.replace("*", "[*]")]
+    return [x.replace("*", "[*]") for x in dict.fromkeys((value, stored))]
 
 
 def _read_unit_selector(name: str, value):
@@ -167,8 +167,8 @@ def _read_unit_selector(name: str, value):
 
     Attrs store ``strain`` as ``ϵ``, so its name, its symbol and a quantity
     select alike. A string keeps its own spelling too, for an extra attr
-    stored as given. The spellings form a list, so they compare exactly
-    rather than as a glob; a value which isn't a unit is left as it is.
+    stored as given. The spellings compare exactly, so ``*`` is escaped in
+    them; a value which isn't a unit is left as it is.
     """
     if not name.endswith("_units"):
         return value

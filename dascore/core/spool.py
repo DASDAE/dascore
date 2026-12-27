@@ -1393,8 +1393,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             [`Spool.cut`](`dascore.Spool.cut`) joins each row's pieces.
             Array ranges do not support ``samples=True`` or
             ``relative=True``. Attribute selectors retain their usual meaning.
-            A text coordinate takes a label, a list or array of labels, a
-            glob, or a compiled pattern, as `Patch.select` does. A patch
+            A text coordinate takes a label, a list, set or array of labels,
+            a glob, or a compiled pattern, as `Patch.select` does. A patch
             holding several labels, none of them selected, may count in the
             spool and load empty.
 
@@ -1796,6 +1796,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             # No row holds it -- a view can drop every row which did --
             # so there is nothing for the index to judge.
             return self._select_channels({name: value})
+        if catalog.number_ranges({name: value}) and catalog.backend.is_text(name):
+            # Text holds no number, so only the inventory can answer.
+            held = self._restrict_to_rows(ids[lacking])
+            return held._select_channels({name: value})
         matched = np.isin(ids, catalog.select(_coords={name: value}).ordered_rows())
         # The trim leaves the rows lacking the coordinate untouched on load.
         trimmed = catalog.trim({name: value}).restrict(matched | lacking, ids=ids)
