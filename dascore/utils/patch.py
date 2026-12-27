@@ -1573,7 +1573,8 @@ def _merge_aligned_coords(cm1, cm2):
     """Merge aligned coordinates removing non coords."""
     assert cm1.dims == cm2.dims, "dimensions are not aligned"
     out = {}
-    for name in set(cm1.coord_map) & set(cm2.coord_map):
+    shared = set(cm1.coord_map) & set(cm2.coord_map)
+    for name in shared:
         coord1 = cm1.coord_map[name]
         coord2 = cm2.coord_map[name]
         dim1, dim2 = cm1.dim_map.get(name), cm2.dim_map.get(name)
@@ -1586,7 +1587,12 @@ def _merge_aligned_coords(cm1, cm2):
             out[name] = (dim1, coord1 if coord2._partial else coord2)
         elif non_count == 2:
             out[name] = (dim1, coord1 if coord1.size > coord2.size else coord2)
-        assert name in out
+    if differ := sorted(shared - set(out)):
+        msg = (
+            f"The patches hold the coordinates {differ} differently. Drop them "
+            "from the second, with drop_coords, to keep the first patch's."
+        )
+        raise PatchCoordinateError(msg)
     return cm1.update(**out)
 
 

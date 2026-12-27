@@ -518,6 +518,20 @@ class TestApplyUfunc:
         assert out_coord_keys == input_coord_keys
         assert set(out.coords.coord_map) == set(random_dft_patch.coords.coord_map)
 
+    def test_coords_held_differently(self):
+        """Other coordinates which differ are named, and so is the way out."""
+        patch = dc.get_example_patch("random_das", shape=(4, 53))
+        first = patch.select(time=(0, 21), samples=True)
+        second = patch.select(time=(21, 42), samples=True)
+        spectra = [x.dft("time", real=True) for x in (first, second)]
+        names = ["_time_unpadded", "time"]
+        with pytest.raises(PatchCoordinateError, match="drop_coords") as err:
+            np.add(*spectra)
+        assert str(names) in str(err.value)
+        out = np.add(spectra[0], spectra[1].drop_coords(*names)).idft()
+        assert np.allclose(out.data, first.data + second.data)
+        assert out.get_coord("time") == first.get_coord("time")
+
     @pytest.mark.parametrize(
         "op, other, expected_units, expected_data",
         [
