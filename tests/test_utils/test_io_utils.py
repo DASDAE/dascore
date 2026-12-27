@@ -1535,6 +1535,13 @@ class TestObsPy:
         assert back.stats.starttime.ns == stream[0].stats.starttime.ns
         assert back.stats.delta == stream[0].stats.delta
 
+    def test_rate_and_interval(self):
+        """Traces made from a rate and from its interval go together."""
+        obspy = pytest.importorskip("obspy")
+        headers = [{"sampling_rate": 50_000}, {"delta": 0.00002}]
+        stream = obspy.Stream([obspy.Trace(np.arange(4.0), x) for x in headers])
+        assert dc.io.obspy_to_patch(stream, dim="network").shape == (2, 4)
+
     @pytest.mark.parametrize("name, value", [("starttime", 1), ("sampling_rate", 50)])
     def test_traces_of_other_times_raise(self, stream_from_patch, name, value):
         """Traces which start apart or have another rate make no patch."""
@@ -1629,11 +1636,12 @@ class TestObsPy:
             assert old.stats.keys() == new.stats.keys()
             assert all(new.stats[x] == old.stats[x] for x in old.stats.keys() - made)
 
-    def test_missing_code_is_blank(self, short_patch):
+    @pytest.mark.parametrize("missing", [None, np.nan])
+    def test_missing_code_is_blank(self, short_patch, missing):
         """A trace without a code has a blank one, as in ObsPy."""
         pytest.importorskip("obspy")
         patch = short_patch.select(distance=(0, 2), samples=True)
-        codes = np.array(["AAA", None], dtype=object)
+        codes = np.array(["AAA", missing], dtype=object)
         patch = patch.update_attrs(station="ZZZ")
         out = patch.update_coords(station=("distance", codes)).io.to_obspy()
         assert [x.stats.station for x in out] == ["AAA", ""]

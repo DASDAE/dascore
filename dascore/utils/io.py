@@ -465,17 +465,16 @@ def patch_to_obspy(patch: PatchType):
     base_stats = _get_time_stats(patch)
     dim_map, get_array = patch.coords.dim_map, patch.coords.get_array
     codes = {x: get_array(x) for x in _SEED_CODES if dim_map.get(x) == (other_dim,)}
+    # Only text is a code: a cable's channel numbers are not.
+    codes = {x: y for x, y in codes.items() if any(isinstance(z, str) for z in y)}
 
     traces = []
     for num, (data, other_val) in enumerate(zip(patch.data, other_vals)):
         stats = patch.attrs.model_dump()
         stats.update(base_stats)
         stats[other_dim] = other_val
-        # Only text is a code: a cable's channel numbers are not. A missing one
-        # is blank, whatever code the attributes hold.
-        for name, values in codes.items():
-            if isinstance(values[num], str) or values[num] is None:
-                stats[name] = str(values[num] or "")
+        for name, values in codes.items():  # a missing one is blank
+            stats[name] = str(values[num]) if isinstance(values[num], str) else ""
         trace = obspy.Trace(data=data, header=stats)
         traces.append(trace)
     return obspy.Stream(traces)
@@ -509,9 +508,7 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
 
     def _check_stream(stream):
         """Run simple checks on stream."""
-        times = {
-            (len(x.data), x.stats.starttime.ns, x.stats.sampling_rate) for x in stream
-        }
+        times = {(len(x.data), x.stats.starttime.ns, x.stats.delta) for x in stream}
         has_dim = all([dim in x.stats for x in stream])
         if not (len(times) == 1 and has_dim):
             msg = (
