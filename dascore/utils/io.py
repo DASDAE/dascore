@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import typing
 from contextlib import contextmanager, suppress
+from fractions import Fraction
 from functools import cache
 from inspect import isfunction, ismethod
 from pathlib import Path
@@ -499,8 +500,6 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
     coordinates along the new dimension where they differ between traces; other
     stats become attributes.
     """
-    # Imported here, as dascore.io imports this module.
-    from dascore.io.utils import step_from_interval  # noqa: PLC0415
 
     def _check_stream(stream):
         """Run simple checks on stream."""
@@ -536,7 +535,9 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
         dim: ((dim,), np.asarray(new_dim)),
         "time": dc.get_coord(
             start=np.datetime64(tr.stats.starttime.ns, "ns"),
-            step=step_from_interval(tr.stats.delta),
+            # The simple fraction the interval was rounded from, or one so near
+            # that it is the interval.
+            step=Fraction(tr.stats.delta).limit_denominator(10**9),
             shape=(len(tr.data),),
         ),
     }

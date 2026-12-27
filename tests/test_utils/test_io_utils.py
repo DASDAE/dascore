@@ -1514,7 +1514,9 @@ class TestObsPy:
         with pytest.raises(PatchConversionError):
             dc.io.obspy_to_patch(st)
 
-    @pytest.mark.parametrize("rate", [10, 1 / (1 / 99.98), 100, 1024])
+    @pytest.mark.parametrize(
+        "rate", [10, 1 / (1 / 99.98), 100, 1024, 200.0003, 44100.1015625]
+    )
     def test_times_there_and_back(self, rate):
         """The times are on the exact grid the stream's rate states."""
         obspy = pytest.importorskip("obspy")
