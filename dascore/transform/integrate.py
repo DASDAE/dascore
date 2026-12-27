@@ -29,7 +29,7 @@ def _quasi_mean(array):
         out = array.view("i8").mean().astype(array.dtype)
     else:
         out = np.mean(array)
-    return np.asarray([out], dtype=array.dtype)
+    return np.asarray([out])
 
 
 def _get_definite_coords(meta, dims):

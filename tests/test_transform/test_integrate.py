@@ -138,6 +138,14 @@ class TestDefiniteIntegration:
         out = wacky_dim_patch.integrate(dim="time", definite=True)
         assert isinstance(out, dc.Patch)
 
+    @pytest.mark.parametrize("count", (4, 5))
+    def test_label_of_whole_numbers(self, count):
+        """The mean of whole-number labels is no whole number. See #1858."""
+        labels = np.arange(count)
+        patch = dc.Patch(np.ones(count), {"channel": labels}, ("channel",))
+        coord = patch.integrate("channel", definite=True).get_coord("channel")
+        assert coord.values.tolist() == [labels.mean()] and coord.dtype == np.float64
+
 
 class TestDataType:
     """An integral is a derivative read backwards, data_type included."""
