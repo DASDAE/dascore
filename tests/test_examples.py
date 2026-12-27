@@ -24,6 +24,7 @@ from dascore.exceptions import (
 from dascore.utils.downloader import fetch, get_fetcher
 from dascore.utils.intervals import normalize_value, value_kind
 from dascore.utils.time import to_float
+from dascore.warnings import DASCoreWarning
 from tests.conftest import _NO_LINK
 
 
@@ -191,7 +192,8 @@ class TestSpoolToDirectory:
             dc.examples.spool_to_directory(spool, tmp_path)
         (path,) = tmp_path.iterdir()
         assert dc.read(path)[0].equals(random_patch)
-        dc.examples.spool_to_directory(dc.spool(random_patch + 2), tmp_path)
+        with pytest.warns(DASCoreWarning, match="Replaced another patch"):
+            dc.examples.spool_to_directory(dc.spool(random_patch + 2), tmp_path)
         (path,) = tmp_path.iterdir()
         assert np.array_equal(dc.read(path)[0].data, random_patch.data + 2)
 

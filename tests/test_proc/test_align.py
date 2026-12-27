@@ -2,6 +2,7 @@
 Tests for alignment functionality.
 """
 
+from fractions import Fraction
 from typing import ClassVar
 
 import numpy as np
@@ -386,6 +387,24 @@ class TestAlignToCoord:
         assert np.isclose(
             reversed_patch.get_coord("time").step, original_time_coord.step
         )
+
+    @pytest.mark.parametrize(
+        "start, step",
+        [
+            (np.datetime64("2024-01-01", "ns"), Fraction(1, 48_000)),
+            (0, Fraction(10_207, 10)),
+            (0.0, 0.3),
+        ],
+    )
+    def test_labels_stay(self, start, step):
+        """A trace that isn't shifted keeps its labels to the bit. See #1945."""
+        x = dc.get_coord(start=start, step=step, shape=900)
+        coords = {"trace": [0, 1, 2], "x": x, "shift": ("trace", [0, -500, 40])}
+        patch = dc.Patch(np.ones((3, 900)), coords, ("trace", "x"))
+        out = patch.align_to_coord(x="shift", samples=True, mode="full")
+        assert np.array_equal(out.get_array("x")[500:-40], x.values)
+        back = out.align_to_coord(x="shift", samples=True, mode="valid", reverse=True)
+        assert back.equals(patch)
 
     def test_align_no_overlap(self, patch_non_overlapping_shifts):
         """Test that a patch with shifts that cause traces to not overlap."""

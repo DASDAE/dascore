@@ -74,7 +74,7 @@ def _strided_diff(order, data, axes, dx_or_spacing, step):
 def _derivative_metadata(meta, dims, step):
     """Return the attrs of a derivative over dims, and the kernel's plan."""
     _refuse_segments(meta, dims, "differentiate")
-    dx_or_spacing, axes = _get_dx_or_spacing_and_axes(meta, dims)
+    dx_or_spacing, axes = _get_dx_or_spacing_and_axes(meta, dims, exact=True)
     if step > 1 and len(axes) > 1:
         msg = "Step in patch.differentiate can only be used along one axis."
         raise ParameterError(msg)
@@ -181,7 +181,7 @@ class Differentiate(_Derivative):
     >>> patch_diff_3 = patch.differentiate(dim="distance", step=3, order=2)
     """
 
-    __version__ = "1.3"
+    __version__ = "1.4"
     dim: Any
     order: Any = 2
     step: Any = 1

@@ -3,10 +3,8 @@ Unified interface for moving window operations with automatic engine selection.
 
 This module provides a generic interface for 1D moving window operations
 that can use either scipy or bottleneck backends, with automatic fallback
-when optional dependencies are missing. Bottleneck trailing windows are shifted
-toward centered-window alignment. Odd non-median bottleneck windows match scipy
-away from edges; even non-median windows keep the requested bottleneck engine for
-performance and may differ from scipy's even-window convention.
+when optional dependencies are missing. Both center the windows alike, and mirror
+the data at the ends.
 """
 
 from __future__ import annotations
@@ -100,43 +98,22 @@ def _requires_scipy_boundary(mode: str, origin: int) -> bool:
     return mode != "reflect" or origin != 0
 
 
-def _apply_bottleneck_median(
-    data: np.ndarray,
-    window: int,
-    axis: int,
-    mode: str = "reflect",
-    cval: float = 0.0,
-    origin: int = 0,
-    min_count: int = 1,
+def _centered_bottleneck(
+    data: np.ndarray, window: int, operation: str, axis: int, **kwargs
 ) -> np.ndarray:
-    """Apply bottleneck median with interior centered-window alignment."""
-    if window % 2 == 0 or _requires_scipy_boundary(mode, origin):
-        return _apply_scipy_operation(
-            data,
-            window,
-            "median",
-            axis,
-            mode=mode,
-            cval=cval,
-            origin=origin,
-            min_count=min_count,
-        )
-
-    func = _get_engine_function("bottleneck", "median")
-    result = func(data, window=window, axis=axis, min_count=min_count)
-    return _shift_bottleneck_result(result, window, axis)
-
-
-def _shift_bottleneck_result(result: np.ndarray, window: int, axis: int) -> np.ndarray:
-    """Shift trailing bottleneck windows to centered window alignment."""
-    shift = window // 2
-    if shift:
-        destination = [slice(None)] * result.ndim
-        source = [slice(None)] * result.ndim
-        destination[axis] = slice(0, -shift)
-        source[axis] = slice(shift, None)
-        result[tuple(destination)] = result[tuple(source)]
-    return result
+    """Apply bottleneck's trailing windows, centered as scipy centers them."""
+    func = _get_engine_function("bottleneck", operation)
+    if data.dtype.kind in "biu":  # bottleneck's running sums can overflow
+        data = data.astype(np.float64)
+    # The samples a window lacks at the ends are mirrored, scipy's "reflect".
+    pad = [(0, 0)] * data.ndim
+    pad[axis] = (window // 2, (window - 1) // 2)
+    padded = np.pad(data, pad, mode="symmetric")
+    result = func(padded, window=window, axis=axis, **kwargs)
+    # The first full window belongs to the first sample.
+    full = [slice(None)] * data.ndim
+    full[axis] = slice(window - 1, None)
+    return result[tuple(full)]
 
 
 def _apply_bottleneck_operation(
@@ -151,19 +128,9 @@ def _apply_bottleneck_operation(
     ddof: int = 0,
 ) -> np.ndarray:
     """Apply bottleneck operation with error handling."""
-    if operation == "median":
-        return _apply_bottleneck_median(
-            data,
-            window,
-            axis,
-            mode=mode,
-            cval=cval,
-            origin=origin,
-            min_count=min_count,
-        )
-
-    func = _get_engine_function("bottleneck", operation)
-    if _requires_scipy_boundary(mode, origin):
+    # Bottleneck takes the mean of the middle two in an even window.
+    even_median = operation == "median" and window % 2 == 0
+    if even_median or _requires_scipy_boundary(mode, origin):
         if OPERATION_REGISTRY[operation]["scipy"] is None:
             msg = (
                 f"Operation '{operation}' cannot use scipy boundary options with "
@@ -183,8 +150,9 @@ def _apply_bottleneck_operation(
         )
 
     extra_kwargs = {"ddof": ddof} if operation == "std" else {}
-    result = func(data, window=window, axis=axis, min_count=min_count, **extra_kwargs)
-    return _shift_bottleneck_result(result, window, axis)
+    return _centered_bottleneck(
+        data, window, operation, axis, min_count=min_count, **extra_kwargs
+    )
 
 
 # Engine function wrappers (defined after functions)
@@ -277,9 +245,6 @@ def moving_window(
     engine : {"auto", "scipy", "bottleneck"}, default "auto"
         Engine to use. "auto" prefers bottleneck and quietly uses scipy when
         bottleneck is not installed; naming an engine which is missing warns.
-        Bottleneck non-median windows keep the bottleneck engine for even
-        windows. These are shifted toward centered alignment but can differ
-        from scipy's even-window convention.
     mode
         Boundary mode. Non-default values use scipy for operations where
         bottleneck cannot preserve scipy boundary semantics.

@@ -14,7 +14,7 @@ from dascore.compat import ndarray
 from dascore.core.coords import get_compatible_values
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
-from dascore.proc.basic import Full
+from dascore.proc.basic import Full, _padded_coord
 from dascore.utils.misc import iterate
 from dascore.utils.time import dtype_time_like
 
@@ -182,11 +182,8 @@ def _get_aligned_coords(patch, dim_name, meta):
     Get the aligned coordinate manager.
     """
     coord = patch.get_coord(dim_name)
-    start_shift, end_shift = meta.start_shift, meta.end_shift
-    new_min = coord.min() + coord.step * start_shift
-    new_coord = coord.update(
-        min=new_min,
-    ).change_length(len(coord) - start_shift + end_shift)
+    # A trace that stays keeps its labels, and the new ones continue them.
+    new_coord = _padded_coord(coord, (-meta.start_shift, meta.end_shift), True)
     return patch.coords.update(**{dim_name: new_coord})
 
 
@@ -325,6 +322,7 @@ class AlignToCoord(PatchProcessor):
     Letters represent data and dashes represent fill values.
     """
 
+    __version__ = "1.1"
     mode: Any = "same"
     samples: Any = False
     reverse: Any = False

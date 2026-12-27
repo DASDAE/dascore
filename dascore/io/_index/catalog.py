@@ -68,6 +68,7 @@ from dascore.io._index.query import (
 )
 from dascore.io._index.schema import SPOOL_LATE_RENAMES
 from dascore.io.core import FiberIO, _resolve_read_spool, _resolve_snap
+from dascore.utils._explicit_ranges import looks_explicit
 from dascore.utils._text_labels import (
     as_labels,
     check_positions,
@@ -88,8 +89,12 @@ from dascore.utils.misc import (
     is_range,
 )
 from dascore.utils.paths import coerce_to_local_path, is_local_path, is_memory_uri
-from dascore.utils.pd import _is_number
-from dascore.utils.time import to_float, to_int, to_timedelta64
+from dascore.utils.pd import (
+    _is_number,
+    requested_selector_names,
+    resolve_selector_namespaces,
+)
+from dascore.utils.time import to_datetime64, to_float, to_int, to_timedelta64
 
 if TYPE_CHECKING:
     from dascore.core.coords import BaseCoord
@@ -147,9 +152,12 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
     query_coords, residual_coords = {}, {}
     for name, value in coords.items():
         kinds = zip(*(meta.named(name)[x] for x in ("value_kind", "is_relative")))
-        durations = [x == "time" and bool(y) for x, y in kinds]
-        if is_range(value) and durations and all(durations):
+        durations = {None if x == "str" else x == "time" and bool(y) for x, y in kinds}
+        if is_range(value) and durations == {True}:
             value = _as_durations(value)
+        elif is_range(value) and durations == {False}:  # dates or numbers
+            for text in (x for x in value if isinstance(x, str)):
+                to_datetime64(text)  # raises where `Patch.select` does
         canonical = _canonical_range(value) if name in numeric else None
         query_coords[name] = value
         residual_coords[name] = value if canonical is None else canonical
@@ -1182,6 +1190,11 @@ class PatchCatalog:
         return getattr(self._backend, "read_only", False)
 
     @property
+    def grows(self) -> bool:
+        """True for a catalog of a folder, which may get patches yet."""
+        return self._syncer is not None or self.read_only
+
+    @property
     def backend(self):
         """
         The index backend, bootstrapping lazily on first use.
@@ -1225,7 +1238,7 @@ class PatchCatalog:
         read-only catalog's backend reopens its file.
         """
         state = dict(self.__dict__)
-        reopens = self._syncer is not None or self.read_only
+        reopens = self.grows
         state["_backend"] = self._backend if self.read_only else None
         # In-memory backends are rebuilt on the other side with FRESH
         # patch ids, so a stored id membership would bind to the wrong
@@ -1539,9 +1552,21 @@ class PatchCatalog:
         predicates. Relative coordinate bounds remain patch-local, while an
         existence-only predicate excludes patches without the coordinate.
         """
+        attrs, coords = self.backend.attr_names(), self.backend.coord_names()
+        names = requested_selector_names(_attrs, _coords, kwargs)
+        if not (attrs or coords or names <= SOURCE_ATTRS or self.grows or len(self)):
+            # no patches, so no name is misspelt; a malformed query still is
+            asked = resolve_selector_namespaces(
+                names, names, _attrs=_attrs, _coords=_coords, kwargs=kwargs
+            )
+            values = [*asked[0].values(), *asked[1].values()]
+            if (samples or relative) and any(looks_explicit(x) for x in values):
+                msg = "Explicit ranges require samples=False and relative=False."
+                raise ParameterError(msg)
+            return self.window(slice(0))
         query = resolve_query(
-            self.backend.attr_names() | SOURCE_ATTRS,
-            self.backend.coord_names(),
+            attrs | SOURCE_ATTRS,
+            coords,
             self._takes_labels,
             _attrs=_attrs,
             _coords=_coords,

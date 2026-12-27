@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -12,7 +13,7 @@ from scipy import signal as sp_signal
 import dascore as dc
 from dascore.compat import random_state
 from dascore.exceptions import CoordError, FilterValueError, ParameterError
-from dascore.units import Hz, m, s
+from dascore.units import Hz, get_quantity, m, s
 from dascore.utils.patch import get_start_stop_step
 from dascore.warnings import DASCoreWarning
 
@@ -141,6 +142,15 @@ class TestInterpolate:
         out = holed_patch.interpolate(time=np.array([70.0, 80.0]))
         assert np.allclose(out.data, [[11 / 41, 21 / 41]])
 
+    @pytest.mark.parametrize("dtype", ("int64", "float64", "m8[ns]"))
+    def test_one_label(self, dtype):
+        """One value is one new label, not a number of labels."""
+        labels = (np.arange(20) * 10).astype(dtype)
+        patch = dc.Patch(np.arange(20.0), {"x": labels}, ("x",))
+        out = patch.interpolate(x=np.array(15).astype(dtype)[()])
+        assert out.data.tolist() == [1.5]
+        assert out.get_array("x") == np.array([15]).astype(dtype)
+
     def test_times_kept_to_the_nanosecond(self):
         """Samples come back at their own labels at 1 MHz. See #1855."""
         noise = np.random.default_rng(0).normal(size=10_000)
@@ -149,6 +159,20 @@ class TestInterpolate:
         patch = dc.Patch(noise, {"time": time}, ("time",))
         out = patch.interpolate(time=time)
         assert np.allclose(out.data, noise)
+
+    @pytest.mark.parametrize("to_time", [dc.to_timedelta64, dc.to_datetime64])
+    @pytest.mark.parametrize("numbers", [np.arange(9) + 0.5, [1, 2, 3], 1.5])
+    def test_numbers_for_times(self, to_time, numbers):
+        """Numbers are seconds, and give what the times they stand for give."""
+        noise = np.random.default_rng(0).normal(size=100)
+        patch = dc.Patch(noise, {"time": to_time(np.arange(100) / 8)}, ("time",))
+        expected = patch.interpolate(time=to_time(np.atleast_1d(numbers)))
+        assert patch.interpolate(time=numbers).equals(expected)
+
+    def test_nan_for_a_time_raises(self, random_patch):
+        """NaN is refused, rather than taken for a time far away."""
+        with pytest.raises(ParameterError, match="NaN"):
+            random_patch.interpolate(time=[1.0, np.nan])
 
     def test_time_centuries_away(self):
         """A time too far to count from the first label still finds its sample."""
@@ -277,6 +301,13 @@ class TestDecimate:
         assert out.coords.dim_map == patch.coords.dim_map
 
 
+def _at_rate(rate, count, sign=1):
+    """Return a ramp along times which hold the exact step of a rate."""
+    start, step = dc.to_datetime64("2026-01-01"), Fraction(sign, rate)
+    time = dc.get_coord(start=start, step=step, shape=(count,))
+    return dc.Patch(np.arange(float(count)), {"time": time}, ("time",))
+
+
 class TestResample:
     """Tests for resampling along a given dimension."""
 
@@ -315,6 +346,13 @@ class TestResample:
         match = "requires a sampling period"
         with pytest.raises(ParameterError, match=match):
             random_patch.resample(time=None)
+
+    @pytest.mark.parametrize("value", [(50, "Hz"), [50, "Hz"], (0.02,)])
+    @pytest.mark.parametrize("dim", ["time", "distance"])
+    def test_pair_raises(self, random_patch, dim, value):
+        """A rate given as a pair is refused, saying how to give one."""
+        with pytest.raises(ParameterError, match=r"eg 50 \* Hz along time"):
+            random_patch.resample(**{dim: value})
 
     def test_downsample_time(self, random_patch):
         """Test decreasing the temporal sampling rate."""
@@ -505,6 +543,167 @@ class TestResample:
         out = falling_sine.resample(time=period)
         assert out.get_coord("time").step == -np.timedelta64(15, "ms")
         assert out.shape == (66,)
+
+    @pytest.mark.parametrize(("kind", "sample"), (("previous", 2), ("next", 1)))
+    def test_sample_beside_falling_labels(self, kind, sample):
+        """The previous sample is the one at the lower label, as in interpolate."""
+        time = np.arange(12.0)[::-1]
+        patch = dc.Patch(time, {"distance": time}, ("distance",))
+        whole = patch.resample(distance=9, samples=True)
+        out = patch.resample(distance=1.4, interp_kind=kind)
+        # The second label, 9.6, lies between 9.67 and 8.33.
+        assert out.data[1] == whole.data[sample]
+
+    @pytest.mark.parametrize(
+        ("count", "step", "period", "samples"),
+        (
+            (300, 0.1, 0.15, 200),
+            (300, 0.7, 0.35, 600),
+            (262_145, 2**-10, 1e-3, 256_000),
+        ),
+    )
+    def test_single_precision_labels(self, count, step, period, samples):
+        """Along float32 labels no sample is lost, nor the period changed."""
+        distance = np.arange(count, dtype="float32") * np.float32(step)
+        patch = dc.Patch(np.ones(count), {"distance": distance}, ("distance",))
+        out = patch.resample(distance=period)
+        assert out.shape == (samples,)
+        assert np.isclose(out.get_coord("distance").step, period, rtol=1e-7, atol=0)
+
+    @pytest.mark.parametrize("sign", (1, -1))
+    @pytest.mark.parametrize(
+        ("rate", "period", "new_rate"),
+        (
+            (1024, 1 / 512, 512),
+            (2000, 1 / 3000, 3000),
+            (51_200, 1 / 102_400, 102_400),
+            # Converted to seconds, this is off 1/60 by the last digit.
+            (120, 0.06 * get_quantity("kHz"), 60),
+        ),
+    )
+    def test_period_between_nanoseconds(self, rate, period, new_rate, sign):
+        """Neither the old step nor the new one is rounded. See #1845."""
+        patch = _at_rate(rate, 2 * rate, sign)
+        coord = patch.resample(time=period).get_coord("time")
+        assert len(coord) == 2 * new_rate
+        assert coord[0] == patch.get_coord("time")[0]
+        assert coord.step_exact == Fraction(sign, new_rate)
+
+    @pytest.mark.parametrize("count", (1, 999))
+    @pytest.mark.parametrize("rate", (7, 1024, 102_400))
+    @pytest.mark.parametrize("kind", (float, np.float32, None))
+    def test_own_period(self, kind, rate, count):
+        """The period the patch has changes nothing, whatever its type."""
+        # Cut, the record starts between two nanoseconds.
+        patch = _at_rate(rate, count + 1).select(time=(1, None), samples=True)
+        coord = patch.get_coord("time")
+        out = patch.resample(time=kind(1 / rate) if kind else coord.step)
+        assert out.get_coord("time") == coord
+        assert np.allclose(out.data, patch.data)
+
+    def test_own_period_of_few_whole_nanoseconds(self):
+        """Ten times cut to nanoseconds don't tell their rate, but keep it."""
+        time = np.arange(10, dtype="int64") * 10**9 // 44_100
+        patch = dc.Patch(np.arange(10.0), {"time": time.astype("M8[ns]")}, ("time",))
+        assert patch.resample(time=1 / 44_100).shape == (10,)
+
+    @pytest.mark.parametrize(
+        ("value", "samples", "step"),
+        ((1 / 30, False, Fraction(1, 30)), (1, True, Fraction(8, 100))),
+    )
+    def test_short_record_states_its_step(self, value, samples, step):
+        """Two labels, or one, are too few to infer the exact step from."""
+        out = _at_rate(100, 8).resample(time=value, samples=samples)
+        assert out.get_coord("time").step_exact == step
+
+    def test_positions_between_nanoseconds(self):
+        """A label 0.3 ns before the second sample takes the first one."""
+        patch = _at_rate(48_000, 144_001)
+        out = patch.resample(time=1 / 24_000, interp_kind="previous")
+        assert out.data[0] == out.data[1]
+
+    @pytest.mark.parametrize(
+        ("start", "step", "period"),
+        (
+            # The samples scipy gives are 2.4987 steps apart, which was cut to a
+            # whole tick; the last step was a whole number before that.
+            (np.datetime64("2026-01-01", "ns"), np.timedelta64(100, "ns"), 2.5e-7),
+            (np.datetime64("2026-01-01", "ms"), np.timedelta64(10, "ms"), 0.025),
+            (0, Fraction(10_207, 10), 2551.75),
+        ),
+        ids=("nanoseconds", "milliseconds", "whole numbers"),
+    )
+    @pytest.mark.parametrize("samples", (False, True))
+    def test_samples_at_their_labels(self, start, step, period, samples):
+        """The labels don't drift from the samples. See #1916."""
+        x = dc.get_coord(start=start, step=step, shape=(997,))
+        phase = 2 * np.pi * np.arange(997) / 100
+        patch = dc.Patch(np.sin(phase), {"x": x}, ("x",))
+        out = patch.resample(x=399 if samples else period, samples=samples)
+        offset, spacing = out.get_array("x") - start, step
+        if not isinstance(step, Fraction):
+            offset, spacing = dc.to_float(offset), dc.to_float(step)
+        expected = np.sin(2 * np.pi * offset / float(spacing) / 100)
+        # Away from the ends, where the record is no whole number of periods.
+        assert np.allclose(out.data[50:-50], expected[50:-50], atol=0.01)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "unit"),
+        (
+            ({"samples": True, "time": 999}, "us"),
+            ({"time": 1 / 1024}, "us"),
+            ({"time": 1e-6 / 2}, "ns"),
+        ),
+    )
+    def test_start_between_microseconds(self, kwargs, unit):
+        """The first label stays, and its unit where that holds the step."""
+        time = dc.get_coord(
+            start=np.datetime64("2026-01-01", "ns"), step=Fraction(1, 128), shape=1000
+        )
+        coord = dc.get_coord(data=time.values.astype("M8[us]"))[1:]
+        patch = dc.Patch(np.arange(999.0), {"time": coord}, ("time",))
+        if unit == "ns":
+            patch = patch.select(time=(0, 3), samples=True)
+        out = patch.resample(**kwargs).get_coord("time")
+        assert out.dtype == f"M8[{unit}]"
+        assert out[0].astype("M8[us]") == coord[0]
+
+    def test_labels_keep_their_unit(self):
+        """Labels in milliseconds stay so where these hold the new step."""
+        time = np.datetime64("2026-01-01", "ms") + np.arange(100) * 10
+        out = dc.Patch(np.ones(100), {"time": time}, ("time",)).resample(time=0.02)
+        assert out.get_array("time").tolist() == time[::2].tolist()
+        assert out.get_coord("time").dtype == time.dtype
+
+    def test_step_spread_over_a_long_record(self):
+        """The step a long merge gives resamples to one int64 can hold."""
+        step = (10**6 + Fraction(1, 2**52)) / 10**9
+        start = dc.to_datetime64("2026-01-01")
+        time = dc.get_coord(start=start, step=step, shape=(1000,))
+        patch = dc.Patch(np.ones(1000), {"time": time}, ("time",))
+        coord = patch.resample(time=999, samples=True).get_coord("time")
+        assert np.isclose(float(coord.step_exact), 1 / 999, rtol=1e-15, atol=0)
+
+    @pytest.mark.parametrize("period", (0.67, 0.999995, 1.0, 1.9))
+    def test_one_sample(self, period):
+        """Where one sample is left, it is at the first label. See #1917."""
+        time = np.arange(1000) / 1000
+        patch = dc.Patch(np.arange(1000.0), {"time": time}, ("time",))
+        out = patch.resample(time=period)
+        assert out.get_array("time").tolist() == [0]
+        assert np.allclose(out.data, 499.5)
+
+    @pytest.mark.parametrize(
+        ("value", "samples"), ((2, False), (3, False), (0, False), (0, True))
+    )
+    @pytest.mark.parametrize("datetimes", (True, False))
+    def test_no_sample_raises(self, value, samples, datetimes):
+        """Neither twice the record nor zero leaves a sample to return."""
+        patch = _at_rate(1000, 1000)
+        if not datetimes:
+            patch = patch.update_coords(time=np.arange(1000) / 1000)
+        with pytest.raises(ParameterError, match=f"'time' to {value}: .* than zero"):
+            patch.resample(time=value, samples=samples)
 
 
 class TestDecimateHoles:

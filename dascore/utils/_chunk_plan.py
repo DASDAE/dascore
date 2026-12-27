@@ -307,6 +307,13 @@ def with_runs(
     return out
 
 
+def _refuse_text(low: pd.Series, name: str, what: str) -> None:
+    """Raise if any of a dimension's envelopes starts with a text label."""
+    if low.dtype.kind == "O" and any(isinstance(x, str) for x in low):
+        msg = f"{what} numbers or times, but the dimension {name!r} holds text."
+        raise ParameterError(msg)
+
+
 def with_labels(df: pd.DataFrame, dim: str, read) -> pd.DataFrame:
     """
     The relation with each row stating no step on ``dim`` holding its labels.
@@ -324,6 +331,7 @@ def with_labels(df: pd.DataFrame, dim: str, read) -> pd.DataFrame:
     stepless = (df[step].isna() & df[lo].notna()).to_numpy() & _structural(df, dim)
     if not stepless.any():
         return df
+    _refuse_text(df.loc[stepless, lo], dim, "Patches are chunked along")
     held, empty = {}, []
     lows, highs = (df[x].astype(object).to_numpy(copy=True) for x in (lo, hi))
     for num in np.flatnonzero(stepless):
@@ -1030,13 +1038,15 @@ def unknown_riders(df: pd.DataFrame, name: str) -> np.ndarray:
     return (out & df[f"{name}_min"].isna() & df[f"{name}_max"].isna()).to_numpy()
 
 
-def _kind_parts(df: pd.DataFrame) -> list[pd.DataFrame]:
+def _kind_parts(df: pd.DataFrame, name="", group=()) -> list[pd.DataFrame]:
     """
     Split rows stating a coordinate in different kinds, each in its own dtype.
 
     A frame holds such a coordinate's envelope, durations beside numbers
     say, as objects, which arithmetic over the whole column refuses or
     misreads. Empty where no coordinate is held as objects of several kinds.
+    Planned along ``name``, a row not stating the coordinate goes with its
+    group's one kind (see `_group_codes`).
     """
     names = get_dim_names_from_columns(df)
     groups = ([f"{x}_{end}" for end in ("min", "max", "step")] for x in names)
@@ -1054,6 +1064,12 @@ def _kind_parts(df: pd.DataFrame) -> list[pd.DataFrame]:
     # a row's kind is that of the first value its envelope states
     families = [df[x].map(_value_family).to_numpy() for x in groups]
     kinds = [x[np.arange(len(x)), (x != "").argmax(axis=1)] for x in families]
+    if name:
+        base = _group_codes(df, name, group).to_numpy()
+        for num, kind in enumerate(kinds):
+            stated = pd.Series(kind).where(kind != "").groupby(base)
+            fills = (kind == "") & (stated.transform("nunique") == 1)
+            kinds[num] = np.where(fills, stated.transform("first"), kind)
     codes, firsts = _alike(kinds)
     parts = []
     for code, first in enumerate(firsts):
@@ -1255,17 +1271,34 @@ def _ensure_patch_row(df: pd.DataFrame) -> pd.DataFrame:
     return df.assign(_patch_row=np.arange(len(df)))
 
 
-def _dim_def_key_columns(df: pd.DataFrame, name: str) -> list[str]:
-    """Return def-key column names for every non-chunked dimension."""
+def _other_dims(df: pd.DataFrame, name: str) -> list[str]:
+    """Return the name of every non-chunked dimension."""
     dim_names: set[str] = set()
     if "dims" in df.columns:
         for dims_str in df["dims"].dropna().unique():
             dim_names.update(str(dims_str).split(","))
     dim_names.discard(name)
-    return [f"_{x}_def_key" for x in sorted(dim_names)]
+    return sorted(dim_names)
 
 
-def _sampling_group(step: pd.Series, tolerance: float) -> pd.Series:
+def _dim_key(df: pd.DataFrame, dim: str) -> pd.Series:
+    """
+    What tells the rows' coordinates of ``dim`` apart, "" where it is no dimension.
+
+    A coordinate of that name is non-dimensional there, which `conflict` polices.
+    """
+    key = df.get(f"_{dim}_def_key", pd.Series(None, index=df.index))
+    key = key.astype(object).where(_structural(df, dim), "")
+    ends = [df[x] for x in (f"{dim}_{y}" for y in ("min", "max", "step")) if x in df]
+    if len(ends) == 3 and (unnamed := key.isna()).any():
+        # a re-planned output states no identity; its envelope says what it
+        # is, which is enough to tell two of them apart
+        envelopes = df.groupby(ends, dropna=False, sort=False).ngroup()
+        key = key.where(~unnamed, envelopes)
+    return key
+
+
+def _sampling_group(step: pd.Series, tolerance: float, base=None) -> pd.Series:
     """
     Label rows whose steps are within relative tolerance (spec 2.3).
 
@@ -1273,28 +1306,26 @@ def _sampling_group(step: pd.Series, tolerance: float) -> pd.Series:
     stable group anchor: a group opens at its smallest magnitude and
     admits members up to ``anchor * (1 + tolerance)``, so a chain of
     individually-close steps can never drift a group's endpoints past
-    the tolerance. Unknown (NaN) steps share one group.
+    the tolerance. Unknown (NaN) steps share one group. Rows of another
+    ``base`` code, if codes are given, are labelled apart.
     """
     col = to_float(step.values)
-    sign = np.sign(col)
-    mag = np.abs(col)
-    # orientation-major, magnitude-minor; NaNs sort to the end of both keys
-    order = np.lexsort((mag, sign))
-    sorted_sign, sorted_mag = sign[order], mag[order]
-    labels = np.zeros(len(col), dtype=np.int64)
-    label, i, n = 0, 0, len(col)
-    while i < n:
-        if np.isnan(sorted_mag[i]):
-            # NaN keys sort last, so everything from here on is unknown
-            j = n
-        else:
-            block_end = np.searchsorted(sorted_sign, sorted_sign[i], side="right")
-            bound = sorted_mag[i] * (1 + tolerance)
-            j = np.searchsorted(sorted_mag[:block_end], bound, side="right")
-            j = max(j, i + 1)
-        labels[order[i:j]] = label
-        label += 1
-        i = j
+    sign, mag = np.nan_to_num(np.sign(col), nan=2), np.abs(col)
+    base = np.zeros(len(col), np.int64) if base is None else base.to_numpy()
+    # base- then orientation-major, magnitude-minor; unknown steps come last
+    order = np.lexsort((mag, sign, base))
+    mag, limit = mag[order], 1 + tolerance
+    opens = np.diff(base[order], prepend=-1) != 0
+    opens |= np.diff(sign[order], prepend=0) != 0
+    starts = np.flatnonzero(opens)
+    ends = np.r_[starts, len(col)][1:]
+    splits = mag[ends - 1] > mag[starts] * limit  # few: the rest are one group
+    for i, end in zip(starts[splits], ends[splits]):
+        while i < end:
+            opens[i] = True
+            i += max(np.searchsorted(mag[i:end], mag[i] * limit, side="right"), 1)
+    labels = np.empty(len(col), dtype=np.int64)
+    labels[order] = np.cumsum(opens) - 1
     return pd.Series(labels, index=step.index)
 
 
@@ -1513,16 +1544,13 @@ def _cell_columns(df, name) -> list[str]:
     """
     Return the structural columns whose values decide a cell.
 
-    The kind attrs decide it too, but through `_kind_codes` rather than
-    their own values, so they are not listed here.
+    The kind attrs and the other dimensions decide it too, but through
+    `_kind_codes` and `_dim_key` rather than their own values, so they are
+    not listed here.
     """
     cols = []
     if "dims" in df.columns:
         cols.append("dims")
-    # Structural identity: def keys of non-chunked *dimensions* only
-    # (spec 2.2). Non-dimensional coordinate conflicts are policed at
-    # assembly per the `conflict` argument, never partitioned on.
-    cols += [x for x in _dim_def_key_columns(df, name) if x in df.columns]
     # The chunked dim's units partition too. Envelopes are native, but
     # _normalize_chunk_units has already re-spelled every compatible
     # unit family to one unit, so partitioning on the string is exactly
@@ -1537,6 +1565,18 @@ def _cell_columns(df, name) -> list[str]:
     return list(dict.fromkeys(cols))
 
 
+def _group_codes(df, name, group_attrs) -> pd.Series:
+    """
+    Number the groups of rows alike in kind and structure (spec 2.1, 2.2).
+
+    A group plans as it would alone, whatever other rows the relation holds.
+    """
+    keys = [_kind_codes(df, [x for x in group_attrs if x in df.columns])]
+    keys += [df[x] for x in _cell_columns(df, name)]
+    keys += [_dim_key(df, x) for x in _other_dims(df, name)]
+    return df.groupby(keys, dropna=False, sort=False).ngroup()
+
+
 def _cell_labels(df, name, group_attrs, sampling_tolerance) -> pd.Series:
     """
     Label the cells a partition's continuity runs live inside (spec 2).
@@ -1548,10 +1588,8 @@ def _cell_labels(df, name, group_attrs, sampling_tolerance) -> pd.Series:
     can never bridge (or fabricate) a gap.
     """
     start, stop, step = get_interval_columns(df, name)
-    kind = _kind_codes(df, [x for x in group_attrs if x in df.columns])
-    keys = [kind, *(df[x] for x in _cell_columns(df, name))]
-    base = df.groupby(keys, dropna=False, sort=False).ngroup()
-    samp = _sampling_group(step, sampling_tolerance)
+    base = _group_codes(df, name, group_attrs)
+    samp = _sampling_group(step, sampling_tolerance, base)
     # A lone sample states no step but fits any; one in a gap of its
     # cell's only sampling joins it, so the gap it sits in is seen. One
     # inside a stated envelope stays apart, where no overlap trims it.
@@ -1848,16 +1886,19 @@ def _cell_seams(sub, name, tolerance, max_shift, cells=None) -> pd.DataFrame:
     narrow = _narrow(sub, name)[order]
     prec = _precision(ticks, seam_step, narrow | narrow[owner], reach, first)
     stepless = np.isnan(own_o)
+
+    def label_past(offset):
+        """Each row's first own label at or past ``first + offset``."""
+        label = _own_label_at(offset, lattice, order, ticks, forward, first, own_o)
+        # the last one, computed, may round to past the one recorded
+        return np.where(np.abs(label - last) < own_o / 2, last, label)
+
     with np.errstate(invalid="ignore"):
         # how far past each row's first label its seam asks it to start
         behind = (reach - first).astype(np.float64)
         threshold = behind + np.nan_to_num((1 - max_shift) * seam_step - prec)
         ahead = threshold <= 0
-        eff = np.where(
-            ahead,
-            first,
-            _own_label_at(threshold, lattice, order, ticks, forward, first, own_o),
-        )
+        eff = np.where(ahead, first, label_past(threshold))
         delta = (eff - reach).astype(np.float64)
         has = (eff <= last) & ~stepless
         by_shift = has & (np.abs(delta - seam_step) <= max_shift * seam_step + prec)
@@ -1871,14 +1912,14 @@ def _cell_seams(sub, name, tolerance, max_shift, cells=None) -> pd.DataFrame:
         joins = by_shift | by_tolerance
         joins[heads] = False
         past = behind + (1 if ticks else prec)
-        beyond = _own_label_at(past, lattice, order, ticks, forward, first, own_o)
+        beyond = label_past(past)
         # labels with no step lose what an earlier row already reached
         next_up = reach + 1 if ticks else np.nextafter(reach, np.inf)
         unstepped = np.where(first > reach, first, next_up)
         fresh = np.where(stepless, unstepped, np.where(first > reach, first, beyond))
     lo = np.where(joins & ~stepless, eff, fresh)
     lo[heads] = first[heads]
-    keep = lo <= last
+    keep = extends & (lo <= last)
     opens = ~joins & keep
     opens[heads] = True
     stretch = np.cumsum(opens) - 1
@@ -2686,8 +2727,12 @@ def _carried_columns(
         # were never policed (their values may not even be hashable),
         # and their carried values are never published.
         rows = active[codes]
-        # "" and null are one missing value, which is a value like any other.
-        known = known_only(sorted_df.loc[rows, policed])
+        # "" and null are one missing value, which is a value like any other;
+        # a blank label is a label.
+        coords = _identified_coords(sorted_df)
+        attrs = [x for x in policed if _coord_owner(x, coords) is None]
+        known = sorted_df.loc[rows, policed]
+        known[attrs] = known_only(known[attrs])
         grouped = known.groupby(codes[rows], sort=True)
         part_index = grouped.size().index.to_numpy()
         nunique = np.zeros((n_parts, len(policed)), dtype=np.intp)
@@ -2716,7 +2761,6 @@ def _carried_columns(
         # loading converts members to them, and "drop" keeps what they share.
         # A coordinate's equal envelopes need not be one coordinate, so it
         # keeps the partition's verdict.
-        coords = _identified_coords(sorted_df)
         opens = np.flatnonzero(np.diff(owner, prepend=-1))
         for index, (col, disputed) in enumerate(zip(policed, conflicted.any(axis=0))):
             values = known[col].astype(object)
@@ -2920,13 +2964,7 @@ def _report_preamble(df, name, group, on_missing_dim):
     group_attrs = _resolve_group_attrs(group, set(df.columns))
     names = _report_dim_columns(df, name, group_attrs)
     df = _prepare_relation(df, name, on_missing_dim, "dimension", "gap reporting")
-    low = df[names[0]]
-    if low.dtype.kind == "O" and any(isinstance(x, str) for x in low):
-        msg = (
-            f"Gaps and coverage are measured between numbers or times, but the "
-            f"dimension {name!r} holds text."
-        )
-        raise ParameterError(msg)
+    _refuse_text(df[names[0]], name, "Gaps and coverage are measured between")
     return df, group_attrs, _gap_carried_columns(df, name, group_attrs), names
 
 
@@ -2934,16 +2972,15 @@ def _gap_carried_columns(df: pd.DataFrame, name: str, group_attrs) -> list[str]:
     """
     Return the cell columns a report shows, in a stable order.
 
-    Def keys are opaque structural identity, so they partition a report
-    without appearing in it; `group_id` tells cells apart instead. The
-    dimension's units are kept: they name what the reported magnitudes
-    are in, and `present_units_columns` makes them public at the spool
-    boundary. The kind attrs are shown by value, which is why they are
-    listed here rather than reached through `_kind_codes`.
+    Other dimensions partition a report without appearing in it;
+    `group_id` tells cells apart instead. The dimension's units are kept:
+    they name what the reported magnitudes are in, and
+    `present_units_columns` makes them public at the spool boundary. The
+    kind attrs are shown by value, which is why they are listed here rather
+    than reached through `_kind_codes`.
     """
-    private = set(_dim_def_key_columns(df, name))
     cols = [x for x in group_attrs if x in df.columns]
-    cols += [x for x in _cell_columns(df, name) if x not in private]
+    cols += _cell_columns(df, name)
     return list(dict.fromkeys(cols))
 
 
@@ -2984,7 +3021,8 @@ def _cell_gaps(df: pd.DataFrame, name: str, group_attrs, tolerance, max_shift):
     """
     min_name, max_name, step_name = _dim_columns(df, name)
     carried = _gap_carried_columns(df, name, group_attrs)
-    parts = [_normalize_chunk_units(x, name) for x in _kind_parts(df)] or [df]
+    parts = _kind_parts(df, name, group_attrs)
+    parts = [_normalize_chunk_units(x, name) for x in parts] or [df]
     cells = (y for x in parts for y in _ordered_cells(x, name, group_attrs, carried))
     for group_id, sub in enumerate(cells):
         tol = _cell_tolerance(tolerance, sub, name)
@@ -3234,6 +3272,7 @@ def build_chunk_plan(
     empty_members = pd.DataFrame(
         columns=["output_id", "_patch_row", min_name, max_name, "_modified"]
     )
+    group_attrs = _resolve_group_attrs(group, set(df.columns))
     params = dict(
         overlap=overlap,
         keep_partial=keep_partial,
@@ -3242,15 +3281,16 @@ def build_chunk_plan(
         fill_value=fill_value,
         conflict=conflict,
         on_missing_dim=on_missing_dim,
-        group=_resolve_group_attrs(group, set(df.columns)),
+        group=group_attrs,
         sampling_group_tolerance=dc.get_config().sampling_group_tolerance,
     )
     if not df.empty:
         df = _prepare_relation(df, name, on_missing_dim)
+        _refuse_text(df[min_name], name, "Patches are chunked along")
     if df.empty:
         outputs = pd.DataFrame(columns=[min_name, max_name, "output_id"])
         return ChunkPlan(outputs, empty_members, name, value, params)
-    if len(parts := _kind_parts(df)) > 1:
+    if len(parts := _kind_parts(df, name, group_attrs)) > 1:
         # each kind plans alone, as a spool of that kind would; one too short
         # for any output is skipped, as a stretch is, unless every kind is
         plans, short = [], []
@@ -3277,8 +3317,8 @@ def build_chunk_plan(
         return stack_plans(plans)
     frame_dtype = df[min_name].dtype
     df = seams = _seams(df, name, params["group"], tolerance, max_shift)
-    if fill_value is None:  # a fill spreads no labels
-        _warn_tolerance_joins(seams, name, tolerance)
+    # a fill spreads no labels
+    warned = fill_value is None and _warn_tolerance_joins(seams, name, tolerance)
     per_partition = _needs_partition_resolution(value, overlap)
     if not per_partition:
         value_c, overlap_c = _coerce_length_overlap(value, overlap, df[min_name].dtype)
@@ -3616,7 +3656,7 @@ def build_chunk_plan(
     opens, owner = np.flatnonzero(begins), np.cumsum(begins) - 1
     steps = _published(ksteps, kadopted)
     # a descending output loads its members from the top down
-    down = np.logical_and.reduceat(to_float(steps[src_rows]) < 0, opens)
+    down = np.logical_and.reduceat(to_float(ksteps[src_rows]) < 0, opens)
     heads = np.where(down, np.r_[opens[1:], len(src_rows)] - 1, opens)
     held = np.flatnonzero(keep_row)[src_rows]
     feeds = (repeats, held[heads], held, owner)
@@ -3735,6 +3775,14 @@ def build_chunk_plan(
         held = (members["output_id"], labels[src_rows], *ends)
         outputs[f"{name}_step"] = _inferred_steps(outputs, name, *held)
     members["shift"] = shift_all[src_rows]
+    if not warned and (moved := members["shift"].max()) > 1:
+        msg = (
+            f"Joining moved labels by up to {moved:.3g} steps; each stretch of "
+            "patches is spread over one grid. Use "
+            "dc.config_context(sampling_group_tolerance=...) to keep patches of "
+            "other rates apart."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=_user_stacklevel())
     outputs = _carry_grids(outputs, members, sorted_df, name)
     # integers counted in ticks go back to the frame's floats
     back = dict.fromkeys([min_name, max_name], frame_dtype)
@@ -3868,20 +3916,7 @@ def build_concat_plan(
     keys: list = [_kind_codes(df, list(names))]
     if "dims" in df.columns:
         keys.append(df["dims"])
-    for dim_key in _dim_def_key_columns(df, name):
-        dim = dim_key[1 : -len("_def_key")]
-        key = df[dim_key] if dim_key in df.columns else pd.Series(None, index=df.index)
-        # a coordinate's identity partitions only the rows it is a dimension
-        # of; elsewhere it is non-dimensional and `conflict` polices it
-        key = key.astype(object).where(_structural(df, dim), "")
-        env_cols = [f"{dim}_{x}" for x in ("min", "max", "step")]
-        if all(x in df.columns for x in env_cols):
-            # a re-planned output states no identity key; its envelope says
-            # what it is, which is enough to tell two of them apart
-            spelled = df[env_cols].itertuples(index=False, name=None)
-            env = pd.Series(["env:" + "|".join(map(str, x)) for x in spelled])
-            key = key.where(key.notna(), env)
-        keys.append(key)
+    keys += [_dim_key(df, x) for x in _other_dims(df, name)]
     # Everything a row states about itself; the dimension's spelling then
     # splits these further, the value-less rows following the stated ones.
     base = df.groupby(keys, dropna=False, sort=False).ngroup()
@@ -4220,7 +4255,9 @@ def _concatenated_steps(sorted_df: pd.DataFrame, codes: np.ndarray, name: str):
     follows |= ~same_output
     contiguous = pd.Series(follows).groupby(codes).all()
     first = by_output.first()
-    return first.where(one_step & contiguous).to_numpy()
+    # equal labels stating a step of zero are not even once there are several
+    even = pd.notna(_directions(first)) | (by_output.size() == 1)
+    return first.where(one_step & contiguous & even).to_numpy()
 
 
 def _sample_lattices(rows: pd.DataFrame, name: str):
@@ -4568,14 +4605,18 @@ def _lattice_span(lattice, low, high):
     return top // num + 1, bottom // num
 
 
-def _warn_tolerance_joins(seams: pd.DataFrame, name: str, tolerance) -> None:
-    """Warn, as v0.1.24 did, where only `tolerance` joins a seam over 1.5 steps."""
+def _warn_tolerance_joins(seams: pd.DataFrame, name: str, tolerance) -> bool:
+    """
+    Warn, as v0.1.24 did, where only `tolerance` joins a seam over 1.5 steps.
+
+    Returns whether it warned.
+    """
     if tolerance is None:
-        return
+        return False
     joined = seams["_by_tolerance"].to_numpy(dtype=bool) & seams["_keep"].to_numpy()
     widths = seams["_seam"].to_numpy(dtype=np.float64)[joined]
     if not (widths > DEFAULT_TOLERANCE + 1e-9).any():
-        return
+        return False
     shown = f"{tolerance.count:g}" if tolerance.count is not None else tolerance.excess
     msg = (
         f"There is a gap in the patch along dimension {name} but a merge "
@@ -4584,6 +4625,7 @@ def _warn_tolerance_joins(seams: pd.DataFrame, name: str, tolerance) -> None:
         "the gap, lengthening their sampling step."
     )
     warnings.warn(msg, UserWarning, stacklevel=_user_stacklevel())
+    return True
 
 
 def _describe_pieces(outputs, members, pieces, rows, src, name, dtype):
@@ -4915,6 +4957,10 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
     operations, never a window at a time; the first dim is the plan's.
     """
     df = _drop_patch_local_empty(_ensure_patch_row(df)).reset_index(drop=True)
+    for x in windows:  # a dim none of the rows holds has no columns
+        ends = [f"{x}_{end}" for end in ("min", "max", "step")]
+        if not {*ends} & {*df}:  # an attr may be named like one
+            df = df.reindex(columns=[*df, *ends])
     for x in list(windows) if len(windows) > 1 else ():  # beside another window
         if (
             df.get(f"{x}_min", pd.Series(dtype=float)).notna() & ~_structural(df, x)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import pickle
 import shutil
+import warnings
 from typing import ClassVar
 
 import h5py
@@ -13,7 +14,7 @@ import pandas as pd
 import pytest
 
 import dascore as dc
-from dascore.compat import random_state
+from dascore.compat import UPath, random_state
 from dascore.config import config_context
 from dascore.core.coords import NumericCoord
 from dascore.exceptions import (
@@ -132,6 +133,113 @@ class TestWriteDASDAE:
         random_patch.io.write(written_dascore_v1_random, "dasdae")
         read_patch = dc.spool(written_dascore_v1_random)[0]
         assert random_patch == read_patch
+
+    def test_replacing_another_patch_warns(self, random_patch, tmp_path):
+        """One warning for a write names the file, the patch and the user's line."""
+        path = tmp_path / "replaced.h5"
+        filtered = random_patch.pass_filter(time=(None, 10))
+        other = random_patch.update_attrs(tag="other")
+        dc.write(dc.spool([random_patch, other]), path, "DASDAE")
+        name = random_patch.get_patch_name()
+        with pytest.warns(DASCoreWarning, match="Replaced another patch") as caught:
+            dc.write(filtered, path, "DASDAE")
+        (found,) = caught
+        assert found.filename == __file__
+        assert name in str(found.message) and str(path) in str(found.message)
+        assert len(dc.spool(path)) == 2
+        # Several are told of once.
+        new = [x.new(data=x.data * 2) for x in (random_patch, other)]
+        with pytest.warns(DASCoreWarning, match="and 1 more") as caught:
+            dc.write(dc.spool(new), path, "DASDAE")
+        assert len(caught) == 1
+        # Raised as an error, the warning keeps the stored patches.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(DASCoreWarning, match="Replaced another patch"):
+                dc.write(random_patch, path, "DASDAE")
+        assert dc.spool(path).select(tag="random")[0].equals(new[0])
+
+    def test_replacing_in_a_remote_file_names_it(self, random_patch):
+        """The warning names the remote file, not the local one it is written by."""
+        path = UPath("memory://dascore/replaced.h5")
+        dc.write(random_patch, path, "DASDAE")
+        with pytest.warns(DASCoreWarning, match=f"in {path}"):
+            dc.write(random_patch * 2, path, "DASDAE")
+
+    def test_replacing_a_patch_without_an_id_warns(self, random_patch, tmp_path):
+        """A stored patch without an id may be another, so it is told of."""
+        path = tmp_path / "no_id.h5"
+        dc.write(random_patch, path, "DASDAE")
+        with h5py.File(path, "a") as h5:
+            (group,) = h5["waveforms"].values()
+            group.attrs.pop("_attrs_data_id", None)
+        with pytest.warns(DASCoreWarning, match="Replaced another patch"):
+            dc.write(random_patch, path, "DASDAE")
+
+    def test_write_without_a_warning(self, random_patch, tmp_path):
+        """Nothing is said of a new patch, nor of one written again."""
+        path = tmp_path / "silent.h5"
+        filtered = random_patch.pass_filter(time=(None, 10))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for spool in (dc.spool([random_patch, filtered]), dc.spool(random_patch)):
+                dc.write(spool, path, "DASDAE")
+            dc.write(dc.read(path)[0], path, "DASDAE")
+            dc.write(random_patch.update_attrs(tag="other"), path, "DASDAE")
+        assert len(dc.spool(path)) == 3
+
+    @pytest.mark.parametrize("backend", ["numpy", "lazy"])
+    @pytest.mark.parametrize("file_version", ["1", "2"])
+    @pytest.mark.parametrize("case", ["first_channel", "sections", "reversed"])
+    def test_written_to_its_own_file(self, tmp_path, case, file_version, backend):
+        """A spool may replace patches of the file its others still load from."""
+        path = tmp_path / "own.h5"
+        patch = dc.get_example_patch("random_das", shape=(3, 200))
+        parts = [patch]
+        if case != "first_channel":
+            above = patch.update_coords(distance_min=3)
+            parts = [above.new(data=above.data + 1), patch]
+        dc.write(dc.spool(parts), path, "DASDAE", file_version=file_version)
+        spool = dc.spool(path).set_backend(backend)
+        if case == "reversed":
+            spool = dc.spool(list(spool)[::-1])
+        else:
+            spool = spool.chunk(distance=1 if case == "first_channel" else 3)
+        expected = {
+            x.get_coord("distance").min(): x.data.copy()
+            for x in dc.spool(path).chunk(distance=len(spool[0].get_array("distance")))
+        }
+        with pytest.warns(DASCoreWarning, match="Replaced another patch"):
+            dc.write(spool, path, "DASDAE", file_version=file_version)
+        found = [(x.get_coord("distance").min(), x.data) for x in dc.spool(path)]
+        for start, data in expected.items():
+            assert sum(x == start and np.array_equal(y, data) for x, y in found) == 1
+
+    def test_failed_write_replaces_nothing(self, random_patch, tmp_path):
+        """A write which fails, also at its end, leaves the file's patches."""
+        path = tmp_path / "failed.h5"
+        random_patch.io.write(path, "DASDAE")
+        new = dc.spool([random_patch * 2, random_patch.update_attrs(tag="new")])
+        with pytest.raises(KeyError, match="typo"):
+            dc.write(new, path, "DASDAE", encoding={"typo": {"zlib": True}})
+        with h5py.File(path) as h5:
+            assert list(h5) == ["waveforms"]
+        (found,) = dc.read(path)
+        assert found.equals(random_patch)
+
+    def test_names_which_are_no_groups(self, random_patch, tmp_path):
+        """An empty name, or one with a slash, leaves the file's patches alone."""
+        pytest.importorskip("zarr")
+        path, store = tmp_path / "kept.h5", tmp_path / "lone.zarr"
+        random_patch.io.write(path, "DASDAE")
+        other = random_patch.update_attrs(tag="other")
+        other.io.write(store, "ZARR")
+        dc.write(dc.spool(store), path, "DASDAE")
+        named = [other.update_attrs(name=x, tag=x) for x in ("", "a/b")]
+        dc.write(dc.spool(named), path, "DASDAE")
+        read = dc.spool(path)
+        assert len(read) == 4
+        assert any(x.equals(random_patch) for x in read)
 
     def test_write_cc_patch(self, written_dascore_correlate):
         """Ensure cross correlated patches can be written and read."""

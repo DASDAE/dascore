@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -150,7 +151,7 @@ class TestStrainRateConversion:
     def test_operation_id(self):
         """Its kernel, differentiate's, keeps single data single: a new id."""
         called = call_operation_id(dc.transform.velocity_to_strain_rate, (2, 4))
-        assert called == "09e1a66a33d024ee408db80d74e07d6d"
+        assert called == "0b215bb15e956b825555ed707c9831aa"
 
 
 class TestStaggeredStrainRateConversion:
@@ -198,6 +199,21 @@ class TestStaggeredStrainRateConversion:
         with pytest.raises(PatchAttributeError, match="velocity"):
             _ = patch_strain_rate_default.velocity_to_strain_rate_edgeless()
 
+    @pytest.mark.parametrize("dtype", ["int8", "uint16", "int16", "int32"])
+    @pytest.mark.parametrize("step_multiple", [1, 2])
+    def test_whole_numbers(self, dtype, step_multiple):
+        """A difference of whole numbers past their type doesn't wrap around."""
+        info = np.iinfo(dtype)
+        data = np.array([[info.min, info.max, info.min, info.min, info.max]], dtype)
+        coords = {"time": [0], "distance": np.arange(5) * 2.0}
+        attrs = {"data_type": "velocity"}
+        patch = dc.Patch(data, coords, ("time", "distance"), attrs)
+        out = patch.velocity_to_strain_rate_edgeless(step_multiple)
+        floats = patch.new(data=data.astype(np.float64))
+        expected = floats.velocity_to_strain_rate_edgeless(step_multiple)
+        assert out.dtype == out.data.dtype == np.float64
+        assert np.array_equal(out.data, expected.data)
+
     def test_update_units(self, patch_strain_rate_default, terra15_das_patch):
         """Ensure units are updated. See issue #144."""
         new_units = get_quantity(patch_strain_rate_default.attrs.data_units)
@@ -228,6 +244,25 @@ class TestStaggeredStrainRateConversion:
         out = patch.velocity_to_strain_rate_edgeless()
         assert out.dtype == np.float32
         np.testing.assert_allclose(out.data, 1e-30, rtol=1e-6)
+
+    def test_single_precision_step(self):
+        """Both functions state the gauge length of a float32 step alike."""
+        distance = np.arange(20, dtype="float32") * np.float32(0.1)
+        attrs = {"data_type": "velocity"}
+        patch = dc.Patch(np.arange(20.0), {"distance": distance}, ("distance",), attrs)
+        for func in ("velocity_to_strain_rate", "velocity_to_strain_rate_edgeless"):
+            assert getattr(patch, func)(step_multiple=10).attrs.gauge_length == 1
+
+    def test_exact_step(self):
+        """Neither function rounds the step along whole numbers. See #1845."""
+        step = Fraction(10_207, 10)
+        distance = dc.get_coord(start=0, step=step, shape=(12,), units="mm")
+        attrs = {"data_type": "velocity"}
+        patch = dc.Patch(np.arange(12.0), {"distance": distance}, ("distance",), attrs)
+        for func in ("velocity_to_strain_rate", "velocity_to_strain_rate_edgeless"):
+            out = getattr(patch, func)(step_multiple=2)
+            assert out.attrs.gauge_length == 2041.4
+            assert np.allclose(out.data, 1 / 1020.7, rtol=1e-12, atol=0)
 
     def test_functions_equal(self, terra15_das_patch):
         """Ensure the functions are equal for even steps."""

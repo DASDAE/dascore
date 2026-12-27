@@ -13,6 +13,7 @@ import dascore as dc
 from dascore.constants import PatchType
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import CoordError, ParameterError, UnitError
+from dascore.proc.basic import _as_float
 from dascore.transform.differentiate import _Derivative, _derivative_metadata
 from dascore.units import convert_units, get_factor_and_unit, get_unit
 from dascore.utils.array_api import (
@@ -22,7 +23,7 @@ from dascore.utils.array_api import (
     array_namespace,
 )
 from dascore.utils.misc import broadcast_for_index
-from dascore.utils.patch import _refuse_segments
+from dascore.utils.patch import _exact_step, _refuse_segments
 
 _UNEVEN_MSG = (
     "Only velocity_to_strain_rate with step_multiple=2 supports an unevenly "
@@ -36,6 +37,11 @@ def _check_step_multiple(step_multiple) -> None:
     if step_multiple <= 0:
         msg = "step_multiple must be positive."
         raise ParameterError(msg)
+
+
+def _channel_step(coord):
+    """Return the exact step of the channels; a float step keeps its type."""
+    return _exact_step(coord) if coord.step_exact else coord.step
 
 
 class VelocityToStrainRate(_Derivative):
@@ -112,7 +118,7 @@ class VelocityToStrainRate(_Derivative):
     `step_multiple` values.
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     step_multiple: Any = 2
     order: Any = 2
 
@@ -133,9 +139,9 @@ class VelocityToStrainRate(_Derivative):
             raise ParameterError(msg)
         attrs, plan = _derivative_metadata(meta, ("distance",), self.step_multiple // 2)
         attrs = attrs.update(data_type="strain_rate")
-        step = meta.get_coord("distance").step
-        if step is not None:
-            gauge_length = step * self.step_multiple
+        coord = meta.get_coord("distance")
+        if coord.step is not None:
+            gauge_length = _channel_step(coord) * self.step_multiple
             return meta.new(attrs=attrs.update(gauge_length=gauge_length)), plan
         if self.step_multiple != 2:
             raise CoordError(_UNEVEN_MSG)
@@ -195,7 +201,7 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
     for more details on step_multiple and order effects.
     """
 
-    __version__ = "1.1"
+    __version__ = "1.3"
     step_multiple: Any = 1
 
     required_dims = ("distance",)
@@ -209,8 +215,7 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
         if meta.get_coord("distance").step is None:
             raise CoordError(_UNEVEN_MSG)
         coord = meta.get_coord("distance", require_evenly_sampled=True)
-        distance_step = coord.step
-        gauge_length = step_multiple * distance_step
+        gauge_length = step_multiple * _channel_step(coord)
         # The two samples, step_multiple apart, which straddle each new one.
         keys = [
             meta.coords.select_indexers(distance=x, samples=True)[1]
@@ -232,7 +237,7 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
 
         new_attrs = meta.attrs.update(
             data_type="strain_rate",
-            gauge_length=distance_step * step_multiple,
+            gauge_length=gauge_length,
             data_units=new_data_units,
         )
         # A difference divided by the gauge length, promoted with it; single
@@ -248,6 +253,7 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
 
     def kernel(self, data, *, ahead, behind, gauge_length):
         """Return the difference of samples step_multiple apart, per gauge."""
+        data = _as_float(data)  # a difference of whole numbers can wrap
         if not _is_single(data.dtype):
             return (data[ahead] - data[behind]) / gauge_length
         out = (data[ahead] - data[behind]) / np.float64(gauge_length)

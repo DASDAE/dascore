@@ -119,6 +119,30 @@ class TestExplicitSelect:
             assert (row["distance_min"], row["distance_max"]) == expected
             assert _ends(patch) == expected
 
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"shot": (100, 200)}, {"shot": np.array([[100, 200]])}, {"tag": "no"}],
+    )
+    def test_emptied_spool(self, kwargs):
+        """Windows on a spool which kept no patch give an empty spool."""
+        coords = {"shot": np.arange(10), "x": np.arange(2)}
+        patch = dc.Patch(np.zeros((10, 2)), coords, ("shot", "x"), {"tag": "yes"})
+        spool = dc.spool(patch)
+        windows = np.array([[1, 2], [4, 6]])
+        for query in ({"shot": windows}, {"shot": windows, "x": windows}):
+            out = spool.select(**kwargs).select(**query)
+            assert len(out) == len(out.get_contents()) == len(list(out)) == 0
+            assert len(out.chunk(shot=2)) == 0
+
+    def test_no_patch_left_with_dimension(self):
+        """Patches lacking the dimension are kept by an open window alone."""
+        patches = [
+            dc.Patch(np.zeros(3), {x: np.arange(3)}, (x,)) for x in ("shot", "x")
+        ]
+        left = dc.spool(patches)[1:]
+        assert len(left.select(shot=[[0, 1]])) == 0
+        assert list(left.select(shot=[[None, None], [0, 1]])) == [patches[1]]
+
     def test_uneven_empty_range_is_omitted(self):
         """A gap inside an uneven envelope has no selected piece."""
         spool = dc.spool(_patch([0.0, 1.0, 3.0, 6.0, 9.0]))

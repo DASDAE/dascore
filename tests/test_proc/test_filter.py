@@ -90,6 +90,32 @@ class TestPassFilterChecks:
         with pytest.raises(FilterValueError, match="possible filter bounds"):
             _ = random_patch.pass_filter(distance=[None, -10])
 
+    @pytest.mark.parametrize("dim, unit", [("time", "Hz"), ("distance", "1/m")])
+    @pytest.mark.parametrize("quantity", [False, True])
+    def test_band_edges(self, random_patch, dim, unit, quantity):
+        """Zero and the Nyquist frequency are no limits; those between are."""
+        patch = random_patch.set_units(time="s", distance="m")
+        unit = dc.get_quantity(unit) if quantity else 1
+        nyquist = 0.5 / dc.to_float(patch.get_coord(dim).step)
+        low, high = nyquist * 0.01, nyquist * 0.99
+        match = f"above 0 and below {nyquist}"
+        for bad in (0, nyquist):
+            for limits in ((bad, None), (None, bad), (bad, bad), (low, bad)):
+                limits = [x if x is None else x * unit for x in limits]
+                with pytest.raises(FilterValueError, match=match):
+                    patch.pass_filter(**{dim: limits})
+        for limits in ((low, ...), (None, high), (low, high)):
+            limits = [x * unit if isinstance(x, float) else x for x in limits]
+            out = patch.pass_filter(**{dim: limits}, corners=1)
+            assert np.isfinite(out.data).all()
+
+    def test_period_at_nyquist(self, random_patch):
+        """A period of two samples is the Nyquist frequency."""
+        patch = random_patch.set_units(time="s")
+        period = 2 * dc.to_float(patch.get_coord("time").step) * dc.get_quantity("s")
+        with pytest.raises(FilterValueError, match="above 0 and below"):
+            patch.pass_filter(time=(period, None))
+
     def test_bad_units_error(self, random_patch):
         """Ensure incompatible units raise an Error."""
         m = dc.units.get_quantity("m")
@@ -501,6 +527,76 @@ class TestWholeNumbers:
         expected = call(patch.new(data=data.astype(np.float64)))
         out = call(patch)
         assert out.dtype == np.float64
+        assert np.array_equal(out.data, expected.data)
+
+    # One dimension, two at once, and an edge value which is no whole number.
+    _smoothers = pytest.mark.parametrize(
+        "call",
+        [
+            lambda p: p.gaussian_filter(time=1.5, samples=True),
+            lambda p: p.gaussian_filter(time=1, distance=2, samples=True),
+            lambda p: p.gaussian_filter(
+                time=1, samples=True, mode="constant", cval=1.5
+            ),
+            lambda p: p.sobel_filter("time"),
+            lambda p: p.sobel_filter("distance", mode="constant", cval=1.5),
+        ],
+        ids=("gauss", "gauss_both", "gauss_cval", "sobel", "sobel_cval"),
+    )
+
+    @staticmethod
+    def _jumps(dtype):
+        """A patch of ones and twos beside a jump across the whole dtype."""
+        data = np.random.default_rng(0).integers(0, 3, (12, 40)).astype(dtype)
+        if np.dtype(dtype).kind in "iu":
+            info = np.iinfo(dtype)
+            data[:6, :20], data[:6, 20:] = info.min, info.max
+        coords = {"distance": np.arange(12), "time": np.arange(40) / 100}
+        return dc.Patch(data, coords, ("distance", "time"))
+
+    @_smoothers
+    @pytest.mark.parametrize(
+        "dtype", ("int8", "int16", "uint16", "int64", ">i4", "bool")
+    )
+    def test_fractions_and_jumps_are_kept(self, call, dtype):
+        """Neither a fraction nor a gradient is cut to the data's dtype."""
+        patch = self._jumps(dtype)
+        expected = call(patch.new(data=patch.data.astype(np.float64)))
+        out = call(patch)
+        assert out.dtype == out.data.dtype == np.float64
+        assert np.array_equal(out.data, expected.data)
+
+    @_smoothers
+    @pytest.mark.parametrize("dtype", ("float32", "float64", "complex64"))
+    def test_floats_keep_their_dtype(self, call, dtype):
+        """Floats and complex data are filtered in the dtype they have."""
+        out = call(self._jumps(dtype))
+        assert out.dtype == out.data.dtype == np.dtype(dtype)
+
+    @_smoothers
+    def test_whole_numbers_in_files_and_windows(self, call, tmp_path):
+        """Patches of a stored spool, and the windows of one, state floats."""
+        patch = self._jumps("int16")
+        patch.io.write(tmp_path / "whole.h5", "dasdae")
+        for piece in dc.spool(tmp_path).update().chunk(time=0.2):
+            expected = call(piece.new(data=piece.data.astype(np.float64)))
+            out = call(piece)
+            assert out.dtype == out.data.dtype == np.float64
+            assert np.array_equal(out.data, expected.data)
+        double = patch.new(data=patch.data.astype(np.float64))
+        out, expected = (call(x.window(time=20, samples=True)) for x in (patch, double))
+        assert out.dtype == out.data.dtype == np.float64
+        assert np.array_equal(out.data, expected.data, equal_nan=True)
+
+    @_smoothers
+    @pytest.mark.parametrize("dtype", ("int16", "float32"))
+    def test_data_which_only_convert_to_an_array(self, call, dtype):
+        """Data which are an array by NumPy's protocol alone are filtered too."""
+        patch = self._jumps(dtype)
+        coord = dc.get_coord(data=patch.data)
+        assert not hasattr(coord, "astype")
+        out, expected = call(patch.new(data=coord)), call(patch)
+        assert out.dtype == out.data.dtype == expected.dtype
         assert np.array_equal(out.data, expected.data)
 
 

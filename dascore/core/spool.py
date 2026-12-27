@@ -113,7 +113,6 @@ from dascore.units import Quantity
 from dascore.utils._chunk_plan import (
     _SOURCE_COLUMNS,
     _drop_emptied,
-    _drop_patch_local_empty,
     _ensure_patch_row,
     _kind_codes,
     _narrow,
@@ -1357,7 +1356,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Can be used to specify dimension ranges, or glob matches on
         string attributes, read as SQLite's GLOB reads them. Bare keyword
         names resolve against attributes first, then coordinates; unknown
-        names raise. ``source_path`` selects like a string attribute,
+        names raise, unless the spool was made without patches; a folder's
+        raises still, as it may get some.
+        ``source_path`` selects like a string attribute,
         matched against the ``source_path`` column of ``get_contents()``
         (relative to the directory for a directory spool, normalised for
         other spools); check that column for the exact spelling.
@@ -1391,6 +1392,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             independently in input order, each row's pieces in the spool's
             order, so overlaps and duplicates return separate pieces;
             [`Spool.cut`](`dascore.Spool.cut`) joins each row's pieces.
+            For many windows of a merged spool, `cut` is the fast way (it says
+            how windows are given): `select` puts the merge together anew for
+            each window it loads.
             Array ranges do not support ``samples=True`` or
             ``relative=True``. Attribute selectors retain their usual meaning.
             A text coordinate takes a label, a list, set or array of labels,
@@ -1709,6 +1713,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         backend = self._catalog.backend
         known_attrs = set(backend.attr_names()) | SOURCE_ATTRS
         known_coords = set(backend.coord_names())
+        nameless = known_attrs == SOURCE_ATTRS and not known_coords
+        if nameless and not (len(self) or self._catalog.grows):
+            # no patches, so any name may be one
+            known_attrs, known_coords = known_attrs | requested, set(requested)
         channels: dict = {}
         selectable: set = set()
         if self._inventory is not None:
@@ -2814,7 +2822,6 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             collapse_working_df,
             with_untrimmed_origins,
         )
-        from dascore.utils._cut_coords import with_cut_coords  # noqa: PLC0415
 
         resolver = self._catalog.resolver
         same_dim = isinstance(resolver, PlanResolver) and resolver.dim == dim
@@ -2833,19 +2840,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 # catalogs find their members' runs by
                 base = base.assign(_index_row=base["_patch_row"])
             base = with_untrimmed_origins(base, dim, self._catalog)
-        base = _ensure_patch_row(base)
-        working = base.drop(columns=list(self._drop_columns), errors="ignore")
-        # the index holds only the ends of a coordinate with no step, so a
-        # plan needing its labels reads them
-        key = "_index_row" if "_index_row" in working.columns else "_patch_row"
-        files, held = {}, {}
-        read = self._label_reader(key, files, held)
-        # a member a selection emptied holds nothing to plan
-        selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
-        working = _drop_emptied(working, selected, read)
-        if dim is not None:  # patches group by what they load, not by their sources
-            args = (dim, self._catalog, key, held, files)
-            base, working = with_cut_coords(base.loc[working.index], working, *args)
+        base, working, read, held, files = self._rows_as_loaded(base, dim)
         for name in (dim, *cut_dims) if dim is not None else ():
             working = self._with_runs(
                 working, name, read, modified=True, whole=not cut, exact=exact
@@ -2855,6 +2850,33 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         _warn_read({name for _, name in held}, files)
         base = base[base["_patch_row"].isin(working["_patch_row"])]
         return base.reset_index(drop=True), working.reset_index(drop=True)
+
+    def _rows_as_loaded(self, base, dim: str | None, placed: str | None = None):
+        """
+        Source and planning rows with what a selection cut as patches load it.
+
+        Also returns what read their labels, and the names and files it read,
+        as `_warn_read` takes them. No file is read to tell which rows are left
+        without a label of ``placed``: `_with_runs` tells it from the index.
+        """
+        from dascore.utils._cut_coords import with_cut_coords  # noqa: PLC0415
+
+        base = _ensure_patch_row(base)
+        working = base.drop(columns=list(self._drop_columns), errors="ignore")
+        # the index holds only the ends of a coordinate with no step, so a
+        # plan needing its labels reads them
+        key = "_index_row" if "_index_row" in working.columns else "_patch_row"
+        files, held = {}, {}
+        read = self._label_reader(key, files, held)
+        # a member a selection emptied holds nothing to plan
+        selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
+        working = _drop_emptied(
+            working, selected, lambda row, x: None if x == placed else read(row, x)
+        )
+        if dim is not None:  # patches group by what they load, not by their sources
+            args = (dim, self._catalog, key, held, files)
+            base, working = with_cut_coords(base.loc[working.index], working, *args)
+        return base, working, read, held, files
 
     def _with_runs(
         self, df, dim: str, read=None, modified=False, whole=False, exact=False
@@ -3028,22 +3050,21 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
     def _report_relation(self, dim: str) -> pd.DataFrame:
         """
-        Return the relation a gap report on ``dim`` reads: the rows presented.
+        Return the runs a gap report on ``dim`` reads, of the rows presented.
 
         Unlike [`_plan_frames`](`dascore.core.spool.Spool._plan_frames`)
         a plan-backed spool is never collapsed to its members. Chunk
         collapses because re-planning a dimension replaces the plan; a
         report describes the patches the spool actually holds, so it
         reads the plan's outputs. The catalog has already replayed residual
-        selections into those envelopes, and the coordinates they cut off
-        ``dim`` are stated as chunk states them.
+        selections into those envelopes; the rows state the rest of what
+        they cut as chunk's do.
         """
-        from dascore.utils._cut_coords import with_cut_coords  # noqa: PLC0415
-
-        base = _ensure_patch_row(self._df.reset_index(drop=True))
-        working = base.drop(columns=list(self._drop_columns), errors="ignore")
-        working = _drop_patch_local_empty(working)
-        return with_cut_coords(working, working, dim, self._catalog)[1]
+        base = self._df.reset_index(drop=True)
+        _, working, read, held, files = self._rows_as_loaded(base, dim, dim)
+        out = self._with_runs(working, dim, read)
+        _warn_read({name for _, name in held}, files)
+        return out
 
     def get_gaps(
         self,
@@ -3140,7 +3161,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert late.get_gaps(tolerance=1.5).empty
         """
         out = build_gap_frame(
-            self._with_runs(self._report_relation(dim), dim),
+            self._report_relation(dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3223,7 +3244,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert (random_spool().get_coverage()["coverage"] == 1).all()
         """
         out = build_coverage_frame(
-            self._with_runs(self._report_relation(dim), dim),
+            self._report_relation(dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3344,7 +3365,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         are cut: it starts at the stretch's first label, and its step is
         the roundest one its patches state which keeps every patch's first
         and last label within `max_shift` of its numbered position, or
-        else the stretch's span spread evenly over its samples. So every
+        else the stretch's span spread evenly over its samples, with a
+        warning where that moves a label by more than one step. So every
         output is one evenly sampled run, and chunk outputs rejoin exactly,
         except from a stretch holding a patch with no step, which keeps
         its labels as recorded. So does a stretch needing a fractional step
@@ -3353,6 +3375,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         the ends of a coordinate with no step, so planning windows over it,
         or any chunk once a selection cuts it, reads its labels from each
         source, with a warning.
+
+        The index holds no `history`, so a patch joined from several files of
+        a directory usually has none. `dc.spool(list(spool)).chunk(time=None)`
+        loads the patches first and keeps it.
 
         Data-size chunks measure only the data array and round sample counts down.
         Mixed dtypes are sized after promotion.
@@ -3572,32 +3598,44 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         resolver, residuals = self._catalog.resolver, self._catalog.residuals
         kwargs = dict(reverse=reverse, **kwargs)
         dims = rows["dims"].fillna("").astype(str).str.split(",")
+        riders = {x[1:-5]: rows[x] for x in rows if x[:1] == "_" and x[-5:] == "_dims"}
         snapped: dict[int, dict] = {}
         for dim in coords or sorted({x for row in dims for x in row if x}):
-            self._check_dimension(rows, dim)
+            has = self._check_dimension(rows, dims, dim)
+            has &= rows[f"{dim}_min"].notna()  # one without labels stays
             # only labels change, and a descending grid, which a snap sorts,
             # unless a step or a reversal is asked for
-            steps = rows[f"{dim}_step"]
+            steps = rows.loc[has, f"{dim}_step"].infer_objects()
             moves = steps.isna() | (to_float(steps.to_numpy()) < 0) | reverse
             moves |= step is not None
-            for index in np.flatnonzero(dims.map(lambda x, d=dim: d in x) & moves):
+            ways = pd.Series(np.sign(to_float(steps.to_numpy())), steps.index)
+            ways = ways.fillna(rows.get(f"_{dim}_direction", np.nan))
+            turns = ways != (-1 if reverse else 1)
+            for index in steps.index[moves]:
                 row = rows.iloc[index].to_dict()
                 # a selection on another coordinate needs that one to replay
                 whole = any(set(x) - {dim} for x, _, _ in residuals)
+                # what lies along the dimension alone turns round with it
+                on = [x for x, y in riders.items() if turns[index] and y[index] == dim]
+                whole |= bool(set(on) - {dim})
                 manager = _source_manager(resolver, row, files, None if whole else dim)
                 manager = _select_manager(manager, residuals)
                 with suppress_warnings(UserWarning):  # warned as patches load
                     manager = manager.snap(dim, **kwargs)[0]
-                snapped.setdefault(int(index), {})[dim] = manager.coord_map[dim]
+                held = manager.coord_map
+                turned = {x: held[x] for x in on if x in held and len(held[x])}
+                snapped.setdefault(int(index), {}).update(turned, **{dim: held[dim]})
         catalog = self._materialize_lossy(snapped=snapped, snap=(coords, kwargs))
         return self._new_from_catalog(catalog)
 
     @staticmethod
-    def _check_dimension(rows: pd.DataFrame, dim: str) -> None:
-        """Raise if no patch of a relation has the dimension."""
-        if f"{dim}_step" not in rows:
+    def _check_dimension(rows: pd.DataFrame, dims: pd.Series, dim: str) -> pd.Series:
+        """Which rows have the dimension; raise if no patch of a relation has."""
+        has = dims.map(lambda x: dim in x).astype(bool)
+        if f"{dim}_step" not in rows or (len(rows) and not has.any()):
             msg = f"Coordinate {dim!r} is not a dimension of this spool."
             raise CoordError(msg)
+        return has
 
     def _row_coords(self) -> tuple:
         """The rows, their dims, and what reads one's coordinate as it loads."""
@@ -3625,6 +3663,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             else:
                 read = None if rides else dim
                 manager = _source_manager(catalog.resolver, row, files, read)
+            if manager is None or dim not in manager.coord_map:
+                raise CoordError(f"spool[{index}] has no known {dim!r} labels.")
             return _select_manager(manager, residuals).coord_map[dim]
 
         return rows, dims, coord_of
@@ -3634,7 +3674,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         from dascore.utils.patch_assembly import on_stretch_grid  # noqa: PLC0415
 
         rows, dims, coord_of = self._row_coords()
-        self._check_dimension(rows, dim)
+        self._check_dimension(rows, dims.str.split(","), dim)
         kind = _kind_codes(rows, _resolve_group_attrs(None, rows.columns))
         coords, kinds, names = {}, {}, {}
         for index, row in enumerate(rows.to_dict("records")):

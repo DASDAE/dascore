@@ -190,6 +190,19 @@ class TestLoads:
         (out,) = parts.chunk(time=None)
         assert out.shape == (1, 8) and out.get_array("name").tolist() == ["A.HHZ"]
 
+    @pytest.mark.parametrize("again", [{"channel": "HH*"}, {"station": "B"}], ids=str)
+    def test_plan_between(self, again):
+        """Patches of other traces stay apart after another selection of a plan."""
+        patches = [_traces("A.HHE", "B.HHE"), _traces("A.HHZ", "B.HHZ")]
+        spool = dc.spool([x.set_dims(x="name") for x in patches])
+        plan = spool.select(station="B").chunk(time=None)
+        out = plan.select(**again)
+        loaded = dc.spool(list(out))
+        assert _held(out.chunk(time=2)) == _held(loaded.chunk(time=2)) != []
+        window = np.array([[1, 2]])
+        assert _held(out.cut(time=window)) == _held(loaded.cut(time=window)) != []
+        assert len(out.get_coverage("time")) == 2
+
     def test_views(self, spool):
         """Plans and windows of a spool are cut by their labels too."""
         with suppress_warnings(DASCoreWarning):
@@ -237,6 +250,45 @@ class TestOneChannelFiles:
         """Samples count from the whole patch, which no label cuts."""
         out = dc.spool(patches).select(channel="HHZ").select(x=(0, 1), samples=True)
         assert [x.shape for x in out] == [(1, 4)] * 4
+
+
+class TestFilesOfOneStation:
+    """Patches of one station join, shared with another station or not."""
+
+    @pytest.fixture(params=["memory", "directory"])
+    def make(self, request, tmp_path):
+        """A maker of the view of station A, with patches starting at some times."""
+
+        def make(**starts):
+            """Patches of A alone, or of A and B, from the times of each kind."""
+            names = {"alone": ["A.HHE", "A.HHZ"], "shared": ["A.HHE", "A.HHZ", "B.HHZ"]}
+            patches = [_traces(*names[k], t0=t) for k, v in starts.items() for t in v]
+            patches = [x.set_dims(x="name") for x in patches]
+            path = tmp_path / "files"
+            memory = request.param == "memory"
+            return dc.spool(patches) if memory else _write(patches, path)
+
+        return make
+
+    @pytest.mark.parametrize("query", [dict(station="A"), dict(name="A.*")])
+    def test_reports(self, make, query):
+        """Gaps and coverage are those of what chunk joins (#1922)."""
+        spool = make(alone=(0, 8, 24), shared=(4, 16)).select(**query)
+        with suppress_warnings(DASCoreWarning):
+            gaps, (cover,) = spool.get_gaps(), spool.get_coverage().to_dict("records")
+            merged = spool.chunk(time=None)
+        ends = [[11, 16], [19, 24]]
+        assert gaps[["time_min", "time_max"]].values.tolist() == ends
+        assert (cover["time_min"], cover["time_max"]) == (0, 27)
+        assert [x.shape for x in merged] == [(2, 12), (2, 4), (2, 4)]
+
+    def test_unread(self, tmp_path):
+        """Reports open no file where the index tells what is left."""
+        spool = _write([_traces("A.HHE", "B.HHZ")], tmp_path / "files")
+        (tmp_path / "files" / "0.h5").unlink()
+        for view in (spool, spool.select(time=(1, 2))):
+            assert view.get_gaps().empty
+            assert len(view.get_coverage()) == 1
 
 
 class TestCutPatches:

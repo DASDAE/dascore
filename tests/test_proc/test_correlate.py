@@ -1,6 +1,7 @@
 """Tests for correlate patch processing function."""
 
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -220,6 +221,24 @@ class TestCorrelateInternal:
         assert isinstance(out1, dc.Patch)
         out2 = patch.correlate(distance=np.array([1, 2]) * m)
         assert isinstance(out2, dc.Patch)
+
+    @pytest.mark.parametrize("order", [1, -1])
+    def test_every_source(self, order):
+        """None takes every trace as a source, by label or by position."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        patch = patch.update_coords(distance=np.arange(4)[::order] * 2.0)
+        by_label = patch.correlate(distance=None)
+        by_position = patch.correlate(distance=None, samples=True)
+        assert np.array_equal(by_position.data, by_label.data)
+        assert by_label.get_array("source_distance").tolist() == [0, 2, 4, 6][::order]
+        assert by_position.get_array("source_distance").tolist() == [0, 1, 2, 3]
+
+    def test_one_sample_along_lags(self):
+        """Along a dimension of one sample the only lag, zero, has the products."""
+        patch = dc.get_example_patch("random_das", shape=(1, 50))
+        out = patch.correlate(time=0, samples=True, lag_dim="distance")
+        assert out.get_array("lag_distance").tolist() == [0]
+        assert np.allclose(out.data[..., 0], patch.data * patch.data[0, 0])
 
     def test_lag_removed(self, corr_patch):
         """Ensure the removed lag parameter is rejected."""
@@ -638,6 +657,30 @@ class TestCorrelateOther:
         swapped = other.correlate(other=record)
         lags = to_float(swapped.get_array("lag_time"))
         assert np.isclose(lags[np.argmax(swapped.data)], -offset * self.step)
+
+    @pytest.mark.parametrize(
+        "start, step",
+        [
+            (np.datetime64("2024-01-01", "ns"), Fraction(1, 48_000)),
+            (0, Fraction(10_207, 10)),
+            (0.0, 0.1),
+        ],
+    )
+    @pytest.mark.parametrize("sizes", [(15, 15), (900, 900), (900, 300), (300, 900)])
+    def test_lags_count_from_zero(self, start, step, sizes):
+        """Each lag is so many exact steps from the zero one. See #1945."""
+        coords = [dc.get_coord(start=start, step=step, shape=size) for size in sizes]
+        # one click in each, at the same sample, so that the peak is at lag zero
+        clicks = (np.arange(size) == 7 for size in sizes)
+        patch, other = (
+            dc.Patch(click * 1.0, {"x": x}, ("x",))
+            for click, x in zip(clicks, coords, strict=True)
+        )
+        out = patch.correlate(other=other)
+        lags, zero = to_float(out.get_array("lag_x")), np.argmax(out.data)
+        assert lags[zero] == 0
+        steps = np.arange(len(lags)) - zero
+        assert np.allclose(lags / float(step), steps, rtol=0, atol=1e-4)
 
     @pytest.mark.parametrize("scale", [1e-6, 3.0, 1e6])
     def test_normalized_template_peaks_at_one(self, scale):

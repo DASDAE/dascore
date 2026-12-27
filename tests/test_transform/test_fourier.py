@@ -503,6 +503,26 @@ class TestInverseDiscreteFourierTransform:
         with pytest.raises(NotImplementedError):
             sin_patch.idft("time")
 
+    def test_name_already_taken(self):
+        """Neither way makes a second dimension of one name. See #1850."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        windows = patch.stft(time=10, samples=True)
+        with pytest.raises(ParameterError, match=r"become time.*already\. Use istft"):
+            windows.idft()
+        spectrum = patch.dft("time").update_coords(time=("distance", np.arange(4)))
+        with pytest.raises(ParameterError, match=r"become time.*already\. Rename"):
+            spectrum.idft()
+        with pytest.raises(ParameterError, match=r"time would become ft_time.*Rename"):
+            windows.dft("time")
+        out = windows.rename_coords(ft_time="frequency").dft("time")
+        assert out.dims == ("distance", "frequency", "ft_time")
+        labelled = patch.update_coords(ft_time=("distance", np.arange(4)))
+        for taken in (labelled.dft, windows.dft):
+            with pytest.raises(ParameterError, match="time would become ft_time"):
+                taken(None)
+        # The label left by picking one frequency is along no dimension.
+        assert windows.isel(ft_time=1).dft("time").dims == ("distance", "ft_time")
+
     def test_partial_inverse(self, fft_sin_patch_all, sin_patch):
         """Ensure inverse works on only a single axis."""
         # since we only reverse time it should be the same as forward distance.
@@ -599,11 +619,43 @@ class TestInverseDiscreteFourierTransform:
         out = fft_sin_patch_time.idft("time")
         assert out.attrs.data_type == sin_patch.attrs.data_type
 
+    @pytest.mark.parametrize("dims", [("time", "distance"), ("distance", "time")])
+    def test_data_type_restored_by_the_last(self, sin_patch, dims):
+        """Dimensions transformed in turn restore the data_type too. See #1851."""
+        first, second = dims
+        for patch in (sin_patch.dft(dims), sin_patch.dft(first).dft(second)):
+            assert patch.idft().attrs.data_type == "strain_rate"
+            part = patch.idft(second)
+            assert part.attrs.data_type == "fourier_transform"
+            assert part.idft(first).attrs.data_type == "strain_rate"
+        # What was a spectrum of another kind before stays one.
+        patch = sin_patch.dft(first, output="AS")
+        back = patch.dft(second).idft(second)
+        assert back.attrs.data_type == patch.attrs.data_type
+
+    @pytest.mark.parametrize(
+        "dim, source", [("time", "distance"), ("distance", "ft_distance")]
+    )
+    def test_data_type_set_since_stays(self, sin_patch, dim, source):
+        """Correlated spectra, inverted, are a correlation and no strain rate."""
+        out = sin_patch.dft(dim).correlate(**{source: 0}, samples=True).idft()
+        assert out.attrs.data_type == "correlation"
+
     def test_dft_output_attr_removed_after_idft(self, fft_sin_patch_time):
         """Ensure inverse DFT removes private DFT output metadata."""
         out = fft_sin_patch_time.idft("time")
 
         assert "_dft_output" not in out.attrs
+
+    @pytest.mark.parametrize("windows", [False, True])
+    def test_partial_inverse_leaves_a_spectrum(self, windows):
+        """What is still transformed goes on being read as a spectrum."""
+        patch = dc.get_example_patch("random_das", shape=(4, 20))
+        patch = patch.new(data=patch.data + 0j)
+        patch = patch.stft(time=6, samples=True) if windows else patch.dft("time")
+        back = patch.dft("distance").idft("distance")
+        centroid, expected = back.spectral_centroid(), patch.spectral_centroid()
+        assert np.allclose(centroid.data, expected.data)
 
     @pytest.mark.parametrize("output", ["AS", "PS", "PSD"])
     def test_non_fft_output_cannot_be_inverted(self, sin_patch, output):
@@ -722,6 +774,37 @@ class TestInverseDiscreteFourierTransform:
         assert not diff, "attr keys shouldn't change"
         # Test no extra coords
         assert set(sin_patch.coords.coord_map) == set(idft.coords.coord_map)
+
+
+class TestCombinedSpectra:
+    """Spectra combined by an operator keep how they were made."""
+
+    @pytest.fixture(scope="class")
+    def shots(self, random_patch):
+        """Two patches that differ in an attribute."""
+        patch = random_patch.update_attrs(data_type="velocity", shot=1)
+        return patch, patch.update_attrs(shot=2)
+
+    @pytest.mark.parametrize("real", [True, False])
+    def test_sum_is_inverted(self, shots, real):
+        """The sum of two spectra gives the sum of the patches back."""
+        first, second = (x.dft("time", real=real) for x in shots)
+        out = (first + second).idft()
+        assert out.attrs.data_type == "velocity"
+        assert np.allclose(out.data, 2 * shots[0].data)
+
+    def test_power_is_refused(self, shots):
+        """The sum of two power spectra has no phase to invert."""
+        first, second = (x.dft("time", output="PS") for x in shots)
+        with pytest.raises(ValueError, match="Only dft"):
+            (first + second).idft()
+
+    def test_unequal_notes_are_dropped(self, shots):
+        """Where the two were made differently, nothing is said of either."""
+        out = shots[0].dft("time") + shots[1].update_attrs(data_type="").dft("time")
+        back = out.idft()
+        assert np.allclose(back.data, 2 * shots[0].data)
+        assert not [x for x in back.attrs.model_dump() if "dft" in x]
 
 
 class TestSTFT:
@@ -1134,6 +1217,14 @@ class TestInverseSTFT:
         msg = "Inverse stft not possible"
         with pytest.raises(PatchError, match=msg):
             chirp_stft_detrend_patch.istft()
+
+    @pytest.mark.parametrize("size, nfft", [(4, 5), (5, None)])
+    def test_real_spectra(self, size, nfft):
+        """Magnitudes come back as the same numbers held as complex. See #1852."""
+        patch = dc.get_example_patch("random_das", shape=(2, 30))
+        magnitudes = patch.stft(time=size, samples=True, nfft=nfft).abs()
+        held = magnitudes.new(data=magnitudes.data.astype(np.complex128))
+        assert np.allclose(magnitudes.istft().data, held.istft().data)
 
 
 class TestInverseSTFTAssociatedCoords:

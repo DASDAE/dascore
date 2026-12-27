@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from functools import lru_cache
 from itertools import groupby
+from math import ceil
 from struct import unpack
 from typing import Any, Literal, TypeVar
 
@@ -51,8 +52,6 @@ _SAMPLE_TYPE_DTYPE_MAP = {
     "d": "float64",
     "t": "S1",
 }
-_SEED_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-_SEED_CHARS_WITH_SPACE = _SEED_CHARS + b" "
 
 
 @dataclass(frozen=True)
@@ -96,6 +95,8 @@ class _TraceSummary(_SourceTrace):
     sample_type: str
     encoding: str
     publication_version: int
+    # The unit a version 2 header states its start in; 0 for version 3.
+    precision_ns: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True, order=True)
@@ -122,10 +123,15 @@ def _step_ns(sample_rate: float) -> Fraction:
     # rate is the simple fraction it was rounded from, as 1/3 Hz is, if any,
     # else its shortest decimal, as SAC's are.
     rate = to_exact_fraction(sample_rate) or Fraction(str(sample_rate))
-    return ONE_BILLION * (1 / rate if rate > 0 else abs(rate))
+    step = ONE_BILLION * (1 / rate if rate > 0 else abs(rate))
+    # Of many decimals the closest step is taken which a grid can count in 64
+    # bits over a billion samples, and an index can store.
+    return step.limit_denominator(min(ONE_BILLION, 2**62 // ceil(step)))
 
 
-def _continues(expected_start_ns: int, start_ns: int, sample_rate: float) -> bool:
+def _continues(
+    expected_start_ns: int, start_ns: int, sample_rate: float, precision_ns: int = 0
+) -> bool:
     """
     Whether a record starting at start_ns continues a trace.
 
@@ -133,9 +139,16 @@ def _continues(expected_start_ns: int, start_ns: int, sample_rate: float) -> boo
     start time is the writer's rounding of a fractional time and may differ
     from the expected start by one nanosecond either way (1009 samples at
     1024 Hz end at .5 ns). On a whole-nanosecond grid a nanosecond is a gap.
+
+    Headers of a coarser precision round this start and the trace's own, which
+    may put them off by that precision in all. More is a gap, and so is as much
+    as one missing or repeated sample can leave after the same rounding.
     """
-    tolerance = 0 if _step_ns(sample_rate).denominator == 1 else 1
-    return abs(expected_start_ns - start_ns) <= tolerance
+    step, off = _step_ns(sample_rate), abs(expected_start_ns - start_ns)
+    if off <= (0 if step.denominator == 1 else 1):
+        return True
+    # The expected start is rounded, so a nanosecond is kept from the step.
+    return off <= precision_ns and off < step - precision_ns - 1
 
 
 def _duration_ns(sample_rate: float, sample_count: int = 1) -> int:
@@ -183,6 +196,10 @@ def _header_fields(record, pymseed) -> dict[str, Any]:
         pymseed, str(record.sourceid)
     )
     dtype = _record_dtype(record)
+    precision_ns = 0
+    if record.formatversion == 2:
+        # Only blockette 1001, which has the timing quality, adds microseconds.
+        precision_ns = 1_000 if '"Quality"' in (record.extra or "") else 100_000
     return dict(
         source_id=str(record.sourceid),
         network=network,
@@ -202,6 +219,7 @@ def _header_fields(record, pymseed) -> dict[str, Any]:
         ),
         encoding=str(record.encoding),
         publication_version=int(getattr(record, "pubversion", 0) or 0),
+        precision_ns=precision_ns,
     )
 
 
@@ -231,10 +249,13 @@ def _coalesce_source_traces(
 
 def _can_merge_summaries(pending: _TraceSummary, summary: _TraceSummary) -> bool:
     """Whether two headers belong to the same contiguous source segment."""
+    precision_ns = max(pending.precision_ns, summary.precision_ns)
     return (
         pending.sample_rate == summary.sample_rate
         and pending.format_version == summary.format_version
-        and _continues(pending.next_start_ns, summary.start_ns, pending.sample_rate)
+        and _continues(
+            pending.next_start_ns, summary.start_ns, pending.sample_rate, precision_ns
+        )
         and pending.dtype == summary.dtype
         and pending.encoding == summary.encoding
     )
@@ -439,12 +460,6 @@ def _metadata_from_groups(groups: dict[str, list]) -> list[dc.PatchMeta]:
     return [_metadata_from_segments(key, rows) for key, rows in groups.items()]
 
 
-def _is_seed_code(value: bytes, *, allow_space: bool = True) -> bool:
-    """Return True if bytes are plausible SEED code bytes."""
-    allowed = _SEED_CHARS_WITH_SPACE if allow_space else _SEED_CHARS
-    return bool(value.strip()) and all(char in allowed for char in value)
-
-
 def _detect_mseed_v2_header(header: bytes) -> bool:
     """Return True if a fixed MiniSEED 2 header looks valid."""
     if len(header) < 48:
@@ -455,13 +470,8 @@ def _detect_mseed_v2_header(header: bytes) -> bool:
         return False
     if header[7] not in (0, 32):
         return False
-    if not _is_seed_code(header[8:13]):
-        return False
-    channel = header[15:18].rstrip(b" ")
-    if channel and not _is_seed_code(channel, allow_space=False):
-        return False
-    if not _is_seed_code(header[18:20]):
-        return False
+    # Codes may be blank or of any characters, so they tell nothing. The numbers
+    # do: no two characters of text give a day of a year.
     # The numbers are big-endian or, as some writers store them, little-endian.
     return any(_v2_numbers_valid(header, order) for order in "><")
 

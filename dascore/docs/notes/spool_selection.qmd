@@ -6,7 +6,7 @@ title: Spool Selection
 
 ## Names
 
-A bare name like `select(station=...)` is looked up as an attribute first, then as a coordinate. Unknown names raise immediately rather than being ignored.
+A bare name like `select(station=...)` is looked up as an attribute first, then as a coordinate. Unknown names raise immediately rather than being ignored. Only a spool made without patches, `dc.spool([])`, takes any name, as it knows none, and gives an empty spool; so does one that windows such as `[[0, 1], [2, 3]]` emptied. One that any other selection emptied still knows its names, and that of an empty folder raises, as it may get some.
 
 To be explicit, use `_attrs` or `_coords`, in either of two forms:
 

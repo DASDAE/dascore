@@ -1125,6 +1125,81 @@ class TestSelect:
             assert np.array_equal(lag, lag_expected)
 
 
+class TestSelectFromEmptySpool:
+    """A spool without patches knows no names, so any may select from it."""
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"distance": (0, 10)},
+            {"tag": "a*"},
+            {"_coords": {"distance": (0, 10)}},
+            {"_coords": {"distance": [[0, 1], [4, 6]]}},
+            {"_attrs": {"tag": "a"}},
+            {"distance": (0, 10), "samples": True},
+            {"distance": (0, 10), "relative": True},
+            {"distance": [[0, 1], [4, 6]]},
+        ],
+    )
+    def test_any_name(self, kwargs):
+        """The selection is an empty spool, which selects again."""
+        out = dc.spool([]).select(**kwargs)
+        assert len(out) == len(out.select(**kwargs)) == 0
+        with pytest.raises(InvalidSpoolError, match="root spool"):
+            out.update()  # as for any selection
+
+    @pytest.mark.parametrize("read_only", [True, False])
+    def test_folder_without_files(self, tmp_path, read_only, random_patch):
+        """A folder may yet get files, so a name it lacks raises until then."""
+        spool = dc.spool(tmp_path).update()
+        if read_only:
+            spool = dc.spool(index=tmp_path / ".dascore_index.sqlite3")
+        for method in (spool.select, spool.unselect):
+            with pytest.raises(InvalidSpoolQueryError, match="neither an attribute"):
+                method(tag="random")
+        random_patch.io.write(tmp_path / "patch.h5", "dasdae")
+        assert len(dc.spool(tmp_path).update().select(tag="random")) == 1
+
+    @pytest.mark.parametrize("counted", [True, False])
+    def test_emptied_by_windows(self, random_spool, counted):
+        """Windows which keep nothing leave a spool which selects by any name."""
+        out = random_spool.select(distance=[[-20, -10]])
+        assert not (counted and len(out))  # counting plans the windows
+        assert len(out.select(distance=(0, 10))) == 0
+
+    @pytest.mark.parametrize("counted", [True, False])
+    def test_malformed_query_raises(self, random_spool, counted):
+        """What no spool accepts is refused here too, counted before or not."""
+        emptied = random_spool.select(distance=[[-20, -10]])
+        assert not (counted and len(emptied))
+        for spool in (dc.spool([]), emptied):
+            with pytest.raises(InvalidSpoolQueryError, match="both _attrs and _coords"):
+                len(spool.select(_attrs={"x": 1}, _coords={"x": (0, 1)}))
+            with pytest.raises(ParameterError, match="require samples=False"):
+                spool.select(distance=[[0, 1]], samples=True)
+            with pytest.raises(ParameterError, match="needs something to remove"):
+                spool.unselect(tag=None)
+
+    def test_patch_without_names(self):
+        """A spool may know no names and hold a patch, which it keeps."""
+        flag, other = np.array([True, False]), np.arange(2)
+        patches = [
+            dc.Patch(np.zeros(2), {name: values}, (name,))
+            for name, values in {"distance": other, "flag": flag}.items()
+        ]
+        spool = dc.spool(patches)[1:].select(distance=[[None, None]])
+        assert len(spool) == len(spool.select(source_path="*")) == 1
+        for method in (spool.select, spool.unselect):
+            with pytest.raises(InvalidSpoolQueryError, match="neither an attribute"):
+                len(method(tga="a"))
+
+    def test_emptied_spool_checks_names(self, random_spool):
+        """A spool a selection emptied knows its names, so a wrong one raises."""
+        emptied = random_spool.select(tag="not_a_tag")
+        with pytest.raises(InvalidSpoolQueryError, match="neither an attribute"):
+            emptied.select(distnce=(0, 10))
+
+
 class TestSelectSourcePath:
     """Tests for selecting on the stored source path."""
 
@@ -1609,6 +1684,205 @@ class TestUnknownRiders:
                         depth.min(),
                         depth.max(),
                     )
+
+
+@pytest.mark.wasm_skip
+class TestContentsStateWhatLoads:
+    """The contents state of each coordinate and attribute what the patch holds."""
+
+    @staticmethod
+    def line(x, dims=("x",), **along_x):
+        """A patch along x, with more coordinates along it."""
+        coords = {"x": np.asarray(x, dtype=float), "y": np.arange(2.0)}
+        coords |= {name: ("x", np.asarray(y)) for name, y in along_x.items()}
+        coords = {x: y for x, y in coords.items() if x in (*dims, *along_x)}
+        shape = [len(coords[x]) for x in dims]
+        return dc.Patch(np.zeros(shape), coords=coords, dims=dims)
+
+    @staticmethod
+    def section(start, depth=(0, 1, 2.5, 3), **attrs):
+        """Ten seconds of four channels, with a depth along distance."""
+        time = dc.to_datetime64(np.arange(start, start + 10))
+        coords = {"time": time, "distance": np.arange(4.0)}
+        coords["depth"] = ("distance", np.array(depth, dtype=float))
+        return dc.Patch(np.zeros((10, 4)), coords, ("time", "distance"), attrs)
+
+    @pytest.fixture(params=["memory", "directory"])
+    def spool_of(self, request, tmp_path):
+        """Return a function putting patches in memory or in files into a spool."""
+
+        def spool(*patches):
+            if request.param == "memory":
+                return dc.spool(patches)
+            for num, patch in enumerate(patches):
+                dc.write(patch, tmp_path / f"{num}.h5", "DASDAE")
+            return dc.spool(tmp_path).update()
+
+        return spool
+
+    @staticmethod
+    def assert_stated(spool, *names):
+        """Assert each row states the ends and step of ``names`` its patch holds."""
+        contents = spool.get_contents()
+        assert len(contents) == len(spool)
+        for (_, row), patch in zip(contents.iterrows(), spool, strict=True):
+            for name in names:
+                coord = patch.get_coord(name)
+                held = [coord.min(), coord.max(), coord.step]
+                stated = [row[f"{name}_{x}"] for x in ("min", "max", "step")]
+                for one, two in zip(stated, held, strict=True):
+                    assert one == two or (pd.isnull(one) and pd.isnull(two))
+
+    @pytest.mark.parametrize(
+        "derive",
+        [
+            lambda x: x.chunk(time=None),
+            lambda x: x.chunk(time=3),
+            lambda x: x.concatenate(time=None),
+            lambda x: x.cut(time=[[2, 14]]),
+            lambda x: x.chunk(time=None).chunk(distance=2),
+        ],
+    )
+    def test_shared_duration_attr(self, spool_of, derive):
+        """A plan's outputs state an attribute which is a duration."""
+        span = np.timedelta64(1500, "ms")
+        spool = spool_of(self.section(0, span=span), self.section(10, span=span))
+        out = derive(spool)
+        assert {x.attrs.span for x in out} == {span}
+        assert (out.get_contents()["span"] == span).all()
+        assert len(out.select(span=span)) == len(out)
+        assert not len(out.select(span=(np.timedelta64(2, "s"), None)))
+
+    def test_differing_duration_attr(self, spool_of):
+        """Patches of different durations merge as those of different texts do."""
+        spans = [np.timedelta64(x, "s") for x in (1, 2)]
+        spool = spool_of(*[self.section(10 * x, span=spans[x]) for x in range(2)])
+        parts = spool.chunk(distance=None)
+        assert len(parts) == 2
+        with pytest.raises(CoordMergeError, match="span"):
+            parts.chunk(time=None)
+        first = spool.chunk(time=None, conflict="keep_first")
+        assert first.get_contents()["span"].tolist() == [first[0].attrs.span]
+        dropped = spool.chunk(time=None, conflict="drop")
+        assert "span" not in dropped.get_contents()
+
+    @pytest.mark.parametrize(
+        "depths",
+        [
+            [(0, 1, 2.5, 3), (0, 1.5, 2.5, 3)],
+            [(0, 1, 2, 3), (5, 6, 7, 8)],
+            [(0, 1, 2, 3), (0, 2, 4, 6)],
+        ],
+    )
+    def test_dropped_coordinate(self, spool_of, depths):
+        """A coordinate a merge dropped has no columns, whatever its ranges share."""
+        spool = spool_of(*[self.section(10 * x, depths[x]) for x in range(2)])
+        with pytest.warns(DASCoreWarning, match="depth"):
+            out = spool.chunk(time=None, conflict="drop")
+            (patch,) = out
+        assert "depth" not in patch.coords.coord_map
+        assert not [x for x in out.get_contents() if x.startswith("depth")]
+        first = spool.chunk(time=None, conflict="keep_first").get_contents()
+        ends = first[["depth_min", "depth_max"]]
+        assert ends.values.tolist() == [[depths[0][0], depths[0][-1]]]
+
+    def test_kept_coordinate_and_attr_like_one(self, spool_of):
+        """A coordinate all share stays, as does an attribute named like a range."""
+        parts = [self.section(x, channel_step=2.0) for x in (0, 10)]
+        out = spool_of(*parts).chunk(time=None, conflict="drop")
+        self.assert_stated(out, "depth", "distance")
+        assert out.get_contents()["channel_step"].tolist() == [2.0]
+
+    @pytest.mark.parametrize(
+        "derive",
+        [
+            lambda x: x.chunk(time=None),
+            lambda x: x.chunk(time=5),
+            lambda x: x.concatenate(time=None),
+            lambda x: x.cut(time=[[0, 20]]),
+            lambda x: x.fill_gaps(time=None),
+            lambda x: x.snap_coords("time", reverse=True),
+        ],
+    )
+    def test_attr_named_like_a_range_of_another_patch(self, spool_of, derive):
+        """An attribute stays though a patch left out has a coordinate of its name."""
+        channel = ("distance", np.arange(4.0))
+        other = self.section(20).update_coords(channel=channel)
+        spool = spool_of(self.section(0, channel_step=2.0), other)
+        out = derive(spool.select(channel_step=2.0))
+        assert {x.attrs.channel_step for x in out} == {2.0}
+        assert (out.get_contents()["channel_step"] == 2.0).all()
+        assert len(out.select(channel_step=2.0)) == len(out)
+
+    @pytest.mark.parametrize("reverse", (False, True))
+    @pytest.mark.parametrize("x", ([9.5, 8, 7, 6, 5], [5, 4, 3, 2, 1], [1, 2, 3, 4, 5]))
+    def test_snap_turns_riders(self, spool_of, x, reverse):
+        """A snap which turns a dimension round turns what lies along it."""
+        riders = {
+            "depth": [0.0, 2, 4, 6, 8],
+            "uneven": [0.0, 1, 5, 6, 9],
+            "when": dc.to_datetime64(np.arange(5)),
+            "word": np.array(list("abcde")),
+        }
+        spool = spool_of(self.line(x, ("x", "y"), **riders))
+        for view in (spool, spool.select(x=(1, 4), samples=True)):
+            for coords in ((), ("x",)):
+                out = view.snap_coords(*coords, reverse=reverse)
+                self.assert_stated(out, "x", "depth", "when", "y")
+                assert out == dc.spool(list(out))
+        # what is known of a turned rider places a later selection
+        out = spool.snap_coords("x", reverse=reverse).select(depth=(2, 6))
+        self.assert_stated(out, "x", "depth", "when")
+
+    def test_snap_reads_no_rider_needlessly(self, spool_of, monkeypatch):
+        """
+        A snap which turns nothing round leaves the riders to the index.
+
+        A performance guard (rule C): reading them changes no output.
+        """
+        spool = spool_of(self.line([1, 2, 3, 4, 5.5], depth=[0.0, 2, 4, 6, 8]))
+        read, asked = spool_module._source_manager, []
+
+        def spy(resolver, row, files, projection=None):
+            asked.append(projection)
+            return read(resolver, row, files, projection)
+
+        monkeypatch.setattr(spool_module, "_source_manager", spy)
+        self.assert_stated(spool.snap_coords("x"), "x", "depth")
+        assert asked == ["x"]
+
+    @pytest.mark.parametrize(
+        "derive",
+        [
+            lambda x: x.cut(x=[[1, 6]]),
+            lambda x: x.cut(x=[[0, 2], [3, 8]]),
+            lambda x: x.chunk(x=4),
+            lambda x: x.select(x=(1, 6)),
+            lambda x: x.select(x=(2, None), relative=True),
+            lambda x: x.select(x=(2, 7), samples=True).cut(x=[[3, 5]]),
+        ],
+    )
+    def test_load_coords_after_fill(self, spool_of, derive):
+        """Riders cut after a fill which filled nothing are read (#1715)."""
+        spool = spool_of(
+            self.line(np.arange(5), depth=[0, 1, 1.5, 3, 4]),
+            self.line(np.arange(5, 9), depth=[5, 6, 6.5, 8]),
+        )
+        out = derive(spool.fill_gaps(x=None))
+        assert out.unresolved_coords == ("depth",)
+        known = out.load_coords()
+        assert known.unresolved_coords == ()
+        self.assert_stated(known, "x", "depth")
+
+    def test_filled_riders_stay_unknown(self, spool_of):
+        """Riders of an output holding filled samples stay unknown."""
+        spool = spool_of(
+            self.line(np.arange(5), depth=[0, 1, 1.5, 3, 4]),
+            self.line(np.arange(7, 11), depth=[5, 6, 6.5, 8]),
+        )
+        # as many labels are left as the two patches hold
+        out = spool.fill_gaps(x=None).select(x=(1, 9))
+        assert out.load_coords().unresolved_coords == ("depth",)
 
 
 class TestSelectAfterTrimOnExactGrid:
@@ -2390,9 +2664,8 @@ class TestUnselect:
         assert len(diverse_spool) == before
 
     def test_empty_spool_names_nothing(self):
-        """A spool with no patches has no attrs, exactly as for select."""
-        with pytest.raises(InvalidSpoolQueryError, match="neither an attribute"):
-            dc.spool([]).unselect(tag="anything")
+        """A spool with no patches stays empty, exactly as for select."""
+        assert len(dc.spool([]).unselect(tag="anything")) == 0
 
     def test_naming_nothing_raises(self, diverse_spool):
         """Emptying a spool is not something to guess at."""
