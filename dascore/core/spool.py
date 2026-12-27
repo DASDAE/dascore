@@ -3562,13 +3562,14 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         dims = rows["dims"].fillna("").astype(str).str.split(",")
         snapped: dict[int, dict] = {}
         for dim in coords or sorted({x for row in dims for x in row if x}):
-            self._check_dimension(rows, dim)
+            has = self._check_dimension(rows, dims, dim)
+            has &= rows[f"{dim}_min"].notna()  # one without labels stays
             # only labels change, and a descending grid, which a snap sorts,
             # unless a step or a reversal is asked for
-            steps = rows[f"{dim}_step"]
+            steps = rows.loc[has, f"{dim}_step"].infer_objects()
             moves = steps.isna() | (to_float(steps.to_numpy()) < 0) | reverse
             moves |= step is not None
-            for index in np.flatnonzero(dims.map(lambda x, d=dim: d in x) & moves):
+            for index in steps.index[moves]:
                 row = rows.iloc[index].to_dict()
                 # a selection on another coordinate needs that one to replay
                 whole = any(set(x) - {dim} for x, _, _ in residuals)
@@ -3581,11 +3582,13 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         return self._new_from_catalog(catalog)
 
     @staticmethod
-    def _check_dimension(rows: pd.DataFrame, dim: str) -> None:
-        """Raise if no patch of a relation has the dimension."""
-        if f"{dim}_step" not in rows:
+    def _check_dimension(rows: pd.DataFrame, dims: pd.Series, dim: str) -> pd.Series:
+        """Which rows have the dimension; raise if no patch of a relation has."""
+        has = dims.map(lambda x: dim in x).astype(bool)
+        if f"{dim}_step" not in rows or (len(rows) and not has.any()):
             msg = f"Coordinate {dim!r} is not a dimension of this spool."
             raise CoordError(msg)
+        return has
 
     def _row_coords(self) -> tuple:
         """The rows, their dims, and what reads one's coordinate as it loads."""
@@ -3613,6 +3616,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             else:
                 read = None if rides else dim
                 manager = _source_manager(catalog.resolver, row, files, read)
+            if manager is None or dim not in manager.coord_map:
+                raise CoordError(f"spool[{index}] has no known {dim!r} labels.")
             return _select_manager(manager, residuals).coord_map[dim]
 
         return rows, dims, coord_of
@@ -3622,7 +3627,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         from dascore.utils.patch_assembly import on_stretch_grid  # noqa: PLC0415
 
         rows, dims, coord_of = self._row_coords()
-        self._check_dimension(rows, dim)
+        self._check_dimension(rows, dims.str.split(","), dim)
         kind = _kind_codes(rows, _resolve_group_attrs(None, rows.columns))
         coords, kinds, names = {}, {}, {}
         for index, row in enumerate(rows.to_dict("records")):
