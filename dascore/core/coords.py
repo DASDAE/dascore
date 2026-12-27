@@ -706,7 +706,7 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
                 )
                 raise CoordError(msg)
 
-        if self.approx_equal(other):
+        if self == other and self.approx_equal(other):
             return self, other, slice(None), slice(None)
         if self.ndim != 1:
             msg = "can only align 1D coords."
@@ -1457,11 +1457,16 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         if mine is not None and theirs is not None and grids and mine == theirs:
             return True
         a, b = self.values, other.values
-        if a.dtype.kind not in "fiu" or not all_close(a, b):
-            return all_close(a, b)
+        close, kinds = bool(all_close(a, b)), {a.dtype.kind, b.dtype.kind}
+        if not close or not kinds <= {*"fiu"}:
+            return close
+        if "f" not in kinds:
+            return np.array_equal(a, b)
         # close for their size, but labels half a step off are others
-        off = np.abs(np.subtract(a, b, dtype=np.float64)).ravel()
-        off = np.max(off[off == off], initial=0.0)
+        gaps = np.abs(a - b)
+        off = np.max(gaps, initial=0.0, where=gaps > 0)
+        if not off:
+            return True
         step = _least_step(self, other)
         return bool(off < step / 2 if step else off <= _label_slack(self, other))
 
@@ -1655,13 +1660,14 @@ def _label_slack(coord1, coord2) -> float:
     the float allowance in the coarser type, but always less than half a step.
     """
     arrays = [x.values.ravel() for x in (coord1, coord2)]
-    floats = [_stored_float_dtype(x) for x in arrays if x.dtype.kind == "f"]
+    floats = [x.dtype for x in arrays if x.dtype.kind == "f"]
     values = np.concatenate(arrays) if floats else np.empty(0)
-    if values.dtype.kind != "f" or not np.isfinite(values).any():
+    values = values[np.isfinite(values)] if values.dtype.kind == "f" else values
+    if not len(values) or not floats:
         return 0.0
     step = _least_step(coord1, coord2)
     dtype = max(floats, key=lambda x: np.finfo(x).eps)
-    slack = 2 * _float_allowance(values[np.isfinite(values)], step, dtype)
+    slack = 2 * _float_allowance(values, step, dtype)
     return min(slack, step / 2) if step else slack
 
 

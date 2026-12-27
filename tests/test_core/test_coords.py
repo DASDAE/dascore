@@ -1491,6 +1491,8 @@ class TestApproxEqual:
             (25_000 + np.arange(20) * 0.25, 0.25),
             (100_000 + np.arange(20), 1),
             (np.array([100_000, 100_003, 100_004]), 1),
+            (np.array([100_000, 100_010]), 1),
+            (np.array([1.7e9]), 10),
         ],
     )
     def test_moved_labels_far_from_zero(self, labels, moved):
@@ -1512,6 +1514,10 @@ class TestApproxEqual:
         coord, single = get_coord(data=labels), get_coord(data=labels.astype("f4"))
         assert coord.approx_equal(single) and single.approx_equal(coord)
         assert not coord.approx_equal(get_coord(data=(labels + step).astype("f4")))
+        # Nor does a missing label make others of them.
+        labels[3] = np.nan
+        coord = get_coord(data=labels)
+        assert coord.approx_equal(get_coord(data=labels.copy()))
         widened = get_coord(data=labels.astype("f4").astype("f8"))
         assert coord.approx_equal(widened) and widened.approx_equal(coord)
 
@@ -3089,6 +3095,17 @@ class TestAlignTo:
             out1, out2, *_ = one.align_to(two)
             assert np.array_equal(out1.values, labels[other])
             assert np.array_equal(out2.values, labels[other])
+
+    @pytest.mark.parametrize("off", [1, 0.01])
+    def test_near_labels_are_others(self, off):
+        """Labels just off are not shared, though others are."""
+        labels = np.array([1_700_000_000, 1_700_000_010])
+        first, second = (
+            get_coord(data=labels),
+            get_coord(data=labels + np.array([off, 0])),
+        )
+        out, *_ = first.align_to(second)
+        assert out.values.tolist() == [1_700_000_010]
 
     def test_irregular_labels_computed_twice(self):
         """Labels in no regular step are matched all, though some differ a bit."""
