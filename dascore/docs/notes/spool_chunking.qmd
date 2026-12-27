@@ -2,7 +2,7 @@
 title: Spool Chunking
 ---
 
-`Spool.chunk` works in two stages. A **planner** decides everything from metadata alone. **Assembly** then loads, trims, and joins patch data, but only when a patch is requested. The code cells in this note run against the real implementation, so the doc build fails if the note drifts.
+`Spool.chunk` works in two stages. A **planner** decides everything from metadata: the index and, where it [can't place the labels](#chunking-a-view), the coordinates in the files. **Assembly** then loads, trims, and joins patch data, but only when a patch is requested. The code cells in this note run against the real implementation, so the doc build fails if the note drifts.
 
 ## Plans
 
@@ -165,7 +165,7 @@ assert rejoined[0].get_coord("time") == joined.get_coord("time")
 
 After a selection, a spool plans as the patches it loads would: an overlap is trimmed, and a stretch starts and ends, at the labels the selection keeps, not at its bounds or at the labels it removed. A `concatenate` of overlapping patches is the exception: it loads every sample, but a chunk along the dimension it joined plans from its members, and keeps a label they share once.
 
-The index places the labels a selection keeps on an evenly sampled coordinate, but not on one with no step (a patch with holes has none either). Planning then reads the coordinate from each patch the selection may have cut, without its data, and warns how many files it read. Evenly sampled patches are read too where the selection is on a coordinate with no step riding the dimension. One read serves all patches stating equal coordinates on the dimensions cut, unless the spool was planned before. Planning raises where a file no longer holds the patch. The same holds for `cut`, `fill_gaps`, `concatenate`, and the reports `get_gaps` and `get_coverage`, which read nothing for a range over segments the index places, such as times a whole number of nanoseconds apart. A patch with holes is also read, once for each plan and without a warning, where its sampling step along time is no whole number of nanoseconds, as at 1024 Hz: the index holds the steps of its segments rounded.
+The index places the labels a selection keeps on an evenly sampled coordinate, but not on one with no step (a patch with holes has none either). Planning then reads the coordinate from each patch the selection may have cut, without its data, and warns how many files it read. Evenly sampled patches are read too where the selection is on a coordinate with no step riding the dimension. One read serves all patches stating equal coordinates on the dimensions cut, unless the spool was planned before. Planning raises where a file no longer holds the patch. The same holds for `cut`, `fill_gaps`, `concatenate`, and the reports `get_gaps` and `get_coverage`, which read nothing for a range over segments the index places, such as times a whole number of nanoseconds apart. `chunk`, `chunk_plan` and `fill_gaps` also read a patch with holes, once for each plan and without a warning, where its sampling step along time is no whole number of nanoseconds, as at 1024 Hz: the index holds the steps of its segments rounded.
 
 ## Regular windows
 
