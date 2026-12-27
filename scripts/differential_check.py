@@ -1014,7 +1014,7 @@ def _fourier_calls(patch, int_patch, f32, wacky, with_nondim, m, s) -> dict:
         "idft_ft_named": lambda: full.idft("ft_time"),
         "idft_both": lambda: both.idft(),
         "idft_partial": lambda: both.idft("distance"),
-        "idft_partial_real": lambda: both.idft("time"),
+        "idft_bad_partial_real": lambda: both.idft("time"),
         "idft_nopad": lambda: nopad.idft(),
         "idft_odd_real": lambda: odd_real.idft(),
         "idft_nondim": lambda: nondim.idft(),

@@ -24,7 +24,7 @@ from dascore.core.coordmanager import get_coord_manager
 from dascore.core.coords import get_coord
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import CoordError, ParameterError, PatchError
-from dascore.proc.basic import Pad, _pad_array
+from dascore.proc.basic import Pad, _pad_array, _padded_coord
 from dascore.proc.tile_apply import Reassemble, TileApply
 from dascore.proc.units import _replace_data_units
 from dascore.units import Quantity, _quantities_equal, invert_quantity, percent
@@ -76,6 +76,16 @@ def _get_dft_coord_units(units):
     return new_units
 
 
+def _zero_at(coord, index):
+    """Return frequencies whose label at `index` is zero, not a rounding off it."""
+    if not coord[index]:
+        return coord
+    # The grid from zero up, read on below it.
+    count = len(coord) - index
+    up = get_coord(start=0, step=coord.step, shape=count, units=coord.units)
+    return _padded_coord(up, (index, 0), True)
+
+
 def _get_dft_coord_unit_product(patch, dims, transformed=False, coords=None):
     """Get the product of original or transformed coordinate units."""
     coord_source = patch if coords is None else coords
@@ -122,7 +132,8 @@ def _get_dft_new_coords(patch, dxs, dims, axes, real, original_cm=None):
         start = 0 if is_real else -(x_len // 2) * new_dx
         stop = (x_len // 2 + 1) * new_dx if is_real else ((x_len - 1) // 2 + 1) * new_dx
         units = _get_dft_coord_units(units)
-        return get_coord(start=start, stop=stop, step=new_dx, units=units)
+        coord = get_coord(start=start, stop=stop, step=new_dx, units=units)
+        return _zero_at(coord, 0 if is_real else x_len // 2)
 
     # first disassociate old coordinates. We do this rather than drop them
     # so the idft can find them and exactly restore old coords.
@@ -178,7 +189,28 @@ def _get_dft_attrs(patch, dims, new_coords, output="FFT"):
     new["_pre_dft_data_type"] = new.get("data_type")
     new["data_type"] = "fourier_transform"
     new["_dft_output"] = output
+    before = _transformed_dims(patch)
+    if not _is_complex(patch.dtype):
+        new["_dft_real_after"] = ",".join(before)
+    elif not before:  # never real
+        new["_dft_real_after"] = None
     return PatchAttrs(**new)
+
+
+def _transformed_dims(patch) -> list[str]:
+    """Return the dimensions which hold the frequencies of a transform."""
+    return [x for x in patch.dims if x.startswith("ft_")]
+
+
+def _complex_over(patch, dims, note) -> str:
+    """
+    Name the dimensions to invert before `dims`, or in one call with them.
+
+    They are the ones transformed since the samples were real; the attr `note`
+    names those transformed before. Without it, as in a product, there are none.
+    """
+    known = {*dims, *(patch.attrs.get(note) or "").split(",")}
+    return ", ".join(x for x in _transformed_dims(patch) if x not in known)
 
 
 def _get_untransformed_dims(patch, dims):
@@ -322,7 +354,7 @@ class Dft(PatchProcessor):
 
     Notes
     -----
-    FFT output is scaled by each transformed dimension's sample spacing.
+    FFT output is scaled by the size of each transformed dimension's step.
     Single-precision data (float16, float32, complex64) are transformed in
     single precision and give complex64; other data give complex128.
     Frequency coordinates remain ordered, use reciprocal units, and are named
@@ -366,7 +398,7 @@ class Dft(PatchProcessor):
     output: Any = "FFT"
     db: Any = False
 
-    __version__ = "1.1"
+    __version__ = "1.2"
 
     _positional_fields = ("dim",)
 
@@ -416,7 +448,7 @@ class Dft(PatchProcessor):
         attrs = _get_dft_attrs(padded, dims, new_coords, output=output_type)
         out = padded.new(coords=new_coords, attrs=attrs)
         axes = tuple(int(x) for x in axes)
-        step = _operand(np.prod(dxs), meta.dtype)
+        step = _operand(abs(np.prod(dxs)), meta.dtype)
         plan |= {"axes": axes, "real": real is not None, "step": step}
         # Complex, then promoted by the step it is scaled by.
         dtype = _result_dtype(meta.dtype, np.complex64, step)
@@ -463,23 +495,36 @@ def _get_idft_dims_steps_axis(patch, dim):
     """
     ft = FourierTransformatter()
     if dim is None:
-        dim = [x for x in patch.dims if x.startswith("ft_")]
+        dim = _transformed_dims(patch)
     # try to get pre-transformed names if used. EG "time" might refer to
     # ft_time for brevity.
     current_dims = set(patch.dims)
     dims = [x if x in current_dims else ft.rename_dims(x)[0] for x in iterate(dim)]
     patch.check_coords(dims=dims)
     coords = [patch.get_coord(x, require_evenly_sampled=True) for x in dims]
-    is_real = [1 if to_float(x.min()) == 0 else 0 for x in coords]
-    real_sum = sum(is_real)
-    assert real_sum <= 1, "only one real axis allowed."
-    has_real = bool(real_sum)
+    # One-sided frequencies start at zero; so does the whole spectrum of one sample.
+    stored = patch.coords.coord_map
+    half = [
+        x
+        for x, y in zip(dims, coords)
+        if to_float(y[0]) == 0 and len(stored.get(x.removeprefix("ft_"), y)) > 1
+    ]
+    assert len(half) <= 1, "only one real axis allowed."
+    left = _complex_over(patch, dims, "_dft_real_after")
+    never_real = patch.attrs.get("_dft_real_after", "") is None
+    if half and (left or never_real):
+        way = f"Invert {left} first, or both in one call."
+        if never_real:
+            way = "The ones transformed were complex."
+        msg = (
+            f"{half[0]} holds only the frequencies from zero up, which give back "
+            f"real samples. {way}"
+        )
+        raise ParameterError(msg)
     # we need to move the real dim to the end of the list
-    if has_real:
-        real_ind = is_real.index(1)
-        dims.append(dims.pop(real_ind))
+    dims = [x for x in dims if x not in half] + half
     steps, axis = _get_dx_or_spacing_and_axes(patch, dims)
-    return dims, steps, axis, has_real
+    return dims, steps, axis, bool(half)
 
 
 def _get_idft_coords_and_sizes(patch, dims, new_dims, axes, real):
@@ -529,6 +574,8 @@ def _get_idft_attrs(patch, dims, new_coords):
         new["data_type"] = new.pop("_pre_dft_data_type", None)
     new.pop("_dft_output", None)
     new.pop("_dft_padded", None)
+    if not _transformed_dims(new_coords):
+        new.pop("_dft_real_after", None)
     return PatchAttrs(**new)
 
 
@@ -558,8 +605,9 @@ class Idft(PatchProcessor):
 
     Notes
     -----
-    - Real transforms are determined by transformed coordinates which have
-      no negative values.
+    - A dimension of more than one sample whose frequencies start at zero is
+      inverted as a real transform, which gives back real samples. It is inverted
+      after, or in one call with, every dimension transformed with it or later.
 
     - A complex64 spectrum inverts in single precision; others in double.
 
@@ -589,7 +637,7 @@ class Idft(PatchProcessor):
 
     dim: Any = None
 
-    __version__ = "1.1"
+    __version__ = "1.2"
 
     def get_metadata(self, meta):
         """Return the restored metadata, and the axes, sizes and trim."""
@@ -601,7 +649,7 @@ class Idft(PatchProcessor):
             meta, dims, new_dims, axes, real
         )
         step = np.prod([to_float(coords.coord_map[x].step) for x in new_dims])
-        step = _operand(step, meta.dtype)
+        step = _operand(abs(step), meta.dtype)
         out = meta.new(attrs=_get_idft_attrs(meta, dims, coords), coords=coords)
         indexer = None
         if padding:
@@ -624,6 +672,14 @@ class Idft(PatchProcessor):
     def numpy_kernel(self, data, **plan):
         """As `kernel`, with scipy's transforms, which cast as numpy does."""
         return _idft_kernel(data, array_namespace(data), sft, cast=False, **plan)
+
+
+def _undo_dft(meta, dim, dft):
+    """Return Idft's metadata and plan along `dim`, real where dft's plan is."""
+    out, plan = Idft(dim=dim).get_metadata(meta)
+    # The lone frequency of one sample does not tell.
+    plan["real"] = dft["real"]
+    return out.new(dtype=_result_dtype(out.dtype, real=plan["real"])), plan
 
 
 def _idft_kernel(data, xp, fft, *, cast, axes, real, step, sizes, indexer):
@@ -826,7 +882,7 @@ class Stft(PatchProcessor):
     [Patch.dft](`dascore.Patch.dft`), [Patch.istft](`dascore.Patch.istft`)
     """
 
-    __version__ = "2.2"
+    __version__ = "2.3"
 
     taper_window: Any = "hann"
     overlap: Any = Field(default_factory=lambda: _HALF_OVERLAP)
@@ -892,17 +948,19 @@ class Stft(PatchProcessor):
         for dim, ft_dim, values, coord in zip(dims, ft_dims, freqs, coords):
             coord_map.pop(f"{dim}_offset")
             freq_coord = get_coord(data=values, units=invert_quantity(coord.units))
-            coord_map[ft_dim] = ((ft_dim,), freq_coord)
+            coord_map[ft_dim] = ((ft_dim,), _zero_at(freq_coord, abs(values).argmin()))
         cm = get_coord_manager(coords=coord_map, dims=new_dims)
         attrs = stack.attrs.update(
             _stft_detrended=self.detrend,
             _stft_real=dims[-1] if real else None,
+            _stft_real_after=",".join(_transformed_dims(meta)),
             _pre_stft_data_type=meta.attrs.get("data_type"),
             data_units=_get_data_units_from_dims(meta, dims, mul),
             **{f"_stft_mfft_{dim}": n for dim, n in zip(dims, nffts)},
         )
         cycles = [values * step for values, step in zip(freqs, steps)]
-        plan |= {"nffts": nffts, "steps": steps, "cycles": cycles, "real": real}
+        plan |= {"nffts": nffts, "cycles": cycles, "real": real}
+        plan["steps"] = [abs(step) for step in steps]  # the scale, as in dft
         # scipy's detrend computes in double unless the data are single or double.
         tiles = _single_or_double(meta.dtype) if self.detrend else meta.dtype
         dtype = _result_dtype(tiles, np.complex64, like=meta.dtype)
@@ -961,7 +1019,7 @@ class Istft(PatchProcessor):
     [Patch.stft](`dascore.Patch.stft`), [Patch.idft](`dascore.Patch.idft`)
     """
 
-    __version__ = "2.1"
+    __version__ = "2.2"
 
     def check(self, patch):
         """Refuse a patch stft did not make, or made past inverting."""
@@ -984,6 +1042,13 @@ class Istft(PatchProcessor):
         cycles = [
             meta.get_coord(ft_dim).values * step for ft_dim, step in zip(ft_dims, steps)
         ]
+        for dim, nfft, values in zip(dims, nffts, cycles):
+            bins = nft.fftshift(nft.fftfreq(nfft))
+            if dim == real:  # the highest may be missing: they count as zero
+                bins = nft.rfftfreq(nfft)[: len(values)]
+            if len(bins) != len(values) or not np.allclose(bins, values):
+                msg = f"istft needs all of stft's frequencies, but ft_{dim} lacks some."
+                raise CoordError(msg)
         # The window centres go last, then the frequencies swap with them, so
         # the windows' samples are the last axes whatever order the patch is in.
         base_dims = [d for d in meta.dims if d not in dims]
@@ -1015,7 +1080,7 @@ class Istft(PatchProcessor):
             "swap": tuple(base_dims.index(ft_dim) for ft_dim in ft_dims),
             "sizes": sizes,
             "nffts": nffts,
-            "steps": steps,
+            "steps": [abs(step) for step in steps],
             "cycles": cycles,
             "real": bool(real),
         }
@@ -1052,6 +1117,14 @@ def _stft_dims(patch) -> list[str]:
     if patch.attrs["_stft_detrended"] or any(w not in coord_map for w in windows):
         # The patch itself, as the message has always shown it.
         msg = f"Inverse stft not possible for patch {patch}."
+        raise PatchError(msg)
+    ft_dims = FourierTransformatter().rename_dims(dims)
+    left = _complex_over(patch, ft_dims, "_stft_real_after")
+    if left and (real := patch.attrs["_stft_real"]):
+        msg = (
+            f"ft_{real} holds only the frequencies from zero up, which give back "
+            f"real samples. Invert {left} first, with idft."
+        )
         raise PatchError(msg)
     return dims
 

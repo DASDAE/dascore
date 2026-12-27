@@ -442,6 +442,32 @@ class TestDiscreteFourierTransform:
             if enabled:
                 gc.enable()
 
+    @pytest.mark.parametrize("size", [20, 999])
+    def test_zero_frequency_is_zero(self, size):
+        """The middle label is zero, not a rounding error off it. See #1849."""
+        time = dc.get_coord(start=0.0, step=1 / 1024, shape=(size,))
+        patch = dc.Patch(np.ones(size) + 0j, {"time": time}, ("time",))
+        window = patch.stft(time=size, overlap=None, samples=True)
+        for out in (patch.dft("time", pad=False), window):
+            coord = out.get_coord("ft_time")
+            assert coord.evenly_sampled and coord[size // 2] == 0
+            expected = np.fft.fftshift(np.fft.fftfreq(size, 1 / 1024))
+            assert np.allclose(coord.values, expected)
+
+    @pytest.mark.parametrize("transform", ["dft", "stft"])
+    def test_falling_labels_keep_the_sign(self, transform):
+        """The zero frequency is the integral, however it is listed. See #1848."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        options = {"dim": "time", "pad": False}
+        if transform == "stft":  # one window, so its spectrum is the patch's
+            options = {"time": 50, "samples": True, "taper_window": "boxcar"}
+            options["overlap"] = None
+        integral = patch.data.sum(axis=1) * dc.to_float(patch.get_coord("time").step)
+        for made in (patch, patch.sort_coords("time", reverse=True)):
+            out = getattr(made, transform)(**options)
+            zero = out.select(ft_time=(0, 0)).data.reshape(4)
+            assert np.allclose(zero, integral)
+
 
 class TestInverseDiscreteFourierTransform:
     """Inverse DFT suite."""
@@ -486,6 +512,87 @@ class TestInverseDiscreteFourierTransform:
         # and then if we reverse distance it should be the same as original
         full_inverse = ift.idft("distance")
         self._patches_about_equal(full_inverse, sin_patch)
+
+    def test_one_sided_dimension_is_inverted_last(self):
+        """The half `real` keeps gives back real samples only. See #1847."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        at_once = patch.dft(None, real="time")
+        one_by_one = patch.dft("time", real=True).dft("distance")
+        for spectrum in (at_once, one_by_one):
+            for made in (spectrum, spectrum * spectrum.conj()):
+                with pytest.raises(ParameterError, match="Invert ft_distance first"):
+                    made.idft("time")
+            self._patches_about_equal(spectrum.idft(), patch)
+            self._patches_about_equal(spectrum.idft("distance").idft("time"), patch)
+
+    def test_one_sided_dimension_beside_real_samples(self):
+        """A dimension transformed before the samples were real is no obstacle."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        amplitude = patch.dft("distance").abs()
+        out = amplitude.dft("time", real=True).idft("time")
+        self._patches_about_equal(out, amplitude)
+
+    @pytest.mark.parametrize(
+        "size, step, options",
+        [
+            (1, 1.0, {"real": True}),
+            (3, 1.0, {"real": True}),
+            (2, -1.0, {}),
+            (3, -1.0, {"real": True}),
+            (50, -1.0, {"real": True}),
+        ],
+    )
+    def test_round_trip_either_way(self, size, step, options):
+        """The samples come back along falling labels too. See #1846."""
+        time = dc.get_coord(start=0.0, step=step, shape=(size,))
+        coords = {"distance": [0.0, 1.0], "time": time}
+        data = random_state.random((2, size))
+        patch = dc.Patch(data=data, coords=coords, dims=("distance", "time"))
+        out = patch.dft("time", **options).idft()
+        self._patches_about_equal(out, patch)
+
+    def test_one_sample_is_a_whole_spectrum(self):
+        """The frequencies of one channel are not half of a spectrum. See #1846."""
+        patch = dc.get_example_patch("random_das", shape=(1, 50))
+        out = patch.dft(None, real="time")
+        self._patches_about_equal(out.idft(), patch)
+        self._patches_about_equal(out.idft("distance"), patch.dft("time", real=True))
+        analytic = patch.hilbert("time")
+        self._patches_about_equal(analytic.dft("distance").idft(), analytic)
+        windows = patch.stft(time=16, samples=True)
+        out = windows.dft("distance").idft("distance")
+        self._patches_about_equal(out, windows)
+        # Also where joined patches no longer say what the samples were.
+        moment = analytic.transpose().append_dims(shot=2)
+        spectra = moment.dft("distance")
+        halves = [spectra.select(shot=x, samples=True) for x in (0, 1)]
+        joined = dc.spool(halves).concatenate(shot=None)[0]
+        assert np.allclose(joined.idft().data, moment.data)
+
+    def test_real_data_of_one_sample(self):
+        """What transforms real data and back gives real data."""
+        patch = dc.get_example_patch("random_das", shape=(4, 1))
+        filt = [0.1, 0.2, 3, 4]
+        for out in (
+            patch.correlate(distance=0, samples=True),
+            patch.whiten(time=None),
+            patch.slope_filter(filt=filt),
+        ):
+            assert out.dtype == patch.dtype
+
+    def test_half_the_spectrum_of_complex_samples(self):
+        """Complex samples need every frequency, real ones half of them."""
+        patch = dc.get_example_patch("random_das", shape=(4, 51))
+        analytic = patch.hilbert("time")
+        half = analytic.dft("time", pad=False).select(ft_time=(0, None))
+        with pytest.raises(ParameterError, match="were complex"):
+            half.idft()
+        half = patch.dft("time", pad=False).select(ft_time=(0, None))
+        self._patches_about_equal(half.idft(), patch)
+        # The zero frequency alone gives back the mean.
+        zero = half.select(ft_time=0, samples=True)
+        mean = patch.data.mean(axis=1, keepdims=True)
+        assert np.allclose(zero.idft().data, np.broadcast_to(mean, patch.shape))
 
     def test_data_type_restored(self, fft_sin_patch_time, sin_patch):
         """Ensure data_type attr is restored."""
@@ -979,6 +1086,37 @@ class TestInverseSTFT:
         assert pa2.equals(random_patch, close=True)
         assert not any(k.startswith("_stft") for k in dict(pa2.attrs))
 
+    @pytest.mark.parametrize("kept", [[0, 1, 3, 4], [0, 2, 4], [1, 2, 3, 4]])
+    def test_missing_frequency_raises(self, kept):
+        """Frequencies are not taken for those next to them."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        windows = patch.stft(time=8, samples=True)
+        gap = windows.select(ft_time=np.array(kept), samples=True)
+        with pytest.raises(CoordError, match="ft_time lacks some"):
+            gap.istft()
+
+    @pytest.mark.parametrize("count", [1, 3])
+    def test_highest_frequencies_missing(self, count):
+        """The highest frequencies of real windows count as zero when cut off."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        windows = patch.stft(time=8, samples=True)
+        low = windows.select(ft_time=np.arange(count), samples=True)
+        kept = np.arange(windows.shape[1])[None, :, None] < count
+        expected = windows.new(data=windows.data * kept).istft()
+        assert np.allclose(low.istft().data, expected.data)
+
+    def test_transformed_dimension_is_inverted_first(self):
+        """Windows transformed along another dimension are complex. See #1847."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        spectrum = patch.stft(time=16, samples=True).dft("distance")
+        with pytest.raises(PatchError, match="Invert ft_distance first"):
+            spectrum.istft()
+        assert spectrum.idft("distance").istft().equals(patch, close=True)
+        # One transformed before the windows were cut is no obstacle.
+        amplitude = patch.dft("distance").abs()
+        out = amplitude.stft(time=16, samples=True).istft()
+        assert out.equals(amplitude, close=True)
+
     def test_non_transformed_raises(self, random_patch):
         """Test that a patch that hasn't undergone stft can't be used."""
         msg = "undergone stft"
@@ -1308,8 +1446,8 @@ class TestStftIdentity:
         """The default and an explicit half overlap keep their own ids."""
         default = chirp.stft(time=10 * second).attrs.data_id
         explicit = chirp.stft(time=10 * second, overlap=50 * percent).attrs.data_id
-        assert default == "f630eea773e7a629bb9b536291cfbf35"
-        assert explicit == "e54e55da12104a1f0e484fc9197ecd7c"
+        assert default == "2c16c121de396df40420edeb0ddf9b34"
+        assert explicit == "b45e971550ead0f4d9cea32fe3fd64cf"
 
     @pytest.mark.concurrency
     def test_process_pool_stamps_the_serial_id(self, chirp):

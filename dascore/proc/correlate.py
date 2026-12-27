@@ -19,6 +19,7 @@ from dascore.transform.fourier import (
     _dft_kernel,
     _is_complex,
     _operand,
+    _undo_dft,
 )
 from dascore.units import convert_units, get_quantity, get_quantity_str
 from dascore.utils.array_api import _result_dtype, array_namespace, to_numpy
@@ -46,8 +47,8 @@ class CorrelateShift(PatchProcessor):
         The dimension name that was correlated in the freq. domain.
     undo_weighting
         If True, also undo the weighting artifact caused by DASCore's dft
-        weighting. This is done by simply dividing by the coordinate step,
-        and the data units by the coordinate's units.
+        weighting. This is done by simply dividing by the size of the
+        coordinate's step, and the data units by the coordinate's units.
         See [dft note](`dascore/docs/notes/dft_notes.qmd`) for more details.
 
     Notes
@@ -70,7 +71,7 @@ class CorrelateShift(PatchProcessor):
     >>> auto_patch = idft.correlate_shift(dim="time")
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     dim: Any
     undo_weighting: Any = True
 
@@ -101,7 +102,7 @@ class CorrelateShift(PatchProcessor):
         if units is not None and coord.units is not None:
             # dividing by the step divides the units by the coordinate's too
             out = out.update_attrs(data_units=units / get_quantity(coord.units))
-        weight = _operand(to_float(step), meta.dtype)
+        weight = _operand(abs(to_float(step)), meta.dtype)
         dtype = _result_dtype(meta.dtype, weight)
         return out.new(dtype=dtype), {"axis": axis, "step": weight}
 
@@ -242,7 +243,7 @@ class Correlate(PatchProcessor):
     correlate many sources in less memory, and window after window.
     """
 
-    __version__ = "1.3"
+    __version__ = "1.4"
     samples: Any = False
     lag_dim: Any = None
     normalize: bool = False
@@ -321,7 +322,7 @@ class Correlate(PatchProcessor):
             plan["energy"] = Idft(dim=fft_dim).get_metadata(out)[1]
         # Undo fft if this function did one, shift, and update coord.
         if transform:
-            out, idft = Idft(dim=fft_dim).get_metadata(out)
+            out, idft = _undo_dft(out, fft_dim, plan["dft"])
             out, shift = CorrelateShift(dim=fft_dim).get_metadata(out)
             plan |= {"idft": idft, "shift": shift}
         if other is not None and (roll := plan["pair"]["roll"]):
