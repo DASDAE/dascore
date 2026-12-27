@@ -1641,6 +1641,51 @@ class TestConcatenatedRuns:
         (out,) = spool.select(time=(45, 95), samples=True)
         assert out.data.tolist() == [*range(45, 50), *range(40, 60), *range(70, 95)]
 
+    @pytest.mark.parametrize("rate", [60, 300, 1024])
+    def test_overlap_merged_after_windows(self, rate):
+        """Joined patches which overlap merge again on their exact labels."""
+        patch = _numbered_patch(rate, 121)
+        starts = range(0, 120, 8)  # each shares a sample with the next
+        parts = [patch.select(time=(x, x + 9), samples=True) for x in starts]
+        joined = dc.spool(parts).concatenate(time=None)
+        for spool in (joined, joined.chunk(time=25 / rate, keep_partial=True)):
+            (out,) = spool.chunk(time=None)
+            assert out.data.tolist() == patch.data.tolist()
+            assert out.get_coord("time") == patch.get_coord("time")
+
+    @pytest.mark.parametrize("rate", [60, 300, 1024])
+    def test_joined_patches_with_gaps(self, rate):
+        """Joined patches with gaps of their own keep every sample."""
+        patch = _numbered_patch(rate, 20)
+        first = patch.select(time=(0, 12), samples=True)
+        last = patch.select(time=(12, 20), samples=True)
+        parts = [
+            first.unselect(time=(6, 7), samples=True),
+            last.unselect(time=(1, 2), samples=True),
+        ]
+        spool = dc.spool(parts).concatenate(time=None)
+        merged = [x.data.tolist() for x in spool.chunk(time=None)]
+        assert merged == [[*range(6)], [*range(7, 13)], [*range(14, 20)]]
+        (filled,) = spool.fill_gaps(time=None, fill_value=-1)
+        assert np.flatnonzero(filled.data == -1).tolist() == [6, 13]
+        assert filled.get_coord("time") == patch.get_coord("time")
+
+    @pytest.mark.parametrize("rate", [60, 300, 1024])
+    def test_cut_of_segments_on_two_grids(self, rate):
+        """A cut tells the segments of one patch apart, each on its own grid."""
+        first = _numbered_patch(2 * rate, 10)
+        start = first.get_coord("time").max() + 7_123_457 * ONE_NS
+        last = _numbered_patch(rate, 5).update_coords(time_min=start)
+        last = last.new(data=np.arange(10, 15))
+        (patch,) = dc.spool([first, last]).concatenate(time=None)
+        patch = patch.update_coords(bad=("time", (np.arange(15) == 5).astype(int)))
+        ends = patch.get_array("time")[[0, -1]]
+        spool = dc.spool([patch]).select(bad=(0, 0)).cut(time=ends[None])
+        want = [[*range(5)], [*range(6, 10)], [*range(10, 15)]]
+        assert [x.data.tolist() for x in spool] == want
+        steps = [x.get_coord("time").step for x in spool]
+        assert spool.get_contents()["time_step"].tolist() == steps
+
     def test_concatenating_chunks_keeps_each_sample_once(self):
         """Members a plan trimmed load trimmed, so no sample repeats."""
         spool = dc.get_example_spool("random_das")
