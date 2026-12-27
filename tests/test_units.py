@@ -629,6 +629,22 @@ class TestConvertUnits:
         np.allclose(array.magnitude, out * 3.28084)
 
 
+class TestEarlierConversions:
+    """A conversion does not depend on the ones made before it."""
+
+    def test_equal_quantity_of_another_unit(self):
+        """1000 m equals 1 km, whose whole-number factor would overflow."""
+        data = np.array([40], dtype="int16")
+        convert_units(data, "m", "1000 m")
+        assert np.array_equal(convert_units(data, "m", "km"), [40_000])
+
+    def test_temperature_and_difference(self):
+        """One kelvin equals a difference of 1 degC, which 20 degC is not."""
+        assert np.isclose(convert_units(20.0, "K", "degC"), 293.15)
+        with pytest.raises(UnitError):
+            convert_units(20.0, "delta_degC", "degC")
+
+
 class TestQuantSequenceToQuantArray:
     """Ensure we can convert a quantity sequence to an array."""
 

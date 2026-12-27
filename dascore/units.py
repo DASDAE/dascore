@@ -8,7 +8,7 @@ import shutil
 import warnings
 from collections.abc import Sequence
 from contextlib import suppress
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from threading import RLock
 from types import EllipsisType
@@ -280,10 +280,11 @@ def units_match(units1: quantity_like, units2: quantity_like) -> bool:
     return quant1.units == quant2.units and quant1.magnitude == quant2.magnitude
 
 
-@cache
-def _get_conversion_factors(from_quant, to_quant) -> tuple[float, float, float]:
+@lru_cache(maxsize=None, typed=True)
+def _get_conversion_factors(from_mag, from_unit, to_mag, to_unit):
     """Get multiplicative and additive conversion factors."""
     with _UNIT_LOCK:
+        from_quant, to_quant = from_mag * from_unit, to_mag * to_unit
         add_mag = (0 * from_quant).to(0 * to_quant).magnitude
         # need to convert from and to units to deltas for proper conversion.
         from_delta = (1 * from_quant.units) - (from_quant.units * 0)
@@ -348,7 +349,10 @@ def conversion_factors(
     if units_match(from_units, to_units):
         return None
     try:
-        return _get_conversion_factors(from_units, to_units)
+        # by number and unit, as 1000 m equals 1 km but has other factors
+        return _get_conversion_factors(
+            from_units.magnitude, from_units.units, to_units.magnitude, to_units.units
+        )
     except DimensionalityError as e:
         raise UnitError(str(e))
 
