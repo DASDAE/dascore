@@ -17,6 +17,7 @@ from dascore.exceptions import (
     CoordError,
     InvalidFiberFileError,
     MissingOptionalDependencyError,
+    PatchAttributeError,
 )
 from dascore.io.mseed import core as mseed_core
 from dascore.io.mseed import utils as mseed_utils
@@ -244,8 +245,7 @@ class TestReadWork:
         """
         Another station's samples never come under the labels of the old file.
 
-        At the same rate the new file has an array of the same key, which
-        doesn't name the station. Fault injection (rule B): nothing else
+        Fault injection (rule B): nothing else
         replaces a file between the pass which describes it and the next.
         """
         pymseed = pytest.importorskip("pymseed")
@@ -666,11 +666,9 @@ class TestMiniSeedRead:
             _MiniSeedRecord("FDSN:XX_00000__H_S_F", samprate=10.0),
             _MiniSeedRecord("FDSN:XX_00001__H_S_F", samprate=20.0, fail_unpack=True),
         ]
-        target = "v3:XX..HSF:0:10:3"
-        monkeypatch.setattr(
-            "dascore.io.mseed.core.optional_import",
-            lambda name: _pymseed_for_records(records),
-        )
+        pymseed = _pymseed_for_records(records)
+        monkeypatch.setattr(mseed_core, "optional_import", lambda name: pymseed)
+        target = MSeedV3().get_metadata("unused")[0]._source.key
         patches = list(
             MSeedV3().read(
                 "unused",
@@ -916,6 +914,135 @@ class TestSeedIds:
         assert patch.get_array("station").tolist() == ["00001", "00002"]
         for value in (..., (None, None)):
             assert dc.read(mseed_v3_path, channel=value)[0].shape == (3, 10)
+
+
+class TestGrowingFile:
+    """A file which gets records after it was indexed. See #1925."""
+
+    a, b = "FDSN:XX_A__H_S_F", "FDSN:XX_B__H_S_F"
+    match = r"day\.mseed changed since it was indexed, call update\(\)"
+
+    @staticmethod
+    def _add(path, *parts):
+        """Add (source, first second, first value, count) at 10 Hz to a file."""
+        start, part = 1_704_067_200_000_000_000, path.with_suffix(".part")
+        for source, second, value, count in parts:
+            _write_mseed(
+                part,
+                source_ids=[source],
+                starts=[start + second * 1_000_000_000],
+                data_samples=[np.arange(value, value + count, dtype=np.int32)],
+            )
+            with path.open("ab") as file:
+                file.write(part.read_bytes())
+            part.unlink()
+
+    @pytest.fixture
+    def path(self, tmp_path):
+        """The path of a file to grow, in a folder of its own."""
+        return tmp_path / "day.mseed"
+
+    def _spool(self, path, *parts):
+        """Write a file, and index its folder."""
+        self._add(path, *parts)
+        return dc.spool(path.parent).update(progress=None)
+
+    @pytest.mark.parametrize("gap", [False, True], ids=["one patch", "gap"])
+    def test_windows_listed_before(self, path, gap):
+        """The windows and patches listed before hold the samples they held."""
+        parts = [(self.a, 0, 0, 60), (self.a, 20, 200, 60)][: 1 + gap]
+        spool = self._spool(path, *parts)
+        chunked = spool.chunk(time=2)
+        windows = [x.data for x in chunked]
+        assert len(windows) == 3 * len(parts)
+        lazy = list(spool.set_backend("lazy"))
+        second = 26 if gap else 6
+        self._add(path, (self.a, second, 1_000, 60))
+        for new, old in zip(chunked, windows, strict=True):
+            np.testing.assert_array_equal(new.data, old)
+        for patch, (_, _, value, count) in zip(lazy, parts, strict=True):
+            expected = [np.arange(value, value + count)]
+            np.testing.assert_array_equal(patch.load().data, expected)
+        updated = spool.update(progress=None)
+        assert [x.shape[1] for x in updated] == [60] * gap + [120]
+
+    def test_station_ahead(self, path):
+        """A patch one of whose stations got ahead is refused, naming the file."""
+        parts = [(x, y, 0, 60) for x in (self.a, self.b) for y in (0, 20)]
+        spool = self._spool(path, *parts)
+        chunked, lazy = spool.chunk(time=2), spool.set_backend("lazy")[1]
+        self._add(path, (self.a, 26, 60, 60))
+        with pytest.warns(UserWarning, match=self.match) as record:
+            windows = list(chunked)
+        assert len(record) == 3
+        assert [x.shape for x in windows] == [(2, 20)] * 3
+        with pytest.raises(PatchAttributeError, match=self.match):
+            lazy.load()
+        assert len(spool.update(progress=None)) == 3
+
+    def test_station_ahead_in_only_patch(self, path):
+        """Of a file indexed with one patch, which has two now, the error says so."""
+        spool = self._spool(path, (self.a, 0, 0, 60), (self.b, 0, 0, 60))
+        self._add(path, (self.a, 6, 60, 60))
+        with pytest.raises(PatchAttributeError, match=self.match):
+            list(spool.chunk(time=2))
+        assert len(spool.update(progress=None)) == 2
+
+    def test_station_added(self, path):
+        """A new station's samples never come under another one's label."""
+        after = path.with_name("next.mseed")
+        self._add(after, (self.b, 26, 60, 60))
+        spool = self._spool(path, (self.b, 0, 0, 60), (self.b, 20, 0, 60))
+        lazy = spool.set_backend("lazy")
+        patches = [lazy[1], lazy.chunk(time=None)[1]]
+        assert [x.shape for x in patches] == [(1, 60), (1, 120)]
+        self._add(path, (self.a, 20, 900, 60))
+        for patch in patches:
+            with pytest.raises(PatchAttributeError, match=self.match):
+                patch.load()
+
+    def test_patch_cut_by_another_recording(self, path):
+        """The windows of a patch which a record amid it cuts are refused."""
+        spool = self._spool(path, *[(self.a, x, 0, 30) for x in (0, 20, 23)])
+        chunked = spool.chunk(time=2)
+        assert len(chunked) == 4
+        self._add(path, (self.a, 21, 900, 30))
+        with pytest.warns(UserWarning, match=self.match) as record:
+            windows = list(chunked)
+        assert len(record) == 3
+        assert [x.shape for x in windows] == [(1, 20)]
+
+    @pytest.mark.parametrize(
+        "second, count",
+        [(26, 5), (26, 60), (6, 140)],
+        ids=["five samples", "a record", "the gap"],
+    )
+    def test_loads_what_was_listed(self, path, second, count):
+        """No window grows or moves with its patch, however it was selected."""
+        spool = self._spool(path, (self.a, 0, 0, 60), (self.a, 20, 200, 60))
+        tail = spool.select(time=(-20, None), samples=True)
+        spools = [spool, spool.chunk(time=6), tail, tail.chunk(time=1)]
+        spools += [tail.chunk(time=None), spool.select(time=(-1, None), relative=True)]
+        listed = [list(x) for x in spools]
+        assert [len(x) for x in listed] == [2, 2, 2, 4, 2, 2]
+        self._add(path, (self.a, second, 1_000, count))
+        if second == 6:  # the second stretch is the end of the first now
+            spools, listed = [x[:1] for x in spools], [x[:1] for x in listed]
+        for old, new in zip(listed, spools, strict=True):
+            for before, after in zip(old, new, strict=True):
+                assert after.coords == before.coords
+                np.testing.assert_array_equal(after.data, before.data)
+
+    def test_recordings_of_one_start(self, path):
+        """The shorter of two recordings of one start grows, and both are found."""
+        parts = [(self.a, 0, 100, 60), (self.a, 0, 200, 30)]
+        spool = self._spool(path, *parts)
+        listed = {x.shape[1]: x.data for x in spool}
+        assert set(listed) == {30, 60}
+        self._add(path, (self.a, 3, 230, 30))
+        for patch in spool:
+            np.testing.assert_array_equal(patch.data, listed[patch.shape[1]])
+        assert [x.shape[1] for x in spool.update(progress=None)] == [60, 60]
 
 
 class TestMiniSeedScan:
@@ -1192,7 +1319,8 @@ class TestMiniSeedUtils:
             sample_rate=10.0,
             sample_count=12,
         )
-        assert mseed_utils._source_patch_key(group_key) == "v3:XX..HSF:10:10:12"
+        key = mseed_utils._source_patch_key(group_key, [_trace_summary()])
+        assert key.startswith("v3:XX..HSF:10:10:") and key.endswith(":12")
 
     def test_detect_format_no_records(self):
         """Streams with no records are not MiniSEED."""
@@ -1287,9 +1415,11 @@ class TestMiniSeedUtils:
         """Full precision sample rates avoid source patch ID collisions."""
         group_a = mseed_utils._TraceGroupKey("3", "XX", "", "HSF", 0, 1.00000001, 10)
         group_b = mseed_utils._TraceGroupKey("3", "XX", "", "HSF", 0, 1.00000002, 10)
-        assert mseed_utils._source_patch_key(group_a) != mseed_utils._source_patch_key(
-            group_b
+        rows = [_trace_summary()]
+        key_a, key_b = (
+            mseed_utils._source_patch_key(x, rows) for x in (group_a, group_b)
         )
+        assert key_a != key_b
 
 
 class TestRealMiniSeed:

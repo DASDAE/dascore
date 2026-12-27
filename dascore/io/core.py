@@ -72,6 +72,7 @@ from dascore.exceptions import (
 )
 from dascore.io.utils import (
     _DASCORE_DIR,
+    _changed_hint,
     selection_windows,
     slice_dataset,
     validate_windows,
@@ -157,7 +158,7 @@ def _validate_metadata(patch):
     return patch
 
 
-def _resolve_read_spool(spool, source_patch_key: object = "") -> dc.Patch:
+def _resolve_read_spool(spool, source_patch_key: object = "", path="") -> dc.Patch:
     """
     Resolve one patch from a read result by source identity.
 
@@ -170,16 +171,18 @@ def _resolve_read_spool(spool, source_patch_key: object = "") -> dc.Patch:
         found = normalize_source_patch_key((spool[0]._source or ArraySource()).key)
         if found == source_patch_key or (not found and not source_patch_key.isdigit()):
             return spool[0]
-    return _select_patch_from_spool(spool, source_patch_key=source_patch_key)
+    return _select_patch_from_spool(spool, source_patch_key, path)
 
 
-def _select_patch_from_spool(spool, source_patch_key: object = "") -> dc.Patch:
+def _select_patch_from_spool(spool, source_patch_key: object = "", path="") -> dc.Patch:
     """Select one loaded patch from a spool using source identity."""
+    hint = f" {_changed_hint(path)}" if path else ""
     if len(spool) == 0:
         # Iteration skips these with a warning, see #583.
+        why = " The requested range may have trimmed it to nothing."
         msg = (
-            "No patch remained after applying load filters; the requested "
-            "range may have trimmed it to nothing."
+            "No patch remained after applying load filters."
+            f"{hint if source_patch_key and hint else why}"
         )
         raise MissingPatchError(msg)
     if source_patch_key not in (None, ""):
@@ -202,11 +205,9 @@ def _select_patch_from_spool(spool, source_patch_key: object = "") -> dc.Patch:
             return spool[index]
         if len(spool) == 1 and spool[0].get_patch_name() == source_patch_key:
             return spool[0]
-        msg = "Patch could not be uniquely resolved after applying load filters."
-        raise PatchAttributeError(msg)
-    if len(spool) == 1:
+    elif len(spool) == 1:
         return spool[0]
-    msg = "Patch could not be uniquely resolved after applying load filters."
+    msg = f"Patch could not be uniquely resolved after applying load filters.{hint}"
     raise PatchAttributeError(msg)
 
 
