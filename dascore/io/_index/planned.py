@@ -879,7 +879,8 @@ class PlanResolver(PatchResolver):
     replaced by the member's trim range; loading goes through ``loader``
     (live registry, files, and nested plan rows), applies the parent
     view's residual selections, then trims/merges via the assembly
-    engine ("chunk" mode) or concatenates in order ("concat" mode).
+    engine ("chunk" mode, and "select" for windows, which keep their
+    patch's gaps) or concatenates in order ("concat" mode).
     """
 
     def __init__(
@@ -1359,7 +1360,7 @@ class PlanResolver(PatchResolver):
         derives that select), and one which fills or restates attrs.
         """
         fills = self.merge_kwargs.get("fill_value") is not None
-        if self.mode != "chunk" or self.stamped or fills:
+        if self.mode not in ("chunk", "select") or self.stamped or fills:
             return None
         records = self._member_records
         rows = [records[x] for x in self._members_by_output[output]]
@@ -1942,6 +1943,7 @@ def cut_before_plans(catalog: PatchCatalog, dim: str) -> set:
 
     Such an output states a coordinate with no step as that selection left
     it stated, unless a chunk along ``dim``, which reads its labels, followed.
+    Windows of ``select`` along ``dim`` are such a cut, as they keep gaps.
     """
     dims = catalog.backend.coord_dims_map()
 
@@ -1949,8 +1951,8 @@ def cut_before_plans(catalog: PatchCatalog, dim: str) -> set:
         return getattr(resolver, "plan_entries", dict)()
 
     def cut(plan):
-        if plan.mode == "chunk" and plan.dim == dim:
-            return False
+        if plan.dim == dim and plan.mode in ("chunk", "select"):
+            return plan.mode == "select"
         names = {x for coords, _, _ in plan.parent_residuals for x in coords}
         if any(dim in dims.get(x, x).split(",") for x in names):
             return True

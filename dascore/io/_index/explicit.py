@@ -69,7 +69,7 @@ class ExplicitSelectCatalog:
                 plan=plan,
                 parent=self.parent,
                 merge_kwargs={},
-                mode="chunk",
+                mode="select",
                 lossy=True,
             )
             for method, args, kwargs in self.operations:

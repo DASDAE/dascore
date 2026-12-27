@@ -1486,6 +1486,57 @@ class TestConcatenatedRuns:
         (out,) = spool.select(time=(45, 95), samples=True)
         assert out.data.tolist() == [*range(45, 50), *range(40, 60), *range(70, 95)]
 
+    @pytest.mark.parametrize("rate", [1000, 1024])
+    @pytest.mark.parametrize("how", ["planned", "loaded", "file", "range", "flag"])
+    def test_selected_windows_keep_gaps(self, rate, how, tmp_path):
+        """Windows of a patch with a gap know of it, as the patch does."""
+        good = np.repeat([1, 0, 1], [45, 3, 12])
+        patch = _numbered_patch(rate, 60, good=good)
+        times = patch.get_array("time")
+        parts = [patch.select(time=x, samples=True) for x in ((0, 20), (30, 60))]
+        spool = dc.spool(parts).concatenate(time=None)
+        if how == "loaded":
+            spool = dc.spool(list(spool))
+        elif how == "file":
+            spool[0].io.write(tmp_path / "gap.h5", "DASDAE")
+            spool = dc.spool(tmp_path).update()
+        elif how == "range":
+            spool = spool.select(time=(times[7], times[55]))
+        elif how == "flag":
+            spool = spool.select(good=(1, 1))
+        windows = times[np.array([[2, 12], [5, 50], [31, 44]])]
+        out = spool.select(time=windows)
+        # the selected patches in a spool of their own
+        own = dc.spool(list(out))
+        assert len(out) == len(own) == 3
+        assert out.get_gaps()["missing"].tolist() == own.get_gaps()["missing"].tolist()
+        assert out.get_coverage()["coverage"].min() < 1
+        for kwargs in ({"time": None}, {"time": 10 / rate, "keep_partial": True}):
+            assert list(out.chunk(**kwargs)) == list(own.chunk(**kwargs))
+        merged = [x.data.tolist() for x in out.chunk(time=None)]
+        late = [[*range(30, 45)], [*range(48, 51)]]
+        whole = [[*range(30, 51)]]
+        first = 7 if how == "range" else 2
+        assert merged == [[*range(first, 20)], *(late if how == "flag" else whole)]
+
+    def test_calls_after_selected_windows(self):
+        """Later calls see the samples of the windows, not those between them."""
+        patch = _numbered_patch(1, 50, good=np.repeat([1, 0], [10, 40]))
+        times = patch.get_array("time")
+        spool = dc.spool(patch.unselect(time=(20, 30), samples=True))
+        far = spool.select(time=times[[[5, 10], [35, 40]]]).concatenate(time=None)
+        assert far.get_gaps()["missing"].tolist() == [24]
+        (out,) = spool.select(good=np.array([[1, 1]])).chunk(time=None)
+        assert out.data.tolist() == [*range(10)]
+
+    def test_cut_overlapping_selected_windows(self):
+        """A cut joins overlapping windows without losing a sample."""
+        patch = _numbered_patch(44_100, 50)
+        times = patch.get_array("time")
+        spool = dc.spool(patch.unselect(time=(20, 30), samples=True))
+        out = spool.select(time=times[[[0, 3], [2, 4]]]).cut(time=times[[[0, 49]]])
+        assert [x for y in out for x in y.data] == [*range(5)]
+
     def test_concatenating_chunks_keeps_each_sample_once(self):
         """Members a plan trimmed load trimmed, so no sample repeats."""
         spool = dc.get_example_spool("random_das")
