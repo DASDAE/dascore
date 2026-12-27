@@ -185,6 +185,19 @@ class TestLoads:
         (out,) = parts.chunk(time=None)
         assert out.shape == (1, 8) and out.get_array("name").tolist() == ["A.HHZ"]
 
+    @pytest.mark.parametrize("again", [{"channel": "HH*"}, {"station": "B"}], ids=str)
+    def test_plan_between(self, again):
+        """Patches of other traces stay apart after another selection of a plan."""
+        patches = [_traces("A.HHE", "B.HHE"), _traces("A.HHZ", "B.HHZ")]
+        spool = dc.spool([x.set_dims(x="name") for x in patches])
+        plan = spool.select(station="B").chunk(time=None)
+        out = plan.select(**again)
+        loaded = dc.spool(list(out))
+        assert _held(out.chunk(time=2)) == _held(loaded.chunk(time=2)) != []
+        window = np.array([[1, 2]])
+        assert _held(out.cut(time=window)) == _held(loaded.cut(time=window)) != []
+        assert len(out.get_coverage("time")) == 2
+
     def test_views(self, spool):
         """Plans and windows of a spool are cut by their labels too."""
         with suppress_warnings(DASCoreWarning):

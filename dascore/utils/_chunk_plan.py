@@ -1247,14 +1247,31 @@ def _ensure_patch_row(df: pd.DataFrame) -> pd.DataFrame:
     return df.assign(_patch_row=np.arange(len(df)))
 
 
-def _dim_def_key_columns(df: pd.DataFrame, name: str) -> list[str]:
-    """Return def-key column names for every non-chunked dimension."""
+def _other_dims(df: pd.DataFrame, name: str) -> list[str]:
+    """Return the name of every non-chunked dimension."""
     dim_names: set[str] = set()
     if "dims" in df.columns:
         for dims_str in df["dims"].dropna().unique():
             dim_names.update(str(dims_str).split(","))
     dim_names.discard(name)
-    return [f"_{x}_def_key" for x in sorted(dim_names)]
+    return sorted(dim_names)
+
+
+def _dim_key(df: pd.DataFrame, dim: str) -> pd.Series:
+    """
+    What tells the rows' coordinates of ``dim`` apart, "" where it is no dimension.
+
+    A coordinate of that name is non-dimensional there, which `conflict` polices.
+    """
+    key = df.get(f"_{dim}_def_key", pd.Series(None, index=df.index))
+    key = key.astype(object).where(_structural(df, dim), "")
+    ends = [df[x] for x in (f"{dim}_{y}" for y in ("min", "max", "step")) if x in df]
+    if len(ends) == 3 and (unnamed := key.isna()).any():
+        # a re-planned output states no identity; its envelope says what it
+        # is, which is enough to tell two of them apart
+        envelopes = df.groupby(ends, dropna=False, sort=False).ngroup()
+        key = key.where(~unnamed, envelopes)
+    return key
 
 
 def _sampling_group(step: pd.Series, tolerance: float, base=None) -> pd.Series:
@@ -1507,16 +1524,13 @@ def _cell_columns(df, name) -> list[str]:
     """
     Return the structural columns whose values decide a cell.
 
-    The kind attrs decide it too, but through `_kind_codes` rather than
-    their own values, so they are not listed here.
+    The kind attrs and the other dimensions decide it too, but through
+    `_kind_codes` and `_dim_key` rather than their own values, so they are
+    not listed here.
     """
     cols = []
     if "dims" in df.columns:
         cols.append("dims")
-    # Structural identity: def keys of non-chunked *dimensions* only
-    # (spec 2.2). Non-dimensional coordinate conflicts are policed at
-    # assembly per the `conflict` argument, never partitioned on.
-    cols += [x for x in _dim_def_key_columns(df, name) if x in df.columns]
     # The chunked dim's units partition too. Envelopes are native, but
     # _normalize_chunk_units has already re-spelled every compatible
     # unit family to one unit, so partitioning on the string is exactly
@@ -1538,13 +1552,8 @@ def _group_codes(df, name, group_attrs) -> pd.Series:
     A group plans as it would alone, whatever other rows the relation holds.
     """
     keys = [_kind_codes(df, [x for x in group_attrs if x in df.columns])]
-    for col in _cell_columns(df, name):
-        key = df[col]
-        if col.endswith("_def_key"):
-            # it parts the rows it is a dimension of; elsewhere the name is a
-            # non-dimensional coordinate, which `conflict` polices
-            key = key.where(_structural(df, col[1 : -len("_def_key")]))
-        keys.append(key)
+    keys += [df[x] for x in _cell_columns(df, name)]
+    keys += [_dim_key(df, x) for x in _other_dims(df, name)]
     return df.groupby(keys, dropna=False, sort=False).ngroup()
 
 
@@ -2945,16 +2954,15 @@ def _gap_carried_columns(df: pd.DataFrame, name: str, group_attrs) -> list[str]:
     """
     Return the cell columns a report shows, in a stable order.
 
-    Def keys are opaque structural identity, so they partition a report
-    without appearing in it; `group_id` tells cells apart instead. The
-    dimension's units are kept: they name what the reported magnitudes
-    are in, and `present_units_columns` makes them public at the spool
-    boundary. The kind attrs are shown by value, which is why they are
-    listed here rather than reached through `_kind_codes`.
+    Other dimensions partition a report without appearing in it;
+    `group_id` tells cells apart instead. The dimension's units are kept:
+    they name what the reported magnitudes are in, and
+    `present_units_columns` makes them public at the spool boundary. The
+    kind attrs are shown by value, which is why they are listed here rather
+    than reached through `_kind_codes`.
     """
-    private = set(_dim_def_key_columns(df, name))
     cols = [x for x in group_attrs if x in df.columns]
-    cols += [x for x in _cell_columns(df, name) if x not in private]
+    cols += _cell_columns(df, name)
     return list(dict.fromkeys(cols))
 
 
@@ -3881,20 +3889,7 @@ def build_concat_plan(
     keys: list = [_kind_codes(df, list(names))]
     if "dims" in df.columns:
         keys.append(df["dims"])
-    for dim_key in _dim_def_key_columns(df, name):
-        dim = dim_key[1 : -len("_def_key")]
-        key = df[dim_key] if dim_key in df.columns else pd.Series(None, index=df.index)
-        # a coordinate's identity partitions only the rows it is a dimension
-        # of; elsewhere it is non-dimensional and `conflict` polices it
-        key = key.astype(object).where(_structural(df, dim), "")
-        env_cols = [f"{dim}_{x}" for x in ("min", "max", "step")]
-        if all(x in df.columns for x in env_cols):
-            # a re-planned output states no identity key; its envelope says
-            # what it is, which is enough to tell two of them apart
-            spelled = df[env_cols].itertuples(index=False, name=None)
-            env = pd.Series(["env:" + "|".join(map(str, x)) for x in spelled])
-            key = key.where(key.notna(), env)
-        keys.append(key)
+    keys += [_dim_key(df, x) for x in _other_dims(df, name)]
     # Everything a row states about itself; the dimension's spelling then
     # splits these further, the value-less rows following the stated ones.
     base = df.groupby(keys, dropna=False, sort=False).ngroup()
