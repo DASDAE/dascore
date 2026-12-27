@@ -1205,11 +1205,16 @@ class PlanResolver(PatchResolver):
         """Assemble the output patch a plan row describes."""
         members = self._members_of(row)
         if self._cuts_outputs(members) and self.cuts_unread(row):
-            return read_what_is_kept(
+            patch = read_what_is_kept(
                 lambda: self._assemble(row, members, **trim),
                 lambda: self._sources_unchanged(members, strict=False),
             )
-        return self._assemble(row, members, **trim)
+        else:
+            patch = self._assemble(row, members, **trim)
+        # an identity plan's outputs are its members, a file's keep its name
+        if self.mode != "identity" and (source := patch._source) is not None:
+            patch = patch.update(source=replace(source, planned=True))
+        return patch
 
     def _members_of(self, row: Mapping) -> pd.DataFrame:
         """The member rows of the output a plan row describes."""
