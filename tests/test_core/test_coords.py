@@ -1343,6 +1343,12 @@ class TestLabelSearch:
             _, index = method(coord.values[:1])
             assert np.array_equal(np.arange(10)[index], held)
 
+    def test_scalar_coordinate(self):
+        """A coordinate without a dimension is selected by its label."""
+        coord = get_coord(data=np.array(-5.0))
+        assert coord.select(np.array([-5.0]))[0].values == -5.0
+        assert not coord.select(np.array([5.0]))[1].any()
+
     def test_neighbouring_large_integers_differ(self):
         """Falling labels past what a float64 tells apart are not mixed up."""
         values = np.array([2**53 + 1, 2**53], dtype="uint64")

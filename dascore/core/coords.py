@@ -581,7 +581,7 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
     def _can_search(self, labels) -> bool:
         """Whether a sorted search finds labels as `np.isin` does, but sooner."""
         plain = labels.dtype == self.dtype and labels.dtype.kind in "iufmM"
-        if not plain or labels.ndim != 1 or not len(self):
+        if not plain or labels.ndim != 1 or self.ndim != 1 or not len(self):
             return False
         # a fine float grid is sorted, yet can round neighbours to one label
         before, after = self.values[:-1], self.values[1:]
