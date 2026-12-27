@@ -737,7 +737,7 @@ class TestCutWindows:
     @pytest.mark.parametrize("window", [(0, 4), (-1, 6), (-1, 20)])
     @pytest.mark.parametrize("beside", [{}, {"time": [(0, 19)]}], ids=["one", "box"])
     def test_stretch_before_a_hole(self, window, beside):
-        """Channels before a hole load alone from each of several files (#1941)."""
+        """Channels before a hole load alone from each of several patches (#1941)."""
         fiber = np.arange(13.0)
         live = (fiber < 5) | (fiber > 7)  # a mask leaves dead channels out
         spool = dc.spool(
