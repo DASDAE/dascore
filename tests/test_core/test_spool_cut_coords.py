@@ -366,6 +366,17 @@ class TestRiders:
         assert "temp" not in patch.coords.coord_map
         _assert_labelled(patch)
 
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("first", [0, 2], ids=["equal", "equal once cut"])
+    def test_along_no_dimension(self, store, first, verb):
+        """A coordinate on no dimension, as a spectrum's times, is cut as well."""
+        view = store(
+            _patch(_ticks(0), NEAR, corner=(None, np.arange(6.0))),
+            _patch(_ticks(0), FAR, corner=(None, np.arange(first, first + 6.0))),
+        ).select(corner=(3, 5))
+        assert view.get_gaps("distance").empty
+        _assert_as_loaded(view, verb, 1, distance=None)
+
 
 class TestSeveralDimensions:
     """Coordinates on several dimensions are policed by the labels that load."""

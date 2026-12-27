@@ -238,7 +238,8 @@ class _Cuts:
         stating none, and loading settles it, as it does one left whole.
         ``riders`` are those whose values a selection goes by.
         """
-        if pd.isnull(key := self.keys[axis][row]):
+        # coordinates on no dimension share none which could be marked
+        if not axis or pd.isnull(key := self.keys[axis][row]):
             return None
         parts = [key]
         for name in riders:
