@@ -986,6 +986,28 @@ class TestSteplessDirection:
         assert gains == ([0] if size is None else [0, 1])
         assert sorted(spool.get_contents()["gain"]) == gains
 
+    def test_riders_of_lone_samples(self, make):
+        """What rides falling single samples stays beside their data."""
+        patches = [
+            _patch(x).update_coords(number=("time", x))
+            for x in map(np.array, ([4.0, 3.0], [2.0], [1.0]))
+        ]
+        for patch in make(*patches).chunk(time=2, conflict="keep_first"):
+            time = patch.get_array("time")
+            assert np.array_equal(patch.get_array("number"), time)
+            assert time[0] > time[1]
+
+    @pytest.mark.parametrize("last", [[2.0], [2.0, 1.0]])
+    def test_first_of_falling_patches(self, make, last):
+        """The contents state what "keep_first" keeps, that of the top patch."""
+        patches = [
+            _patch(np.array(x)).update_coords(depth=("distance", np.arange(2.0) + y))
+            for y, x in enumerate(([4.0, 3.0], last))
+        ]
+        spool = make(*patches).chunk(time=None, conflict="keep_first")
+        assert spool.get_contents()["depth_min"].tolist() == [0]
+        assert spool[0].get_array("depth").tolist() == [0, 1]
+
     def test_unordered_joins_as_before(self):
         """Labels in no order run neither way, so go with what they are beside."""
         spool = dc.spool([_patch(x) for x in (self.down, np.array([6.0, 2, 4]))])
