@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import pickle
 import re
+import tracemalloc
 from collections.abc import Mapping
 from fractions import Fraction
 from functools import partial
@@ -4088,6 +4089,33 @@ class TestFractionalSnap:
         coord = get_coord(start=0, step=(10_000, 3), shape=(100,))
         out = get_coord(data=coord.values)
         assert out == coord and np.array_equal(out.values, coord.values)
+
+    @pytest.mark.parametrize("ticks", [1, 2, 3, 500])
+    @pytest.mark.parametrize("index", [1, 50, 1500, 1998])
+    def test_moved_label_is_kept(self, ticks, index):
+        """Labels one of which left the grid come back as given."""
+        values = get_coord(start=self.t0, step=(1, 1024), shape=(2000,)).values.copy()
+        values[index] += np.timedelta64(ticks, "ns")
+        assert np.array_equal(get_coord(data=values).values, values)
+
+    @pytest.mark.parametrize("jitter", [0, 500])
+    def test_uneven_clock_is_told_by_its_first_labels(self, jitter):
+        """
+        A performance promise: an uneven clock ends the search for a grid
+        at once, so no other grid's labels are made beside it.
+        """
+        ticks = np.cumsum(np.arange(200_000) % 3 + 1) * 1_000
+        ticks += np.random.default_rng(0).integers(0, jitter + 1, len(ticks))
+        values = self.t0 + ticks.astype("m8[ns]")
+        get_coord(data=values[:10])  # imports and first-use caches
+        tracemalloc.start()
+        try:
+            out = get_coord(data=values)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert not out.evenly_sampled and np.array_equal(out.values, values)
+        assert peak < 2 * values.nbytes
 
     def test_uneven_integers_not_a_grid(self):
         """

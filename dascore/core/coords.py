@@ -2292,6 +2292,13 @@ def _fractional_grid(values) -> Grid | None:
         return None  # a span the count divides admits only a whole-tick grid
     if abs(Fraction(span, count - 1)) < _MIN_FRACTION_TICKS:
         return None
+    # A step which holds every label moves the last by less than a tick and each
+    # by less than one, so none is two ticks off the straight line.
+    # The first labels of an uneven clock tell.
+    last, limit = count - 1, 2 * (count - 1)
+    head = [(k, x) for k, x in enumerate(wide[:100].tolist()) if x is not None]
+    if any(abs((x - first) * last - k * span) >= limit for k, x in head):
+        return None  # above, a masked label is None
     ticks = wide - wide[0]
     index = np.arange(count, dtype=np.int64)
     offsets, scratch = np.empty_like(ticks), np.empty_like(ticks)
@@ -2331,15 +2338,19 @@ def _grid_holds(grid: Grid, values, dtype) -> bool:
     one, so a grid stands in for stored labels only where it holds all of
     them.
     """
+    count = len(values)
     try:
-        labels = grid.labels(np.arange(len(values)), dtype)
+        # the first labels tell where an uneven clock leaves the grid
+        for stop in (min(count, 1_000), count):
+            if not np.array_equal(grid.labels(np.arange(stop), dtype), values[:stop]):
+                return False
         if grid.exact:
             _check_grid(grid, dtype)
     except (CoordError, OverflowError):
         # Labels at the edge of their dtype can name a grid which cannot be
         # built, or whose arithmetic cannot reach them.
         return False
-    return len(grid) == len(values) and bool(np.array_equal(labels, values))
+    return len(grid) == count
 
 
 def _fuse_runs(runs: tuple) -> tuple:
