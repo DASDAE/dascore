@@ -297,9 +297,12 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
             coords = coords._update_grid(dim, **{dim: grid})
     if plan.merge_kwargs.get("fill_value") is None or plan.dim not in coords.dims:
         return _project_manager(coords, requested_projection)
+    current, spec = coords.coord_map[plan.dim], rows[0].get(f"_{plan.dim}_stretch")
+    if isinstance(spec, tuple) and spec[6] == len(current):
+        # nothing filled, though the row may state the part a later plan cuts
+        return _project_manager(coords, requested_projection)
     # A filled output takes its grid from the output, not its anchor.
     filled = _row_coordinate(row, plan.dim)
-    current = coords.coord_map[plan.dim]
     if filled is None or filled == current:  # nothing filled, riders keep
         return _project_manager(coords, requested_projection)
     riding = [

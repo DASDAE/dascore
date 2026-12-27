@@ -1776,6 +1776,39 @@ class TestContentsStateWhatLoads:
         self.assert_stated(spool.snap_coords("x"), "x", "depth")
         assert asked == ["x"]
 
+    @pytest.mark.parametrize(
+        "derive",
+        [
+            lambda x: x.cut(x=[[1, 6]]),
+            lambda x: x.cut(x=[[0, 2], [3, 8]]),
+            lambda x: x.chunk(x=4),
+            lambda x: x.select(x=(1, 6)),
+            lambda x: x.select(x=(2, None), relative=True),
+            lambda x: x.select(x=(2, 7), samples=True).cut(x=[[3, 5]]),
+        ],
+    )
+    def test_load_coords_after_fill(self, spool_of, derive):
+        """Riders cut after a fill which filled nothing are read (#1715)."""
+        spool = spool_of(
+            self.line(np.arange(5), depth=[0, 1, 1.5, 3, 4]),
+            self.line(np.arange(5, 9), depth=[5, 6, 6.5, 8]),
+        )
+        out = derive(spool.fill_gaps(x=None))
+        assert out.unresolved_coords == ("depth",)
+        known = out.load_coords()
+        assert known.unresolved_coords == ()
+        self.assert_stated(known, "x", "depth")
+
+    def test_filled_riders_stay_unknown(self, spool_of):
+        """Riders of an output holding filled samples stay unknown."""
+        spool = spool_of(
+            self.line(np.arange(5), depth=[0, 1, 1.5, 3, 4]),
+            self.line(np.arange(7, 11), depth=[5, 6, 6.5, 8]),
+        )
+        # as many labels are left as the two patches hold
+        out = spool.fill_gaps(x=None).select(x=(1, 9))
+        assert out.load_coords().unresolved_coords == ("depth",)
+
 
 class TestSelectAfterTrimOnExactGrid:
     """Selections after a trim on an exact grid count from its samples."""
