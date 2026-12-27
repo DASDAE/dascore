@@ -21,7 +21,7 @@ from dascore.utils.identity import (
     result_ids,
     try_operation_id,
 )
-from dascore.utils.misc import iterate, suppress_warnings
+from dascore.utils.misc import iterate, note_warning, suppress_warnings
 
 # Ids never decide a merge; the second pair are what the first were called
 # in attrs pickled before they were renamed.
@@ -226,4 +226,5 @@ def warn_if_histories_differ(attrs_list: Sequence[dc.PatchAttrs], operation: str
             f"{operation} patches whose histories differ; the output carries "
             "the first patch's history."
         )
+        note_warning()
         warnings.warn(msg, UserWarning, stacklevel=3)

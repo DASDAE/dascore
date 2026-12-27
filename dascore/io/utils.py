@@ -31,7 +31,7 @@ from dascore.exceptions import (
 from dascore.models import ArrayLike
 from dascore.units import convert_units, get_quantity, get_quantity_str
 from dascore.utils.hdf5 import _load_missing_filters
-from dascore.utils.misc import _maybe_unpack, _to_slice, iterate, unbyte
+from dascore.utils.misc import _maybe_unpack, _to_slice, iterate, note_warning, unbyte
 from dascore.utils.patch import _uneven_message
 from dascore.utils.time import to_exact_fraction
 from dascore.warnings import SnapWarning
@@ -564,6 +564,7 @@ def _warn_snap(message: str, where) -> None:
         f"{_resource_name(where)}: {message}, so they are kept as stored; "
         "Patch.snap_coords puts them on a grid."
     )
+    note_warning()
     warnings.warn(msg, SnapWarning, skip_file_prefixes=(_DASCORE_DIR,))
 
 

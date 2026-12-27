@@ -25,6 +25,7 @@ import sys
 import warnings
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import RLock
@@ -98,6 +99,9 @@ if TYPE_CHECKING:
 # alone cannot interleave multi-patch files); ordinal and patch row stay
 # the deterministic tiebreak inside the ORDER BY.
 _DIRECTORY_ORDER = ("coord", "time", True)
+
+# While a spool is iterated, what its plans keep for the patches after this one.
+ITERATED: ContextVar[dict | None] = ContextVar("dascore_iterated", default=None)
 
 
 def _as_durations(value: tuple) -> tuple:
@@ -1936,13 +1940,22 @@ class PatchCatalog:
             yield from live
             return
         assert df is not None  # the frame is fetched when there are no live values
+        joined: dict = {}
         for index in range(len(df)):
             try:
-                yield self.resolve_row(df.iloc[index].to_dict())
+                yield self._resolve_iterated(df.iloc[index].to_dict(), joined)
             except MissingPatchError as e:
                 # Usually a coordinate mismatch trimmed the patch to nothing.
                 msg = f"Skipping patch at index {index} (see #583): {e}"
                 warnings.warn(msg, UserWarning, stacklevel=2)
+
+    def _resolve_iterated(self, row: Mapping, joined: dict) -> dc.Patch:
+        """Resolve a row with what plans kept for it in ``joined``."""
+        token = ITERATED.set(joined)
+        try:
+            return self.resolve_row(row)
+        finally:
+            ITERATED.reset(token)
 
     # --- mutation (root only) ----------------------------------------------
 

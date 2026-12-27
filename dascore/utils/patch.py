@@ -76,6 +76,7 @@ from dascore.utils.misc import (
     _merge_tuples,
     get_parent_code_name,
     iterate,
+    note_warning,
     validate_warn_level,
     warn_or_raise,
 )
@@ -1702,6 +1703,7 @@ def _concatenated_coords(
                 f"Concatenating along {dim!r} gave labels out of order, as "
                 "the patches overlap or are not in order."
             )
+            note_warning()
             warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
     # coordinates riding the dimension which every member states the
     # same way join along it too; resizing the dimension drops the rest

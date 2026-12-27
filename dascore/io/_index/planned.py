@@ -16,6 +16,7 @@ syncer, and views never write.
 
 from __future__ import annotations
 
+import copy
 import secrets
 import sqlite3
 from collections.abc import Mapping, Set
@@ -23,12 +24,14 @@ from dataclasses import replace
 from functools import cache, cached_property, partial
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 from upath import UPath
 
 import dascore as dc
+from dascore._lazy.array import LazyArray
 from dascore.core.coords import (
     _EXACT_GRID_FIELDS,
     _FLOAT_GRID_FIELDS,
@@ -36,10 +39,12 @@ from dascore.core.coords import (
     Grid,
     _float_grid_terms,
 )
+from dascore.core.provider import active_readers
 from dascore.core.source import ArraySource, _text_offsets
 from dascore.exceptions import InvalidIndexError, UnknownFiberFormatError
 from dascore.io._index.backend import get_backend
 from dascore.io._index.catalog import (
+    ITERATED,
     CompositeResolver,
     FileResolver,
     PatchCatalog,
@@ -47,8 +52,10 @@ from dascore.io._index.catalog import (
     _row_source_patch_key,
     apply_exact_residuals,
     directory_decodes,
+    read_backend,
     read_what_is_kept,
     resolve_texts_against_root,
+    spool_backend,
 )
 from dascore.io._index.indexer import scan_unit_stats
 from dascore.io._index.ingest import (
@@ -87,7 +94,7 @@ from dascore.utils.attrs import _is_missing
 from dascore.utils.gaps import RunRecord
 from dascore.utils.hdf5 import H5Reader
 from dascore.utils.io import BinaryReader, LocalPath
-from dascore.utils.misc import is_range
+from dascore.utils.misc import WARNED, is_range, note_warning
 from dascore.utils.misc import stated_units as _stated_units
 from dascore.utils.patch import concatenate_planned
 from dascore.utils.patch_assembly import (
@@ -932,6 +939,7 @@ class PlanResolver(PatchResolver):
             "_members_by_output",
             "_member_records",
             "_outputs_in_files",
+            "_unread",
         ):
             state.pop(name, None)
         index = self.parent_index
@@ -1206,10 +1214,53 @@ class PlanResolver(PatchResolver):
         members = self._members_of(row)
         if self._cuts_outputs(members) and self.cuts_unread(row):
             return read_what_is_kept(
-                lambda: self._assemble(row, members, **trim),
+                lambda: self._assemble_once(row, members, **trim),
                 lambda: self._sources_unchanged(members, strict=False),
             )
-        return self._assemble(row, members, **trim)
+        return self._assemble_once(row, members, **trim)
+
+    @cached_property
+    def _unread(self) -> dict:
+        """The last output put together unread, under the key "last"."""
+        return {}
+
+    def _assemble_once(self, row: Mapping, members: pd.DataFrame, **trim) -> dc.Patch:
+        """
+        Assemble an output, or take the last one again if it is the same.
+
+        Many windows may be cut from one output. One left unread is kept with
+        the plan. One in memory is as large as its members, so it is kept only
+        while a spool is iterated, from the second time it is asked for. None
+        is kept whose files changed, or which warned: each window warns.
+        """
+        unread = self.cuts_unread(row)
+        last = self._unread if unread else ITERATED.get()
+        fills = self.merge_kwargs.get("fill_value") is not None
+        if last is None or fills or len(members) < 2:
+            return self._assemble(row, members, **trim)
+        output = (self.token, _row_source_patch_key(row), active_readers())
+        made = (output, read_backend(), spool_backend(), dc.get_config())
+        # emptied first, so an old output is freed before the next is made
+        key, patch = last.pop("last", (None, None))
+        if key == made and patch is not None:
+            if self._sources_unchanged(members, strict=False):
+                last["last"] = made, patch
+                out = copy.copy(patch)
+                out._instance_id = uuid4().hex  # each window is of its own patch
+                return out
+        warned: list = []
+        token = WARNED.set(warned)
+        try:
+            patch = self._assemble(row, members, **trim)
+        finally:
+            WARNED.reset(token)
+        if warned:  # so is what this is a member of
+            note_warning()
+        keeps = isinstance(patch._data, LazyArray if unread else np.ndarray)
+        keeps = keeps and not warned and (unread or key == made)
+        keeps = keeps and self._sources_unchanged(members, strict=False)
+        last["last"] = made, patch if keeps else None
+        return patch
 
     def _members_of(self, row: Mapping) -> pd.DataFrame:
         """The member rows of the output a plan row describes."""

@@ -14,6 +14,7 @@ import dascore as dc
 from dascore.constants import CONFLICT
 from dascore.exceptions import CoordMergeError
 from dascore.utils._display import get_nice_text
+from dascore.utils.misc import note_warning
 from dascore.warnings import DASCoreWarning
 
 
@@ -156,6 +157,7 @@ def merge_coord_managers(
             f"conflict={conflict!r} {detail}."
         )
         skip = (os.path.dirname(dc.__file__),)
+        note_warning()
         warnings.warn(msg, DASCoreWarning, skip_file_prefixes=skip)
 
     def _snap_coords(coord_list):

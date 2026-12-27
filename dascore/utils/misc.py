@@ -12,6 +12,7 @@ import os
 import re
 import warnings
 from collections.abc import Generator, Iterable, Mapping, Sequence, Sized
+from contextvars import ContextVar
 from functools import cache
 from io import IOBase
 from pathlib import Path
@@ -73,6 +74,16 @@ def register_func(list_or_dict: list | dict, key=None):
         return func
 
     return wrapper
+
+
+# A list which grows by one for each warning about the patches being joined.
+WARNED: ContextVar[list | None] = ContextVar("dascore_warned", default=None)
+
+
+def note_warning() -> None:
+    """Say that a warning depends on the patches, so it is due each time."""
+    if (warned := WARNED.get()) is not None:
+        warned.append(True)
 
 
 @contextlib.contextmanager
