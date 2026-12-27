@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
+
 import numpy as np
 import pytest
 
@@ -75,6 +78,35 @@ class TestRecipeInAPatch:
         """As for an eager patch of more than one element, and nothing is read."""
         with pytest.raises(ValueError, match="ambiguous"):
             bool(gone_lazy)
+
+
+class TestCopies:
+    """A lazy patch can be pickled and copied before its data are read."""
+
+    @pytest.mark.parametrize(
+        "duplicate", [copy.deepcopy, lambda x: pickle.loads(pickle.dumps(x))]
+    )
+    def test_same_data(self, lazy, duplicate):
+        """The copy is lazy, and loads the data of the original."""
+        window = lazy.select(time=(5, 50), samples=True)
+        for patch in (lazy, window, Negate().run(window)):
+            out = duplicate(patch)
+            assert backend_name(out.data) == "lazy"
+            assert out.attrs == patch.attrs
+            assert out.load().equals(patch.load())
+
+    def test_nothing_read(self, gone_lazy):
+        """Pickling reads nothing, so it needs no file."""
+        out = pickle.loads(pickle.dumps(gone_lazy))
+        assert out.shape == gone_lazy.shape
+
+    def test_one_of_many(self, tmp_path):
+        """A patch of a spool does not take the other patches' sources along."""
+        for num in range(20):
+            patch = dc.get_example_patch(time_min=f"2020-01-{num + 1:02d}")
+            patch.io.write(tmp_path / f"{num}.h5", "dasdae")
+        spool = dc.spool(tmp_path).update(progress=None).set_backend("lazy")
+        assert b"19.h5" not in pickle.dumps(spool[0])
 
 
 class TestLoad:

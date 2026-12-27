@@ -205,21 +205,32 @@ class SimplifyUnits(PatchProcessor):
     >>> simplified = complex_units.simplify_units()
     """
 
+    __version__ = "1.1"
+
     # The plan never reads where the coordinates start.
     position_free = True
 
     def get_metadata(self, meta):
-        """Return base-unit metadata and the factor which scales the data."""
+        """Return base-unit metadata, and the factor and offset for the data."""
         attrs = meta.attrs
         factor, units = get_factor_and_unit(attrs.get("data_units"), simplify=True)
+        # The factor of a unit with its own zero, as degC, holds its offset too.
+        affine = conversion_factors(attrs.get("data_units"), units) or (factor, 0, 1)
+        if add := affine[1]:
+            factor = affine[0]
         coords = meta.coords.simplify_units()
         out = meta
         if coords is not meta.coords or not units_match(attrs.get("data_units"), units):
             out = meta.new(coords=coords, attrs=_replace_data_units(attrs, units))
+        if add:
+            out = out.new(dtype=_scaled_dtype(meta.dtype, *affine))
+            return out, {"factor": factor, "add": add}
         if factor != 1:
             out = out.new(dtype=_scaled_dtype(meta.dtype, factor))
         return out, {"factor": factor}
 
-    def kernel(self, data, *, factor):
-        """Return the data scaled; the data themselves for a factor of one."""
+    def kernel(self, data, *, factor, add=0):
+        """Return the data converted; the data themselves for a factor of one."""
+        if add:
+            return data * factor + add
         return data * factor if factor != 1 else data

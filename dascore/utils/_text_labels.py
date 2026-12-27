@@ -24,6 +24,8 @@ def as_labels(value) -> str | list[str] | re.Pattern | None:
     """The labels or pattern a selector names, or None for any other selector."""
     if isinstance(value, np.ndarray) and value.ndim == 1:
         value = value.tolist()
+    if isinstance(value, set | frozenset) and all(isinstance(x, str) for x in value):
+        value = sorted(value)
     if isinstance(value, list) and all(isinstance(x, str) for x in value):
         return [str(x) for x in value]
     return value if isinstance(value, str | re.Pattern) else None
@@ -73,7 +75,14 @@ def _tests(query: str) -> tuple[Callable, Callable]:
         near = lambda low, high: low[:size] <= start <= high  # noqa: E731
         return glob_to_regex(value).match, near
     names = [value] if isinstance(value, str) else value
-    return names.__contains__, lambda low, high: any(low <= x <= high for x in names)
+    globs = [_tests(json.dumps(x)) for x in names if {*x} & {*"*?["}]
+    return (
+        lambda low: low in names or any(x(low) for x, _ in globs),
+        lambda low, high: (
+            any(low <= x <= high for x in names)
+            or any(near(low, high) for _, near in globs)
+        ),
+    )
 
 
 def may_hold_label(query: str, low: str, high: str | None) -> bool:

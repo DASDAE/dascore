@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import ParameterError, UnitError
+from dascore.exceptions import CoordError, ParameterError, UnitError
 from dascore.proc.correlate import Correlate
 from dascore.units import get_quantity, m
 from dascore.utils.time import to_float
@@ -290,6 +290,29 @@ class TestCorrelateErrors:
         patch_1d = dc.Patch(np.arange(10.0), coords={"time": coord}, dims=("time",))
         with pytest.raises(ParameterError, match="2D patch"):
             patch_1d.correlate(time=0, samples=True)
+
+    @pytest.fixture()
+    def text_patch(self):
+        """A patch of two traces, whose ids are not sorted."""
+        coords = {"seed_id": ["XX.B.00.HHZ", "XX.A.00.HHZ"], "time": np.arange(8.0)}
+        data = np.random.default_rng(0).random((2, 8))
+        return dc.Patch(data=data, coords=coords, dims=("seed_id", "time"))
+
+    @pytest.mark.parametrize("source", [0, [0, 1], "XX.A.00.HHZ", ["XX.A.00.HHZ"]])
+    def test_text_values_raise(self, text_patch, source):
+        """Labels and numbers name no source, and the error says what does."""
+        for patch in (text_patch, text_patch.sort_coords("seed_id")):
+            with pytest.raises(CoordError, match="samples=True, along sorted labels"):
+                patch.correlate(seed_id=source)
+
+    def test_text_positions(self, text_patch):
+        """Positions along sorted labels do, and unsorted ones say to sort."""
+        with pytest.raises(CoordError, match="must be sorted"):
+            text_patch.correlate(seed_id=[0, 1], samples=True)
+        patch = text_patch.sort_coords("seed_id")
+        out = patch.correlate(seed_id=[0, 1], samples=True)
+        expected = patch.update_coords(seed_id=[0, 1]).correlate(seed_id=[0, 1])
+        assert np.array_equal(out.data, expected.data)
 
 
 class TestCorrelateND:

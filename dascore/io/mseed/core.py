@@ -73,6 +73,7 @@ from dascore.utils.io import BinaryReader, LocalPath
 from dascore.utils.misc import optional_import
 
 from .utils import (
+    _add_listed,
     _allocate_rows,
     _can_merge_summaries,
     _coalesce_source_traces,
@@ -80,10 +81,9 @@ from .utils import (
     _get_mseed_groups,
     _header_fields,
     _merge_summaries,
-    _metadata_from_summaries,
+    _metadata_from_groups,
     _sampled_summaries,
     _scan_patches,
-    _source_patch_key,
     _TraceSummary,
 )
 
@@ -95,7 +95,7 @@ class _ReadSummary(_TraceSummary):
     records: list[int]
 
 
-def _scan_read_records(resource, pymseed):
+def _scan_read_records(resource, pymseed, keys):
     """Keep record membership while applying the scanner's grouping rules."""
     headers = [
         _ReadSummary(**_header_fields(record, pymseed), records=[index])
@@ -111,11 +111,9 @@ def _scan_read_records(resource, pymseed):
     summaries = _coalesce_source_traces(
         _sampled_summaries(headers), _can_merge_summaries, merge
     )
-    groups = {
-        _source_patch_key(group): segments
-        for group, segments in _get_mseed_groups(summaries)
-    }
-    return headers, summaries, groups
+    groups = _get_mseed_groups(summaries)
+    _add_listed(groups, keys)
+    return headers, groups
 
 
 class MSeedV2(FiberIO):
@@ -140,12 +138,12 @@ class MSeedV2(FiberIO):
         """Share one header scan across every logical patch in this read."""
         resource = manager.get_resource(LocalPath)
         pymseed = optional_import("pymseed")
-        headers, summaries, groups = _scan_read_records(resource, pymseed)
+        headers, groups = _scan_read_records(resource, pymseed, keys)
 
         def load(requests):
             return self._read_arrays(resource, pymseed, headers, groups, requests)
 
-        return _metadata_from_summaries(summaries), load
+        return _metadata_from_groups(groups), load
 
     def read_array(
         self,
@@ -155,7 +153,7 @@ class MSeedV2(FiberIO):
     ) -> np.ndarray:
         """Decode one compatible MiniSEED group in seed_id/time order."""
         pymseed = optional_import("pymseed")
-        headers, _, groups = _scan_read_records(resource, pymseed)
+        headers, groups = _scan_read_records(resource, pymseed, {key})
         (array,) = self._read_arrays(
             resource, pymseed, headers, groups, [(windows, key)]
         )
@@ -167,7 +165,7 @@ class MSeedV2(FiberIO):
         arrays, copies = [], defaultdict(list)
         for windows, key in requests:
             selected, time, array = _allocate_rows(
-                resolve_keyed_source(groups, key), windows
+                resolve_keyed_source(groups, key, str(resource)), windows
             )
             arrays.append(array)
             for row, summary in enumerate(selected):

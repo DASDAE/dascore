@@ -67,7 +67,7 @@ class WienerFilter(_WindowFilter):
     noise reduction based on local statistics within the specified window.
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     noise: Any = None
     samples: Any = False
 
@@ -91,6 +91,8 @@ class WienerFilter(_WindowFilter):
 
     def numpy_kernel(self, data, *, size, axes):
         """Return the Wiener-filtered data."""
-        # scipy filters single data in double.
-        out = wiener(data, mysize=size, noise=self.noise)
-        return out.astype(self.get_dtype(data.dtype), copy=False)
+        dtype = self.get_dtype(data.dtype)
+        # Made floats first: scipy squares the data in their dtype, in which
+        # whole numbers wrap around.
+        out = wiener(data.astype(dtype, copy=False), mysize=size, noise=self.noise)
+        return out.astype(dtype, copy=False)

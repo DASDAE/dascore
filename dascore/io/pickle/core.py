@@ -11,6 +11,7 @@ import dascore
 import dascore as dc
 from dascore.config import get_config
 from dascore.constants import snap_type, windows_type
+from dascore.core.patch import BaseLazyArray
 from dascore.core.summary import normalize_source_patch_key
 from dascore.exceptions import InvalidFiberFileError, PickleFormatDisabledError
 from dascore.io import ArraySource, BinaryReader, BinaryWriter, FiberIO
@@ -88,6 +89,16 @@ def _read_patches(resource):
     if len(set(resolved)) != len(patches):
         keys = [""] * len(patches)
     return list(zip(patches, keys, strict=True))
+
+
+class _Pickler(pickle.Pickler):
+    """Store the data of unread arrays, so that the file needs no other."""
+
+    def reducer_override(self, obj):
+        """Pickle a lazy array as the array it reads."""
+        if isinstance(obj, BaseLazyArray):
+            return np.asarray(obj).__reduce_ex__(4)
+        return NotImplemented
 
 
 class _PickleReader:
@@ -182,11 +193,11 @@ class PickleIO(FiberIO):
             [(native or str(i), p) for i, (p, native) in enumerate(resource.patches)],
             key,
         )
-        return slice_dataset(patch.data, windows)
+        return slice_dataset(patch.load().data, windows)
 
     def write(self, spool, resource: BinaryWriter, **kwargs):
         """Write a Patch/Spool to disk."""
-        pickle.dump(spool, resource)
+        _Pickler(resource).dump(spool)
 
 
 def _snap_dims(patch, snap):

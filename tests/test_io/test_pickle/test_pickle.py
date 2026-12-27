@@ -65,6 +65,23 @@ class TestGetFormat:
         assert spool[0] == random_patch
         assert next(iter(spool)) == random_patch
 
+    def test_lazy_patches_come_back(self, random_patch, tmp_path):
+        """Patches written unread are read back, one or a spool of them."""
+        random_patch.io.write(tmp_path / "patch.h5", "dasdae")
+        lazy = dc.spool(tmp_path / "patch.h5").set_backend("lazy")
+        for num, unread in enumerate((lazy, lazy[0])):
+            path = tmp_path / f"{num}.pkl"
+            dc.write(unread, path, "pickle")
+            assert np.array_equal(dc.read(path)[0].data, random_patch.data)
+
+    def test_lazy_patch_is_stored_with_its_data(self, random_patch, tmp_path):
+        """A patch written unread does not need the file it came from."""
+        source, path = tmp_path / "patch.h5", tmp_path / "patch.pkl"
+        random_patch.io.write(source, "dasdae")
+        dc.write(dc.spool(source).set_backend("lazy")[0], path, "pickle")
+        source.unlink()
+        assert np.array_equal(dc.read(path)[0].data, random_patch.data)
+
     def test_file_not_there(self):
         """Get format should return false if the file doesn't exist."""
         parser = PickleIO()

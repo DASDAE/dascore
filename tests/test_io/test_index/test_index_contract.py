@@ -335,6 +335,17 @@ class TestAttrPredicates:
         df = backend.query(Query(attrs={"station": ["STA1", "STA2", "NOPE"]}))
         assert len(df) == 2
 
+    def test_membership_glob(self, backend):
+        """Items may be globs, more of them than SQLite lets one OR join."""
+        for items in (
+            ["STA1", "*2"],
+            {"STA?"},
+            ["STA?", *(f"{x}*" for x in range(2000))],
+        ):
+            assert len(backend.query(Query(attrs={"station": items}))) == 2
+        assert not len(backend.query(Query(attrs={"station": ["STA", "N*"]})))
+        assert not len(backend.query(Query(attrs={"gauge_length": ["1*"]})))
+
     def test_int_matches_float_storage(self, backend):
         """Int matches float storage."""
         # gauge_length stored from int 10 and float 10.0; int query hits both

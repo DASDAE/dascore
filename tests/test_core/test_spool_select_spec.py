@@ -2107,7 +2107,10 @@ class TestUnitAttrSelection:
 
     def test_glob_spelling_a_unit(self, unit_spool):
         """A glob which spells a unit is read as that unit: m*s is not m / s."""
-        assert self._tags(unit_spool.select(data_units="m*s")) == []
+        for value in ("m*s", ["m*s"], get_quantity("m*s")):
+            assert self._tags(unit_spool.select(data_units=value)) == []
+        patch = dc.get_example_patch().update_attrs(extra_units="m*s")
+        assert len(dc.spool([patch]).select(extra_units="m*s")) == 1
 
     @pytest.mark.parametrize("glob", ["m?", "m[ms]"])
     def test_glob_only_syntax(self, glob):
