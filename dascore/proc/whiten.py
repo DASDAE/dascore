@@ -88,7 +88,7 @@ def _check_smooth(fft_coord, smooth_size, water_level):
     if smooth_size <= 0:
         msg = "Frequency smoothing size must be positive"
         raise ParameterError(msg)
-    if smooth_size >= fft_coord.max():
+    if smooth_size >= abs(fft_coord.values).max():
         msg = "Frequency smoothing size is larger than Nyquist"
         raise ParameterError(msg)
 

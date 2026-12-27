@@ -209,6 +209,14 @@ class TestWhiten:
 
         assert "ft_time" in dft.coords.coord_map
 
+    def test_smooth_along_falling_labels(self, random_patch):
+        """The smoothing size is held against the size of the frequencies."""
+        falling = random_patch.sort_coords("time", reverse=True)
+        out = falling.whiten(smooth_size=5, time=None).sort_coords("time")
+        assert np.allclose(out.data, random_patch.whiten(smooth_size=5).data)
+        with pytest.raises(ParameterError, match="larger than Nyquist"):
+            falling.whiten(smooth_size=1_000, time=None)
+
     def test_other_transformed_dimension_stays(self, random_patch):
         """Only the dimension that whiten transforms is inverted. See #1943."""
         patch = random_patch.select(distance=(0, 10), samples=True)
