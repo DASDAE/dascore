@@ -454,7 +454,7 @@ class FileResolver(PatchResolver):
             trim = {}
         path_attrs = _row_path_attrs(row)
         spool = self._read(path, row, trim, source_patch_key, path_attrs)
-        patch = _resolve_read_spool(spool, source_patch_key)
+        patch = _resolve_read_spool(spool, source_patch_key, path)
         # Hive-style path attrs override what the file recorded (renaming
         # a path is the user's way of correcting metadata), so loaded
         # patches agree with the index contents.

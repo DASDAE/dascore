@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import InvalidFiberFileError
+from dascore.exceptions import InvalidFiberFileError, PatchAttributeError
 from dascore.io.asdf import ASDFV1
 from dascore.io.asdf import utils as asdf_utils
 from dascore.io.core import _open_array_reader
@@ -261,3 +261,22 @@ class TestMalformed:
             del h5["Waveforms/MG.0000/MG.0000..ESN__start__end__raw_data"].attrs[attr]
         with pytest.raises(InvalidFiberFileError, match=r"bad\.h5"):
             ASDFV1().get_metadata(path)
+
+
+class TestStationAdded:
+    """A file which gets another station after it was indexed. See #1925."""
+
+    def test_rows_keep_their_station(self, tmp_path):
+        """The new station's samples never come under another one's label."""
+        traces = [(f"MG.000{x}..ESN", x, 100.0, 6, "raw") for x in (1, 2)]
+        path = write_asdf(tmp_path / "a.h5", traces)
+        spool = dc.spool(tmp_path).update(progress=None)
+        lazy = spool.set_backend("lazy")[0]
+        other = write_asdf(tmp_path / "b", [("MG.0000..ESN", 1, 100.0, 6, "raw")])
+        with h5py.File(other) as new:
+            with h5py.File(path, "a") as old:
+                new.copy("Waveforms/MG.0000", old["Waveforms"])
+        with pytest.raises(PatchAttributeError, match=r"a\.h5"):
+            lazy.load()
+        with pytest.warns(UserWarning, match=r"a\.h5 changed .* update\(\)"):
+            assert [x.data[0, 0] for x in spool] == [100]

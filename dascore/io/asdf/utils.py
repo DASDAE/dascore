@@ -86,7 +86,7 @@ def _scan(h5, keys=frozenset()):
     their samples never are. Empty waveforms are skipped, as MiniSEED skips
     empty records. Parse errors name the file.
     """
-    # A key is "<tag>:v<version>:<NET.LOC.CHA>:<start>:<rate>:<count>".
+    # A key is "<tag>:v<version>:<NET.LOC.CHA>:<start>:<rate>:<rows>:<count>".
     wanted = {tuple(key.split(":")[0:3:2]) for key in keys}
     traces, paths = [], []
     waveforms = h5["Waveforms"]
@@ -110,7 +110,7 @@ def _scan(h5, keys=frozenset()):
             "tag": tag,
             "sample_rate": key.sample_rate,
         }
-        groups[f"{tag}:{_source_patch_key(key)}"] = (attrs, group)
+        groups[f"{tag}:{_source_patch_key(key, group)}"] = (attrs, group)
     return groups
 
 
