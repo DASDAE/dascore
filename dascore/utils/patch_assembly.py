@@ -350,6 +350,9 @@ def _row_values(row: Mapping, dim: str) -> tuple[Any, Any, Any] | None:
     """
     A dimension's (min, max, step) envelope in the file's dtype, or None.
 
+    An integer coordinate's step is a Python integer, since the labels'
+    dtype need not hold it: no unsigned one holds a descending step.
+
     The frame hands datetimes back as pandas scalars, which `get_coord`
     would keep as an object array; numpy scalars make the coordinate a
     datetime64 one, as the patch path builds it.
@@ -379,7 +382,13 @@ def _row_values(row: Mapping, dim: str) -> tuple[Any, Any, Any] | None:
         return None
     if np.issubdtype(kind, np.integer) and max(abs(lo), abs(hi)) > 2**53:
         return None
-    return kind(lo), kind(hi), kind(step)
+    step = int(step) if dtype.kind in "iu" else kind(step)
+    return kind(lo), kind(hi), step
+
+
+def _one_past(end, step):
+    """The label a step past ``end``, which an integer dtype may not hold."""
+    return (int(end) if np.asarray(end).dtype.kind in "iu" else end) + step
 
 
 def _row_bounds(row: Mapping, dim: str) -> tuple[Any, Any] | None:
@@ -536,7 +545,7 @@ def coord_from_row(row: Mapping, dim: str, units=None):
         if not (last - first) % tick:
             grid = Grid(first, tick, 1, (last - first) // tick + 1)
             return _time_coord(units)._on_grid(grid)
-    return get_coord(start=lo, stop=hi + step, step=step, units=units)
+    return get_coord(start=lo, stop=_one_past(hi, step), step=step, units=units)
 
 
 @cache
@@ -554,7 +563,8 @@ def _sized_coord(row: Mapping, dim: str, units=None):
     )
     if _is_null(step) or to_float(step) == 0:
         return get_coord(data=[low], units=units) if low == high else None
-    start, stop = (high, low + step) if to_float(step) < 0 else (low, high + step)
+    start, end = (high, low) if to_float(step) < 0 else (low, high)
+    stop = _one_past(end, step)
     return get_coord(start=start, stop=stop, step=step, units=units)
 
 
@@ -648,6 +658,12 @@ def on_stretch_grid(coords: CoordManager, dim: str, row: Mapping) -> CoordManage
         # the ones the plan numbered; they keep the labels they came with
         return coords
     return coords._update_grid(dim, **{dim: coord})
+
+
+def _runs_down(steps, spec) -> bool:
+    """Whether members run down: one does, or for single samples their grid."""
+    falls = isinstance(spec, tuple) and spec[1] < 0
+    return falls or bool((to_float(np.asarray(steps)) < 0).any())
 
 
 def _regridded(coords: CoordManager, attrs, dim: str, row: Mapping):
@@ -896,9 +912,11 @@ class PatchAssembler:
         merging = len(joined) > expected_len
         merge_dim = _get_varying_dim(joined) if merging else None
         units = plan_data_units(joined.get("data_units", []))
+        descending = False
         if merge_dim is not None:
             # members go in the output coordinate's order
-            descending = bool((to_float(joined[f"{merge_dim}_step"].values) < 0).all())
+            spec = joined.iloc[0].get(f"_{merge_dim}_stretch")
+            descending = _runs_down(joined[f"{merge_dim}_step"].values, spec)
             joined = joined.sort_values(
                 f"{merge_dim}_min", ascending=not descending, kind="stable"
             )
@@ -918,7 +936,7 @@ class PatchAssembler:
             # Members whose merged size the rows do not state are merged as
             # patches; joining lazy ones keeps them lazy where it can.
             out = self._loaded_members(joined, df_dict_list, merge_dim, units)
-            out = _force_patch_merge(out, merge_kwargs=self.merge_kwargs)
+            out = _force_patch_merge(out, self.merge_kwargs, reverse=descending)
         else:
             out = self._loaded_members(joined, df_dict_list, merge_dim, units)
         patches = [x["patch"] for x in out]
@@ -1146,7 +1164,8 @@ class PatchAssembler:
         if len({_stated_unit(x.get("data_units")) for x in rows}) > 1:
             return None  # loading converts the later members
         # members in the output coordinate's order, as assembly sorts them
-        descending = all(to_float(_as_numpy(x[f"{dim}_step"])) < 0 for x in rows)
+        steps = [to_float(_as_numpy(x[f"{dim}_step"])) for x in rows]
+        descending = _runs_down(steps, rows[0].get(f"_{dim}_stretch"))
         order = sorted(
             range(len(rows)), key=lambda x: rows[x][f"{dim}_min"], reverse=descending
         )

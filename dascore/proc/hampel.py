@@ -177,6 +177,7 @@ class HampelFilter(_WindowFilter):
     ... )
     """
 
+    __version__ = "1.2"
     threshold: Any = 10.0
     samples: Any = False
     approximate: Any = True

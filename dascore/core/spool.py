@@ -1393,6 +1393,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             independently in input order, each row's pieces in the spool's
             order, so overlaps and duplicates return separate pieces;
             [`Spool.cut`](`dascore.Spool.cut`) joins each row's pieces.
+            For many windows of a merged spool, `cut` is the fast way (it says
+            how windows are given): `select` puts the merge together anew for
+            each window it loads.
             Array ranges do not support ``samples=True`` or
             ``relative=True``. Attribute selectors retain their usual meaning.
             A text coordinate takes a label, a list, set or array of labels,
@@ -3342,7 +3345,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         are cut: it starts at the stretch's first label, and its step is
         the roundest one its patches state which keeps every patch's first
         and last label within `max_shift` of its numbered position, or
-        else the stretch's span spread evenly over its samples. So every
+        else the stretch's span spread evenly over its samples, with a
+        warning where that moves a label by more than one step. So every
         output is one evenly sampled run, and chunk outputs rejoin exactly,
         except from a stretch holding a patch with no step, which keeps
         its labels as recorded. So does a stretch needing a fractional step
@@ -3351,6 +3355,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         the ends of a coordinate with no step, so planning windows over it,
         or any chunk once a selection cuts it, reads its labels from each
         source, with a warning.
+
+        The index holds no `history`, so a patch joined from several files of
+        a directory usually has none. `dc.spool(list(spool)).chunk(time=None)`
+        loads the patches first and keeps it.
 
         Data-size chunks measure only the data array and round sample counts down.
         Mixed dtypes are sized after promotion.
@@ -3570,32 +3578,44 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         resolver, residuals = self._catalog.resolver, self._catalog.residuals
         kwargs = dict(reverse=reverse, **kwargs)
         dims = rows["dims"].fillna("").astype(str).str.split(",")
+        riders = {x[1:-5]: rows[x] for x in rows if x[:1] == "_" and x[-5:] == "_dims"}
         snapped: dict[int, dict] = {}
         for dim in coords or sorted({x for row in dims for x in row if x}):
-            self._check_dimension(rows, dim)
+            has = self._check_dimension(rows, dims, dim)
+            has &= rows[f"{dim}_min"].notna()  # one without labels stays
             # only labels change, and a descending grid, which a snap sorts,
             # unless a step or a reversal is asked for
-            steps = rows[f"{dim}_step"]
+            steps = rows.loc[has, f"{dim}_step"].infer_objects()
             moves = steps.isna() | (to_float(steps.to_numpy()) < 0) | reverse
             moves |= step is not None
-            for index in np.flatnonzero(dims.map(lambda x, d=dim: d in x) & moves):
+            ways = pd.Series(np.sign(to_float(steps.to_numpy())), steps.index)
+            ways = ways.fillna(rows.get(f"_{dim}_direction", np.nan))
+            turns = ways != (-1 if reverse else 1)
+            for index in steps.index[moves]:
                 row = rows.iloc[index].to_dict()
                 # a selection on another coordinate needs that one to replay
                 whole = any(set(x) - {dim} for x, _, _ in residuals)
+                # what lies along the dimension alone turns round with it
+                on = [x for x, y in riders.items() if turns[index] and y[index] == dim]
+                whole |= bool(set(on) - {dim})
                 manager = _source_manager(resolver, row, files, None if whole else dim)
                 manager = _select_manager(manager, residuals)
                 with suppress_warnings(UserWarning):  # warned as patches load
                     manager = manager.snap(dim, **kwargs)[0]
-                snapped.setdefault(int(index), {})[dim] = manager.coord_map[dim]
+                held = manager.coord_map
+                turned = {x: held[x] for x in on if x in held and len(held[x])}
+                snapped.setdefault(int(index), {}).update(turned, **{dim: held[dim]})
         catalog = self._materialize_lossy(snapped=snapped, snap=(coords, kwargs))
         return self._new_from_catalog(catalog)
 
     @staticmethod
-    def _check_dimension(rows: pd.DataFrame, dim: str) -> None:
-        """Raise if no patch of a relation has the dimension."""
-        if f"{dim}_step" not in rows:
+    def _check_dimension(rows: pd.DataFrame, dims: pd.Series, dim: str) -> pd.Series:
+        """Which rows have the dimension; raise if no patch of a relation has."""
+        has = dims.map(lambda x: dim in x).astype(bool)
+        if f"{dim}_step" not in rows or (len(rows) and not has.any()):
             msg = f"Coordinate {dim!r} is not a dimension of this spool."
             raise CoordError(msg)
+        return has
 
     def _row_coords(self) -> tuple:
         """The rows, their dims, and what reads one's coordinate as it loads."""
@@ -3623,6 +3643,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             else:
                 read = None if rides else dim
                 manager = _source_manager(catalog.resolver, row, files, read)
+            if manager is None or dim not in manager.coord_map:
+                raise CoordError(f"spool[{index}] has no known {dim!r} labels.")
             return _select_manager(manager, residuals).coord_map[dim]
 
         return rows, dims, coord_of
@@ -3632,7 +3654,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         from dascore.utils.patch_assembly import on_stretch_grid  # noqa: PLC0415
 
         rows, dims, coord_of = self._row_coords()
-        self._check_dimension(rows, dim)
+        self._check_dimension(rows, dims.str.split(","), dim)
         kind = _kind_codes(rows, _resolve_group_attrs(None, rows.columns))
         coords, kinds, names = {}, {}, {}
         for index, row in enumerate(rows.to_dict("records")):

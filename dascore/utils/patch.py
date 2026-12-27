@@ -36,6 +36,7 @@ from dascore.exceptions import (
     CoordError,
     CoordMergeError,
     IncompatiblePatchError,
+    MissingPatchError,
     ParameterError,
     PatchAttributeError,
     PatchCoordinateError,
@@ -670,12 +671,13 @@ def _get_merged_coord(merge_dim, coords, **kwargs):
     return merge_coord_managers(coords, dim=merge_dim, dim_coord=merged, **kwargs)
 
 
-def _force_patch_merge(patch_dict_list, merge_kwargs, **kwargs):
+def _force_patch_merge(patch_dict_list, merge_kwargs, reverse=False):
     """
     Force a merge of the patches along a dimension.
 
     This function is used in conjunction with `spool.chunk`, which
-    does all the compatibility checks beforehand.
+    does all the compatibility checks beforehand. ``reverse`` says that
+    patches of one sample go from the greatest label down.
     """
     df = pd.DataFrame(patch_dict_list)
     merge_dim = _get_merge_dim(df)
@@ -688,7 +690,7 @@ def _force_patch_merge(patch_dict_list, merge_kwargs, **kwargs):
     patches = [x if x.dims == dims_tuple else x.transpose(*dims) for x in df["patch"]]
     axis = patches[0].get_axis(merge_dim)
     # data follow the merged coordinate's order; attrs keep plan order
-    reverse = any(x.get_coord(merge_dim).reverse_sorted for x in patches)
+    reverse |= any(x.get_coord(merge_dim).reverse_sorted for x in patches)
     ordered = sorted(
         patches, key=lambda x: x.get_coord(merge_dim).min(), reverse=reverse
     )
@@ -1133,6 +1135,18 @@ def _get_data_units_from_dims(patch, dims, operator):
     return data_units
 
 
+def _exact_step(coord) -> float:
+    """
+    Return an evenly sampled coordinate's step as a float, in seconds for time.
+
+    From the exact step where there is one: `coord.step` is that step
+    rounded to a whole tick, a nanosecond or one.
+    """
+    step, exact = to_float(coord.step), coord.step_exact
+    # The type stays, as a numpy scalar sets the dtype of what it scales.
+    return step if exact is None else type(step)(exact)
+
+
 @overload
 def _get_dx_or_spacing_and_axes(
     patch,
@@ -1149,6 +1163,7 @@ def _get_dx_or_spacing_and_axes(
     dim,
     require_sorted: bool = ...,
     require_evenly_spaced: bool = ...,
+    exact: bool = ...,
 ) -> tuple[tuple[float | np.ndarray, ...], tuple[int, ...]]: ...
 
 
@@ -1157,6 +1172,7 @@ def _get_dx_or_spacing_and_axes(
     dim,
     require_sorted=True,
     require_evenly_spaced=False,
+    exact=False,
 ) -> tuple[tuple[float | np.ndarray, ...], tuple[int, ...]]:
     """
     Return dx (spacing) or values for a list of dims and corresponding axes.
@@ -1173,6 +1189,9 @@ def _get_dx_or_spacing_and_axes(
         If True, raise an error if all requested dimensions are not evenly sampled.
         Every returned value is then a scalar spacing rather than an array of
         values, which the overloads above make visible to callers.
+    exact
+        If True, a spacing is the exact step, not `coord.step`. The Fourier
+        transforms take the latter, as saved spectra are scaled by it.
     """
     dims = iterate(dim if dim is not None else patch.dims)
     out = []
@@ -1184,15 +1203,16 @@ def _get_dx_or_spacing_and_axes(
             require_evenly_sampled=require_evenly_spaced,
         )
         if coord.evenly_sampled:
-            val = coord.step
+            val = _exact_step(coord) if exact else to_float(coord.step)
         else:
             val = coord.values
             # Offsets from the first label keep a fine datetime spacing,
             # which float seconds since 1970 would round away.
             if val.dtype.kind == "M" and val.size:
                 val = val - val[0]
-        # need to convert val to float so datetimes work
-        out.append(to_float(val))
+            # need to convert val to float so datetimes work
+            val = to_float(val)
+        out.append(val)
         axes.append(patch.get_axis(dim_))
 
     return tuple(out), tuple(axes)
@@ -1233,7 +1253,8 @@ def align_patch_coords(
     The patches must be the same kind (see
     [`check_kind`](`dascore.utils.patch.check_kind`)). Dimensions only one
     patch has are appended to the other as length one; dimensions both have
-    are aligned on the intersection of their coordinate values, and an
+    are aligned on the intersection of their coordinate values, the second
+    patch's converted to the units of the first where both state them. An
     empty intersection raises: sharing a dimension but none of its values
     is a conflict, not an empty answer.
 
@@ -1244,6 +1265,7 @@ def align_patch_coords(
     patch2
         The second patch.
     """
+    patch2 = _in_units_of(patch1, patch2)
     meta1, meta2, step1, step2 = _align_metadata(patch1.drop_data(), patch2.drop_data())
     if step1 is None:
         return patch1, patch2
@@ -1260,6 +1282,15 @@ def align_patch_coords(
     return out1, out2
 
 
+def _in_units_of(patch1, patch2):
+    """Return the second patch, its labels in the units the first has them in."""
+    coords1, coords2 = patch1.coords.coord_map, patch2.coords.coord_map
+    shared = [x for x in coords1 if x in coords2 and coords2[x].units is not None]
+    units = {x: coords1[x].units for x in shared if coords1[x].units is not None}
+    coords = patch2.coords.convert_units(**units)
+    return patch2 if coords is patch2.coords else patch2.new(coords=coords)
+
+
 def _align_metadata(meta1: dc.PatchMeta, meta2: dc.PatchMeta):
     """
     Return two patches' metadata aligned so their data broadcast together.
@@ -1269,6 +1300,7 @@ def _align_metadata(meta1: dc.PatchMeta, meta2: dc.PatchMeta):
     last (None for none); the step itself is None when nothing changes.
     """
     check_kind(meta1, meta2)
+    meta2 = _in_units_of(meta1, meta2)
     # Equal coords in another dim order still need transposing.
     if meta1.coords == meta2.coords and meta1.dims == meta2.dims:
         return meta1, meta2, None, None
@@ -1290,7 +1322,7 @@ def _align_metadata(meta1: dc.PatchMeta, meta2: dc.PatchMeta):
     new_coords: list[dict] = [{}, {}]
     for dim in shared_dims:
         coord1, coord2 = (x.coord_map[dim] for x in managers)
-        if coord1 == coord2:
+        if coord1 == coord2 and coord1.approx_equal(coord2):
             continue
         ncoord1, _, sli1, sli2 = coord1.align_to(coord2)
         if not len(ncoord1):
@@ -1575,7 +1607,8 @@ def _merge_aligned_coords(cm1, cm2):
     """Merge aligned coordinates removing non coords."""
     assert cm1.dims == cm2.dims, "dimensions are not aligned"
     out = {}
-    for name in set(cm1.coord_map) & set(cm2.coord_map):
+    shared = set(cm1.coord_map) & set(cm2.coord_map)
+    for name in shared:
         coord1 = cm1.coord_map[name]
         coord2 = cm2.coord_map[name]
         dim1, dim2 = cm1.dim_map.get(name), cm2.dim_map.get(name)
@@ -1588,13 +1621,18 @@ def _merge_aligned_coords(cm1, cm2):
             out[name] = (dim1, coord1 if coord2._partial else coord2)
         elif non_count == 2:
             out[name] = (dim1, coord1 if coord1.size > coord2.size else coord2)
-        assert name in out
+    if differ := sorted(shared - set(out)):
+        msg = (
+            f"The patches hold the coordinates {differ} differently. Drop them "
+            "from the second, with drop_coords, to keep the first patch's."
+        )
+        raise PatchCoordinateError(msg)
     return cm1.update(**out)
 
 
 def _same_but_for_ids(attrs1, attrs2) -> bool:
-    """Whether two attrs agree on everything but which data they name."""
-    blank = dict.fromkeys(_ID_FIELDS, "")
+    """Whether two attrs agree on everything but their ids and history."""
+    blank = {**dict.fromkeys(_ID_FIELDS, ""), "history": ()}
     return attrs1.model_copy(update=blank) == attrs2.model_copy(update=blank)
 
 
@@ -1632,6 +1670,14 @@ def _merge_models(attrs1, attrs2):
         and not _is_missing(value)
         and _is_missing(dump1.get(key))
     }
+    # How dft made two spectra, which the fold drops, stays where all of it
+    # agrees: idft would misread a part of it.
+    first, second = (
+        {k: v for k, v in x.items() if k.startswith(("_dft_", "_pre_dft_"))}
+        for x in (dump1, attrs2.model_dump(exclude_defaults=True))
+    )
+    if first == second:
+        fill |= first
     return merged.update(**fill) if fill else merged
 
 
@@ -1918,6 +1964,9 @@ def stack_patches(
     >>> spool = dc.get_example_spool()
     >>> stacked_patch = spool.stack(dim_vary='time')
     """
+    if not len(patches):
+        msg = "The spool is empty, so it holds no patches to stack."
+        raise MissingPatchError(msg)
     # check the dims/coords of first patch (considered to be standard for rest)
     init_patch = patches[0]
     # Adding arrays reads them, and zeros_like reads one for its shape. Each

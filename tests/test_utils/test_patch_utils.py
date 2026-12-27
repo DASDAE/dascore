@@ -22,6 +22,7 @@ from dascore.exceptions import (
     ParameterError,
     PatchAttributeError,
     PatchCoordinateError,
+    UnitError,
 )
 from dascore.models import ArrayLike
 from dascore.utils.misc import suppress_warnings
@@ -480,6 +481,36 @@ class TestAlignPatches:
         desired_shape = tuple(max(x, y) for x, y in zip(out1.shape, out2.shape))
         # This will raise if the shapes aren't broadcastable
         np.broadcast_shapes(out1.shape, out2.shape, desired_shape)
+
+    def test_later_window_in_epoch_seconds(self):
+        """Windows share the times both have, however large. See #1963."""
+        times = 1_700_000_000.0 + np.arange(40) * 0.1
+        patch = dc.Patch(np.arange(40.0), {"time": times}, ("time",))
+        first, second = (patch.select(time=x, samples=True) for x in ((0, 20), (5, 25)))
+        assert first != second.new(data=first.data)
+        assert (first - second).shape == (15,)
+        assert np.all((first - second).data == 0)
+        # The same labels, written down after a detour through other units.
+        second = second.set_units(time="s").convert_units(time="min")
+        assert (first - second.convert_units(time="s")).shape == (15,)
+        with pytest.raises(PatchCoordinateError, match="share no values"):
+            first + patch.select(time=(20, 40), samples=True)
+
+    def test_labels_in_two_units(self):
+        """Labels are matched in the units of the first patch. See #1962."""
+        patch = dc.Patch(np.arange(5.0), {"distance": np.arange(5.0)}, ("distance",))
+        patch = patch.set_units(distance="m")
+        feet = patch.convert_units(distance="ft")
+        for out in (patch - feet, patch.where(patch >= 0, feet) - patch):
+            assert out.get_coord("distance") == patch.get_coord("distance")
+            assert np.all(out.data == 0)
+        out = patch.where(patch < 0, feet + 10)
+        assert np.array_equal(out.data, patch.data + 10)
+        # Zero is the one place which the same numbers mean in both units.
+        assert (patch + patch.set_units(distance="ft")).shape == (1,)
+        with pytest.raises(UnitError, match="Cannot convert"):
+            patch + patch.set_units(distance="s")
+        assert (patch + patch.set_units(distance=None)).shape == (5,)
 
 
 class TestCheckKind:

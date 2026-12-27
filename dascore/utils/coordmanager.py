@@ -218,10 +218,12 @@ def merge_coord_managers(
 
     dims = _get_dims(coord_managers)
     coord_managers, kept_unshared = _drop_unshared_coordinates(coord_managers)
+    merging = [x.coord_map[dim] for x in coord_managers]
+    down = any(x.reverse_sorted for x in merging)
+    if all(len(x) == 1 for x in merging):  # these run as they are given
+        down = merging[0].min() > merging[-1].min()
     sort_managers = sorted(
-        coord_managers,
-        key=lambda x: x.coord_map[dim].min(),
-        reverse=any(x.coord_map[dim].reverse_sorted for x in coord_managers),
+        coord_managers, key=lambda x: x.coord_map[dim].min(), reverse=down
     )
     to_merge = coord_managers[0].dim_to_coord_map[dim]
     others = set(coord_managers[0].coord_map) - set(to_merge)

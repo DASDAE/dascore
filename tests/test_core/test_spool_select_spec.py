@@ -29,6 +29,8 @@ from dascore.utils.downloader import fetch
 from dascore.utils.misc import suppress_warnings
 from dascore.warnings import DASCoreWarning
 
+ONE_SECOND = np.timedelta64(1, "s")
+
 
 @pytest.fixture(
     scope="module",
@@ -1066,6 +1068,36 @@ class TestRangeOnRider:
         assert (row.time_min, row.time_max) == (labels[5], labels[9])
 
 
+class TestIntegerLabelsAtTheirLimits:
+    """A range holds any integer labels its patch's own select holds (#1935)."""
+
+    @pytest.fixture(params=["uint8", "int8"])
+    def dtype(self, request):
+        """An integer type of few numbers."""
+        return request.param
+
+    @pytest.fixture(params=[1, -1], ids=["rising", "falling"])
+    def patch(self, request, dtype):
+        """A patch whose labels are all the numbers of their type."""
+        limits = np.iinfo(dtype)
+        labels = np.arange(limits.min, limits.max + 1, dtype=dtype)[:: request.param]
+        data = np.arange(len(labels))
+        return dc.Patch(data=data, coords={"channel": labels}, dims=("channel",))
+
+    @pytest.mark.parametrize("bounds", [(5, None), (0, 100), (None, 50)])
+    def test_as_the_patch_selects(self, patch, bounds):
+        """The spool loads the patch's own selection, and its contents state it."""
+        expected = patch.select(channel=bounds)
+        spool = dc.spool(patch).select(channel=bounds)
+        (loaded,) = spool
+        labels = expected.get_array("channel")
+        assert loaded.get_array("channel").dtype == labels.dtype
+        assert np.array_equal(loaded.get_array("channel"), labels)
+        assert np.array_equal(loaded.data, expected.data)
+        (row,) = spool.get_contents().itertuples()
+        assert (row.channel_min, row.channel_max) == (labels.min(), labels.max())
+
+
 class TestContentsStateWhatLoads:
     """Contents state what each coordinate's own ``select`` keeps, however chained."""
 
@@ -1334,6 +1366,103 @@ class TestContentsStateWhatLoads:
         assert len(view) == len(view.get_contents()) == len(list(view)) == 2
 
 
+class TestDateText:
+    """Text on a date coordinate is read as `Patch.select` reads it."""
+
+    @staticmethod
+    def _spool(kind, path, *coords):
+        """A spool of a patch for each mapping of one dimension to its labels."""
+        patches = [
+            dc.Patch(np.zeros(len(*x.values())), coords=x, dims=tuple(x))
+            for x in coords
+        ]
+        if kind == "memory":
+            return dc.spool(patches)
+        for num, patch in enumerate(patches):
+            patch.io.write(path / f"{num}.h5", "DASDAE")
+        return dc.spool(path).update(progress=None)
+
+    @pytest.fixture(params=["memory", "directory"])
+    def kind(self, request):
+        """Where the patches are."""
+        return request.param
+
+    @pytest.mark.parametrize("name", ["time", "origin"])
+    @pytest.mark.parametrize(
+        "bounds",
+        [
+            ("2024-13-01", None),
+            (None, "2024-02-30"),
+            slice("bob", None),
+            ("2024-01-01T00:00:60", ...),
+            (np.datetime64("2024-01-01"), "2024-13-01"),
+        ],
+    )
+    def test_no_date_raises(self, kind, name, bounds, tmp_path):
+        """A date that doesn't exist raises, whatever the coordinate's name."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        spool = self._spool(kind, tmp_path, {name: dates}, {"x": np.arange(3.0)})
+        with pytest.raises(ValueError, match="datetime string") as wanted:
+            spool[0].select(**{name: bounds})
+        with pytest.raises(ValueError, match="datetime string") as info:
+            spool.select(**{name: bounds})
+        assert str(info.value) == str(wanted.value)
+
+    @pytest.mark.parametrize("name", ["time", "origin"])
+    def test_no_date_among_numbers_raises(self, kind, name, tmp_path):
+        """It raises too where patches hold numbers, alone or beside dates."""
+        numbers = {name: np.arange(4.0)}
+        dates = {name: np.datetime64("2024-01-01") + np.arange(4)}
+        for num, coords in enumerate([(numbers,), (numbers, dates)]):
+            (path := tmp_path / str(num)).mkdir()
+            spool = self._spool(kind, path, *coords)
+            with pytest.raises(ValueError, match="datetime string"):
+                spool.select(**{name: ("noon", None)})
+            assert len(spool.select(**{name: ("2024-01-02", None)})) == num
+
+    @pytest.mark.parametrize("name", ["time", "origin"])
+    @pytest.mark.parametrize(
+        "bounds, count",
+        [
+            (("2024-01-02", None), 3),
+            (("2024-01-02 00:00:00", "2024-01-03T00Z"), 2),
+            ((None, "2024-01-02T02:00:00+02:00"), 2),
+            (("2024", "2025"), 4),
+            ((None, ...), 4),
+        ],
+    )
+    def test_dates_select(self, kind, name, bounds, count, tmp_path):
+        """Dates that exist select as they do on the patch."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        spool = self._spool(kind, tmp_path, {name: dates})
+        (patch,) = spool.select(**{name: bounds})
+        assert patch.shape == spool[0].select(**{name: bounds}).shape == (count,)
+
+    @pytest.mark.parametrize("bounds", [(2 * ONE_SECOND, None), (2 * s, None)])
+    def test_durations_on_dates_raise(self, kind, bounds, tmp_path):
+        """An offset without `relative` raises, also where it reaches no row."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        spool = self._spool(kind, tmp_path, {"time": dates})
+        with pytest.raises((TypeError, NotImplementedError)):
+            len(spool.select(time=bounds))
+
+    def test_no_date_beside_durations_raises(self, kind, tmp_path):
+        """Text which is neither raises along time."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        coords = ({"time": dates}, {"time": np.arange(4) * ONE_SECOND})
+        spool = self._spool(kind, tmp_path, *coords)
+        with pytest.raises(ValueError, match="datetime string"):
+            len(spool.select(time=(None, "noon")))
+
+    @pytest.mark.parametrize("labels", [["ab", "b"], np.arange(2) * ONE_SECOND])
+    def test_other_kinds(self, kind, labels, tmp_path):
+        """Text that is no date may name what another patch holds."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        coords = ({"origin": dates}, {"origin": np.asarray(labels)})
+        spool = self._spool(kind, tmp_path, *coords)
+        assert len(spool.select(origin=("aa", None))) == (labels[1] == "b")
+
+
 class TestDurationBounds:
     """A duration coordinate reads bounds as `Patch.select` does (#1704)."""
 
@@ -1374,6 +1503,12 @@ class TestDurationBounds:
             expected.get_coord("time").min(),
             expected.get_coord("time").max(),
         )
+
+    def test_outside_one(self, patch):
+        """The patch a range reaches stays, and is cut by it."""
+        late = patch.update_coords(time_min=20 * ONE_SECOND)
+        (out,) = dc.spool([patch, late]).select(time=("21 seconds", None))
+        assert out.equals(late.select(time=("21 seconds", None)))
 
     def test_between_samples(self, durations):
         """Seconds between two samples hold none, so leave the patch out."""

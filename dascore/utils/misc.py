@@ -1152,12 +1152,13 @@ def check_filter_kwargs(kwargs):
 def check_filter_range(nyquist, low, high, filt_min, filt_max):
     """Simple check on filter parameters."""
     # ensure filter bounds are within nyquist
-    if low is not None and ((0 > low) or (low > 1)):
-        msg = f"possible filter bounds are [0, {nyquist}] you passed {filt_min}"
-        raise FilterValueError(msg)
-    if high is not None and ((0 > high) or (high > 1)):
-        msg = f"possible filter bounds are [0, {nyquist}] you passed {filt_max}"
-        raise FilterValueError(msg)
+    for bound, given in ((low, filt_min), (high, filt_max)):
+        if bound is not None and not 0 < bound < 1:
+            msg = (
+                f"possible filter bounds are above 0 and below {nyquist}, or None "
+                f"for an open end; you passed {given}"
+            )
+            raise FilterValueError(msg)
     if high is not None and low is not None and high <= low:
         msg = (
             "Low filter param must be less than high filter param, you passed:"

@@ -72,6 +72,7 @@ from dascore.utils._chunk_plan import (
     _concatenated_steps,
     _Cut,
     _cut_to_samples,
+    _directions,
     _ensure_patch_row,
     _forget,
     _own_dtypes,
@@ -82,6 +83,7 @@ from dascore.utils._chunk_plan import (
     stretch_coordinate,
     unknown_riders,
 )
+from dascore.utils._explicit_ranges import snap_names
 from dascore.utils._text_labels import label_names
 from dascore.utils.attrs import _is_missing
 from dascore.utils.gaps import RunRecord
@@ -581,7 +583,20 @@ def _aux_coord_info(
             lacking = ~by_output.all().to_numpy()
             differs = (grouped[ends].nunique(dropna=False) > 1).any(axis=1)
             settled = lacking if rides else lacking | np.asarray(differs)
-            heads = joined.drop_duplicates("output_id").sort_values("output_id")
+            # Falling outputs load from the top down, single samples with no
+            # step of their own by their stretch's grid.
+            falls = set(
+                joined["output_id"][_directions(joined[f"{plan_dim}_step"]) < 0]
+            )
+            if (spec := f"_{plan_dim}_stretch") in members:
+                specs = zip(members["output_id"], members[spec], strict=True)
+                falls |= {x for x, y in specs if isinstance(y, tuple) and y[1] < 0}
+            falls = joined["output_id"].isin(falls)
+            heads = [
+                joined[~falls].drop_duplicates("output_id"),
+                joined[falls].drop_duplicates("output_id", keep="last"),
+            ]
+            heads = pd.concat(heads).sort_values("output_id")
             first = heads[ends].to_numpy().T
             gone = ~holds[heads.index].to_numpy() | (conflict == "drop") | rides
             absent |= settled & gone
@@ -737,13 +752,15 @@ def _output_records(
     aux_info: Mapping[int, Mapping[str, Mapping]] | None = None,
     sizes: Mapping[int, int] | None = None,
     planned: Set[str] = frozenset(),
+    coord_names: Set[str] = frozenset(),
 ) -> list[SourceRecord]:
     """
     Convert plan output rows into ingestible source records.
 
     ``sizes`` names the outputs whose sample count is known (see
     `_whole_member_sizes`); every other output states none. ``planned``
-    names the dimensions whose grids are the outputs' own.
+    names the dimensions whose grids are the outputs' own, ``coord_names``
+    the members' coordinates: a range of one the outputs dropped is no attr.
     """
     sizes = sizes or {}
     records = []
@@ -758,7 +775,7 @@ def _output_records(
         for key in outputs.columns
         if key.startswith("_") and key.endswith("_def_key")
     }
-    base_names |= {"time", "distance"}  # the flat relation always has them
+    base_names |= coord_names | {"time", "distance"}  # the relation always has these
     public = [x for x in outputs.columns if not (x in _NON_ATTR or x.startswith("_"))]
     attr_cache: dict[tuple, list[str]] = {}
     coord_cache: dict[tuple, CoordRecord | None] = {}
@@ -1285,7 +1302,8 @@ class PlanResolver(PatchResolver):
             if (shared := merge.get("shared")) is not None:
                 patch = _on_stretch_grid(patch, shared, member)
             if (snap := merge.get("snap")) is not None:
-                patch = patch.snap_coords(*snap[0], **snap[1])
+                if (names := snap_names(snap[0], patch.dims)) is not None:
+                    patch = patch.snap_coords(*names, **snap[1])
             for name in patch.dims if "pad" in merge else ():
                 if isinstance(spec := member.get(f"_{name}_stretch"), tuple):
                     grid = stretch_coordinate(spec, patch.get_coord(name).units)
@@ -1773,12 +1791,16 @@ def derived_catalog(
     outputs = _with_windowed_dims(outputs, aux_info, name)
     outputs, settled = _with_exact_grids(outputs, trims, sources, name)
     padded = snapped if "pad" in merge_kwargs and snapped else ()
+    used = sources[sources["_patch_row"].isin(trims["_patch_row"])].dropna(
+        axis=1, how="all"
+    )
     records = _output_records(
         outputs,
         token,
         aux_info=aux_info,
         sizes=_whole_member_sizes(trims[~trims["output_id"].isin(padded)], sources),
         planned={name, *settled},
+        coord_names={x for x in coord_dims_map if f"_{x}_dims" in used} - {name},
     )
     if parent is not None and "_index_row" in sources.columns:
         concat = mode == "concat"
