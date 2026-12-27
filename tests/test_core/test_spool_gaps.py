@@ -8,6 +8,7 @@ every gap is a boundary chunk refuses to close, and nothing else is.
 from __future__ import annotations
 
 import warnings
+from itertools import pairwise
 
 import numpy as np
 import pandas as pd
@@ -800,11 +801,12 @@ class TestSegmentsBetweenNanoseconds:
         windows = spool.select(time=ends[None]).chunk(time=1 / 16)
         assert _numbers(windows) == self.windows[2:]
 
-    def test_every_third_sample(self):
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    def test_every_third_sample(self, verb):
         """The ends of windows are labels where a flag leaves a coarser step."""
         patch = _numbered_patch(300, 40, third=np.arange(40) % 3)
-        spool = dc.spool(patch).select(third=(0, 0)).chunk(time=None)
-        spool = spool.chunk(time=9 / 300, keep_partial=True)
+        spool = dc.spool(patch).select(third=(0, 0))
+        spool = getattr(spool, verb)(time=None).chunk(time=9 / 300, keep_partial=True)
         ends = [x.get_array("time")[-1] for x in spool]
         assert spool.get_contents()["time_max"].tolist() == [
             pd.Timestamp(x) for x in ends
@@ -1392,6 +1394,60 @@ class TestConcatenatedRuns:
         got = merged.chunk(x=2 * step, keep_partial=True)
         want = dc.spool([patch]).chunk(x=2 * step, keep_partial=True)
         assert [x.get_coord("x") for x in got] == [x.get_coord("x") for x in want]
+
+    @pytest.mark.parametrize("cuts", [(), (50,), (51,), (30, 71)])
+    @pytest.mark.parametrize("rate", [60, 1000, 1024])
+    def test_patches_in_turn_on_one_grid(self, rate, cuts):
+        """Patches in turn on one grid are one segment of it (#1920)."""
+        patch = _numbered_patch(rate, 100)
+        parts = [patch.select(time=x, samples=True) for x in pairwise([0, *cuts, 100])]
+        spool = dc.spool(parts).concatenate(time=None)
+        time = patch.get_coord("time")
+        assert spool.get_contents()["time_step"].tolist() == [time.step]
+        assert spool[0].get_coord("time") == time
+        labels = time.values
+        views = {
+            (10, 90): spool.select(time=(10, 90), samples=True),
+            (80, 100): spool.select(time=(-20, None), samples=True),
+            (45, 60): spool.select(time=(labels[45], labels[59])),
+            (90, 91): spool.select(time=(labels[90], labels[90])),
+        }
+        for kept, view in views.items():
+            want = patch.select(time=kept, samples=True)
+            assert list(view) == list(view.chunk(time=None)) == [want]
+        length = 25 / rate
+        assert list(spool.chunk(time=length)) == list(
+            dc.spool(patch).chunk(time=length)
+        )
+
+    def test_positions_count_from_the_first_label(self):
+        """Positions late in a concatenation keep the samples they name (#1920)."""
+        patch = _numbered_patch(44_100, 441_000)
+        halves = [(0, 220_500), (220_500, None)]
+        parts = [patch.select(time=x, samples=True) for x in halves]
+        spool = dc.spool(parts).concatenate(time=None)
+        (out,) = spool.select(time=(440_900, 440_980), samples=True)
+        assert out.data.tolist() == [*range(440_900, 440_980)]
+
+    @pytest.mark.parametrize("rate", [1000, 1024])
+    def test_merge_after_an_overlap(self, rate):
+        """A merge tells segments apart where patches overlap, as it did."""
+        patch = _numbered_patch(rate, 60)
+        holed = patch.unselect(time=(20, 23), samples=True)
+        parts = [holed.select(time=(0, 47), samples=True)]
+        parts.append(patch.select(time=(40, None), samples=True))
+        merged = dc.spool(parts).concatenate(time=None).chunk(time=None)
+        assert [x.data.tolist() for x in merged] == [[*range(20)], [*range(23, 60)]]
+
+    def test_overlap_as_long_as_a_gap(self):
+        """An overlap making up for a gap leaves the segments apart."""
+        patch = _numbered_patch(1024, 100)
+        parts = [(0, 50), (40, 60), (70, 100)]
+        parts = [patch.select(time=x, samples=True) for x in parts]
+        spool = dc.spool(parts).concatenate(time=None)
+        assert spool.get_contents()["time_step"].isna().all()
+        (out,) = spool.select(time=(45, 95), samples=True)
+        assert out.data.tolist() == [*range(45, 50), *range(40, 60), *range(70, 95)]
 
     def test_concatenating_chunks_keeps_each_sample_once(self):
         """Members a plan trimmed load trimmed, so no sample repeats."""

@@ -4031,11 +4031,21 @@ def build_concat_plan(
         {"output_id": codes, "_patch_row": sorted_df["_patch_row"].to_numpy()}
     )
     if has_envelope:
-        for col in (min_name, max_name, step_name, unit_col):
+        origin = f"_{name}_source_envelope"  # see `build_chunk_plan`
+        for col in (min_name, max_name, step_name, unit_col, origin):
             if col in sorted_df.columns:
                 members[col] = sorted_df[col].to_numpy()
     modified = sorted_df["_modified"] if "_modified" in sorted_df.columns else False
     members["_modified"] = np.asarray(modified, dtype=bool)
+    grids = sorted_df.get(grid_col := f"_{name}_grid", pd.Series(dtype=object))
+    rounded = grids.map(lambda x: isinstance(x, tuple) and x[1] > 1)
+    if rounded.any() and sorted_df[min_name].dtype.kind in "mM":
+        # patches in turn on one fractional grid are one segment of it, which
+        # steps rounded to whole ticks can't tell
+        outputs = _carry_grids(outputs, members, sorted_df, name)
+        steps = by_output[step_name].first().where(outputs[grid_col].notna())
+        whole = ~rounded.groupby(codes).any()
+        outputs[step_name] = outputs[step_name].where(whole, steps)
     return ChunkPlan(outputs, members, name, value, params)
 
 
@@ -4682,7 +4692,7 @@ def _carry_grids(outputs, members, sources, name):
     over the output would cut on a drifting lattice. A grid's labels are
     ``(ideal + k * num) // den`` ticks; members on one lattice share num,
     den and ideal origin modulo num. A grid counts only where the row
-    states where it starts and its members hold every sample.
+    states where it starts and its members hold every sample once.
     """
     col, (low, high, _) = f"_{name}_grid", _dim_columns(outputs, name)
     if sources[low].dtype.kind == "f" and col in sources:
@@ -4716,7 +4726,7 @@ def _carry_grids(outputs, members, sources, name):
         kinds.setdefault(out, set()).add(grid and grid[:3])
         if grid:
             k0, k1 = _lattice_span(grid, to_int(lo), to_int(hi))
-            held[out] = held.get(out, 0) + k1 - k0 + 1
+            held.setdefault(out, []).append((lo, hi, k1 - k0 + 1))
     grids = []
     for out, lo, hi in zip(outputs["output_id"], outputs[low], outputs[high]):
         if len(kinds.get(out, ())) != 1 or not first[out]:
@@ -4726,8 +4736,12 @@ def _carry_grids(outputs, members, sources, name):
         k0, k1 = _lattice_span(first[out], to_int(lo), to_int(hi))
         # slicing keeps a reduced grid reduced: num and den set what divides phase
         grid = (num, den, (ideal + k0 * num) % den, k1 - k0 + 1)
-        # a fill the members do not hold is padded on whole ticks, off the grid
-        grids.append(grid if grid[-1] == held[out] else None)
+        # a fill the members do not hold is padded on whole ticks, off the grid,
+        # and joined patches which overlap hold some samples twice
+        parts = sorted(held[out])
+        whole = grid[-1] == sum(x[2] for x in parts)
+        whole &= all(x[1] < y[0] for x, y in pairwise(parts))
+        grids.append(grid if whole else None)
     if fitted.any():  # a stretch's grid states its own (see `_describe_pieces`)
         grids = [x if not y else z for x, y, z in zip(grids, fitted, outputs[col])]
     return outputs.assign(**{col: grids})
