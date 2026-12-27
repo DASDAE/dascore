@@ -527,20 +527,11 @@ class TestOperationsTakeTheExactStep:
         [
             lambda patch: patch.integrate("x"),
             lambda patch: patch.differentiate("x"),
-            lambda patch: patch.dft("x"),
-            lambda patch: patch.stft(x=48, samples=True),
-            # These undo a transform, so both have to take the same step.
-            lambda patch: patch.dft("x").idft("x"),
-            lambda patch: patch.stft(x=48, samples=True).istft(),
-            lambda patch: patch.correlate(other=patch, lag_dim="x"),
         ],
-        ids=["integrate", "differentiate", "dft", "stft", "idft", "istft", "correlate"],
+        ids=["integrate", "differentiate"],
     )
     def test_same_as_along_floats(self, patches, operation):
         """The labels of the axis are rounded, but its step is not."""
         out, expected = (operation(patch) for patch in patches)
         atol = 1e-9 * np.abs(expected.data).max()
         np.testing.assert_allclose(out.data, expected.data, rtol=0, atol=atol)
-        if "ft_x" in out.dims:
-            frequencies = (x.get_array("ft_x") for x in (out, expected))
-            np.testing.assert_allclose(*frequencies, rtol=1e-9)

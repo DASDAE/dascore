@@ -453,7 +453,7 @@ class Resample(PatchProcessor):
         dim, axis, value = get_dim_axis_value(meta, kwargs=self.model_extra or {})[0]
         coord = meta.get_coord(dim, require_sorted=True, require_evenly_sampled=True)
         # `coord.step` can be rounded to a whole tick, which adds up to samples.
-        step = new_step = coord.step_exact or float(coord.step)
+        step = new_step = coord.step_exact or coord.step
         new_len = value
         if not self.samples:
             coord_units = dc.get_quantity(coord.units)
@@ -469,7 +469,8 @@ class Resample(PatchProcessor):
                 raise ParameterError(msg)
             # The period is a size; the new labels run the way the old ones do.
             new_step = -abs(new_step) if coord.reverse_sorted else abs(new_step)
-            new_step = _exact_period(new_step, coord)
+            if coord.step_exact:
+                new_step = _exact_period(new_step, coord)
             ratio = step / new_step if new_step else 0
             ratio = float(ratio) if isinstance(ratio, Fraction) else ratio
             new_len = meta.shape[axis] * ratio
@@ -483,10 +484,22 @@ class Resample(PatchProcessor):
             raise ParameterError(msg)
         plan = {"axis": axis, "num": num, "coord": None, "samples": None}
         # Interpolate unless the length asked for is within a small part of a
-        # sample of a whole number, however long the record. A float32 step is
-        # itself off by its last digit, once for each sample.
-        eps = np.finfo(coord.step).eps if coord.dtype.kind == "f" else 0
-        if self.samples or abs(new_len - num) <= max(1e-6, num * eps):
+        # sample of a whole number, however long the record.
+        whole = self.samples or abs(new_len - num) <= 1e-6
+        cm = meta.coords.drop_associated(dim, "Resampling")
+        # The dtype scipy's FFT computes in, at least single precision.
+        out = meta.new(dtype=_float_dtype(meta.dtype, np.float32))
+        if not coord.step_exact:  # float labels hold no better step than their own
+            new = coord[0] + (coord[1] - coord[0]) * (len(coord) / num) * np.arange(num)
+            new = dc.core.get_coord(data=new, units=coord.units)
+            out = out.new(coords=cm._update_grid(dim, **{dim: new}))
+            if whole or num == 1:
+                return out, plan
+            labels = np.arange(new[0], new[-1], new_step)
+            interp = Interpolate(kind=self.interp_kind, **{dim: labels})
+            out, positions = interp._resolved(out)
+            return out, plan | {x: positions[x] for x in ("coord", "samples")}
+        if whole:
             new_step = step * len(coord) / num  # scipy's own spacing
         elif num > 1:  # one sample is at the first label already
             # As many labels as end before scipy's last, counted in its samples.
@@ -496,10 +509,8 @@ class Resample(PatchProcessor):
             sign = -1 if coord.reverse_sorted else 1
             positions = sign * np.arange(num), sign * np.arange(count) * each
             plan |= dict(zip(("coord", "samples"), positions))
-        cm = meta.coords.drop_associated(dim, "Resampling")
         cm = cm._update_grid(dim, **{dim: _spaced(coord, new_step, count)})
-        # The dtype scipy's FFT computes in, at least single precision.
-        return meta.new(coords=cm, dtype=_float_dtype(meta.dtype, np.float32)), plan
+        return out.new(coords=cm), plan
 
     def numpy_kernel(self, data, *, axis, num, coord, samples):
         """Return the data resampled by scipy, then interpolated if needed."""

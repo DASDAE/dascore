@@ -165,7 +165,7 @@ class Integrate(PatchProcessor):
         """Return the integral's coords, units and data_type, and the spacing."""
         dims = iterate(self.dim if self.dim is not None else meta.dims)
         _refuse_segments(meta, dims, "integrate")
-        dxs_or_vals, axes = _get_dx_or_spacing_and_axes(meta, dims)
+        dxs_or_vals, axes = _get_dx_or_spacing_and_axes(meta, dims, exact=True)
         coords = _get_definite_coords(meta, dims) if self.definite else meta.coords
         new_units = _get_data_units_from_dims(meta, dims, mul)
         data_type = _get_data_type_from_dims(meta, dims, differentiate=False)

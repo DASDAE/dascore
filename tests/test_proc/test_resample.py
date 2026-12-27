@@ -525,13 +525,20 @@ class TestResample:
         assert out.data[1] == whole.data[sample]
 
     @pytest.mark.parametrize(
-        ("step", "period", "samples"), ((0.1, 0.15, 200), (0.7, 0.35, 600))
+        ("count", "step", "period", "samples"),
+        (
+            (300, 0.1, 0.15, 200),
+            (300, 0.7, 0.35, 600),
+            (262_145, 2**-10, 1e-3, 256_000),
+        ),
     )
-    def test_single_precision_labels(self, step, period, samples):
-        """Their rounded step costs no sample."""
-        distance = np.arange(300, dtype="float32") * np.float32(step)
-        patch = dc.Patch(np.ones(300), {"distance": distance}, ("distance",))
-        assert patch.resample(distance=period).shape == (samples,)
+    def test_single_precision_labels(self, count, step, period, samples):
+        """Along float32 labels no sample is lost, nor the period changed."""
+        distance = np.arange(count, dtype="float32") * np.float32(step)
+        patch = dc.Patch(np.ones(count), {"distance": distance}, ("distance",))
+        out = patch.resample(distance=period)
+        assert out.shape == (samples,)
+        assert np.isclose(out.get_coord("distance").step, period, rtol=1e-7, atol=0)
 
     @pytest.mark.parametrize("sign", (1, -1))
     @pytest.mark.parametrize(
