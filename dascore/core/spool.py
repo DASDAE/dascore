@@ -3332,7 +3332,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         are cut: it starts at the stretch's first label, and its step is
         the roundest one its patches state which keeps every patch's first
         and last label within `max_shift` of its numbered position, or
-        else the stretch's span spread evenly over its samples. So every
+        else the stretch's span spread evenly over its samples, with a
+        warning where that moves a label by more than one step. So every
         output is one evenly sampled run, and chunk outputs rejoin exactly,
         except from a stretch holding a patch with no step, which keeps
         its labels as recorded. So does a stretch needing a fractional step

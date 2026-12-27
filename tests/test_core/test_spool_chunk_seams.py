@@ -9,6 +9,7 @@ from __future__ import annotations
 import sqlite3
 import warnings
 from fractions import Fraction
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -339,6 +340,27 @@ class TestStretchGrid:
         assert coord.min() == spool[0].get_coord("time").min()
         shift = spool.chunk_plan(time=None).members["shift"]
         assert shift.max() == pytest.approx(0.1)
+
+    def test_moves_over_a_step_warn(self):
+        """One warning states the largest move, and rates can be kept apart."""
+        slower = get_coord(start=T0 + 1000 * STEP, step=1.01 * STEP, shape=(1000,))
+        spool = dc.spool([_at(0, 1000), _patch(slower)])
+        window = np.array([[T0, T0 + 3000 * STEP]])
+        for call in (
+            partial(spool.chunk, time=None),
+            partial(spool.chunk, time=0.1),
+            partial(spool.cut, time=window),
+        ):
+            with pytest.warns(UserWarning, match="labels by up to 4.97 steps") as got:
+                call()
+            assert len(got) == 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with dc.config_context(sampling_group_tolerance=0.001):
+                assert len(spool.chunk(time=None)) == 2
+            # files a little late each move no label by a step
+            late = dc.spool([_at(i * 1000 + 0.15 * i, 1000) for i in range(10)])
+            assert len(late.chunk(time=None)) == 1
 
     def test_roundest_stated_step(self):
         """Files stating 29.99999 Hz then 30 Hz give one output at 30 Hz."""
