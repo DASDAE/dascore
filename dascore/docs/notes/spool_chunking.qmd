@@ -45,7 +45,7 @@ A window of an output, taken by a later `select` or `chunk`, reads only the samp
 
 ## Which patches can merge
 
-Patches merge only when they agree on all four of these.
+Patches merge only when they agree on all four of these, whatever other patches the spool holds. (Only the unit an output is given in can come from another group's patches.)
 
 **1. Kind.** By default, the attributes in the `patch_kind_attrs` config option: acquisition key, data category, and tag (see [Patch Compatibility](patch_compatibility.qmd)). Override it per call with `group=`. Patches of different kinds go to separate outputs; that is never an error. A missing value counts as a value, so patches that never recorded an attribute group together, apart from those that did. Names passed to `group=` must exist somewhere in the spool; names from config are used where present.
 
