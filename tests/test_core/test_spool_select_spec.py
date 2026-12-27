@@ -1409,6 +1409,18 @@ class TestDateText:
         assert str(info.value) == str(wanted.value)
 
     @pytest.mark.parametrize("name", ["time", "origin"])
+    def test_no_date_among_numbers_raises(self, kind, name, tmp_path):
+        """It raises too where patches hold numbers, alone or beside dates."""
+        numbers = {name: np.arange(4.0)}
+        dates = {name: np.datetime64("2024-01-01") + np.arange(4)}
+        for num, coords in enumerate([(numbers,), (numbers, dates)]):
+            (path := tmp_path / str(num)).mkdir()
+            spool = self._spool(kind, path, *coords)
+            with pytest.raises(ValueError, match="datetime string"):
+                spool.select(**{name: ("noon", None)})
+            assert len(spool.select(**{name: ("2024-01-02", None)})) == num
+
+    @pytest.mark.parametrize("name", ["time", "origin"])
     @pytest.mark.parametrize(
         "bounds, count",
         [
