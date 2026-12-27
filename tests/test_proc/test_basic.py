@@ -152,11 +152,11 @@ class TestsAngle:
         out = random_complex_patch.angle()
         assert np.allclose(out.data, np.angle(random_complex_patch.data))
 
-    @pytest.mark.parametrize("units, expected", [("m/s", "radians"), (None, None)])
-    def test_units(self, random_patch, units, expected):
-        """Angles of data with units are in radians."""
+    @pytest.mark.parametrize("units", ["m/s", None])
+    def test_units(self, random_patch, units):
+        """Angles are in radians, whether or not the data have units."""
         out = random_patch.set_units(units).angle()
-        assert out.attrs.data_units == dc.get_quantity(expected)
+        assert out.attrs.data_units == dc.get_quantity("radians")
 
 
 # Every dtype whose result dtype a pointwise operation could get wrong: the

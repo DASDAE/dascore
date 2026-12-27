@@ -658,8 +658,7 @@ class Angle(PatchProcessor):
 
     def get_metadata(self, meta):
         """The angle is real, and floating point for integer and bool data."""
-        if meta.attrs.data_units is not None:
-            meta = meta.update_attrs(data_units="radians")
+        meta = meta.update_attrs(data_units="radians")
         return _with_dtype(meta, _angle_dtype(meta.dtype))
 
     def chunk_contract(self, dtype, plan):

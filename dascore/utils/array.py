@@ -258,12 +258,15 @@ def _apply_operator(operator, *arrays, **kwargs):
 # The unary ufuncs which are powers, and so change the units.
 _UNARY_POWERS = {np.sqrt: 0.5, np.cbrt: 1 / 3, np.square: 2, np.reciprocal: -1}
 
-# The unary ufuncs whose result has no units, whatever those of the data.
-_UNITLESS = {
-    *(np.sign, np.exp, np.exp2, np.expm1, np.log, np.log2, np.log10, np.log1p),
-    *(np.sin, np.cos, np.tan, np.arcsin, np.arccos, np.arctan),
-    *(np.sinh, np.cosh, np.tanh, np.arcsinh, np.arccosh, np.arctanh),
-    *(np.degrees, np.rad2deg, np.radians, np.deg2rad),
+# The units which some unary ufuncs give, whatever those of the data.
+_UNARY_UNITS = {
+    **dict.fromkeys((np.sign, np.exp, np.exp2, np.expm1)),
+    **dict.fromkeys((np.log, np.log2, np.log10, np.log1p)),
+    **dict.fromkeys((np.sin, np.cos, np.tan, np.sinh, np.cosh, np.tanh)),
+    **dict.fromkeys((np.arcsinh, np.arccosh, np.arctanh)),
+    **dict.fromkeys((np.arcsin, np.arccos, np.arctan), "radians"),
+    **dict.fromkeys((np.radians, np.deg2rad), "radians"),
+    **dict.fromkeys((np.degrees, np.rad2deg), "degrees"),
 }
 
 
@@ -295,8 +298,8 @@ def _apply_unary_ufunc(operator: np.ufunc, patch, *args, **kwargs):
         probe = dc.Patch(data=np.ones(1), coords={"x": [0]}, dims=("x",))
         probe = probe.update_attrs(data_units=patch_attrs.data_units) ** exponent
         patch_attrs = patch_attrs.update(data_units=probe.attrs.data_units)
-    elif operator in _UNITLESS:
-        patch_attrs = patch_attrs.update(data_units=None)
+    elif operator in _UNARY_UNITS:
+        patch_attrs = patch_attrs.update(data_units=_UNARY_UNITS[operator])
 
     # As for the binary case: a ufunc has no patch function to name it, so
     # `np.abs(patch)` would otherwise record that nothing happened.
@@ -844,6 +847,8 @@ def _apply_binary_ufunc(
         )
     else:
         new_data = _apply_op(patch.data, other, operator, reversed)
+        if operator is np.arctan2:  # an angle, as the registry gives it
+            attrs = attrs.update(data_units="radians")
 
     # A ufunc is not a patch function, so nothing else names it. Without
     # this, `patch + 1` and `patch - (-1)` produce the same data and the
