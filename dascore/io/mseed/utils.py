@@ -245,7 +245,7 @@ def _coalesce_source_traces(
 
 def _can_merge_summaries(pending: _TraceSummary, summary: _TraceSummary) -> bool:
     """Whether two headers belong to the same contiguous source segment."""
-    precision_ns = min(pending.precision_ns, summary.precision_ns)
+    precision_ns = max(pending.precision_ns, summary.precision_ns)
     return (
         pending.sample_rate == summary.sample_rate
         and pending.format_version == summary.format_version

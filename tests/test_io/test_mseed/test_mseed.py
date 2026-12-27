@@ -879,6 +879,17 @@ class TestVersion2Starts:
         path.write_bytes(content)
         assert len(dc.read(path)) == 2
 
+    @pytest.mark.parametrize("units", [(100_000, 1_000), (1_000, 100_000)])
+    @pytest.mark.parametrize("rate, skip, parts", [(128, 0, 1), (23_150, 1, 2)])
+    def test_mixed_precision(self, tmp_path, units, rate, skip, parts):
+        """Of two headers the coarser says what is rounding, and what may be a gap."""
+        content = b""
+        for ind, unit in enumerate(units):
+            path = self._write(tmp_path / "a.mseed", rate, unit, [ind * (99 + skip)])
+            content += path.read_bytes()
+        path.write_bytes(content)
+        assert len(dc.read(path)) == parts
+
     def test_drift_is_not_followed(self, tmp_path):
         """Starts are held to the stretch's first, not each to the one before."""
         firsts, shifts = range(0, 990, 99), range(0, 10_000, 1_000)
