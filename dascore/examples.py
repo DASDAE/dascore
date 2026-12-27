@@ -36,10 +36,9 @@ from dascore.utils.downloader import (
 )
 from dascore.utils.downloader import fetch as fetch  # public as dc.examples.fetch
 from dascore.utils.imports import lazy_import
-from dascore.utils.misc import iterate, register_func, suppress_warnings
+from dascore.utils.misc import iterate, register_func
 from dascore.utils.patch import get_patch_names
 from dascore.utils.time import to_timedelta64
-from dascore.warnings import DASCoreWarning
 
 spy_chirp = lazy_import("scipy.signal", "chirp")
 
@@ -795,9 +794,7 @@ def spool_to_directory(spool, path=None, file_format="DASDAE", extension="hdf5")
                 "dc.write puts the whole spool in one file."
             )
             raise InvalidSpoolError(msg)
-        # A patch of an earlier call is replaced on purpose.
-        with suppress_warnings(DASCoreWarning, message="Replaced another patch"):
-            patch.io.write(out_path, file_format=file_format)
+        patch.io.write(out_path, file_format=file_format)
         written[get_file_id(out_path)] = num
     return path
 

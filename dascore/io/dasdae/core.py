@@ -68,7 +68,7 @@ class DASDAEV1(FiberIO):
         Write a collection of patches to a DASDAE file.
 
         A patch of the same name in the file is replaced, with a warning
-        where its ``data_id`` says it is another patch.
+        unless both have the same ``data_id``.
 
         Parameters
         ----------
@@ -118,7 +118,7 @@ class DASDAEV1(FiberIO):
                 variables.update(patch.coords.coord_map)
                 if name in waveforms:
                     stored = unbyte(waveforms[name].attrs.get("_attrs_data_id", ""))
-                    if stored and patch.attrs.data_id not in ("", stored):
+                    if patch.attrs.data_id != stored:
                         replaced.append(name)
                 _save_patch(patch, staging, name, self._compact_coords, options)
             h5_encoding(encoding, variables)

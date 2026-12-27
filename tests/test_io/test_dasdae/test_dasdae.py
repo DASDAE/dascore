@@ -159,6 +159,16 @@ class TestWriteDASDAE:
                 dc.write(random_patch, path, "DASDAE")
         assert dc.spool(path).select(tag="random")[0].equals(new[0])
 
+    def test_replacing_a_patch_without_an_id_warns(self, random_patch, tmp_path):
+        """A stored patch without an id may be another, so it is told of."""
+        path = tmp_path / "no_id.h5"
+        dc.write(random_patch, path, "DASDAE")
+        with h5py.File(path, "a") as h5:
+            (group,) = h5["waveforms"].values()
+            group.attrs.pop("_attrs_data_id", None)
+        with pytest.warns(DASCoreWarning, match="Replaced another patch"):
+            dc.write(random_patch, path, "DASDAE")
+
     def test_write_without_a_warning(self, random_patch, tmp_path):
         """Nothing is said of a new patch, nor of one written again."""
         path = tmp_path / "silent.h5"

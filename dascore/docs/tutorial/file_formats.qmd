@@ -23,7 +23,7 @@ encoding = {"data": {"zlib": True, "complevel": 4, "chunksizes": (50, 1000)}}
 patch.io.write(UPath("memory://dascore/tutorial/small.h5"), "DASDAE", encoding=encoding)
 ```
 
-Writing into a DASDAE file which exists adds to it, but replaces a stored patch of the same default name, which has only the acquisition key, the tag, and the start and end to the second, and warns if that was another patch; to keep both, write them as one spool, or each to a file of its own.
+Writing into a DASDAE file which exists adds to it, but replaces a stored patch of the same default name, which has only the acquisition key, the tag, and the start and end to the second, and warns unless both have the same `data_id`; to keep both, write them as one spool, or each to a file of its own.
 
 # Zarr
 
