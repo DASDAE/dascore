@@ -818,6 +818,7 @@ class Select(_Query):
     [Patch.isel](`dascore.Patch.isel`) : Xarray-compatible positional indexing.
     """
 
+    __version__ = "1.1"
     _names_windows = True
 
     def get_metadata(self, meta):
@@ -1071,6 +1072,8 @@ class Unselect(_Query):
       coordinates along one dimension therefore both take their range
       out of it, leaving what neither removed.
     """
+
+    __version__ = "1.1"
 
     def get_metadata(self, meta):
         """Return what selecting the complement of each range leaves."""

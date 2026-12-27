@@ -1683,6 +1683,8 @@ class TestSelectorMeansOneThing:
         assert len(spool.select(firmware_version="v[^x]*")) == 2
         assert len(spool.select(firmware_version="v[!x]*")) == 0
         assert len(spool.select(firmware_version="v[^1]*")) == 0
+        assert len(spool.select(firmware_version=["none", "v[^x]*"])) == 2
+        assert len(spool.select(firmware_version=["v1", "v[^1]*"])) == 0
 
     def test_a_range_of_the_wrong_kind_matches_nothing(self, inventory):
         """

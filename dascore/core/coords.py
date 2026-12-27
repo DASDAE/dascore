@@ -4045,7 +4045,8 @@ class CoordString(_CoordModel, BaseStringCoord):
     See ['Coordinate Internals'](`dascore/docs/notes/coordinate_internals.qmd`) for the
     constraints that make string coords differ from numeric and time-like
     coords. Plain string selectors use exact matching unless they contain `*`,
-    `?` or `[`, in which case they are read as globs, as SQLite reads them.
+    `?` or `[`, in which case they are read as globs, as SQLite reads them. A
+    list, set or array selects the labels that equal or match any of its items.
     Compiled regular expressions are also supported as explicit pattern
     selectors.
     """
@@ -4123,16 +4124,16 @@ class CoordString(_CoordModel, BaseStringCoord):
         labels = self.values.ravel()  # patterns match labels, whatever the shape
         if isinstance(args, re.Pattern):
             mask = np.array([bool(args.search(value)) for value in labels], bool)
-            return self._select_by_value_array(labels[mask])
+            return super()._select_by_value_array(labels[mask])
         if isinstance(args, str) and any(char in args for char in "*?["):
             pattern = glob_to_regex(args)
             mask = np.array([bool(pattern.match(value)) for value in labels], bool)
-            return self._select_by_value_array(labels[mask])
+            return super()._select_by_value_array(labels[mask])
         values = np.asarray([args])
         return self._select_by_value_array(values)
 
     def _select_by_value_array(self, array):
-        """Select by labels; a number equals none, so it raises."""
+        """Select by labels and globs; a number equals none, so it raises."""
         array = np.asarray(array)
         numbers = array.size and array.dtype.kind in "biufcmM"
         if array.dtype.kind == "O":  # a null is a missing label, not a number
@@ -4142,7 +4143,13 @@ class CoordString(_CoordModel, BaseStringCoord):
             )
         if numbers:
             _raise_string_coord_error(f"selection by number. {_TEXT_SELECTORS}")
-        return super()._select_by_value_array(array)
+        out, mask = super()._select_by_value_array(array)
+        globs = [x for x in array.ravel() if isinstance(x, str) and {*x} & {*"*?["}]
+        if not globs:
+            return out, mask
+        for match in (glob_to_regex(x).match for x in globs):
+            mask |= np.vectorize(lambda x, m=match: bool(m(x)), [bool])(self.values)
+        return self[mask], mask
 
     def get_next_index(
         self, value, samples=False, allow_out_of_bounds=False, relative=False

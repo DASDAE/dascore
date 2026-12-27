@@ -1013,6 +1013,16 @@ class TestSelectOnOneDimension:
 class TestUnselect:
     """Keeping what a selection would have removed."""
 
+    @pytest.mark.parametrize("name", ["Select", "Unselect"])
+    def test_pattern_items_change_ids(self, name, monkeypatch):
+        """Reading listed patterns changed results, so it changed their ids."""
+        coords = {"channel": list("AXCYBZ")}
+        patch = dc.Patch(data=np.arange(6), coords=coords, dims=("channel",))
+        method = getattr(patch.pin_id(), name.lower())
+        now = method(channel=["A", "C", "B*"]).attrs.data_id
+        monkeypatch.setattr(getattr(coords_module, name), "__version__", "1.0")
+        assert method(channel=["A", "C", "B*"]).attrs.data_id != now
+
     def test_complements_select(self, random_patch):
         """Together the two account for every sample, and share none."""
         selector = (50, 200)

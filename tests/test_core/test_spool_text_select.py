@@ -102,6 +102,8 @@ class TestLoads:
         {"channel": []},
         {"channel": {"HHZ"}},
         {"channel": frozenset()},
+        {"channel": ["HHN", "B*"]},
+        {"channel": np.array(["X*", "?HZ", "HHE"])},
         {"channel": re.compile("z$|e", re.IGNORECASE)},
         {"channel": np.array(["HHE", "HHZ", "none"])},
         {"channel": "HHZ", "time": (2, 9)},
@@ -148,6 +150,7 @@ class TestLoads:
             *("HHZ", "hhz", "HH[XZ]", "HH[^XZ]", "HH[X-Z]", "H?Z", "*", "HH", "[H"),
             *(re.compile("hh"), re.compile("hh", re.IGNORECASE), re.compile("Z$")),
             *(re.compile("h h z", re.I | re.X), re.compile("^HZ"), ["HHE", "HHZ"]),
+            *(["HHE", "*Z"], ["HHE", "B*"], ["[H"]),
         ],
         ids=str,
     )
