@@ -94,6 +94,21 @@ class TestUnitInit:
             assert out.returncode == 0, out.stderr
             assert out.stdout.strip() == "s"
 
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="sets pint's cache folder through XDG"
+    )
+    def test_strain_simplifies_alike_with_and_without_cache(self, tmp_path):
+        """The first session, which fills pint's disk cache, is no different."""
+        env = dict(os.environ, XDG_CACHE_HOME=str(tmp_path), PYTHONIOENCODING="utf-8")
+        code = (
+            "from dascore.units import get_factor_and_unit as f;"
+            "print(*f('strain', simplify=True))"
+        )
+        command = [sys.executable, "-c", code]
+        for _ in range(2):
+            out = subprocess.run(command, env=env, capture_output=True, check=True)
+            assert out.stdout.decode("utf-8").split() == ["1", "ϵ"]
+
     def test_unreadable_pint_cache_is_skipped(self, monkeypatch, tmp_path):
         """
         A cache which cannot be loaded or even found is not used at all.
@@ -612,6 +627,56 @@ class TestConvertUnits:
         array = get_quantity("m") * np.arange(10)
         out = convert_units(array, to_units="ft")
         np.allclose(array.magnitude, out * 3.28084)
+
+
+class TestSimplifiedFactor:
+    """The factor to base units."""
+
+    def test_array_of_quantities(self):
+        """Each number of an array is scaled."""
+        quantity = np.array([1.0, 2.0]) * get_quantity("km")
+        factor, unit = units.get_factor_and_unit(quantity, simplify=True)
+        assert np.array_equal(factor, [1000, 2000]) and unit == "m"
+
+
+class TestLogarithmicUnits:
+    """Decibels convert to other levels, but not to linear units."""
+
+    @pytest.mark.parametrize(
+        ("from_units", "to_units"),
+        [
+            ("dB", "dimensionless"),
+            ("dimensionless", "dB"),
+            ("dB", "percent"),
+            ("W/pW", "dB"),
+        ],
+    )
+    def test_refused(self, from_units, to_units):
+        """No factor fits all values, so none is used."""
+        with pytest.raises(UnitError, match="logarithmic"):
+            convert_units(np.array([0.0, 20.0]), to_units, from_units)
+
+    def test_between_levels(self):
+        """Decibels stay decibels, and become nepers."""
+        data = np.array([0.0, 20.0])
+        assert np.array_equal(convert_units(data, "dB", "dB"), data)
+        assert np.allclose(convert_units(data, "Np", "dB"), data * np.log(10) / 20)
+
+
+class TestEarlierConversions:
+    """A conversion does not depend on the ones made before it."""
+
+    def test_equal_quantity_of_another_unit(self):
+        """1000 m equals 1 km, whose whole-number factor would overflow."""
+        data = np.array([40], dtype="int16")
+        convert_units(data, "m", "1000 m")
+        assert np.array_equal(convert_units(data, "m", "km"), [40_000])
+
+    def test_temperature_and_difference(self):
+        """One kelvin equals a difference of 1 degC, which 20 degC is not."""
+        assert np.isclose(convert_units(20.0, "K", "degC"), 293.15)
+        with pytest.raises(UnitError):
+            convert_units(20.0, "delta_degC", "degC")
 
 
 class TestQuantSequenceToQuantArray:
