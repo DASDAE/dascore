@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import contextlib
+import warnings
 from functools import partial
 
 import numpy as np
 import pandas as pd
 
 import dascore as dc
-from dascore.constants import snap_type, windows_type
+from dascore.constants import _DASCORE_DIR, snap_type, windows_type
 from dascore.io import FiberIO
 from dascore.io._index.catalog import LiveResolver
 from dascore.io.core import _returns_stored_bytes
 from dascore.io.utils import slice_dataset
 from dascore.utils.attrs import _is_missing
-from dascore.utils.hdf5 import H5Reader, H5Writer, h5_encoding
+from dascore.utils.hdf5 import H5Reader, H5Writer, h5_encoding, staged_group
 from dascore.utils.misc import unbyte
 from dascore.utils.patch import _unique_patch_names, get_patch_names
+from dascore.warnings import DASCoreWarning
 
 from .utils import (
     _get_contents_from_patch_groups_generic,
@@ -65,6 +67,9 @@ class DASDAEV1(FiberIO):
         """
         Write a collection of patches to a DASDAE file.
 
+        A patch of the same name in the file is replaced, with a warning
+        where its ``data_id`` says it is another patch.
+
         Parameters
         ----------
         spool:
@@ -102,13 +107,29 @@ class DASDAEV1(FiberIO):
         # A name is a group's, so it is not empty and holds no path.
         names = [str(x).replace("/", "%2F") or "patch" for x in names]
         names = _unique_patch_names(names)
+        replaced = []
         variables = {"data"}  # a variable need only belong to one patch
         # Strict zip keeps streaming (no spool materialization) yet fails
         # loudly if the name and patch passes ever disagree in length.
-        for patch, name in zip(patches, names, strict=True):
-            variables.update(patch.coords.coord_map)
-            _save_patch(patch, waveforms, name, self._compact_coords, options)
-        h5_encoding(encoding, variables)
+        # Nothing is replaced before all is written: patches still to be read
+        # may load from the groups which this write replaces.
+        with staged_group(waveforms.file, waveforms.name, members=True) as staging:
+            for patch, name in zip(patches, names, strict=True):
+                variables.update(patch.coords.coord_map)
+                if name in waveforms:
+                    stored = unbyte(waveforms[name].attrs.get("_attrs_data_id", ""))
+                    if stored and patch.attrs.data_id not in ("", stored):
+                        replaced.append(name)
+                _save_patch(patch, staging, name, self._compact_coords, options)
+            h5_encoding(encoding, variables)
+            if replaced:
+                more = f" and {len(replaced) - 1} more" if len(replaced) > 1 else ""
+                msg = (
+                    f"Replaced another patch named {replaced[0]!r}{more} in "
+                    f"{resource.filename}. To keep both, write them as one spool, "
+                    "or each to a file of its own."
+                )
+                warnings.warn(msg, DASCoreWarning, skip_file_prefixes=(_DASCORE_DIR,))
 
     def get_version(self, resource: H5Reader, **kwargs) -> str | None:
         """Return the file version when the resource matches this family."""
