@@ -209,6 +209,16 @@ class TestWhiten:
 
         assert "ft_time" in dft.coords.coord_map
 
+    @pytest.mark.parametrize("channels", (2, 10))
+    def test_other_transformed_dimension_stays(self, random_patch, channels):
+        """Only the dimension that whiten transforms is inverted."""
+        patch = random_patch.select(distance=(0, channels), samples=True)
+        amplitudes = patch.dft("distance").abs()
+        out = amplitudes.whiten(time=None)
+        assert out.dims == amplitudes.dims
+        plain = amplitudes.rename_coords(ft_distance="wavenumber")
+        assert np.allclose(out.data, plain.whiten(time=None).data)
+
     def test_whiten_df_all_parameters(self, test_patch):
         """Ensure whiten accepts all args in dft form."""
         fft_patch = test_patch.dft("time", real=True)

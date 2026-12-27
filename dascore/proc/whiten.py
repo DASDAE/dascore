@@ -190,7 +190,7 @@ class Whiten(PatchProcessor):
             )
         # Convert back to time domain if input was in time-domain.
         if transform:
-            out, plan["idft"] = Idft().get_metadata(out)
+            out, plan["idft"] = Idft(dim=fft_dim).get_metadata(out)
         else:  # Unit phases of the data, at their precision.
             out = out.new(dtype=_result_dtype(meta.dtype, np.complex64))
         return out, plan

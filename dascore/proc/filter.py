@@ -823,7 +823,8 @@ class SlopeFilter(PatchProcessor):
         out = out.new(dtype=_result_dtype(out.dtype, mask.dtype))
         plan = {"transform": transform, "mask": mask, "dft": dft_plan, "idft": None}
         if transform:
-            out, plan["idft"] = Idft().get_metadata(out)
+            back = [x for x in out.dims if x in freq_dims]
+            out, plan["idft"] = Idft(dim=back).get_metadata(out)
             out = out.new(dtype=_result_dtype(out.dtype, real=True))
         return out, plan
 
