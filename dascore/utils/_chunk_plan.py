@@ -293,6 +293,13 @@ def with_runs(
     return out
 
 
+def _refuse_text(low: pd.Series, name: str, what: str) -> None:
+    """Raise if any of a dimension's envelopes starts with a text label."""
+    if low.dtype.kind == "O" and any(isinstance(x, str) for x in low):
+        msg = f"{what} numbers or times, but the dimension {name!r} holds text."
+        raise ParameterError(msg)
+
+
 def with_labels(df: pd.DataFrame, dim: str, read) -> pd.DataFrame:
     """
     The relation with each row stating no step on ``dim`` holding its labels.
@@ -310,6 +317,7 @@ def with_labels(df: pd.DataFrame, dim: str, read) -> pd.DataFrame:
     stepless = (df[step].isna() & df[lo].notna()).to_numpy() & _structural(df, dim)
     if not stepless.any():
         return df
+    _refuse_text(df.loc[stepless, lo], dim, "Patches are chunked along")
     held, empty = {}, []
     lows, highs = (df[x].astype(object).to_numpy(copy=True) for x in (lo, hi))
     for num in np.flatnonzero(stepless):
@@ -2673,8 +2681,12 @@ def _carried_columns(
         # were never policed (their values may not even be hashable),
         # and their carried values are never published.
         rows = active[codes]
-        # "" and null are one missing value, which is a value like any other.
-        known = known_only(sorted_df.loc[rows, policed])
+        # "" and null are one missing value, which is a value like any other;
+        # a blank label is a label.
+        coords = _identified_coords(sorted_df)
+        attrs = [x for x in policed if _coord_owner(x, coords) is None]
+        known = sorted_df.loc[rows, policed]
+        known[attrs] = known_only(known[attrs])
         grouped = known.groupby(codes[rows], sort=True)
         part_index = grouped.size().index.to_numpy()
         nunique = np.zeros((n_parts, len(policed)), dtype=np.intp)
@@ -2703,7 +2715,6 @@ def _carried_columns(
         # loading converts members to them, and "drop" keeps what they share.
         # A coordinate's equal envelopes need not be one coordinate, so it
         # keeps the partition's verdict.
-        coords = _identified_coords(sorted_df)
         opens = np.flatnonzero(np.diff(owner, prepend=-1))
         for index, (col, disputed) in enumerate(zip(policed, conflicted.any(axis=0))):
             values = known[col].astype(object)
@@ -2907,13 +2918,7 @@ def _report_preamble(df, name, group, on_missing_dim):
     group_attrs = _resolve_group_attrs(group, set(df.columns))
     names = _report_dim_columns(df, name, group_attrs)
     df = _prepare_relation(df, name, on_missing_dim, "dimension", "gap reporting")
-    low = df[names[0]]
-    if low.dtype.kind == "O" and any(isinstance(x, str) for x in low):
-        msg = (
-            f"Gaps and coverage are measured between numbers or times, but the "
-            f"dimension {name!r} holds text."
-        )
-        raise ParameterError(msg)
+    _refuse_text(df[names[0]], name, "Gaps and coverage are measured between")
     return df, group_attrs, _gap_carried_columns(df, name, group_attrs), names
 
 
@@ -3234,6 +3239,7 @@ def build_chunk_plan(
     )
     if not df.empty:
         df = _prepare_relation(df, name, on_missing_dim)
+        _refuse_text(df[min_name], name, "Patches are chunked along")
     if df.empty:
         outputs = pd.DataFrame(columns=[min_name, max_name, "output_id"])
         return ChunkPlan(outputs, empty_members, name, value, params)

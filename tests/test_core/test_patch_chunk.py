@@ -37,6 +37,7 @@ from dascore.exceptions import (
     CoordMergeError,
     InvalidFiberIOError,
     LazyOperationError,
+    MissingPatchError,
     ParameterError,
     UnitError,
 )
@@ -6518,6 +6519,100 @@ class TestChunkTextDistance:
         assert patch.shape == (3, 2 * text_spool[0].shape[1])
 
 
+class TestChunkAlongText:
+    """Text has no lengths to chunk by, which the error says."""
+
+    @pytest.fixture(scope="class")
+    def patch(self):
+        """Two stations."""
+        coords = {"station": ["AR", "BZ"], "time": np.arange(4.0)}
+        return dc.Patch(np.zeros((2, 4)), coords=coords, dims=("station", "time"))
+
+    @pytest.mark.parametrize("value", [1, None, ..., get_quantity("1 MB")])
+    @pytest.mark.parametrize("beside", [False, True])
+    @pytest.mark.parametrize("method", ["chunk", "chunk_plan"])
+    def test_raises(self, patch, value, beside, method):
+        """Alone, or beside a patch numbering its stations."""
+        numbers = patch.update_coords(station=np.arange(2))
+        spool = dc.spool([numbers, patch] if beside else [patch])
+        with pytest.raises(ParameterError, match="dimension 'station' holds text"):
+            getattr(spool, method)(station=value)
+
+    def test_fill_gaps(self, patch):
+        """Nor has it gaps to fill."""
+        with pytest.raises(ParameterError, match="dimension 'station' holds text"):
+            len(dc.spool(patch).fill_gaps(station=1))
+
+    def test_rides(self, patch):
+        """Text riding another dimension leaves its patch out if asked."""
+        rides = patch.rename_coords(station="row")
+        rides = rides.update_coords(row=[0, 1], station=("row", ["AR", "BZ"]))
+        numbers = patch.update_coords(station=np.arange(2))
+        out = dc.spool([rides, numbers]).chunk(station=1, on_missing_dim="drop")
+        assert [x.shape for x in out] == [(1, 4)] * 2
+
+
+class TestBlankLabels:
+    """A blank label is a label, unlike a blank attr."""
+
+    @pytest.fixture(params=["memory", "directory"])
+    def make(self, request, tmp_path):
+        """A function making a spool of two patches of the stations it is given."""
+
+        def _make(stations):
+            step = np.timedelta64(100, "ms")
+            patches = [
+                dc.Patch(
+                    np.full((len(stations), 4), start),
+                    coords={"station": stations, "time": (np.arange(4) + start) * step},
+                    dims=("station", "time"),
+                )
+                for start in (0, 4)
+            ]
+            if request.param == "memory":
+                return dc.spool(patches)
+            return _write_spool(tmp_path, patches)
+
+        return _make
+
+    @pytest.mark.parametrize("stations", [["", "BBB"], ["BBB", ""], ["", ""], [""]])
+    @pytest.mark.parametrize(
+        "method, value",
+        [("chunk", None), ("chunk", 0.2), ("concatenate", None), ("fill_gaps", 1)],
+    )
+    def test_join(self, make, stations, method, value):
+        """The plan states the labels, loads them, and selects by them."""
+        spool = make(np.array(stations))
+        out = getattr(spool, method)(time=value)
+        ends = ["station_min", "station_max"]
+        wanted = [min(stations), max(stations)]
+        assert out.get_contents()[ends].to_numpy().tolist() == [wanted] * len(out)
+        assert all(x.get_array("station").tolist() == stations for x in out)
+        assert sum(x.shape[1] for x in out) == 8
+        assert len(out.select(station="")) == len(out)
+
+    @pytest.mark.parametrize("labels", [["", ""], ["AR", "BZ"]])
+    @pytest.mark.parametrize("first", [0, 1])
+    def test_beside_none(self, labels, first):
+        """Blank labels differ from none, as others do, whichever comes first."""
+        coords = {"row": [0, 1], "time": np.arange(4.0)}
+        bare = dc.Patch(np.ones((2, 4)), coords=coords, dims=("row", "time"))
+        labelled = bare.update_coords(station=("row", labels))
+        pair = [labelled, bare][:: 1 - 2 * first]
+        spool = dc.spool([pair[0], pair[1].update_coords(time_min=4.0)])
+        with pytest.raises(CoordMergeError, match="station_min holds conflicting"):
+            spool.chunk(time=None)
+        with suppress_warnings(UserWarning):
+            (out,) = kept = spool.chunk(time=None, conflict="keep_first")
+        assert ("station" in out.coords.coord_map) == (pair[0] is labelled)
+        assert ("station_min" in kept.get_contents()) == (pair[0] is labelled)
+
+    def test_blank_attr(self, make):
+        """A blank attr still matches one never stated."""
+        one, two = make(np.array(["", "BBB"]))
+        assert len(dc.spool([one.update_attrs(note=""), two]).chunk(time=None)) == 1
+
+
 class TestTextWidths:
     """Patches of equal text labels join, however wide the labels are stored."""
 
@@ -6559,6 +6654,13 @@ class TestTextWidths:
     def test_coverage(self, spool):
         """Reports see one group."""
         assert len(spool.get_coverage()) == 1
+
+    @pytest.mark.parametrize("dim_vary", [None, "time", "bob"])
+    def test_stack_nothing(self, spool, dim_vary):
+        """A spool a selection emptied says so, as an IndexError still."""
+        empty = spool.select(time=(100, 200))
+        with pytest.raises(MissingPatchError, match="spool is empty"):
+            empty.stack(dim_vary=dim_vary)
 
     def test_stack(self, spool):
         """Stacking leaves neither out."""

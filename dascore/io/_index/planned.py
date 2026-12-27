@@ -82,6 +82,7 @@ from dascore.utils._chunk_plan import (
     stretch_coordinate,
     unknown_riders,
 )
+from dascore.utils._explicit_ranges import snap_names
 from dascore.utils._text_labels import label_names
 from dascore.utils.attrs import _is_missing
 from dascore.utils.gaps import RunRecord
@@ -1287,7 +1288,8 @@ class PlanResolver(PatchResolver):
             if (shared := merge.get("shared")) is not None:
                 patch = _on_stretch_grid(patch, shared, member)
             if (snap := merge.get("snap")) is not None:
-                patch = patch.snap_coords(*snap[0], **snap[1])
+                if (names := snap_names(snap[0], patch.dims)) is not None:
+                    patch = patch.snap_coords(*names, **snap[1])
             for name in patch.dims if "pad" in merge else ():
                 if isinstance(spec := member.get(f"_{name}_stretch"), tuple):
                     grid = stretch_coordinate(spec, patch.get_coord(name).units)

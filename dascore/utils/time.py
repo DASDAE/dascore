@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import re
+from contextlib import suppress
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from functools import singledispatch
 from typing import Any, SupportsFloat, cast, overload
@@ -45,6 +47,16 @@ _NS_PER_UNIT = {
     "ms": 10**6,
     "us": 10**3,
     "ns": 1,  # only bounded with a multiplier, e.g. datetime64[2ns]
+}
+# The names of units which people write as symbols; "m" is a metre.
+_UNIT_NAMES = {
+    "d": "day",
+    "h": "hour",
+    "min": "minute",
+    "s": "second",
+    "ms": "millisecond",
+    **dict.fromkeys(("us", "µs", "μs"), "microsecond"),
+    "ns": "nanosecond",
 }
 
 
@@ -120,7 +132,8 @@ def _float_array_to_ns(array):
         if np.any((array > _MAX_SECONDS) | (array < -_MAX_SECONDS)):
             _raise_out_of_range(array)
         return array.astype(np.int64) * 1_000_000_000
-    out = np.rint(array * 1_000_000_000)
+    wide = np.result_type(array, np.float64)  # float32 can't hold nanoseconds
+    out = np.rint(array.astype(wide) * 1_000_000_000)
     if np.any(np.abs(out) >= 2.0**63):
         _raise_out_of_range(array)
     return out.astype(np.int64)
@@ -230,10 +243,10 @@ def _array_to_datetime64(array: np.ndarray) -> np.datetime64 | np.ndarray:
     # dealing with an array of datetime64 or empty array
     if np.issubdtype(array.dtype, np.datetime64):
         out = _as_ns(array, "M")
-    elif len(array) == 0:
+    elif array.size == 0:
         out = array.astype("datetime64[ns]")
     # dealing with numerical data
-    elif np.issubdtype(array.dtype, np.timedelta64) or np.isreal(array[0]):
+    elif np.issubdtype(array.dtype, np.timedelta64) or np.isreal(array.flat[0]):
         with np.errstate(divide="ignore", invalid="ignore"):
             array = to_float(np.array(array))  # need to make copy to write
             nans = nans | ~np.isfinite(array)
@@ -322,9 +335,10 @@ def to_timedelta64(obj: float | np.ndarray | str | timedelta):
     ----------
     obj
         An object to convert to timedelta64. Can be a float, str or array of
-        such. Floats are interpreted as seconds and strings must conform to
-        the output style of timedeltas (e.g. str(time_delta)). A duration
-        past about 292 years raises a `TimeOverflowError`.
+        such. Floats are interpreted as seconds and strings must be a number,
+        a space, and a unit of time: the output style of timedeltas (e.g.
+        str(time_delta)), or eg "1.5 s". A duration past about 292 years
+        raises a `TimeOverflowError`.
 
     Examples
     --------
@@ -389,7 +403,7 @@ def _array_to_timedelta64(array: np.ndarray) -> np.timedelta64 | np.ndarray:
         array = array.astype(np.float64)
     if np.issubdtype(array.dtype, np.timedelta64):
         out = _as_ns(array, "m")
-    elif len(array) == 0:
+    elif array.size == 0:
         out = array.astype("timedelta64[ns]")
     # A datetime becomes its offset from the epoch. The unit has to be
     # normalized first, or viewing e.g. datetime64[s] as int64 would label
@@ -397,7 +411,7 @@ def _array_to_timedelta64(array: np.ndarray) -> np.timedelta64 | np.ndarray:
     elif np.issubdtype(array.dtype, np.datetime64):
         out = _as_ns(array, "M").view("timedelta64[ns]")
     else:
-        assert np.isreal(array[0])
+        assert np.isreal(array.flat[0])
         invalid = pd.isnull(array) | ~np.isfinite(array)
         # Need to make copy to 1) not change original array and 2) handle
         # immutable arrays. See #575.
@@ -442,17 +456,21 @@ def _timedelta_to_timedelta64(td):
 def _time_delta_from_str(time_delta_str: str):
     """Parse a duration string as numpy timedelta64."""
     match time_delta_str.split():
-        # Can split string into (hopefully) units and values. Standard case.
-        case [val, units]:
-            if units[-1] == "s":
-                units = units[:-1]
-            new_unit = NUMPY_TIME_UNIT_MAPPING[units]
-            return _as_ns(np.timedelta64(int(val), new_unit), "m")
-        case [val] if val.lower() == "nat" or val.lower() == "":
+        case [val] if val.lower() == "nat":
             return _NAT_TIMEDELTA64
-        case _:
-            msg = f"Could not convert {time_delta_str} to timedelta64"
-            raise TimeError(msg)
+        case [val, name]:
+            name = _UNIT_NAMES.get(name, name.removesuffix("s"))
+            unit = NUMPY_TIME_UNIT_MAPPING.get(name)
+            size = _NS_PER_UNIT.get(unit, 1)
+            limit = Decimal(_MAX_NS) / size
+            with suppress(InvalidOperation):  # not a number
+                if unit is not None and (count := Decimal(val)).is_finite():
+                    if not -limit <= count <= limit:
+                        _raise_out_of_range(time_delta_str)
+                    unit = "ns" if unit in _NS_PER_UNIT else unit
+                    return _as_ns(np.timedelta64(round(count * size), unit), "m")
+    msg = f"Could not convert {time_delta_str} to timedelta64"
+    raise TimeError(msg)
 
 
 # The public to_int/to_float below are thin wrappers over these dispatchers

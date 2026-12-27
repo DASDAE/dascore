@@ -316,6 +316,13 @@ class TestResample:
         with pytest.raises(ParameterError, match=match):
             random_patch.resample(time=None)
 
+    @pytest.mark.parametrize("value", [(50, "Hz"), [50, "Hz"], (0.02,)])
+    @pytest.mark.parametrize("dim", ["time", "distance"])
+    def test_pair_raises(self, random_patch, dim, value):
+        """A rate given as a pair is refused, saying how to give one."""
+        with pytest.raises(ParameterError, match=r"eg 50 \* Hz along time"):
+            random_patch.resample(**{dim: value})
+
     def test_downsample_time(self, random_patch):
         """Test decreasing the temporal sampling rate."""
         _, _, step = get_start_stop_step(random_patch, "time")

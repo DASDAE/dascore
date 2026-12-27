@@ -1208,10 +1208,108 @@ class TestSpoolSnapCoords:
             coord.step,
         )
 
+    @pytest.mark.parametrize("coords", [(), ("time",), ("shot", "time")])
+    @pytest.mark.parametrize("files", [False, True])
+    def test_new_dimension(self, coords, files, tmp_path):
+        """A dimension a concatenation made has no labels, so it stays."""
+        time = np.array([0.0, 1.1, 1.9, 3.02])
+        patch = dc.Patch(np.arange(4.0), coords={"time": time}, dims=("time",))
+        spool = dc.spool([patch, patch + 1, patch.update_attrs(tag="alone")])
+        if files:
+            for num, one in enumerate(spool):
+                one.io.write(tmp_path / f"{num}.h5", "dasdae")
+            spool = dc.spool(tmp_path).update(progress=None)
+        spool = spool.concatenate(shot=None)
+        with suppress_warnings(UserWarning):
+            out = spool.snap_coords(*coords)
+            expected = [x.snap_coords(*coords) for x in spool]
+            assert len(out) == len(expected) == 2
+            assert all(x.equals(y) for x, y in zip(out, expected, strict=True))
+            assert {x.shape for x in out.snap_coords()} == {(4, 2), (4, 1)}
+        steps = [x.get_coord("time").step for x in expected]
+        assert out.get_contents()["time_step"].tolist() == steps
+
+    def test_shared_new_dimension(self):
+        """Nor has it labels to put on one grid, which the error says."""
+        patch = dc.get_example_patch()
+        spool = dc.spool([patch, patch + 1]).concatenate(shot=None)
+        rides = dc.Patch(
+            np.arange(4),
+            coords={"row": np.arange(4), "time": ("row", np.arange(4.0))},
+            dims=("row",),
+        )
+        cut = dc.spool([rides]).concatenate(shot=None).select(time=(1, 2))
+        for one in (spool, cut):
+            with pytest.raises(CoordError, match="no known 'shot' labels"):
+                one.snap_coords("shot", shared=True)
+
+    @pytest.mark.parametrize("files", [False, True])
+    def test_plans_leave_others(self, files, tmp_path):
+        """A plan reads the coordinate of a patch it leaves as it loads."""
+        uneven = np.array([0.0, 1.1, 1.9, 7.0])
+        other = dc.Patch(np.arange(4), coords={"x": uneven}, dims=("x",))
+        spool = dc.spool([dc.get_example_patch(), other])
+        if files:
+            for num, one in enumerate(spool):
+                one.io.write(tmp_path / f"{num}.h5", "dasdae")
+            spool = dc.spool(tmp_path).update(progress=None)
+        chunk = dict(x=1, on_missing_dim="drop", keep_partial=True)
+        out = spool.snap_coords("time").chunk(**chunk)
+        assert [x.data.tolist() for x in out if x.size] == [[0], [1, 2], [3]]
+
+    def test_rider_of_the_name(self):
+        """A coordinate riding another dimension is not one to snap."""
+        coords = {"row": np.arange(4.0), "distance": ("row", [3.0, 1.0, 2.0, 0.0])}
+        rides = dc.Patch(np.arange(4), coords=coords, dims=("row",))
+        spool = dc.spool([dc.get_example_patch(), rides])
+        out = spool.snap_coords("distance", "time")
+        assert out[1].equals(rides)
+        assert out.get_contents()["row_step"][1] == out[1].get_coord("row").step
+
+    def test_rider_of_another_kind(self):
+        """Nor do the numbers of one matter where the dimension holds dates."""
+        rider = ("row", [3.0, 2.0, 1.0, 0.0])
+        coords = {"row": np.arange(4), "time": rider}
+        rides = dc.Patch(np.arange(4), coords=coords, dims=("row",))
+        dates = np.datetime64("2024-01-01") + np.arange(4)[::-1]
+        dated = dc.Patch(np.arange(4), coords={"time": dates}, dims=("time",))
+        with suppress_warnings(UserWarning):
+            one, two = dc.spool([dated, rides]).snap_coords("time")
+            assert one.equals(dated.snap_coords("time"))
+        assert two.equals(rides)
+
+    def test_patch_without_dimension(self):
+        """A patch lacking the dimension loads as it is, beside snapped ones."""
+        uneven = np.array([0.0, 1.1, 1.9, 3.02])
+        timed, other = (
+            dc.Patch(np.arange(4.0), coords={x: uneven}, dims=(x,))
+            for x in ("time", "x")
+        )
+        with suppress_warnings(UserWarning):
+            one, two = dc.spool([timed, other]).snap_coords("time")
+            assert one.equals(timed.snap_coords("time"))
+            assert two.equals(other)
+            assert two.attrs.data_id == other.attrs.data_id
+            assert two.attrs.history == other.attrs.history
+            one, two = dc.spool([timed, other]).snap_coords("time", "x")
+            assert one.equals(timed.snap_coords("time"))
+            assert two.equals(other.snap_coords("x"))
+
     def test_unknown_dimension_raises(self, wacky):
         """A dimension no patch has is refused by name."""
         with pytest.raises(dc.exceptions.CoordError, match="bob"):
             wacky.snap_coords("bob")
+
+    @pytest.mark.parametrize("shared", [False, True])
+    def test_absent_time_raises(self, shared):
+        """So is time, which has columns without a patch having it."""
+        patch = dc.Patch(np.arange(4), coords={"row": np.arange(4)}, dims=("row",))
+        spool = dc.spool([patch])
+        with pytest.raises(CoordError, match="'time' is not a dimension"):
+            spool.snap_coords("time", shared=shared)
+        # an emptied spool has nothing to snap, nor to refuse
+        empty = dc.spool([dc.get_example_patch()]).select(distance=(10**6, None))
+        assert len(empty.snap_coords("time", shared=shared)) == 0
 
     def test_chunk_keeps_the_snap(self, wacky):
         """A later chunk plans over the snapped patches, not their sources."""

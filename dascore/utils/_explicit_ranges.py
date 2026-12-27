@@ -224,6 +224,12 @@ def _uncut_row(row, dim):
     return row | (source if held else {f"{dim}_step": None})
 
 
+def snap_names(given, dims) -> tuple | None:
+    """The names a spool's snap passes a patch, or None to leave it as it is."""
+    names = tuple(x for x in given if x in dims)
+    return names if names or not given else None  # no names mean every dimension
+
+
 def _planned_manager(plan, row, files=None, projection=None, scan=True):
     """Recover a plan's coordinates with optional single-grid projection."""
     requested_projection = projection
@@ -288,9 +294,9 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
     dim = plan.merge_kwargs.get("shared", plan.dim)  # the one a shared snap moved
     coords = pa.on_stretch_grid(coords, dim, rows[0])
     if (snap := plan.merge_kwargs.get("snap")) is not None:  # as the patch loads
-        names = [x for x in snap[0] or coords.dims if x in coords.dims]
-        with suppress_warnings(UserWarning):  # warned as it loads
-            coords = coords.snap(*names, **snap[1])[0]
+        if (names := snap_names(snap[0], coords.dims)) is not None:
+            with suppress_warnings(UserWarning):  # warned as it loads
+                coords = coords.snap(*names, **snap[1])[0]
     for dim in coords.dims if "pad" in plan.merge_kwargs else ():
         if isinstance(spec := rows[0].get(f"_{dim}_stretch"), tuple):
             grid = pa.stretch_coordinate(spec, coords.coord_map[dim].units)
