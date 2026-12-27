@@ -113,7 +113,6 @@ from dascore.units import Quantity
 from dascore.utils._chunk_plan import (
     _SOURCE_COLUMNS,
     _drop_emptied,
-    _drop_patch_local_empty,
     _ensure_patch_row,
     _kind_codes,
     _narrow,
@@ -2812,7 +2811,6 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             collapse_working_df,
             with_untrimmed_origins,
         )
-        from dascore.utils._cut_coords import with_cut_coords  # noqa: PLC0415
 
         resolver = self._catalog.resolver
         same_dim = isinstance(resolver, PlanResolver) and resolver.dim == dim
@@ -2831,6 +2829,25 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 # catalogs find their members' runs by
                 base = base.assign(_index_row=base["_patch_row"])
             base = with_untrimmed_origins(base, dim, self._catalog)
+        base, working, read, held, files = self._rows_as_loaded(base, dim)
+        for name in (dim, *cut_dims) if dim is not None else ():
+            working = self._with_runs(working, name, read, modified=True, whole=not cut)
+        if labels and dim is not None:
+            working = with_labels(working, dim, partial(read, name=dim))
+        _warn_read({name for _, name in held}, files)
+        base = base[base["_patch_row"].isin(working["_patch_row"])]
+        return base.reset_index(drop=True), working.reset_index(drop=True)
+
+    def _rows_as_loaded(self, base, dim: str | None, placed: str | None = None):
+        """
+        Source and planning rows with what a selection cut as patches load it.
+
+        Also returns what read their labels, and the names and files it read,
+        as `_warn_read` takes them. No file is read to tell which rows are left
+        without a label of ``placed``: `_with_runs` tells it from the index.
+        """
+        from dascore.utils._cut_coords import with_cut_coords  # noqa: PLC0415
+
         base = _ensure_patch_row(base)
         working = base.drop(columns=list(self._drop_columns), errors="ignore")
         # the index holds only the ends of a coordinate with no step, so a
@@ -2840,17 +2857,13 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         read = self._label_reader(key, files, held)
         # a member a selection emptied holds nothing to plan
         selected = {x for coords, _, _ in self._catalog.residuals for x in coords}
-        working = _drop_emptied(working, selected, read)
+        working = _drop_emptied(
+            working, selected, lambda row, x: None if x == placed else read(row, x)
+        )
         if dim is not None:  # patches group by what they load, not by their sources
             args = (dim, self._catalog, key, held, files)
             base, working = with_cut_coords(base.loc[working.index], working, *args)
-        for name in (dim, *cut_dims) if dim is not None else ():
-            working = self._with_runs(working, name, read, modified=True, whole=not cut)
-        if labels and dim is not None:
-            working = with_labels(working, dim, partial(read, name=dim))
-        _warn_read({name for _, name in held}, files)
-        base = base[base["_patch_row"].isin(working["_patch_row"])]
-        return base.reset_index(drop=True), working.reset_index(drop=True)
+        return base, working, read, held, files
 
     def _with_runs(self, df, dim: str, read=None, modified=False, whole=False):
         """
@@ -3020,22 +3033,21 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
     def _report_relation(self, dim: str) -> pd.DataFrame:
         """
-        Return the relation a gap report on ``dim`` reads: the rows presented.
+        Return the runs a gap report on ``dim`` reads, of the rows presented.
 
         Unlike [`_plan_frames`](`dascore.core.spool.Spool._plan_frames`)
         a plan-backed spool is never collapsed to its members. Chunk
         collapses because re-planning a dimension replaces the plan; a
         report describes the patches the spool actually holds, so it
         reads the plan's outputs. The catalog has already replayed residual
-        selections into those envelopes, and the coordinates they cut off
-        ``dim`` are stated as chunk states them.
+        selections into those envelopes; the rows state the rest of what
+        they cut as chunk's do.
         """
-        from dascore.utils._cut_coords import with_cut_coords  # noqa: PLC0415
-
-        base = _ensure_patch_row(self._df.reset_index(drop=True))
-        working = base.drop(columns=list(self._drop_columns), errors="ignore")
-        working = _drop_patch_local_empty(working)
-        return with_cut_coords(working, working, dim, self._catalog)[1]
+        base = self._df.reset_index(drop=True)
+        _, working, read, held, files = self._rows_as_loaded(base, dim, dim)
+        out = self._with_runs(working, dim, read)
+        _warn_read({name for _, name in held}, files)
+        return out
 
     def get_gaps(
         self,
@@ -3132,7 +3144,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert late.get_gaps(tolerance=1.5).empty
         """
         out = build_gap_frame(
-            self._with_runs(self._report_relation(dim), dim),
+            self._report_relation(dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,
@@ -3215,7 +3227,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert (random_spool().get_coverage()["coverage"] == 1).all()
         """
         out = build_coverage_frame(
-            self._with_runs(self._report_relation(dim), dim),
+            self._report_relation(dim),
             dim,
             tolerance=tolerance,
             max_shift=max_shift,

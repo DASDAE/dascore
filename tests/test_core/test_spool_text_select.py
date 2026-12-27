@@ -239,6 +239,45 @@ class TestOneChannelFiles:
         assert [x.shape for x in out] == [(1, 4)] * 4
 
 
+class TestFilesOfOneStation:
+    """Patches of one station join, shared with another station or not."""
+
+    @pytest.fixture(params=["memory", "directory"])
+    def make(self, request, tmp_path):
+        """A maker of the view of station A, with patches starting at some times."""
+
+        def make(**starts):
+            """Patches of A alone, or of A and B, from the times of each kind."""
+            names = {"alone": ["A.HHE", "A.HHZ"], "shared": ["A.HHE", "A.HHZ", "B.HHZ"]}
+            patches = [_traces(*names[k], t0=t) for k, v in starts.items() for t in v]
+            patches = [x.set_dims(x="name") for x in patches]
+            path = tmp_path / "files"
+            memory = request.param == "memory"
+            return dc.spool(patches) if memory else _write(patches, path)
+
+        return make
+
+    @pytest.mark.parametrize("query", [dict(station="A"), dict(name="A.*")])
+    def test_reports(self, make, query):
+        """Gaps and coverage are those of what chunk joins (#1922)."""
+        spool = make(alone=(0, 8, 24), shared=(4, 16)).select(**query)
+        with suppress_warnings(DASCoreWarning):
+            gaps, (cover,) = spool.get_gaps(), spool.get_coverage().to_dict("records")
+            merged = spool.chunk(time=None)
+        ends = [[11, 16], [19, 24]]
+        assert gaps[["time_min", "time_max"]].values.tolist() == ends
+        assert (cover["time_min"], cover["time_max"]) == (0, 27)
+        assert [x.shape for x in merged] == [(2, 12), (2, 4), (2, 4)]
+
+    def test_unread(self, tmp_path):
+        """Reports open no file where the index tells what is left."""
+        spool = _write([_traces("A.HHE", "B.HHZ")], tmp_path / "files")
+        (tmp_path / "files" / "0.h5").unlink()
+        for view in (spool, spool.select(time=(1, 2))):
+            assert view.get_gaps().empty
+            assert len(view.get_coverage()) == 1
+
+
 class TestCutPatches:
     """What a view states, and plans, of patches holding several labels."""
 
