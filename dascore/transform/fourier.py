@@ -1035,9 +1035,8 @@ class Istft(PatchProcessor):
         sizes = [len(coord_map[name][1]) for name in windows]
         nffts = [int(meta.attrs[f"_stft_mfft_{dim}"]) for dim in dims]
         steps = [to_float(coord_map[f"_tile_source_{dim}"][1].step) for dim in dims]
-        cycles = [
-            meta.get_coord(ft_dim).values * step for ft_dim, step in zip(ft_dims, steps)
-        ]
+        freqs = [meta.get_coord(x, require_evenly_sampled=True) for x in ft_dims]
+        cycles = [coord.values * step for coord, step in zip(freqs, steps)]
         # The window centres go last, then the frequencies swap with them, so
         # the windows' samples are the last axes whatever order the patch is in.
         base_dims = [d for d in meta.dims if d not in dims]
