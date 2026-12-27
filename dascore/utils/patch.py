@@ -1597,8 +1597,8 @@ def _merge_aligned_coords(cm1, cm2):
 
 
 def _same_but_for_ids(attrs1, attrs2) -> bool:
-    """Whether two attrs agree on everything but which data they name."""
-    blank = dict.fromkeys(_ID_FIELDS, "")
+    """Whether two attrs agree on everything but their ids and history."""
+    blank = {**dict.fromkeys(_ID_FIELDS, ""), "history": ()}
     return attrs1.model_copy(update=blank) == attrs2.model_copy(update=blank)
 
 

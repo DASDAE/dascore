@@ -550,12 +550,13 @@ class TestApplyUfunc:
         first = patch.select(time=(0, 21), samples=True)
         second = patch.select(time=(21, 42), samples=True)
         spectra = [x.dft("time", real=True) for x in (first, second)]
-        names = ["_time_unpadded", "time"]
-        with pytest.raises(PatchCoordinateError, match="drop_coords") as err:
+        with pytest.raises(PatchCoordinateError, match=r"'time'.*drop_coords"):
             np.add(*spectra)
-        assert str(names) in str(err.value)
-        out = np.add(spectra[0], spectra[1].drop_coords(*names)).idft()
+        bare = spectra[1].drop_coords("time", "_time_unpadded")
+        out = np.add(spectra[0], bare).idft()
         assert np.allclose(out.data, first.data + second.data)
+        # Dropping them, a step in the history, loses no note of the transform.
+        assert out.attrs.data_type == first.attrs.data_type
         assert out.get_coord("time") == first.get_coord("time")
 
     @pytest.mark.parametrize(
