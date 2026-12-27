@@ -1310,6 +1310,63 @@ class TestSelectLongFloatGrid:
         assert self._selected(coord, 0, 0, coord.min(), coord.min())
 
 
+class TestLabelSearch:
+    """Labels are found by a sorted search where the coordinate is sorted."""
+
+    t0 = np.datetime64("2020-01-01", "ns")
+
+    @pytest.mark.parametrize("step", [1, -1])
+    @pytest.mark.parametrize("dtype", ["int64", "uint8", "float64", "M8[ns]"])
+    def test_same_as_compared_one_by_one(self, step, dtype):
+        """Repeats, order, NaN and labels not held make no difference."""
+        values = np.arange(10, 30)[::step].astype(dtype)
+        wanted = np.array([25, 12, 12, 99, 0, 29]).astype(dtype)
+        if dtype == "float64":
+            wanted[-2] = np.nan
+        coord = get_coord(data=values)
+        assert coord.sorted or coord.reverse_sorted
+        out, index = coord.select(wanted)
+        assert np.array_equal(index, [x in wanted.tolist() for x in values.tolist()])
+        assert np.array_equal(out.values, values[index])
+        with pytest.raises(CoordError, match="got 2 value"):
+            coord.order(wanted)
+        assert np.array_equal(coord.order(wanted[:3])[0].values, wanted[:3])
+
+    @pytest.mark.parametrize("step", [0.01, -0.01])
+    def test_labels_rounded_together(self, step):
+        """A grid too fine for its dtype repeats labels, and all are found."""
+        kwargs = {"start": np.float32(500_000), "step": np.float32(step)}
+        coord = get_coord(**kwargs, shape=(10,))
+        held = np.flatnonzero(coord.values == coord.values[0])
+        assert len(held) > 1
+        for method in (coord.select, coord.order):
+            _, index = method(coord.values[:1])
+            assert np.array_equal(np.arange(10)[index], held)
+
+    def test_neighbouring_large_integers_differ(self):
+        """Falling labels past what a float64 tells apart are not mixed up."""
+        values = np.array([2**53 + 1, 2**53], dtype="uint64")
+        assert np.array_equal(get_coord(data=values).order(values[1:])[1], [1])
+
+    @pytest.mark.parametrize("method", ["select", "order"])
+    def test_memory_follows_the_labels(self, method):
+        """
+        A performance promise: a sorted coordinate is searched, not hashed
+        or sorted again, whichever labels are asked for.
+        """
+        coord = get_coord(data=self.t0 + np.arange(200_000) * np.timedelta64(1, "ms"))
+        labels = coord.values[::2]
+        getattr(coord, method)(labels[:5])  # first-use caches
+        tracemalloc.start()
+        try:
+            out, _ = getattr(coord, method)(labels)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert np.array_equal(out.values, labels)
+        assert peak < 6 * coord.values.nbytes
+
+
 class TestOrder:
     """Tests for ordering coordinates."""
 

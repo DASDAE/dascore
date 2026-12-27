@@ -1151,6 +1151,8 @@ class Order(_Query):
       raise a [`CoordError`](`dascore.exceptions.CoordError`).
     """
 
+    __version__ = "1.1"
+
     def get_metadata(self, meta):
         """Return the re-ordered coordinates and the indexers behind them."""
         queries = self.model_extra or {}
