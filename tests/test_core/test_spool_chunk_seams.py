@@ -614,6 +614,24 @@ class TestOverlap:
         spool = dc.spool([_patch(get_coord(data=x)) for x in values])
         assert len(spool.chunk(time=None)) == 1
 
+    @pytest.mark.parametrize(
+        ("start", "count", "sizes"), [(3, 4, [7]), (3.4, 3, [6, 1])]
+    )
+    @pytest.mark.parametrize(("step", "dtype"), [(0.35, "float64"), (3.3, "float32")])
+    def test_one_sample_past_the_overlap(self, step, dtype, start, count, sizes):
+        """The one sample an overlap leaves is kept, though its label rounds."""
+        values = [(x + np.arange(n)) * step for x, n in ((0, 6), (start, count))]
+        coords = [get_coord(data=x.astype(dtype)) for x in values]
+        out = dc.spool([_patch(x) for x in coords]).chunk(time=None)
+        assert _lengths(out) == sizes
+        assert out[-1].data[0, -1] == count - 1
+
+    def test_copies_of_rounded_labels(self):
+        """Copies are kept once where labels are too coarse for their step."""
+        labels = (1e6 + 0.3 * np.arange(6)).astype("float32")
+        spool = dc.spool([_patch(get_coord(data=labels)) for _ in range(2)])
+        assert _lengths(spool.chunk(time=None)) == [6]
+
 
 @pytest.fixture(scope="module")
 def late_spool():
