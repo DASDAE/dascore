@@ -1634,6 +1634,7 @@ class TestObsPy:
         pytest.importorskip("obspy")
         patch = short_patch.select(distance=(0, 2), samples=True)
         codes = np.array(["AAA", None], dtype=object)
+        patch = patch.update_attrs(station="ZZZ")
         out = patch.update_coords(station=("distance", codes)).io.to_obspy()
         assert [x.stats.station for x in out] == ["AAA", ""]
 

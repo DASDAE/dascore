@@ -450,7 +450,7 @@ def patch_to_obspy(patch: PatchType):
     def _get_time_stats(patch):
         """Get stats dict with time values."""
         coord = patch.get_coord("time", require_evenly_sampled=True)
-        first = dc.to_datetime64(coord.values[0])
+        first = dc.to_datetime64(coord[0])
         time_stats = {
             "starttime": obspy.UTCDateTime(ns=int(to_int(first))),
             "sampling_rate": float(1 / (coord.step_exact or coord.step)),
@@ -471,10 +471,11 @@ def patch_to_obspy(patch: PatchType):
         stats = patch.attrs.model_dump()
         stats.update(base_stats)
         stats[other_dim] = other_val
-        # Only text is a code: a cable's channel numbers are not.
+        # Only text is a code: a cable's channel numbers are not. A missing one
+        # is blank, whatever code the attributes hold.
         for name, values in codes.items():
-            if isinstance(values[num], str):
-                stats[name] = str(values[num])
+            if isinstance(values[num], str) or values[num] is None:
+                stats[name] = str(values[num] or "")
         trace = obspy.Trace(data=data, header=stats)
         traces.append(trace)
     return obspy.Stream(traces)
