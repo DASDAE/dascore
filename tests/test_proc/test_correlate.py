@@ -222,14 +222,15 @@ class TestCorrelateInternal:
         out2 = patch.correlate(distance=np.array([1, 2]) * m)
         assert isinstance(out2, dc.Patch)
 
-    def test_every_source(self):
+    @pytest.mark.parametrize("order", [1, -1])
+    def test_every_source(self, order):
         """None takes every trace as a source, by label or by position."""
         patch = dc.get_example_patch("random_das", shape=(4, 50))
-        patch = patch.update_coords(distance=np.arange(4) * 2.0)
+        patch = patch.update_coords(distance=np.arange(4)[::order] * 2.0)
         by_label = patch.correlate(distance=None)
         by_position = patch.correlate(distance=None, samples=True)
         assert np.array_equal(by_position.data, by_label.data)
-        assert by_label.get_array("source_distance").tolist() == [0, 2, 4, 6]
+        assert by_label.get_array("source_distance").tolist() == [0, 2, 4, 6][::order]
         assert by_position.get_array("source_distance").tolist() == [0, 1, 2, 3]
 
     def test_one_sample_along_lags(self):
@@ -667,11 +668,17 @@ class TestCorrelateOther:
     )
     @pytest.mark.parametrize("sizes", [(15, 15), (900, 900), (900, 300), (300, 900)])
     def test_lags_count_from_zero(self, start, step, sizes):
-        """Each lag is so many exact steps from one which is zero. See #1945."""
+        """Each lag is so many exact steps from the zero one. See #1945."""
         coords = [dc.get_coord(start=start, step=step, shape=size) for size in sizes]
-        patch, other = (dc.Patch(np.ones(len(x)), {"x": x}, ("x",)) for x in coords)
-        lags = to_float(patch.correlate(other=other).get_array("lag_x"))
-        (zero,) = np.flatnonzero(lags == 0)
+        # one click in each, at the same sample, so that the peak is at lag zero
+        clicks = (np.arange(size) == 7 for size in sizes)
+        patch, other = (
+            dc.Patch(click * 1.0, {"x": x}, ("x",))
+            for click, x in zip(clicks, coords, strict=True)
+        )
+        out = patch.correlate(other=other)
+        lags, zero = to_float(out.get_array("lag_x")), np.argmax(out.data)
+        assert lags[zero] == 0
         steps = np.arange(len(lags)) - zero
         assert np.allclose(lags / float(step), steps, rtol=0, atol=1e-4)
 

@@ -303,8 +303,10 @@ class Correlate(PatchProcessor):
             # Get the sources.
             coord = meta.get_coord(dim)
             if source is None:  # every trace
-                source = np.arange(len(coord)) if self.samples else coord.values
-            index = coord.get_next_index(source, samples=self.samples)
+                index = np.arange(len(coord))
+                source = index if self.samples else coord.values
+            else:
+                index = coord.get_next_index(source, samples=self.samples)
             plan["index"] = np.atleast_1d(index)
             if self.samples:  # the sources are positions, which have no units
                 new_coord = dc.get_coord(data=np.atleast_1d(source))
