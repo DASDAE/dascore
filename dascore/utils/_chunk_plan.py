@@ -242,7 +242,14 @@ def _stretches(df, dim: str, indexed, read, key="_patch_row", loads=False, exact
 
 
 def with_runs(
-    df, dim: str, indexed, read, modified=False, key="_patch_row", whole=False
+    df,
+    dim: str,
+    indexed,
+    read,
+    modified=False,
+    key="_patch_row",
+    whole=False,
+    exact=False,
 ):
     """
     The relation with each row cut into its coordinate's segments.
@@ -256,9 +263,10 @@ def with_runs(
     stretches to load as selections of their patch, and `coalesce_runs`
     reads the stretches landing in one output back as one member. ``key``
     names the column ``indexed`` is keyed by. ``whole`` keeps each row in
-    one piece, from its first segment to its last.
+    one piece, from its first segment to its last, and ``exact`` reads the
+    coordinates whose segments the index states rounded.
     """
-    cut, stretches = _stretches(df, dim, indexed, read, key, loads=True, exact=modified)
+    cut, stretches = _stretches(df, dim, indexed, read, key, loads=True, exact=exact)
     if not cut:
         return df
     if whole:
@@ -569,7 +577,7 @@ def _grid_terms(run) -> tuple | Grid | None:
     """A run's grid as a relation row states it: none for labels or coarse ticks."""
     if isinstance(run, Grid) and run.exact:
         return (*run.canonical()[1:], run.count)
-    floats = isinstance(getattr(run, "step_num", None), float | np.floating)
+    floats = isinstance(run, Grid) and isinstance(run.step_num, float | np.floating)
     return run if floats else None
 
 

@@ -1883,8 +1883,8 @@ def _with_parent_runs(
 def _segment_runs(coord, members, runs, index_rows, name: str):
     """A concatenated coordinate's runs: each member's, or the member as one."""
     kind, absolute = coord.value_kind, not coord.is_relative
-    # a dimension the concatenation made, or one segment
-    if f"{name}_step" not in members or (coord.step_int or coord.step_float):
+    # a dimension the concatenation made, or one segment on whole ticks
+    if f"{name}_step" not in members or coord.step_int:
         return coord
     records = []
     for row in members.to_dict("records"):

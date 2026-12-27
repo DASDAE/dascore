@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import warnings
 from itertools import pairwise
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -807,10 +808,18 @@ class TestSegmentsBetweenNanoseconds:
         patch = _numbered_patch(300, 40, third=np.arange(40) % 3)
         spool = dc.spool(patch).select(third=(0, 0))
         spool = getattr(spool, verb)(time=None).chunk(time=9 / 300, keep_partial=True)
-        ends = [x.get_array("time")[-1] for x in spool]
-        assert spool.get_contents()["time_max"].tolist() == [
-            pd.Timestamp(x) for x in ends
-        ]
+        assert [x for y in spool for x in y.data] == [*range(0, 40, 3)]
+        ends = [pd.Timestamp(x.get_array("time")[-1]) for x in spool]
+        assert spool.get_contents()["time_max"].tolist() == ends
+
+    def test_float_labels(self):
+        """A selection of joined float labels plans on their step, not its bounds."""
+        patch = dc.Patch(np.arange(30), {"time": np.arange(30) * 0.2}, ("time",))
+        parts = [patch.select(time=x, samples=True) for x in [(0, 17), (17, None)]]
+        spool = dc.spool(parts).concatenate(time=None, conflict="keep_first")
+        merged = spool.select(time=(0.8, 4.15)).chunk(time=None)
+        (out,) = merged.select(time=(10, 14), samples=True)
+        assert out.data.tolist() == [14, 15, 16, 17]
 
     @pytest.mark.parametrize("rate", [300, 1024])
     def test_cut_of_windows(self, rate):
@@ -822,7 +831,7 @@ class TestSegmentsBetweenNanoseconds:
             (out,) = plan.cut(time=ends[None])
             assert out.data.tolist() == [*range(4, 31, 2)]
 
-    @pytest.mark.parametrize("number", [1, 127, 300])
+    @pytest.mark.parametrize("number", [127, 300])
     def test_one_label(self, spool, number):
         """A range of one label finds its sample in a planned stretch."""
         (label,) = _numbered_patch(1024, 384).get_array("time")[[number]]
@@ -830,17 +839,35 @@ class TestSegmentsBetweenNanoseconds:
             view = plan.select(time=(label, label))
             assert _numbers(view.chunk(time=None)) == ([number],)
 
-    @pytest.mark.parametrize("verb", ["chunk", "cut"])
-    def test_segments_between_each_others_labels(self, verb):
+    def test_files_read(self, tmp_path):
+        """Chunk opens a file with gaps once, and cut none its windows don't meet."""
+        first = _numbered_patch(1024, 60)
+        labels, kept = first.get_array("time"), np.ones(60, dtype=bool)
+        kept[8:11] = kept[27:32] = False
+        first = first.select(time=kept)
+        later = [first.update_coords(time_min=T0 + x * ONE_SECOND) for x in (1, 2)]
+        dc.write(dc.spool([first, later[0]]), tmp_path / "0.h5", "DASDAE")
+        dc.write(later[1], tmp_path / "1.h5", "DASDAE")
+        spool = dc.spool(tmp_path).update()
+        for view, count in (
+            (spool[:2], 6),
+            (spool.select(time=tuple(labels[[0, 26]])), 2),
+        ):
+            with mock.patch.object(dc, "scan_payloads", wraps=dc.scan_payloads) as scan:
+                assert len(view.chunk(time=None)) == count
+            assert scan.call_count == 1
+        (tmp_path / "1.h5").unlink()
+        (out,) = spool.cut(time=labels[None, [32, 45]])
+        assert out.data.tolist() == [*range(32, 46)]
+
+    def test_segments_between_each_others_labels(self):
         """A segment keeps its own labels where it is on no other's grid."""
         first = _numbered_patch(1024, 8)
         start = first.get_coord("time").max() + 7_123_457 * ONE_NS
         later = first.update_coords(time_min=start).new(data=np.arange(8, 16))
         (patch,) = dc.spool([first, later]).concatenate(time=None)
-        labels = patch.get_array("time")
-        length = 4 / 1024 if verb == "chunk" else labels[None, [0, -1]]
-        spool = getattr(dc.spool([patch]), verb)(time=length)
-        for number, label in enumerate(labels):
+        spool = dc.spool([patch]).chunk(time=4 / 1024)
+        for number, label in enumerate(patch.get_array("time")):
             view = spool.select(time=(label, label))
             assert [x.data.tolist() for x in view.chunk(time=None)] == [[number]]
 

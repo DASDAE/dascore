@@ -2792,6 +2792,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         *cut_dims: str,
         runs: bool = True,
         labels: bool = False,
+        exact: bool = True,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """
         Return (source_rows, working) frames for planning along ``dim``.
@@ -2806,6 +2807,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         loading truth. Rows are cut between their segments along `dim`
         and `cut_dims`, unless not `runs`, and rows stating no step on
         `dim` hold their labels, read from their sources, if `labels`.
+        If `exact`, segments whose steps the index rounds are read too.
         """
         from dascore.io._index.planned import (  # noqa: PLC0415
             PlanResolver,
@@ -2845,14 +2847,18 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             args = (dim, self._catalog, key, held, files)
             base, working = with_cut_coords(base.loc[working.index], working, *args)
         for name in (dim, *cut_dims) if dim is not None else ():
-            working = self._with_runs(working, name, read, modified=True, whole=not cut)
+            working = self._with_runs(
+                working, name, read, modified=True, whole=not cut, exact=exact
+            )
         if labels and dim is not None:
             working = with_labels(working, dim, partial(read, name=dim))
         _warn_read({name for _, name in held}, files)
         base = base[base["_patch_row"].isin(working["_patch_row"])]
         return base.reset_index(drop=True), working.reset_index(drop=True)
 
-    def _with_runs(self, df, dim: str, read=None, modified=False, whole=False):
+    def _with_runs(
+        self, df, dim: str, read=None, modified=False, whole=False, exact=False
+    ):
         """
         The relation with each patch cut at the gaps between its segments.
 
@@ -2861,13 +2867,14 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         without them, past `max_index_runs`, or cut by a selection it can't
         follow (`unseen_cuts`), is read from its source, by ``read`` if
         given. ``whole`` leaves the patches in one piece, with the ends of
-        what the selections keep of them.
+        what the selections keep of them, and ``exact`` also reads those
+        whose steps it rounds.
         """
         from dascore.io._index.planned import cut_before_plans  # noqa: PLC0415
 
         if df.empty or "_patch_row" not in df.columns:
             return df
-        catalog, files = self._catalog, {}
+        catalog, files, rounded = self._catalog, {}, {}
         key = "_index_row" if "_index_row" in df.columns else "_patch_row"
         indexed = catalog.backend.coord_runs(dim, df[key].dropna().unique())
         planned = cut_before_plans(catalog, dim)
@@ -2878,11 +2885,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             indexed = {x: y for x, y in indexed.items() if x in cut}
         indexed |= dict.fromkeys(unseen)
         read = read or self._label_reader(key, files)
-        known = self._label_reader(key, {})
 
         def held(row):
             if row[key] not in unseen:
-                return known(row, dim)
+                return read(row, dim, rounded)  # no labels the index lacks
             if (coord := read(row, dim)) is None:
                 msg = (
                     f"Cannot tell which {dim!r} labels a selection keeps: a "
@@ -2891,7 +2897,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 raise MissingPatchError(msg)
             return coord
 
-        out = with_runs(df, dim, indexed, held, modified, key, whole)
+        out = with_runs(df, dim, indexed, held, modified, key, whole, exact)
         _warn_read([dim], files)
         return out
 
@@ -2899,7 +2905,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         """
         What reads a row's coordinate as `_read_coord` does, once for equal ones.
 
-        ``held`` takes each coordinate it gives, by the row's ``key`` and name.
+        ``held`` takes each coordinate it gives, by the row's ``key`` and name,
+        and ``files`` what it opened, unless a call gives its own.
         """
         from dascore.utils._cut_coords import cut_source  # noqa: PLC0415
 
@@ -2908,7 +2915,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # a planned row may state a member's identity, not that of what it loads
         plain = not getattr(self._catalog.resolver, "plan_entries", dict)()
 
-        def read(row, name):
+        def read(row, name, files=files):
             if (place := (row[key], name)) not in held:
                 source = (plain and cut_source(row, name, selected)) or place
                 if source not in alike:
@@ -3821,7 +3828,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 x: ExplicitRanges(tuple(windows[i].get(x, (None,) * 2) for i in asks))
                 for x in [main, *others]
             }
-            source_rows, working = part._plan_frames(main, *others)
+            source_rows, working = part._plan_frames(main, *others, exact=False)
             joins = {"tolerance": tolerance, "max_shift": max_shift}
             owning = joins | {"conflict": conflict, "others": others}
             working = working.drop(columns=list(kinds), errors="ignore")  # replaced
@@ -3845,7 +3852,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             out, passes = None, [main, *others]
             for num, dim in enumerate(passes):
                 if out is not None:
-                    source_rows, frame = out._plan_frames(dim)
+                    source_rows, frame = out._plan_frames(dim, exact=False)
                 # only pieces of one window alike on every other dim can join
                 beside = [x for x in (*have, *texts) if x != dim]
                 alike = [f"{x}_{y}" for x in beside for y in ("min", "max")]
