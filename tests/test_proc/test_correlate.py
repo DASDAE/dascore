@@ -1,6 +1,7 @@
 """Tests for correlate patch processing function."""
 
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -655,6 +656,24 @@ class TestCorrelateOther:
         swapped = other.correlate(other=record)
         lags = to_float(swapped.get_array("lag_time"))
         assert np.isclose(lags[np.argmax(swapped.data)], -offset * self.step)
+
+    @pytest.mark.parametrize(
+        "start, step",
+        [
+            (np.datetime64("2024-01-01", "ns"), Fraction(1, 48_000)),
+            (0, Fraction(10_207, 10)),
+            (0.0, 0.1),
+        ],
+    )
+    @pytest.mark.parametrize("sizes", [(15, 15), (900, 900), (900, 300), (300, 900)])
+    def test_lags_count_from_zero(self, start, step, sizes):
+        """Each lag is so many exact steps from one which is zero. See #1945."""
+        coords = [dc.get_coord(start=start, step=step, shape=size) for size in sizes]
+        patch, other = (dc.Patch(np.ones(len(x)), {"x": x}, ("x",)) for x in coords)
+        lags = to_float(patch.correlate(other=other).get_array("lag_x"))
+        (zero,) = np.flatnonzero(lags == 0)
+        steps = np.arange(len(lags)) - zero
+        assert np.allclose(lags / float(step), steps, rtol=0, atol=1e-4)
 
     @pytest.mark.parametrize("scale", [1e-6, 3.0, 1e6])
     def test_normalized_template_peaks_at_one(self, scale):

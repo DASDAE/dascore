@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,7 @@ from dascore.transform.fourier import (
     _is_complex,
     _operand,
     _undo_dft,
+    _zero_at,
 )
 from dascore.units import convert_units, get_quantity, get_quantity_str
 from dascore.utils.array_api import _result_dtype, array_namespace, to_numpy
@@ -30,7 +32,7 @@ from dascore.utils.patch import (
     _merge_aligned_coords,
     get_dim_axis_value,
 )
-from dascore.utils.time import to_float
+from dascore.utils.time import dtype_time_like, to_float
 
 
 class CorrelateShift(PatchProcessor):
@@ -72,7 +74,7 @@ class CorrelateShift(PatchProcessor):
     >>> auto_patch = idft.correlate_shift(dim="time")
     """
 
-    __version__ = "1.4"
+    __version__ = "1.5"
     dim: Any
     undo_weighting: Any = True
 
@@ -83,12 +85,7 @@ class CorrelateShift(PatchProcessor):
         dim = self.dim
         coord = meta.get_coord(dim, require_evenly_sampled=True)
         axis = meta.get_axis(dim)
-        step = coord.step
-        # A float, as lags along whole numbers are floats.
-        new_start = np.float64(-(len(coord) // 2)) * step
-        new_coord = dc.get_coord(
-            start=new_start, step=step, shape=(len(coord),), units=coord.units
-        )
+        new_coord = _lag_coord(coord, len(coord) // 2)
         # Each lag mixes every sample, so nothing riding them carries over.
         cm = meta.coords.drop_associated(dim, "Correlating along")
         new_cm = cm._update_grid(dim, **{dim: new_coord}).rename_coord(
@@ -108,6 +105,20 @@ class CorrelateShift(PatchProcessor):
     def kernel(self, data, *, axis, step):
         """Return the data shifted so zero lag is central, divided by the step."""
         return _shift_lags(data, axis=axis, step=step)
+
+
+def _lag_coord(coord, lead):
+    """Return lags on the grid of a coordinate, `lead` of them before zero."""
+    grid, step = coord._grid, coord.step
+    if grid.exact and dtype_time_like(coord.dtype):
+        # The grid itself, as `step` is rounded to a whole nanosecond.
+        grid = replace(grid, origin=0, phase=0, k0=-lead)
+        return coord._with_runs((grid,), dtype=step.dtype)
+    if not dtype_time_like(coord.dtype):  # lags are floats, whole numbers or not
+        step = np.float64(coord.step_exact or step)
+    start = np.float64(-lead) * step
+    lags = dc.get_coord(start=start, step=step, shape=coord.shape, units=coord.units)
+    return _zero_at(lags, lead)
 
 
 def _shift_lags(data, *, axis, step):
@@ -243,7 +254,7 @@ class Correlate(PatchProcessor):
     correlate many sources in less memory, and window after window.
     """
 
-    __version__ = "1.4"
+    __version__ = "1.5"
     samples: Any = False
     lag_dim: Any = None
     normalize: bool = False
@@ -329,7 +340,7 @@ class Correlate(PatchProcessor):
         if other is not None and (roll := plan["pair"]["roll"]):
             # Unequal lengths: lay the lags out from -(len(other) - 1).
             coord = out.get_coord(f"lag_{lag_dim}")
-            new = coord.update_limits(min=coord.min() - roll * coord.step)
+            new = _lag_coord(coord, len(coord) // 2 + roll)
             out = out.new(coords=out.coords.update(**{f"lag_{lag_dim}": new}))
         return out, plan
 
