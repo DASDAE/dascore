@@ -1086,13 +1086,24 @@ class TestInverseSTFT:
         assert pa2.equals(random_patch, close=True)
         assert not any(k.startswith("_stft") for k in dict(pa2.attrs))
 
-    def test_missing_frequency_raises(self):
-        """Frequencies with a gap are not taken for neighbours."""
+    @pytest.mark.parametrize("kept", [[0, 1, 3, 4], [0, 2, 4], [1, 2, 3, 4]])
+    def test_missing_frequency_raises(self, kept):
+        """Frequencies are not taken for those next to them."""
         patch = dc.get_example_patch("random_das", shape=(4, 50))
         windows = patch.stft(time=8, samples=True)
-        gap = windows.select(ft_time=np.array([0, 1, 3, 4]), samples=True)
-        with pytest.raises(CoordError, match="evenly sampled"):
+        gap = windows.select(ft_time=np.array(kept), samples=True)
+        with pytest.raises(CoordError, match="ft_time lacks some"):
             gap.istft()
+
+    @pytest.mark.parametrize("count", [1, 3])
+    def test_highest_frequencies_missing(self, count):
+        """The highest frequencies of real windows count as zero when cut off."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        windows = patch.stft(time=8, samples=True)
+        low = windows.select(ft_time=np.arange(count), samples=True)
+        kept = np.arange(windows.shape[1])[None, :, None] < count
+        expected = windows.new(data=windows.data * kept).istft()
+        assert np.allclose(low.istft().data, expected.data)
 
     def test_transformed_dimension_is_inverted_first(self):
         """Windows transformed along another dimension are complex. See #1847."""
