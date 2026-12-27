@@ -3600,7 +3600,7 @@ def build_chunk_plan(
     opens, owner = np.flatnonzero(begins), np.cumsum(begins) - 1
     steps = _published(ksteps, kadopted)
     # a descending output loads its members from the top down
-    down = np.logical_and.reduceat(to_float(steps[src_rows]) < 0, opens)
+    down = np.logical_and.reduceat(to_float(ksteps[src_rows]) < 0, opens)
     heads = np.where(down, np.r_[opens[1:], len(src_rows)] - 1, opens)
     held = np.flatnonzero(keep_row)[src_rows]
     feeds = (repeats, held[heads], held, owner)

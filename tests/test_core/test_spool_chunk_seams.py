@@ -948,6 +948,22 @@ class TestSteplessDirection:
         got = [(x - start).astype(np.int64).tolist() for x in self._arrays(merged)]
         assert got == [[0, 1, 3], [12, 9, 8, 7]]
 
+    @pytest.mark.parametrize("sign", [1, -1])
+    @pytest.mark.parametrize("size", [None, 2])
+    def test_lone_samples_in_order(self, make, sign, size):
+        """Samples stating no step go in the order of the grid they are on."""
+        patches = []
+        for gain, labels in enumerate(([1, 2], [3], [4])):
+            time = sign * np.array(labels, dtype=float)
+            patch = _patch(time).new(data=np.array([time, time]))
+            patches.append(patch.update_attrs(gain=gain))
+        spool = make(*patches).chunk(time=size, conflict="keep_first")
+        for patch in spool:
+            assert np.array_equal(patch.data[0], patch.get_array("time"))
+        gains = sorted(x.attrs.gain for x in spool)
+        assert gains == ([0] if size is None else [0, 1])
+        assert sorted(spool.get_contents()["gain"]) == gains
+
     def test_unordered_joins_as_before(self):
         """Labels in no order run neither way, so go with what they are beside."""
         spool = dc.spool([_patch(x) for x in (self.down, np.array([6.0, 2, 4]))])

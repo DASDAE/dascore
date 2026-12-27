@@ -896,9 +896,14 @@ class PatchAssembler:
         merging = len(joined) > expected_len
         merge_dim = _get_varying_dim(joined) if merging else None
         units = plan_data_units(joined.get("data_units", []))
+        descending = False
         if merge_dim is not None:
-            # members go in the output coordinate's order
-            descending = bool((to_float(joined[f"{merge_dim}_step"].values) < 0).all())
+            # members go in the output coordinate's order, which their
+            # stretch's grid states for single samples too
+            steps = joined[f"{merge_dim}_step"].values
+            if isinstance(spec := joined.iloc[0].get(f"_{merge_dim}_stretch"), tuple):
+                steps = np.asarray(spec[1:2])
+            descending = bool((to_float(steps) < 0).all())
             joined = joined.sort_values(
                 f"{merge_dim}_min", ascending=not descending, kind="stable"
             )
@@ -918,7 +923,7 @@ class PatchAssembler:
             # Members whose merged size the rows do not state are merged as
             # patches; joining lazy ones keeps them lazy where it can.
             out = self._loaded_members(joined, df_dict_list, merge_dim, units)
-            out = _force_patch_merge(out, merge_kwargs=self.merge_kwargs)
+            out = _force_patch_merge(out, self.merge_kwargs, reverse=descending)
         else:
             out = self._loaded_members(joined, df_dict_list, merge_dim, units)
         patches = [x["patch"] for x in out]

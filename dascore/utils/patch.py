@@ -670,12 +670,13 @@ def _get_merged_coord(merge_dim, coords, **kwargs):
     return merge_coord_managers(coords, dim=merge_dim, dim_coord=merged, **kwargs)
 
 
-def _force_patch_merge(patch_dict_list, merge_kwargs, **kwargs):
+def _force_patch_merge(patch_dict_list, merge_kwargs, reverse=False):
     """
     Force a merge of the patches along a dimension.
 
     This function is used in conjunction with `spool.chunk`, which
-    does all the compatibility checks beforehand.
+    does all the compatibility checks beforehand. ``reverse`` says that
+    patches of one sample go from the greatest label down.
     """
     df = pd.DataFrame(patch_dict_list)
     merge_dim = _get_merge_dim(df)
@@ -688,7 +689,7 @@ def _force_patch_merge(patch_dict_list, merge_kwargs, **kwargs):
     patches = [x if x.dims == dims_tuple else x.transpose(*dims) for x in df["patch"]]
     axis = patches[0].get_axis(merge_dim)
     # data follow the merged coordinate's order; attrs keep plan order
-    reverse = any(x.get_coord(merge_dim).reverse_sorted for x in patches)
+    reverse |= any(x.get_coord(merge_dim).reverse_sorted for x in patches)
     ordered = sorted(
         patches, key=lambda x: x.get_coord(merge_dim).min(), reverse=reverse
     )
