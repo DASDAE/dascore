@@ -706,7 +706,7 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
                 )
                 raise CoordError(msg)
 
-        if self == other:
+        if self.approx_equal(other):
             return self, other, slice(None), slice(None)
         if self.ndim != 1:
             msg = "can only align 1D coords."
@@ -714,10 +714,9 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         if self._partial or other._partial:
             valid_non_coord(self, other)
             return self, other, slice(None), slice(None)
-        data1, data2 = self.values, other.values
-        intersection = np.intersect1d(data1, data2)
-        coord1, slice1 = self.order(intersection)
-        coord2, slice2 = other.order(intersection)
+        labels1, labels2 = _shared_labels(self, other)
+        coord1, slice1 = self.order(labels1)
+        coord2, slice2 = other.order(labels2)
         return coord1, coord2, slice1, slice2
 
     @overload
@@ -1430,8 +1429,8 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         """
         Return True if the coordinates are approximately equal.
 
-        This is a tolerant comparison helper. It is intentionally distinct
-        from `data_id`, which is stricter and intended for stable ids.
+        Float labels are equal within twice the float allowance, as a value
+        looked up is; all others must match exactly. Units are not compared.
 
         Parameters
         ----------
@@ -1453,7 +1452,7 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         grids = all(isinstance(x, Grid) for x in (mine or ()) + (theirs or ()))
         if mine is not None and theirs is not None and grids and mine == theirs:
             return True
-        return all_close(self.values, other.values)
+        return _labels_match(self, other)
 
     def change_length(self, length: int) -> Self:
         """
@@ -1628,6 +1627,45 @@ def _float_allowance(values, step, dtype=None) -> float:
     scale = dtype.type(np.max(np.abs(values)))
     ulps = _GRID_ULPS * float(np.spacing(scale))
     return max(_GRID_RTOL * abs(float(step)), ulps)
+
+
+def _label_slack(coord1, coord2) -> float:
+    """How far apart float labels of two coordinates may be and be the same."""
+    arrays = [x.values.ravel() for x in (coord1, coord2)]
+    floats = [x.dtype for x in arrays if x.dtype.kind == "f"]
+    if not floats or any(x.dtype.kind not in "fiu" for x in arrays):
+        return 0.0
+    arrays = [np.sort(x[np.isfinite(x)]) for x in arrays]
+    if not all(map(len, arrays)):
+        return 0.0
+    # with no step, the smallest distance between two labels stands in for it,
+    # which is none where labels repeat
+    gaps = [np.diff(x).min() if len(x) > 1 else 0 for x in arrays]
+    steps = [y if x.step is None else x.step for x, y in zip((coord1, coord2), gaps)]
+    step = max(abs(float(x)) for x in steps) if all(steps) else 0.0
+    dtype = max(floats, key=lambda x: np.finfo(x).eps)  # the coarser
+    slack = 2 * _float_allowance(np.concatenate(arrays), step, dtype)
+    # labels half a step off are others, however coarse the type
+    return min(slack, step / 2) if step else slack
+
+
+def _labels_match(coord1, coord2) -> bool:
+    """Whether two coordinates hold the same labels, but for float rounding."""
+    ar1, ar2 = coord1.values, coord2.values
+    same = np.asarray((ar1 == ar2) | pd.isnull(ar1) | pd.isnull(ar2))
+    if not same.all() and (slack := _label_slack(coord1, coord2)):
+        same |= np.abs(ar1 - ar2) < slack
+    return bool(same.all())
+
+
+def _shared_labels(coord1, coord2) -> tuple[np.ndarray, np.ndarray]:
+    """The labels two coordinates share, as each of them has them."""
+    ar1, ar2 = coord1.values, np.unique(coord2.values)
+    if len(ar2) and (slack := _label_slack(coord1, coord2)):
+        near = ar2[np.searchsorted((ar2[1:] + ar2[:-1]) / 2, ar1)]
+        ar1 = np.where(np.abs(near - ar1) < slack, near, ar1)
+    own = np.unique(coord1.values[np.isin(ar1, ar2)])
+    return own, ar2[np.isin(ar2, ar1)]
 
 
 def _onto_grid(coord, values):

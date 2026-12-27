@@ -480,6 +480,20 @@ class TestAlignPatches:
         # This will raise if the shapes aren't broadcastable
         np.broadcast_shapes(out1.shape, out2.shape, desired_shape)
 
+    def test_later_window_in_epoch_seconds(self):
+        """Windows share the times both have, however large. See #1963."""
+        times = 1_700_000_000.0 + np.arange(40) * 0.1
+        patch = dc.Patch(np.arange(40.0), {"time": times}, ("time",))
+        first, second = (patch.select(time=x, samples=True) for x in ((0, 20), (5, 25)))
+        assert first != second.new(data=first.data)
+        assert (first - second).shape == (15,)
+        assert np.all((first - second).data == 0)
+        # The same labels, written down after a detour through other units.
+        second = second.set_units(time="s").convert_units(time="min")
+        assert (first - second.convert_units(time="s")).shape == (15,)
+        with pytest.raises(PatchCoordinateError, match="share no values"):
+            first + patch.select(time=(20, 40), samples=True)
+
 
 class TestCheckKind:
     """Tests for deciding whether two patches are the same kind."""

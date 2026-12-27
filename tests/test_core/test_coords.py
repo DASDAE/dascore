@@ -1483,6 +1483,36 @@ class TestApproxEqual:
         assert not np.all(out.values == coord.values)
         assert out.approx_equal(coord)
 
+    @pytest.mark.parametrize(
+        "labels, moved",
+        [
+            (1.7e9 + np.arange(20) * 0.5, 10),
+            (1.7e9 + np.array([0.0, 1.0, 3.5]), 10),
+            (25_000 + np.arange(20) * 0.25, 0.25),
+            (100_000 + np.arange(20), 1),
+            (np.array([100_000, 100_003, 100_004]), 1),
+        ],
+    )
+    def test_moved_labels_far_from_zero(self, labels, moved):
+        """The size of the labels makes no other labels equal. See #1963."""
+        coord, other = get_coord(data=labels), get_coord(data=labels + moved)
+        assert not coord.approx_equal(other)
+        assert coord.approx_equal(get_coord(data=labels.copy()))
+
+    @pytest.mark.parametrize("start", [0, 5_000, 1.7e9])
+    def test_rounded_labels(self, start):
+        """Labels moved by rounding alone are equal."""
+        coord = get_coord(data=start + np.arange(20) * 0.1, units="m")
+        assert coord.convert_units("ft").convert_units("m").approx_equal(coord)
+
+    @pytest.mark.parametrize("start, step", [(3, 0.1), (5_000, 0.004)])
+    def test_single_precision(self, start, step):
+        """Labels stored as float32 match the float64 ones they were."""
+        labels = start + np.arange(20) * step
+        coord, single = get_coord(data=labels), get_coord(data=labels.astype("f4"))
+        assert coord.approx_equal(single) and single.approx_equal(coord)
+        assert not coord.approx_equal(get_coord(data=(labels + step).astype("f4")))
+
 
 class TestReduceCoord:
     """Tests for reducing coordinates."""
@@ -3034,6 +3064,22 @@ class TestAlignTo:
         values1 = coord1.values[s1]
         values2 = coord2.values[s2]
         assert np.all(values1 == values2)
+
+    def test_overlap_in_two_precisions(self):
+        """All shared labels are found, whichever coordinate has the coarser type."""
+        labels = np.arange(20) * 0.1
+        coord = get_coord(data=labels[:15])
+        single = get_coord(data=labels[5:].astype("f4"))
+        for first, second in ((coord, single), (single, coord)):
+            assert len(first.align_to(second)[0]) == 10
+
+    def test_irregular_labels_computed_twice(self):
+        """Labels in no regular step are matched all, though some differ a bit."""
+        labels = 25_000 + np.cumsum(np.array([1.1, 2.3, 0.7, 1.9, 1.3] * 4))
+        other = labels + np.arange(20) % 2 * 1e-10
+        first, second = get_coord(data=labels), get_coord(data=other)
+        assert first.step is None and first.approx_equal(second)
+        assert len(first[:15].align_to(second[5:])[0]) == 10
 
     def test_no_overlap(self, evenly_sampled_coord):
         """Ensure no overlap returns empty coord."""

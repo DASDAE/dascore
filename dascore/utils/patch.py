@@ -1288,7 +1288,7 @@ def _align_metadata(meta1: dc.PatchMeta, meta2: dc.PatchMeta):
     new_coords: list[dict] = [{}, {}]
     for dim in shared_dims:
         coord1, coord2 = (x.coord_map[dim] for x in managers)
-        if coord1 == coord2:
+        if coord1.approx_equal(coord2):
             continue
         ncoord1, _, sli1, sli2 = coord1.align_to(coord2)
         if not len(ncoord1):
