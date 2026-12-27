@@ -1338,7 +1338,10 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         have no such position, and string coords deliberately keep out of
         positional semantics (see _raise_string_coord_error).
         """
-        msg = f"{type(self).__name__} does not support indexing by value."
+        msg = (
+            f"{type(self).__name__} does not support indexing by value. "
+            "Pass positions with samples=True, along sorted labels."
+        )
         raise CoordError(msg)
 
     def get_next_index(
@@ -4140,6 +4143,14 @@ class CoordString(_CoordModel, BaseStringCoord):
         if numbers:
             _raise_string_coord_error(f"selection by number. {_TEXT_SELECTORS}")
         return super()._select_by_value_array(array)
+
+    def get_next_index(
+        self, value, samples=False, allow_out_of_bounds=False, relative=False
+    ) -> np.ndarray | np.integer:
+        """Get the index of positions; labels and numbers have no next one."""
+        if not samples:
+            return self._get_index(value)  # which raises
+        return super().get_next_index(value, True, allow_out_of_bounds, relative)
 
     def coord_range(self, extend: bool = True):
         """String coordinates do not support range calculations."""
