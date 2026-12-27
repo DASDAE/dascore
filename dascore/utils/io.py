@@ -450,9 +450,9 @@ def patch_to_obspy(patch: PatchType):
     def _get_time_stats(patch):
         """Get stats dict with time values."""
         coord = patch.get_coord("time", require_evenly_sampled=True)
-        tmin = dc.to_datetime64(coord.min())
+        first = dc.to_datetime64(coord.values[0])
         time_stats = {
-            "starttime": obspy.UTCDateTime(ns=int(to_int(tmin))),
+            "starttime": obspy.UTCDateTime(ns=int(to_int(first))),
             "sampling_rate": float(1 / (coord.step_exact or coord.step)),
         }
         return time_stats
@@ -508,7 +508,9 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
 
     def _check_stream(stream):
         """Run simple checks on stream."""
-        times = {(len(x.data), x.stats.starttime.ns, x.stats.delta) for x in stream}
+        times = {
+            (len(x.data), x.stats.starttime.ns, x.stats.sampling_rate) for x in stream
+        }
         has_dim = all([dim in x.stats for x in stream])
         if not (len(times) == 1 and has_dim):
             msg = (
@@ -538,11 +540,14 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
         new_dim.append(tr.stats[dim])
 
     dims = (dim, "time")
+    # In ObsPy a negative rate has falling times, in MiniSEED it is a period.
+    rate = tr.stats.sampling_rate
+    step = _step_ns(abs(rate)) * (1 if rate > 0 else -1) / ONE_BILLION
     coords = {
         dim: ((dim,), np.asarray(new_dim)),
         "time": dc.get_coord(
             start=np.datetime64(tr.stats.starttime.ns, "ns"),
-            step=_step_ns(tr.stats.sampling_rate) / ONE_BILLION,
+            step=step,
             shape=(len(tr.data),),
         ),
     }
