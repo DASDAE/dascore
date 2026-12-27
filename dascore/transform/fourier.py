@@ -554,8 +554,8 @@ def _get_idft_attrs(patch, dims, new_coords):
         new.pop("_pre_dft_dims", None)
         if new["data_type"] == "fourier_transform":
             new["data_type"] = old
-    new.pop("_dft_output", None)
-    new.pop("_dft_padded", None)
+        new.pop("_dft_output", None)
+        new.pop("_dft_padded", None)
     return PatchAttrs(**new)
 
 

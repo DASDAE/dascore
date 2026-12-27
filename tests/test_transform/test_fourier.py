@@ -532,6 +532,13 @@ class TestInverseDiscreteFourierTransform:
 
         assert "_dft_output" not in out.attrs
 
+    def test_partial_inverse_leaves_a_spectrum(self):
+        """What is still transformed goes on being read as a spectrum."""
+        patch = dc.get_example_patch("random_das", shape=(4, 20)).dft("time")
+        back = patch.dft("distance").idft("distance")
+        centroid, expected = back.spectral_centroid(), patch.spectral_centroid()
+        assert np.allclose(centroid.data, expected.data)
+
     @pytest.mark.parametrize("output", ["AS", "PS", "PSD"])
     def test_non_fft_output_cannot_be_inverted(self, sin_patch, output):
         """Ensure non-FFT spectral representations cannot be inverted."""
