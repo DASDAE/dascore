@@ -505,3 +505,42 @@ class TestRequireEvenlySampled:
     def test_require_no_holes_removed(self):
         """The separate hole check is gone."""
         assert not hasattr(dascore.utils.patch, "require_no_holes")
+
+
+class TestOperationsTakeTheExactStep:
+    """A step between two ticks counts as it is, not rounded. See #1845."""
+
+    @pytest.fixture(
+        params=[(T0, Fraction(1, 48_000), "s"), (0, Fraction(10_207, 10), "mm")],
+        ids=["times", "whole numbers"],
+    )
+    def patches(self, request):
+        """One record along ticks, and along floats which keep the step."""
+        start, step, units = request.param
+        ticks = get_coord(start=start, step=step, shape=(480,), units=units)
+        floats = get_coord(data=np.arange(480) * float(step), units=units)
+        data = np.random.default_rng(0).normal(size=480)
+        return [dc.Patch(data, {"x": coord}, ("x",)) for coord in (ticks, floats)]
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            lambda patch: patch.integrate("x"),
+            lambda patch: patch.differentiate("x"),
+            lambda patch: patch.dft("x"),
+            lambda patch: patch.stft(x=48, samples=True),
+            # These undo a transform, so both have to take the same step.
+            lambda patch: patch.dft("x").idft("x"),
+            lambda patch: patch.stft(x=48, samples=True).istft(),
+            lambda patch: patch.correlate(other=patch, lag_dim="x"),
+        ],
+        ids=["integrate", "differentiate", "dft", "stft", "idft", "istft", "correlate"],
+    )
+    def test_same_as_along_floats(self, patches, operation):
+        """The labels of the axis are rounded, but its step is not."""
+        out, expected = (operation(patch) for patch in patches)
+        atol = 1e-9 * np.abs(expected.data).max()
+        np.testing.assert_allclose(out.data, expected.data, rtol=0, atol=atol)
+        if "ft_x" in out.dims:
+            frequencies = (x.get_array("ft_x") for x in (out, expected))
+            np.testing.assert_allclose(*frequencies, rtol=1e-9)

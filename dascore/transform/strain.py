@@ -22,7 +22,7 @@ from dascore.utils.array_api import (
     array_namespace,
 )
 from dascore.utils.misc import broadcast_for_index
-from dascore.utils.patch import _refuse_segments
+from dascore.utils.patch import _exact_step, _refuse_segments
 
 _UNEVEN_MSG = (
     "Only velocity_to_strain_rate with step_multiple=2 supports an unevenly "
@@ -112,7 +112,7 @@ class VelocityToStrainRate(_Derivative):
     `step_multiple` values.
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     step_multiple: Any = 2
     order: Any = 2
 
@@ -133,9 +133,9 @@ class VelocityToStrainRate(_Derivative):
             raise ParameterError(msg)
         attrs, plan = _derivative_metadata(meta, ("distance",), self.step_multiple // 2)
         attrs = attrs.update(data_type="strain_rate")
-        step = meta.get_coord("distance").step
-        if step is not None:
-            gauge_length = step * self.step_multiple
+        coord = meta.get_coord("distance")
+        if coord.step is not None:
+            gauge_length = _exact_step(coord) * self.step_multiple
             return meta.new(attrs=attrs.update(gauge_length=gauge_length)), plan
         if self.step_multiple != 2:
             raise CoordError(_UNEVEN_MSG)
@@ -195,7 +195,7 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
     for more details on step_multiple and order effects.
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     step_multiple: Any = 1
 
     required_dims = ("distance",)
@@ -209,7 +209,8 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
         if meta.get_coord("distance").step is None:
             raise CoordError(_UNEVEN_MSG)
         coord = meta.get_coord("distance", require_evenly_sampled=True)
-        distance_step = coord.step
+        # A float step keeps its type, which widens half precision.
+        distance_step = _exact_step(coord) if coord.step_exact else coord.step
         gauge_length = step_multiple * distance_step
         # The two samples, step_multiple apart, which straddle each new one.
         keys = [

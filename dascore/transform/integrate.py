@@ -154,7 +154,7 @@ class Integrate(PatchProcessor):
     >>> all_integrated = patch.integrate(dim=None, definite=False)
     """
 
-    __version__ = "1.4"
+    __version__ = "1.5"
     dim: Any
     definite: Any = False
 

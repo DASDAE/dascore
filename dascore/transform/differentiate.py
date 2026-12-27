@@ -181,7 +181,7 @@ class Differentiate(_Derivative):
     >>> patch_diff_3 = patch.differentiate(dim="distance", step=3, order=2)
     """
 
-    __version__ = "1.3"
+    __version__ = "1.4"
     dim: Any
     order: Any = 2
     step: Any = 1

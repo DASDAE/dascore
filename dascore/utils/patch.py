@@ -1131,6 +1131,18 @@ def _get_data_units_from_dims(patch, dims, operator):
     return data_units
 
 
+def _exact_step(coord) -> float:
+    """
+    Return an evenly sampled coordinate's step as a float, in seconds for time.
+
+    From the exact step where there is one: `coord.step` is that step
+    rounded to a whole tick, a nanosecond or one.
+    """
+    step, exact = to_float(coord.step), coord.step_exact
+    # The type stays, as a numpy scalar sets the dtype of what it scales.
+    return step if exact is None else type(step)(exact)
+
+
 @overload
 def _get_dx_or_spacing_and_axes(
     patch,
@@ -1182,15 +1194,16 @@ def _get_dx_or_spacing_and_axes(
             require_evenly_sampled=require_evenly_spaced,
         )
         if coord.evenly_sampled:
-            val = coord.step
+            val = _exact_step(coord)
         else:
             val = coord.values
             # Offsets from the first label keep a fine datetime spacing,
             # which float seconds since 1970 would round away.
             if val.dtype.kind == "M" and val.size:
                 val = val - val[0]
-        # need to convert val to float so datetimes work
-        out.append(to_float(val))
+            # need to convert val to float so datetimes work
+            val = to_float(val)
+        out.append(val)
         axes.append(patch.get_axis(dim_))
 
     return tuple(out), tuple(axes)
