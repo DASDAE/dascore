@@ -117,6 +117,23 @@ def _get_dft_data_units(patch, dims, output="FFT", coords=None):
     return output_units[output]
 
 
+def _rename_dims(patch, axes, forward=True) -> tuple[str, ...]:
+    """Return the dimensions as a transform along `axes` names them."""
+    ft = FourierTransformatter()
+    out = ft.rename_dims(patch.dims, index=axes, forward=forward)
+    for axis in axes:
+        # Labels along no dimension, such as those dft sets aside, don't count.
+        if patch.coords.dim_map.get(out[axis]):
+            msg = (
+                f"{patch.dims[axis]} would become {out[axis]}, a coordinate the "
+                "patch has already. "
+            )
+            msg += "Rename that one."
+            msg += "" if forward else " For stft's windows, use istft."
+            raise ParameterError(msg)
+    return out
+
+
 def _get_dft_new_coords(patch, dxs, dims, axes, real, original_cm=None):
     """
     Create coordinates based on dxs and patch shape.
@@ -177,8 +194,7 @@ def _get_dft_new_coords(patch, dxs, dims, axes, real, original_cm=None):
         # Add padded coordinates
         if original_cm is not None:
             new_coords[f"_{dim}_unpadded"] = (None, original_cm.get_coord(dim))
-    new_dims = ft.rename_dims(patch.dims, index=axes)
-    cm = get_coord_manager(new_coords, dims=new_dims)
+    cm = get_coord_manager(new_coords, dims=_rename_dims(patch, axes))
     return cm
 
 
@@ -186,10 +202,13 @@ def _get_dft_attrs(patch, dims, new_coords, output="FFT"):
     """Get new attributes for transformed patch."""
     new = dict(patch.attrs)
     new["data_units"] = _get_dft_data_units(patch, dims)
-    new["_pre_dft_data_type"] = new.get("data_type")
+    before = _transformed_dims(patch)
+    # A second dft keeps the first one's note; the windows of stft have none.
+    if new.get("data_type") != "fourier_transform" or "_pre_dft_data_type" not in new:
+        new["_pre_dft_data_type"] = new.get("data_type")
+        new["_pre_dft_dims"] = ",".join(before)
     new["data_type"] = "fourier_transform"
     new["_dft_output"] = output
-    before = _transformed_dims(patch)
     if not _is_complex(patch.dtype):
         new["_dft_real_after"] = ",".join(before)
     elif not before:  # never real
@@ -556,8 +575,7 @@ def _get_idft_coords_and_sizes(patch, dims, new_dims, axes, real):
         diff = len(unpadded[1]) - len(coord_map[new_dim][1])
         if diff < 0:
             padding[new_dim] = (0, diff)
-    ft = FourierTransformatter()
-    new_dims = ft.rename_dims(patch.dims, index=axes, forward=False)
+    new_dims = _rename_dims(patch, axes, forward=False)
     cm = get_coord_manager(coord_map, dims=new_dims).drop_coords(*dims)[0]
     out_size = np.asarray(sizes) if len(sizes) else None
     return cm, out_size, padding
@@ -569,11 +587,17 @@ def _get_idft_attrs(patch, dims, new_coords):
     new = dict(patch.attrs)
     new.pop("coords", None)
     new["data_units"] = _get_data_units_from_dims(patch, dims, mul)
-    # Restore the pre-dft datatype.
-    if "_pre_dft_data_type" in new:
-        new["data_type"] = new.pop("_pre_dft_data_type", None)
-    new.pop("_dft_output", None)
-    new.pop("_dft_padded", None)
+    # Restore the pre-dft datatype, with the last dimension transformed since,
+    # unless something else, such as a correlation, has set one.
+    before = new.get("_pre_dft_dims", "").split(",")
+    left = set(_transformed_dims(new_coords)).difference(before)
+    if "_pre_dft_data_type" in new and not left:
+        old = new.pop("_pre_dft_data_type")
+        new.pop("_pre_dft_dims", None)
+        if new["data_type"] == "fourier_transform":
+            new["data_type"] = old
+        new.pop("_dft_output", None)
+        new.pop("_dft_padded", None)
     if not _transformed_dims(new_coords):
         new.pop("_dft_real_after", None)
     return PatchAttrs(**new)
@@ -1091,7 +1115,9 @@ class Istft(PatchProcessor):
         """Return each window's inverse, blended back by reassemble."""
         tail = tuple(range(-len(centres), 0))
         spectra = _swap_window_axes(np.moveaxis(data, centres, tail), swap)
-        spectra = spectra / _centre_phase(cycles, sizes, steps, spectra.dtype)
+        # The phase is complex for real spectra, such as magnitudes, too.
+        dtype = np.result_type(spectra.dtype, np.complex64)
+        spectra = spectra / _centre_phase(cycles, sizes, steps, dtype)
         centred = tail[:-1] if real else tail
         if centred:
             spectra = nft.ifftshift(spectra, axes=centred)
