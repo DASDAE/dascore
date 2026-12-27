@@ -1187,6 +1187,11 @@ class PatchCatalog:
         return getattr(self._backend, "read_only", False)
 
     @property
+    def grows(self) -> bool:
+        """True for a catalog of a folder, which may get patches yet."""
+        return self._syncer is not None or self.read_only
+
+    @property
     def backend(self):
         """
         The index backend, bootstrapping lazily on first use.
@@ -1230,7 +1235,7 @@ class PatchCatalog:
         read-only catalog's backend reopens its file.
         """
         state = dict(self.__dict__)
-        reopens = self._syncer is not None or self.read_only
+        reopens = self.grows
         state["_backend"] = self._backend if self.read_only else None
         # In-memory backends are rebuilt on the other side with FRESH
         # patch ids, so a stored id membership would bind to the wrong
@@ -1546,7 +1551,7 @@ class PatchCatalog:
         """
         attrs, coords = self.backend.attr_names(), self.backend.coord_names()
         names = requested_selector_names(_attrs, _coords, kwargs)
-        if not (attrs or coords or names <= SOURCE_ATTRS or len(self)):
+        if not (attrs or coords or names <= SOURCE_ATTRS or self.grows or len(self)):
             # no patches, so no name is misspelt; a malformed query still is
             asked = resolve_selector_namespaces(
                 names, names, _attrs=_attrs, _coords=_coords, kwargs=kwargs

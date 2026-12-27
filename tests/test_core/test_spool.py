@@ -1128,11 +1128,6 @@ class TestSelect:
 class TestSelectFromEmptySpool:
     """A spool without patches knows no names, so any may select from it."""
 
-    @pytest.fixture(params=["memory", "directory"])
-    def bare_spool(self, request, tmp_path):
-        """A spool which never held a patch."""
-        return dc.spool([] if request.param == "memory" else tmp_path)
-
     @pytest.mark.parametrize(
         "kwargs",
         [
@@ -1146,12 +1141,24 @@ class TestSelectFromEmptySpool:
             {"distance": [[0, 1], [4, 6]]},
         ],
     )
-    def test_any_name(self, bare_spool, kwargs):
+    def test_any_name(self, kwargs):
         """The selection is an empty spool, which selects again."""
-        out = bare_spool.select(**kwargs)
+        out = dc.spool([]).select(**kwargs)
         assert len(out) == len(out.select(**kwargs)) == 0
         with pytest.raises(InvalidSpoolError, match="root spool"):
             out.update()  # as for any selection
+
+    @pytest.mark.parametrize("read_only", [True, False])
+    def test_folder_without_files(self, tmp_path, read_only, random_patch):
+        """A folder may yet get files, so a name it lacks raises until then."""
+        spool = dc.spool(tmp_path).update()
+        if read_only:
+            spool = dc.spool(index=tmp_path / ".dascore_index.sqlite3")
+        for method in (spool.select, spool.unselect):
+            with pytest.raises(InvalidSpoolQueryError, match="neither an attribute"):
+                method(tag="random")
+        random_patch.io.write(tmp_path / "patch.h5", "dasdae")
+        assert len(dc.spool(tmp_path).update().select(tag="random")) == 1
 
     @pytest.mark.parametrize("counted", [True, False])
     def test_emptied_by_windows(self, random_spool, counted):

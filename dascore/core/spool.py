@@ -1357,8 +1357,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Can be used to specify dimension ranges, or glob matches on
         string attributes, read as SQLite's GLOB reads them. Bare keyword
         names resolve against attributes first, then coordinates; unknown
-        names raise, unless the spool was made without patches and so knows
-        none. ``source_path`` selects like a string attribute,
+        names raise, unless the spool was made without patches; a folder's
+        raises still, as it may get some.
+        ``source_path`` selects like a string attribute,
         matched against the ``source_path`` column of ``get_contents()``
         (relative to the directory for a directory spool, normalised for
         other spools); check that column for the exact spelling.
@@ -1710,7 +1711,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         backend = self._catalog.backend
         known_attrs = set(backend.attr_names()) | SOURCE_ATTRS
         known_coords = set(backend.coord_names())
-        if known_attrs == SOURCE_ATTRS and not (known_coords or len(self)):
+        nameless = known_attrs == SOURCE_ATTRS and not known_coords
+        if nameless and not (len(self) or self._catalog.grows):
             # no patches, so any name may be one
             known_attrs, known_coords = known_attrs | requested, set(requested)
         channels: dict = {}
