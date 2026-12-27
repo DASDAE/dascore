@@ -831,7 +831,7 @@ class TestSegmentsBetweenNanoseconds:
             (out,) = plan.cut(time=ends[None])
             assert out.data.tolist() == [*range(4, 31, 2)]
 
-    @pytest.mark.parametrize("rate", [300, 48_000])
+    @pytest.mark.parametrize("rate", [300, 44_100, 48_000])
     def test_range_from_a_dropped_sample(self, rate):
         """A range of merged samples begins on one the flag kept."""
         patch = _numbered_patch(rate, 21, half=np.arange(21) % 2)
@@ -844,6 +844,20 @@ class TestSegmentsBetweenNanoseconds:
             assert [y for x in out for y in x.data] == [4, 6, 8, 10]
             for part in out:
                 assert np.array_equal(part.get_array("time"), labels[part.data])
+
+    @pytest.mark.parametrize("rate", [300, 44_100, 48_000])
+    def test_windows_of_windows(self, rate):
+        """Windows of windows keep every sample of a range over two patches."""
+        patch = _numbered_patch(rate, 24)
+        labels = patch.get_array("time")
+        parts = [patch.select(time=x, samples=True) for x in ((0, 10), (10, 24))]
+        spool = dc.spool(parts).select(time=(labels[1], labels[23]))
+        for count in (10, 4):
+            spool = spool.chunk(time=count / rate, keep_partial=True)
+        want = [[*range(x, min(x + 4, 24))] for x in range(1, 24, 4)]
+        assert [x.data.tolist() for x in spool] == want
+        for part in spool:
+            assert np.array_equal(part.get_array("time"), labels[part.data])
 
     @pytest.mark.parametrize("number", [127, 300])
     def test_one_label(self, spool, number):

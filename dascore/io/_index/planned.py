@@ -711,11 +711,16 @@ def _with_segment_grids(members: pd.DataFrame, name: str) -> pd.DataFrame:
     selection thinned a finer one. A member cut from either says where the
     segment starts, and on which grid.
     """
-    grid, held = f"_{name}_grid", members[f"_{name}_source_envelope"]
+    stated = members[grid := f"_{name}_grid"]
+    held = members[f"_{name}_source_envelope"]
     held = [x.get(grid) if isinstance(x, dict) else None for x in held]
-    # floats keep their source's grid, whose labels are theirs bit for bit
-    fractional = np.array([isinstance(x, tuple) for x in held], dtype=bool)
-    if (stated := members[grid].where(~fractional)).notna().all():
+    # any other keeps its source's grid, which counts from the source's start
+    finer = [
+        isinstance(x, tuple) and isinstance(y, tuple) and x[:2] != y[:2]
+        for x, y in zip(held, stated)
+    ]
+    stated = stated.where(~np.array(finer, dtype=bool))
+    if stated.notna().all():
         return members
     alone = np.arange(len(members))  # each a source, and the output of it
     # a stretch relabels the output, not what the member loads
