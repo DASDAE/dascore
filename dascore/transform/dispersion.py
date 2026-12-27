@@ -37,8 +37,8 @@ class DispersionPhaseShift(PatchProcessor):
         Minimum and maximum frequency to compute dispersion for, in Hz
         If left empty, minimum is 0 Hz, and maximum is Nyquist
     time_dim
-        The time-like dimension, evenly sampled, where numbers without units
-        are seconds. If None, `time`, else `lag_time`, so the output of
+        The time-like dimension, evenly sampled and rising, where numbers
+        without units are seconds. If None, `time`, else `lag_time`, so the output of
         [`Patch.correlate`](`dascore.Patch.correlate`) chains.
     distance_dim
         The distance-like dimension.
@@ -155,8 +155,11 @@ class DispersionPhaseShift(PatchProcessor):
                 "already has as dimensions; rename them with rename_coords."
             )
             raise ParameterError(msg)
-        convert = ConvertUnits(**{dist_dim: "m", time_dim: "s"})
-        meta_cop, _ = convert.get_metadata(meta)
+        time = meta.get_coord(time_dim, require_evenly_sampled=True)
+        # As a fraction where it has one, whose inverse is the exact rate.
+        dt = time.step_exact or to_float(time.step)
+        dt = convert_units(dt, "s", time.units)
+        meta_cop, _ = ConvertUnits(**{dist_dim: "m"}).get_metadata(meta)
         meta_cop, transpose = Transpose(
             dims=(*extras, dist_dim, time_dim)
         ).get_metadata(meta_cop)
@@ -164,13 +167,11 @@ class DispersionPhaseShift(PatchProcessor):
         if self.source_distance is not None:
             units = meta.get_coord(dist_dim).units
             dist = np.abs(dist - convert_units(self.source_distance, "m", units))
-        time = meta_cop.get_coord(time_dim, require_evenly_sampled=True)
-        dt = to_float(time.step_exact or time.step)
         approx_min_freq, approx_max_freq = _frequency_range(
             phase_velocities, approx_resolution, approx_freq, dt
         )
         nt = len(time)
-        fs = 1 / dt
+        fs = float(1 / dt)
         nf = int(fs / approx_resolution) if approx_resolution else nt
         w = 2 * np.pi * (np.arange(nf) * fs / nf)
         first_live_f = np.argmax(w >= 2 * np.pi * approx_min_freq)

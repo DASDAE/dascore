@@ -157,14 +157,14 @@ class TestDispersion:
         np.testing.assert_allclose(out.data, expected.data, atol=1e-10)
 
     def test_exact_interval(self):
-        """At 60 Hz, whose interval is no whole nanosecond, frequencies are exact."""
+        """At 93 Hz, whose interval is no whole nanosecond, frequencies are exact."""
         start = np.datetime64("2020-01-01", "ns")
-        time = dc.get_coord(start=start, step=(1, 60), shape=200)
+        time = dc.get_coord(start=start, step=(1, 93), shape=200)
         patch = _plane_wave_patch().update_coords(time=time)
         vels = np.arange(400.0, 600.0, 5.0)
         out = patch.dispersion_phase_shift(vels, approx_resolution=0.5)
         frequency = out.get_array("frequency")
-        np.testing.assert_allclose(frequency, np.arange(60) / 2, rtol=1e-12)
+        np.testing.assert_allclose(frequency, np.arange(93) / 2, rtol=1e-12)
 
     def test_missing_sample_raises(self):
         """A record with a gap is refused, rather than imaged at a wrong interval."""
