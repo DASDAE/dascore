@@ -487,7 +487,12 @@ class TestInverseDiscreteFourierTransform:
             windows.dft("time")
         out = windows.rename_coords(ft_time="frequency").dft("time")
         assert out.dims == ("distance", "frequency", "ft_time")
-        assert windows.dft(None).dims == ("ft_distance", "ft_ft_time", "ft_time")
+        labelled = patch.update_coords(ft_time=("distance", np.arange(4)))
+        for taken in (labelled.dft, windows.dft):
+            with pytest.raises(ParameterError, match="time would become ft_time"):
+                taken(None)
+        # The label left by picking one frequency is along no dimension.
+        assert windows.isel(ft_time=1).dft("time").dims == ("distance", "ft_time")
 
     def test_partial_inverse(self, fft_sin_patch_all, sin_patch):
         """Ensure inverse works on only a single axis."""

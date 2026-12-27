@@ -112,9 +112,10 @@ def _rename_dims(patch, axes, forward=True) -> tuple[str, ...]:
     ft = FourierTransformatter()
     out = ft.rename_dims(patch.dims, index=axes, forward=forward)
     for axis in axes:
-        if out.count(out[axis]) > 1:
+        # Labels along no dimension, such as those dft sets aside, don't count.
+        if patch.coords.dim_map.get(out[axis]):
             msg = (
-                f"{patch.dims[axis]} would become {out[axis]}, a dimension the "
+                f"{patch.dims[axis]} would become {out[axis]}, a coordinate the "
                 "patch has already. "
             )
             msg += "Rename that one." if forward else "Use istft for stft's windows."
