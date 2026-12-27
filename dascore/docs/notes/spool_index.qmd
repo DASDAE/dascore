@@ -40,7 +40,7 @@ Range coordinates also store their exact grid (`step_numerator`, `step_denominat
 
 ### Segments and runs
 
-A coordinate of several segments is stored as several runs, one per segment, each with its sample count, range, and step (none for a segment of labels). Segments share no grid, so a run says nothing of the samples a gap lacks; the gaps are the seams between runs. In-memory coordinates produce the same run records (`dascore.utils.gaps.RunRecord`) and the same code reads them, so a spool in memory and a directory of the same patches report identical gaps.
+A coordinate of several segments is stored as several runs, one per segment, each with its sample count, range, and step (none for a segment of labels). Segments share no grid, so a run says nothing of the samples a gap lacks; the gaps are the seams between runs. A run's step is in whole nanoseconds, so planning reads the coordinate of a patch with several segments at rates such as 1024 Hz. In-memory coordinates produce the same run records (`dascore.utils.gaps.RunRecord`) and the same code reads them, so a spool in memory and a directory of the same patches report identical gaps.
 
 A coordinate with more than `dascore.config.max_index_runs` (256) segments is stored by range and segment count only, with a warning naming the file. Anything that needs its runs reads them from the file.
 

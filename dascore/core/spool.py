@@ -2867,7 +2867,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         if df.empty or "_patch_row" not in df.columns:
             return df
-        catalog, files, capped = self._catalog, {}, {}
+        catalog, files = self._catalog, {}
         key = "_index_row" if "_index_row" in df.columns else "_patch_row"
         indexed = catalog.backend.coord_runs(dim, df[key].dropna().unique())
         planned = cut_before_plans(catalog, dim)
@@ -2878,10 +2878,11 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             indexed = {x: y for x, y in indexed.items() if x in cut}
         indexed |= dict.fromkeys(unseen)
         read = read or self._label_reader(key, files)
+        known = self._label_reader(key, {})
 
         def held(row):
             if row[key] not in unseen:
-                return self._read_coord(row, dim, key, capped)
+                return known(row, dim)
             if (coord := read(row, dim)) is None:
                 msg = (
                     f"Cannot tell which {dim!r} labels a selection keeps: a "

@@ -703,6 +703,26 @@ def _with_exact_grids(outputs, members, sources, plan_dim: str):
     return outputs, settled
 
 
+def _with_segment_grids(members: pd.DataFrame, name: str) -> pd.DataFrame:
+    """
+    State the part each member holds of the grid of its segment.
+
+    A source of several segments states no grid. A member cut from one says
+    where the segment starts, and on which grid.
+    """
+    if (stated := members[grid := f"_{name}_grid"]).notna().all():
+        return members
+    held = members[f"_{name}_source_envelope"]
+    held = [x.get(grid) if isinstance(x, dict) else None for x in held]
+    alone = np.arange(len(members))  # each a source, and the output of it
+    # a stretch relabels the output, not what the member loads
+    rows = members.drop(columns=f"_{name}_stretch", errors="ignore")
+    rows = rows.assign(_patch_row=alone, output_id=alone)
+    rows[grid] = pd.Series(held, index=rows.index, dtype=object)
+    own = _carry_grids(rows, rows, rows, name)[grid]
+    return members.assign(**{grid: stated.where(stated.notna(), own)})
+
+
 def _cell_key(value):
     """A cell as a cache key: a float by its bits, so -0.0 is not 0.0."""
     return value.hex() if isinstance(value, float) else (type(value), value)
@@ -1708,6 +1728,8 @@ def derived_catalog(
         held = member_rows[origin]
         fallback = member_rows["_patch_row"].map(stated)
         member_rows[origin] = held.where(held.notna(), fallback)
+    if origin in trim_cols and f"_{name}_grid" in member_rows:
+        member_rows = _with_segment_grids(member_rows, name)
     # the member's trimmed range replaces the source envelope for loading
     member_rows = member_rows.drop(columns=["_patch_row"])
     loader = CompositeResolver()
