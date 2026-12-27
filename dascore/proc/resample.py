@@ -11,7 +11,7 @@ from pydantic import ConfigDict
 
 import dascore as dc
 import dascore.compat as compat
-from dascore.core.coords import _grid_coord
+from dascore.core.coords import _grid_coord, _tick_scale
 from dascore.core.processor import PatchProcessor, _via_numpy
 from dascore.exceptions import FilterValueError, ParameterError
 from dascore.units import get_filter_units
@@ -365,6 +365,8 @@ def _spaced(coord, step, count):
     # The first label is cut to a whole nanosecond, its place on the grid is not.
     start = np.int64(grid.origin).view(f"{coord.dtype.kind}8[ns]")
     offset = grid.phase * step.denominator // grid.step_den
+    # A coarser unit stays, too, unless its labels would be equal.
+    spec["dtype"] = coord.dtype if abs(step) >= _tick_scale(coord.dtype) else None
     return _grid_coord((step.numerator, step.denominator, offset), start=start, **spec)
 
 
