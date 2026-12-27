@@ -72,6 +72,7 @@ from dascore.utils._chunk_plan import (
     _concatenated_steps,
     _Cut,
     _cut_to_samples,
+    _directions,
     _ensure_patch_row,
     _forget,
     _own_dtypes,
@@ -582,7 +583,20 @@ def _aux_coord_info(
             lacking = ~by_output.all().to_numpy()
             differs = (grouped[ends].nunique(dropna=False) > 1).any(axis=1)
             settled = lacking if rides else lacking | np.asarray(differs)
-            heads = joined.drop_duplicates("output_id").sort_values("output_id")
+            # Falling outputs load from the top down, single samples with no
+            # step of their own by their stretch's grid.
+            falls = set(
+                joined["output_id"][_directions(joined[f"{plan_dim}_step"]) < 0]
+            )
+            if (spec := f"_{plan_dim}_stretch") in members:
+                specs = zip(members["output_id"], members[spec], strict=True)
+                falls |= {x for x, y in specs if isinstance(y, tuple) and y[1] < 0}
+            falls = joined["output_id"].isin(falls)
+            heads = [
+                joined[~falls].drop_duplicates("output_id"),
+                joined[falls].drop_duplicates("output_id", keep="last"),
+            ]
+            heads = pd.concat(heads).sort_values("output_id")
             first = heads[ends].to_numpy().T
             gone = ~holds[heads.index].to_numpy() | (conflict == "drop") | rides
             absent |= settled & gone

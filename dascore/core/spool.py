@@ -3339,7 +3339,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         are cut: it starts at the stretch's first label, and its step is
         the roundest one its patches state which keeps every patch's first
         and last label within `max_shift` of its numbered position, or
-        else the stretch's span spread evenly over its samples. So every
+        else the stretch's span spread evenly over its samples, with a
+        warning where that moves a label by more than one step. So every
         output is one evenly sampled run, and chunk outputs rejoin exactly,
         except from a stretch holding a patch with no step, which keeps
         its labels as recorded. So does a stretch needing a fractional step
@@ -3348,6 +3349,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         the ends of a coordinate with no step, so planning windows over it,
         or any chunk once a selection cuts it, reads its labels from each
         source, with a warning.
+
+        The index holds no `history`, so a patch joined from several files of
+        a directory usually has none. `dc.spool(list(spool)).chunk(time=None)`
+        loads the patches first and keeps it.
 
         Data-size chunks measure only the data array and round sample counts down.
         Mixed dtypes are sized after promotion.

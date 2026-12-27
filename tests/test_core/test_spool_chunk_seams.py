@@ -9,6 +9,7 @@ from __future__ import annotations
 import sqlite3
 import warnings
 from fractions import Fraction
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -345,6 +346,27 @@ class TestStretchGrid:
         assert coord.min() == spool[0].get_coord("time").min()
         shift = spool.chunk_plan(time=None).members["shift"]
         assert shift.max() == pytest.approx(0.1)
+
+    def test_moves_over_a_step_warn(self):
+        """One warning states the largest move, and rates can be kept apart."""
+        slower = get_coord(start=T0 + 1000 * STEP, step=1.01 * STEP, shape=(1000,))
+        spool = dc.spool([_at(0, 1000), _patch(slower)])
+        window = np.array([[T0, T0 + 3000 * STEP]])
+        for call in (
+            partial(spool.chunk, time=None),
+            partial(spool.chunk, time=0.1),
+            partial(spool.cut, time=window),
+        ):
+            with pytest.warns(UserWarning, match="labels by up to 4.97 steps") as got:
+                call()
+            assert len(got) == 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with dc.config_context(sampling_group_tolerance=0.001):
+                assert len(spool.chunk(time=None)) == 2
+            # files a little late each move no label by a step
+            late = dc.spool([_at(i * 1000 + 0.15 * i, 1000) for i in range(10)])
+            assert len(late.chunk(time=None)) == 1
 
     def test_roundest_stated_step(self):
         """Files stating 29.99999 Hz then 30 Hz give one output at 30 Hz."""
@@ -971,6 +993,50 @@ class TestSteplessDirection:
         merged = spool.chunk(time=None, tolerance=np.timedelta64(2, "ns"))
         got = [(x - start).astype(np.int64).tolist() for x in self._arrays(merged)]
         assert got == [[0, 1, 3], [12, 9, 8, 7]]
+
+    @pytest.mark.parametrize("sign", [1, -1])
+    @pytest.mark.parametrize("size", [None, 2])
+    def test_lone_samples_in_order(self, make, sign, size):
+        """Samples stating no step go in the order of the grid they are on."""
+        patches = []
+        for gain, labels in enumerate(([1, 2], [3], [4])):
+            time = sign * np.array(labels, dtype=float)
+            patch = _patch(time).new(data=np.array([time, time]))
+            patches.append(patch.update_attrs(gain=gain))
+        spool = make(*patches).chunk(time=size, conflict="keep_first")
+        for patch in spool:
+            assert np.array_equal(patch.data[0], patch.get_array("time"))
+        gains = sorted(x.attrs.gain for x in spool)
+        assert gains == ([0] if size is None else [0, 1])
+        assert sorted(spool.get_contents()["gain"]) == gains
+
+    def test_riders_of_lone_samples(self, make):
+        """What rides falling single samples stays beside their data."""
+        patches = [
+            _patch(x).update_coords(number=("time", x))
+            for x in map(np.array, ([4.0, 3.0], [2.0], [1.0]))
+        ]
+        for patch in make(*patches).chunk(time=2, conflict="keep_first"):
+            time = patch.get_array("time")
+            assert np.array_equal(patch.get_array("number"), time)
+            assert time[0] > time[1]
+
+    @pytest.mark.parametrize(
+        "labels", [[[4, 3], [2]], [[4, 3], [2, 1]], [[4, 3], [2], [1]]]
+    )
+    @pytest.mark.parametrize("size", [None, 2])
+    def test_first_of_falling_patches(self, make, labels, size):
+        """The contents state what "keep_first" keeps, that of the top patch."""
+        patches = [
+            _patch(np.array(x, float)).update_coords(
+                depth=("distance", np.arange(2.0) + y)
+            )
+            for y, x in enumerate(labels)
+        ]
+        spool = make(*patches).chunk(time=size, conflict="keep_first")
+        depths = [x.get_coord("depth").min() for x in spool]
+        assert 0 in depths
+        assert spool.get_contents()["depth_min"].tolist() == depths
 
     def test_unordered_joins_as_before(self):
         """Labels in no order run neither way, so go with what they are beside."""

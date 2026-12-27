@@ -3301,8 +3301,8 @@ def build_chunk_plan(
         return stack_plans(plans)
     frame_dtype = df[min_name].dtype
     df = seams = _seams(df, name, params["group"], tolerance, max_shift)
-    if fill_value is None:  # a fill spreads no labels
-        _warn_tolerance_joins(seams, name, tolerance)
+    # a fill spreads no labels
+    warned = fill_value is None and _warn_tolerance_joins(seams, name, tolerance)
     per_partition = _needs_partition_resolution(value, overlap)
     if not per_partition:
         value_c, overlap_c = _coerce_length_overlap(value, overlap, df[min_name].dtype)
@@ -3640,7 +3640,7 @@ def build_chunk_plan(
     opens, owner = np.flatnonzero(begins), np.cumsum(begins) - 1
     steps = _published(ksteps, kadopted)
     # a descending output loads its members from the top down
-    down = np.logical_and.reduceat(to_float(steps[src_rows]) < 0, opens)
+    down = np.logical_and.reduceat(to_float(ksteps[src_rows]) < 0, opens)
     heads = np.where(down, np.r_[opens[1:], len(src_rows)] - 1, opens)
     held = np.flatnonzero(keep_row)[src_rows]
     feeds = (repeats, held[heads], held, owner)
@@ -3759,6 +3759,14 @@ def build_chunk_plan(
         held = (members["output_id"], labels[src_rows], *ends)
         outputs[f"{name}_step"] = _inferred_steps(outputs, name, *held)
     members["shift"] = shift_all[src_rows]
+    if not warned and (moved := members["shift"].max()) > 1:
+        msg = (
+            f"Joining moved labels by up to {moved:.3g} steps; each stretch of "
+            "patches is spread over one grid. Use "
+            "dc.config_context(sampling_group_tolerance=...) to keep patches of "
+            "other rates apart."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=_user_stacklevel())
     outputs = _carry_grids(outputs, members, sorted_df, name)
     # integers counted in ticks go back to the frame's floats
     back = dict.fromkeys([min_name, max_name], frame_dtype)
@@ -4569,14 +4577,18 @@ def _lattice_span(lattice, low, high):
     return top // num + 1, bottom // num
 
 
-def _warn_tolerance_joins(seams: pd.DataFrame, name: str, tolerance) -> None:
-    """Warn, as v0.1.24 did, where only `tolerance` joins a seam over 1.5 steps."""
+def _warn_tolerance_joins(seams: pd.DataFrame, name: str, tolerance) -> bool:
+    """
+    Warn, as v0.1.24 did, where only `tolerance` joins a seam over 1.5 steps.
+
+    Returns whether it warned.
+    """
     if tolerance is None:
-        return
+        return False
     joined = seams["_by_tolerance"].to_numpy(dtype=bool) & seams["_keep"].to_numpy()
     widths = seams["_seam"].to_numpy(dtype=np.float64)[joined]
     if not (widths > DEFAULT_TOLERANCE + 1e-9).any():
-        return
+        return False
     shown = f"{tolerance.count:g}" if tolerance.count is not None else tolerance.excess
     msg = (
         f"There is a gap in the patch along dimension {name} but a merge "
@@ -4585,6 +4597,7 @@ def _warn_tolerance_joins(seams: pd.DataFrame, name: str, tolerance) -> None:
         "the gap, lengthening their sampling step."
     )
     warnings.warn(msg, UserWarning, stacklevel=_user_stacklevel())
+    return True
 
 
 def _describe_pieces(outputs, members, pieces, rows, src, name, dtype):
