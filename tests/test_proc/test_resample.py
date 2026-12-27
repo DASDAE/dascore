@@ -151,6 +151,20 @@ class TestInterpolate:
         out = patch.interpolate(time=time)
         assert np.allclose(out.data, noise)
 
+    @pytest.mark.parametrize("to_time", [dc.to_timedelta64, dc.to_datetime64])
+    @pytest.mark.parametrize("numbers", [np.arange(9) + 0.5, [1, 2, 3], 1.5])
+    def test_numbers_for_times(self, to_time, numbers):
+        """Numbers are seconds, and give what the times they stand for give."""
+        noise = np.random.default_rng(0).normal(size=100)
+        patch = dc.Patch(noise, {"time": to_time(np.arange(100) / 8)}, ("time",))
+        expected = patch.interpolate(time=to_time(np.atleast_1d(numbers)))
+        assert patch.interpolate(time=numbers).equals(expected)
+
+    def test_nan_for_a_time_raises(self, random_patch):
+        """NaN is refused, rather than taken for a time far away."""
+        with pytest.raises(ParameterError, match="NaN"):
+            random_patch.interpolate(time=[1.0, np.nan])
+
     def test_time_centuries_away(self):
         """A time too far to count from the first label still finds its sample."""
         time = dc.to_datetime64(["2026-01-01", "2026-01-02"])
