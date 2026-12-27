@@ -78,6 +78,13 @@ class TestCorrelateShift:
         idft = dft_sq.idft()
         assert isinstance(idft.correlate_shift(dim="time"), dc.Patch)
 
+    def test_auto_correlation_falling_labels(self, random_patch_odd):
+        """The weighting undone is the one dft gave, also along falling labels."""
+        patch = random_patch_odd.sort_coords("time", reverse=True)
+        dft_patch = patch.dft("time", real=True, pad=False)
+        out = (dft_patch * dft_patch.conj()).idft().correlate_shift("time")
+        assert np.allclose(out.data.max(axis=1), (patch.data**2).sum(axis=1))
+
 
 class TestCorrelateInternal:
     """Tests case of intra-patch correlation function."""

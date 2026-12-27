@@ -46,8 +46,8 @@ class CorrelateShift(PatchProcessor):
         The dimension name that was correlated in the freq. domain.
     undo_weighting
         If True, also undo the weighting artifact caused by DASCore's dft
-        weighting. This is done by simply dividing by the coordinate step,
-        and the data units by the coordinate's units.
+        weighting. This is done by simply dividing by the size of the
+        coordinate's step, and the data units by the coordinate's units.
         See [dft note](`dascore/docs/notes/dft_notes.qmd`) for more details.
 
     Notes
@@ -70,7 +70,7 @@ class CorrelateShift(PatchProcessor):
     >>> auto_patch = idft.correlate_shift(dim="time")
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     dim: Any
     undo_weighting: Any = True
 
@@ -101,7 +101,7 @@ class CorrelateShift(PatchProcessor):
         if units is not None and coord.units is not None:
             # dividing by the step divides the units by the coordinate's too
             out = out.update_attrs(data_units=units / get_quantity(coord.units))
-        weight = _operand(to_float(step), meta.dtype)
+        weight = _operand(abs(to_float(step)), meta.dtype)
         dtype = _result_dtype(meta.dtype, weight)
         return out.new(dtype=dtype), {"axis": axis, "step": weight}
 

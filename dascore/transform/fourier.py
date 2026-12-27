@@ -347,7 +347,7 @@ class Dft(PatchProcessor):
 
     Notes
     -----
-    FFT output is scaled by each transformed dimension's sample spacing.
+    FFT output is scaled by the size of each transformed dimension's step.
     Single-precision data (float16, float32, complex64) are transformed in
     single precision and give complex64; other data give complex128.
     Frequency coordinates remain ordered, use reciprocal units, and are named
@@ -391,7 +391,7 @@ class Dft(PatchProcessor):
     output: Any = "FFT"
     db: Any = False
 
-    __version__ = "1.1"
+    __version__ = "1.2"
 
     _positional_fields = ("dim",)
 
@@ -441,7 +441,7 @@ class Dft(PatchProcessor):
         attrs = _get_dft_attrs(padded, dims, new_coords, output=output_type)
         out = padded.new(coords=new_coords, attrs=attrs)
         axes = tuple(int(x) for x in axes)
-        step = _operand(np.prod(dxs), meta.dtype)
+        step = _operand(abs(np.prod(dxs)), meta.dtype)
         plan |= {"axes": axes, "real": real is not None, "step": step}
         # Complex, then promoted by the step it is scaled by.
         dtype = _result_dtype(meta.dtype, np.complex64, step)
@@ -643,7 +643,7 @@ class Idft(PatchProcessor):
             meta, dims, new_dims, axes, real
         )
         step = np.prod([to_float(coords.coord_map[x].step) for x in new_dims])
-        step = _operand(step, meta.dtype)
+        step = _operand(abs(step), meta.dtype)
         out = meta.new(attrs=_get_idft_attrs(meta, dims, coords), coords=coords)
         indexer = None
         if padding:
@@ -868,7 +868,7 @@ class Stft(PatchProcessor):
     [Patch.dft](`dascore.Patch.dft`), [Patch.istft](`dascore.Patch.istft`)
     """
 
-    __version__ = "2.2"
+    __version__ = "2.3"
 
     taper_window: Any = "hann"
     overlap: Any = Field(default_factory=lambda: _HALF_OVERLAP)
@@ -945,7 +945,8 @@ class Stft(PatchProcessor):
             **{f"_stft_mfft_{dim}": n for dim, n in zip(dims, nffts)},
         )
         cycles = [values * step for values, step in zip(freqs, steps)]
-        plan |= {"nffts": nffts, "steps": steps, "cycles": cycles, "real": real}
+        plan |= {"nffts": nffts, "cycles": cycles, "real": real}
+        plan["steps"] = [abs(step) for step in steps]  # the scale, as in dft
         # scipy's detrend computes in double unless the data are single or double.
         tiles = _single_or_double(meta.dtype) if self.detrend else meta.dtype
         dtype = _result_dtype(tiles, np.complex64, like=meta.dtype)
@@ -1004,7 +1005,7 @@ class Istft(PatchProcessor):
     [Patch.stft](`dascore.Patch.stft`), [Patch.idft](`dascore.Patch.idft`)
     """
 
-    __version__ = "2.1"
+    __version__ = "2.2"
 
     def check(self, patch):
         """Refuse a patch stft did not make, or made past inverting."""
@@ -1058,7 +1059,7 @@ class Istft(PatchProcessor):
             "swap": tuple(base_dims.index(ft_dim) for ft_dim in ft_dims),
             "sizes": sizes,
             "nffts": nffts,
-            "steps": steps,
+            "steps": [abs(step) for step in steps],
             "cycles": cycles,
             "real": bool(real),
         }

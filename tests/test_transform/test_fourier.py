@@ -442,6 +442,20 @@ class TestDiscreteFourierTransform:
             if enabled:
                 gc.enable()
 
+    @pytest.mark.parametrize("transform", ["dft", "stft"])
+    def test_falling_labels_keep_the_sign(self, transform):
+        """The zero frequency is the integral, however it is listed. See #1848."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        options = {"dim": "time", "pad": False}
+        if transform == "stft":  # one window, so its spectrum is the patch's
+            options = {"time": 50, "samples": True, "taper_window": "boxcar"}
+            options["overlap"] = None
+        integral = patch.data.sum(axis=1) * dc.to_float(patch.get_coord("time").step)
+        for made in (patch, patch.sort_coords("time", reverse=True)):
+            out = getattr(made, transform)(**options)
+            zero = out.select(ft_time=(0, 0)).data.reshape(4)
+            assert np.allclose(zero, integral)
+
 
 class TestInverseDiscreteFourierTransform:
     """Inverse DFT suite."""
@@ -1372,8 +1386,8 @@ class TestStftIdentity:
         """The default and an explicit half overlap keep their own ids."""
         default = chirp.stft(time=10 * second).attrs.data_id
         explicit = chirp.stft(time=10 * second, overlap=50 * percent).attrs.data_id
-        assert default == "f630eea773e7a629bb9b536291cfbf35"
-        assert explicit == "e54e55da12104a1f0e484fc9197ecd7c"
+        assert default == "2c16c121de396df40420edeb0ddf9b34"
+        assert explicit == "b45e971550ead0f4d9cea32fe3fd64cf"
 
     @pytest.mark.concurrency
     def test_process_pool_stamps_the_serial_id(self, chirp):
