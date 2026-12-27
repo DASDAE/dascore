@@ -997,16 +997,22 @@ class TestSteplessDirection:
             assert np.array_equal(patch.get_array("number"), time)
             assert time[0] > time[1]
 
-    @pytest.mark.parametrize("last", [[2.0], [2.0, 1.0]])
-    def test_first_of_falling_patches(self, make, last):
+    @pytest.mark.parametrize(
+        "labels", [[[4, 3], [2]], [[4, 3], [2, 1]], [[4, 3], [2], [1]]]
+    )
+    @pytest.mark.parametrize("size", [None, 2])
+    def test_first_of_falling_patches(self, make, labels, size):
         """The contents state what "keep_first" keeps, that of the top patch."""
         patches = [
-            _patch(np.array(x)).update_coords(depth=("distance", np.arange(2.0) + y))
-            for y, x in enumerate(([4.0, 3.0], last))
+            _patch(np.array(x, float)).update_coords(
+                depth=("distance", np.arange(2.0) + y)
+            )
+            for y, x in enumerate(labels)
         ]
-        spool = make(*patches).chunk(time=None, conflict="keep_first")
-        assert spool.get_contents()["depth_min"].tolist() == [0]
-        assert spool[0].get_array("depth").tolist() == [0, 1]
+        spool = make(*patches).chunk(time=size, conflict="keep_first")
+        depths = [x.get_coord("depth").min() for x in spool]
+        assert 0 in depths
+        assert spool.get_contents()["depth_min"].tolist() == depths
 
     def test_unordered_joins_as_before(self):
         """Labels in no order run neither way, so go with what they are beside."""

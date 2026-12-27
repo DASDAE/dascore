@@ -582,9 +582,15 @@ def _aux_coord_info(
             lacking = ~by_output.all().to_numpy()
             differs = (grouped[ends].nunique(dropna=False) > 1).any(axis=1)
             settled = lacking if rides else lacking | np.asarray(differs)
-            falls = _directions(joined[f"{plan_dim}_step"]) < 0
-            falls = pd.Series(falls, joined.index).groupby(joined["output_id"])
-            falls = falls.transform("any")  # these load from the top down
+            # Falling outputs load from the top down, single samples with no
+            # step of their own by their stretch's grid.
+            falls = set(
+                joined["output_id"][_directions(joined[f"{plan_dim}_step"]) < 0]
+            )
+            if (spec := f"_{plan_dim}_stretch") in members:
+                specs = zip(members["output_id"], members[spec], strict=True)
+                falls |= {x for x, y in specs if isinstance(y, tuple) and y[1] < 0}
+            falls = joined["output_id"].isin(falls)
             heads = [
                 joined[~falls].drop_duplicates("output_id"),
                 joined[falls].drop_duplicates("output_id", keep="last"),
