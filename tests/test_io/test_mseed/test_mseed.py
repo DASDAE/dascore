@@ -1239,15 +1239,45 @@ class TestMiniSeedUtils:
         assert patch.get_array("seed_id").tolist() == ["BP.D0000.."]
 
     @pytest.mark.parametrize(
+        "codes, seed_id",
+        [
+            (b"STA  00HHZ  ", ".STA.00.HHZ"),
+            (b"       HHZXX", "XX...HHZ"),
+            (b"            ", "..."),
+            (b"sta  00hhzxx", "xx.sta.00.hhz"),
+            (b"B-12 00HHZX-", "X-.B-12.00.HHZ"),
+            (b"STA\0\0\0\0HHZXX", "XX.STA..HHZ"),
+            (b"STA  00H ZXX", "XX.STA.00.H__Z"),
+        ],
+    )
+    def test_blank_and_unusual_codes(self, tmp_path, codes, seed_id):
+        """A file is found, alone and in its folder, whatever its codes are."""
+        path = _write_mseed(
+            tmp_path / "codes.mseed",
+            format_version=2,
+            source_ids=["FDSN:BP_D0000__H_S_F"],
+        )
+        with path.open("r+b") as stream:
+            stream.seek(8)
+            stream.write(codes)
+        assert dc.get_format(path) == ("MSEED", "2")
+        for patch in (dc.read(path)[0], dc.spool(tmp_path)[0]):
+            assert np.array_equal(patch.data, np.arange(10)[None, :])
+            assert patch.get_array("seed_id").tolist() == [seed_id]
+
+    @pytest.mark.parametrize("fill", [b"0", b"\t"])
+    def test_text_is_not_mseed(self, tmp_path, fill):
+        """Text which starts as a MiniSEED 2 record does is still text."""
+        path = tmp_path / "table.txt"
+        path.write_bytes(b"000001D " + fill * 100)
+        assert MSeedV2().get_format(path) is False
+
+    @pytest.mark.parametrize(
         "field,value",
         (
             ("sequence", b"A00001"),
             ("record_type", b"X"),
             ("reserved", b"X"),
-            ("station", b"     "),
-            ("channel", b"H F"),
-            ("channel", b" Z "),
-            ("network", b"  "),
             ("year", bytes.fromhex("0700")),
             ("data_offset", bytes.fromhex("002f")),
             ("sample_count", bytes.fromhex("0000")),
@@ -1260,9 +1290,6 @@ class TestMiniSeedUtils:
             "sequence": slice(0, 6),
             "record_type": slice(6, 7),
             "reserved": slice(7, 8),
-            "station": slice(8, 13),
-            "channel": slice(15, 18),
-            "network": slice(18, 20),
             "year": slice(20, 22),
             "data_offset": slice(44, 46),
             "sample_count": slice(30, 32),
