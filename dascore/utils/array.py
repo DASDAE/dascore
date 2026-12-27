@@ -258,6 +258,14 @@ def _apply_operator(operator, *arrays, **kwargs):
 # The unary ufuncs which are powers, and so change the units.
 _UNARY_POWERS = {np.sqrt: 0.5, np.cbrt: 1 / 3, np.square: 2, np.reciprocal: -1}
 
+# The unary ufuncs whose result has no units, whatever those of the data.
+_UNITLESS = {
+    *(np.sign, np.exp, np.exp2, np.expm1, np.log, np.log2, np.log10, np.log1p),
+    *(np.sin, np.cos, np.tan, np.arcsin, np.arccos, np.arctan),
+    *(np.sinh, np.cosh, np.tanh, np.arcsinh, np.arccosh, np.arctanh),
+    *(np.degrees, np.rad2deg, np.radians, np.deg2rad),
+}
+
 
 def _apply_unary_ufunc(operator: np.ufunc, patch, *args, **kwargs):
     """
@@ -287,6 +295,8 @@ def _apply_unary_ufunc(operator: np.ufunc, patch, *args, **kwargs):
         probe = dc.Patch(data=np.ones(1), coords={"x": [0]}, dims=("x",))
         probe = probe.update_attrs(data_units=patch_attrs.data_units) ** exponent
         patch_attrs = patch_attrs.update(data_units=probe.attrs.data_units)
+    elif operator in _UNITLESS:
+        patch_attrs = patch_attrs.update(data_units=None)
 
     # As for the binary case: a ufunc has no patch function to name it, so
     # `np.abs(patch)` would otherwise record that nothing happened.
@@ -1425,6 +1435,7 @@ ARRAY_FUNCTION_HANDLERS = {
     np.flipud: lambda m: _flip(m, 0),
     np.fliplr: lambda m: _flip(m, 1),
     np.gradient: _gradient,
+    np.angle: lambda z, deg=False: np.degrees(z.angle()) if deg else z.angle(),
     np.sort: _refuse_sort,
     np.argsort: _refuse_sort,
     np.partition: _refuse_sort,

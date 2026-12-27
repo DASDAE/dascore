@@ -447,11 +447,28 @@ class TestApplyUfunc:
         out = (rooted**power).convert_units("m")
         assert get_quantity(out.attrs.data_units) == get_quantity("m")
 
-    @pytest.mark.parametrize("func", (np.abs, np.arcsin, np.arctan))
+    @pytest.mark.parametrize("func", (np.abs, np.negative, np.floor))
     def test_other_unary_ufuncs_keep_units(self, random_patch, func):
         """A unary ufunc which is not a power leaves the units alone."""
         out = func(random_patch.set_units("0.25"))
         assert get_quantity(out.attrs.data_units) == get_quantity("0.25")
+
+    @pytest.mark.parametrize("func", (np.sign, np.log1p, np.exp, np.sin, np.degrees))
+    def test_unitless_ufuncs(self, random_patch, func):
+        """A sign, a logarithm and the like have no units. See #1954."""
+        out = func(random_patch.set_units("m/s"))
+        assert out.attrs.data_units is None
+        assert np.array_equal(out.data, func(random_patch.data))
+
+    def test_angle_function(self, random_patch):
+        """np.angle gives radians, as Patch.angle does, or bare degrees."""
+        patch = random_patch.set_units("m/s").new(data=random_patch.data * 1j)
+        out = np.angle(patch)
+        assert get_quantity(out.attrs.data_units) == get_quantity("rad")
+        assert np.array_equal(out.data, np.angle(patch.data))
+        out = np.angle(patch, deg=True)
+        assert out.attrs.data_units is None
+        assert np.allclose(out.data, np.angle(patch.data, deg=True))
 
     @pytest.mark.parametrize("unit", ("µϵ", "0.25"))
     def test_scaled_dimensionless_floor_and_mod(self, random_patch, unit):

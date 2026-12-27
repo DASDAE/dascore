@@ -641,7 +641,7 @@ class Imag(PatchProcessor):
 
 class Angle(PatchProcessor):
     """
-    Return a new patch with the phase angles from the data array.
+    Return a new patch with the phase angles from the data array, in radians.
 
     Examples
     --------
@@ -650,6 +650,7 @@ class Angle(PatchProcessor):
     >>> out = pa.angle()
     """
 
+    __version__ = "1.1"
     data_type = ""
 
     # The plan never reads where the coordinates start.
@@ -657,6 +658,8 @@ class Angle(PatchProcessor):
 
     def get_metadata(self, meta):
         """The angle is real, and floating point for integer and bool data."""
+        if meta.attrs.data_units is not None:
+            meta = meta.update_attrs(data_units="radians")
         return _with_dtype(meta, _angle_dtype(meta.dtype))
 
     def chunk_contract(self, dtype, plan):
