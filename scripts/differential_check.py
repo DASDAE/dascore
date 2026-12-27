@@ -83,7 +83,6 @@ EXPECTED_ERRORS = (
     "matrix/complex*/hampel_exact",
     "matrix/bool/hampel_*",
     "matrix/float16/median_filter",
-    "matrix/float16/gaussian_filter",
     "matrix/float16/hampel_exact",
     "matrix/longdouble/median_filter",
     "matrix/longdouble/gaussian_filter",

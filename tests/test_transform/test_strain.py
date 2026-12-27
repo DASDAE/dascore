@@ -199,6 +199,21 @@ class TestStaggeredStrainRateConversion:
         with pytest.raises(PatchAttributeError, match="velocity"):
             _ = patch_strain_rate_default.velocity_to_strain_rate_edgeless()
 
+    @pytest.mark.parametrize("dtype", ["int8", "uint16", "int16", "int32"])
+    @pytest.mark.parametrize("step_multiple", [1, 2])
+    def test_whole_numbers(self, dtype, step_multiple):
+        """A difference of whole numbers past their type doesn't wrap around."""
+        info = np.iinfo(dtype)
+        data = np.array([[info.min, info.max, info.min, info.min, info.max]], dtype)
+        coords = {"time": [0], "distance": np.arange(5) * 2.0}
+        attrs = {"data_type": "velocity"}
+        patch = dc.Patch(data, coords, ("time", "distance"), attrs)
+        out = patch.velocity_to_strain_rate_edgeless(step_multiple)
+        floats = patch.new(data=data.astype(np.float64))
+        expected = floats.velocity_to_strain_rate_edgeless(step_multiple)
+        assert out.dtype == out.data.dtype == np.float64
+        assert np.array_equal(out.data, expected.data)
+
     def test_update_units(self, patch_strain_rate_default, terra15_das_patch):
         """Ensure units are updated. See issue #144."""
         new_units = get_quantity(patch_strain_rate_default.attrs.data_units)

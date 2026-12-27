@@ -259,6 +259,7 @@ class SobelFilter(PatchProcessor):
     >>> sobel_time_space = pa.sobel_filter('time').sobel_filter('distance')
     """
 
+    __version__ = "1.1"
     # Loose, so `get_metadata` refuses a bad value as a FilterValueError.
     dim: Any
     mode: Any = "reflect"
@@ -285,8 +286,12 @@ class SobelFilter(PatchProcessor):
         _refuse_segments(meta, meta.dims, "sobel_filter")
         return meta, {"axis": meta.get_axis(self.dim)}
 
+    get_dtype = _double_unless_single
+
     def numpy_kernel(self, data, *, axis):
         """Return the Sobel gradient along the axis."""
+        # scipy returns the dtype it is given, in which whole numbers wrap.
+        data = np.asarray(data, dtype=self.get_dtype(data.dtype))
         return nd_sobel(data, axis=axis, mode=self.mode, cval=self.cval)
 
 
@@ -605,7 +610,7 @@ class GaussianFilter(_WindowFilter):
     and arguments.
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     samples: Any = False
     mode: Any = "reflect"
     cval: Any = 0.0
@@ -647,8 +652,12 @@ class GaussianFilter(_WindowFilter):
         }
         return _reach(self.mode, widths, dtype)
 
+    get_dtype = _double_unless_single
+
     def numpy_kernel(self, data, *, size, axes):
         """Return the data smoothed along the axes."""
+        # Made floats first, as in sobel_filter: scipy returns the data's dtype.
+        data = np.asarray(data, dtype=self.get_dtype(data.dtype))
         return np_gauss(
             input=data,
             sigma=tuple(size[x] for x in axes),

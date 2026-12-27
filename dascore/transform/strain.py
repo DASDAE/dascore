@@ -13,6 +13,7 @@ import dascore as dc
 from dascore.constants import PatchType
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import CoordError, ParameterError, UnitError
+from dascore.proc.basic import _as_float
 from dascore.transform.differentiate import _Derivative, _derivative_metadata
 from dascore.units import convert_units, get_factor_and_unit, get_unit
 from dascore.utils.array_api import (
@@ -200,7 +201,7 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
     for more details on step_multiple and order effects.
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     step_multiple: Any = 1
 
     required_dims = ("distance",)
@@ -252,6 +253,7 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
 
     def kernel(self, data, *, ahead, behind, gauge_length):
         """Return the difference of samples step_multiple apart, per gauge."""
+        data = _as_float(data)  # a difference of whole numbers can wrap
         if not _is_single(data.dtype):
             return (data[ahead] - data[behind]) / gauge_length
         out = (data[ahead] - data[behind]) / np.float64(gauge_length)

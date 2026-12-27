@@ -147,6 +147,21 @@ class TestHampelFilter:
         # Check that data shape is preserved
         assert result.data.shape == patch_with_spikes.data.shape
 
+    @pytest.mark.parametrize("approximate", [True, False])
+    @pytest.mark.parametrize("dtype", ["int8", "uint16", "int32", "uint32"])
+    def test_whole_numbers(self, dtype, approximate):
+        """Whole numbers that are no outliers stay, up to the ends of their type."""
+        high = np.iinfo(dtype).max
+        data = np.array(
+            [high, high - 1, high, high - 2, 0, high - 1, high, high], dtype
+        )
+        patch = dc.Patch(data, {"time": np.arange(8)}, ("time",))
+        out = patch.hampel_filter(time=5, samples=True, approximate=approximate)
+        expected = data.copy()
+        expected[4] = high - 1  # the outlier, now the median around it
+        assert out.dtype == data.dtype
+        assert np.array_equal(out.data, expected)
+
     @pytest.mark.parametrize("window", [5, 11])
     def test_approximate_matches_exact_at_the_ends(self, window):
         """Along one dimension both ways are the same filter, ends included."""
