@@ -1691,6 +1691,54 @@ class TestContentsStateWhatLoads:
         dropped = spool.chunk(time=None, conflict="drop")
         assert "span" not in dropped.get_contents()
 
+    @pytest.mark.parametrize(
+        "depths",
+        [
+            [(0, 1, 2.5, 3), (0, 1.5, 2.5, 3)],
+            [(0, 1, 2, 3), (5, 6, 7, 8)],
+            [(0, 1, 2, 3), (0, 2, 4, 6)],
+        ],
+    )
+    def test_dropped_coordinate(self, spool_of, depths):
+        """A coordinate a merge dropped has no columns, whatever its ranges share."""
+        spool = spool_of(*[self.section(10 * x, depths[x]) for x in range(2)])
+        with pytest.warns(DASCoreWarning, match="depth"):
+            out = spool.chunk(time=None, conflict="drop")
+            (patch,) = out
+        assert "depth" not in patch.coords.coord_map
+        assert not [x for x in out.get_contents() if x.startswith("depth")]
+        first = spool.chunk(time=None, conflict="keep_first").get_contents()
+        ends = first[["depth_min", "depth_max"]]
+        assert ends.values.tolist() == [[depths[0][0], depths[0][-1]]]
+
+    def test_kept_coordinate_and_attr_like_one(self, spool_of):
+        """A coordinate all share stays, as does an attribute named like a range."""
+        parts = [self.section(x, channel_step=2.0) for x in (0, 10)]
+        out = spool_of(*parts).chunk(time=None, conflict="drop")
+        self.assert_stated(out, "depth", "distance")
+        assert out.get_contents()["channel_step"].tolist() == [2.0]
+
+    @pytest.mark.parametrize(
+        "derive",
+        [
+            lambda x: x.chunk(time=None),
+            lambda x: x.chunk(time=5),
+            lambda x: x.concatenate(time=None),
+            lambda x: x.cut(time=[[0, 20]]),
+            lambda x: x.fill_gaps(time=None),
+            lambda x: x.snap_coords("time", reverse=True),
+        ],
+    )
+    def test_attr_named_like_a_range_of_another_patch(self, spool_of, derive):
+        """An attribute stays though a patch left out has a coordinate of its name."""
+        channel = ("distance", np.arange(4.0))
+        other = self.section(20).update_coords(channel=channel)
+        spool = spool_of(self.section(0, channel_step=2.0), other)
+        out = derive(spool.select(channel_step=2.0))
+        assert {x.attrs.channel_step for x in out} == {2.0}
+        assert (out.get_contents()["channel_step"] == 2.0).all()
+        assert len(out.select(channel_step=2.0)) == len(out)
+
 
 class TestSelectAfterTrimOnExactGrid:
     """Selections after a trim on an exact grid count from its samples."""
