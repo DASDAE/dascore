@@ -1040,16 +1040,17 @@ class Istft(PatchProcessor):
         sizes = [len(coord_map[name][1]) for name in windows]
         nffts = [int(meta.attrs[f"_stft_mfft_{dim}"]) for dim in dims]
         steps = [_exact_step(coord_map[f"_tile_source_{dim}"][1]) for dim in dims]
-        cycles = [
-            meta.get_coord(ft_dim).values * step for ft_dim, step in zip(ft_dims, steps)
-        ]
-        for dim, nfft, values in zip(dims, nffts, cycles):
+        cycles = []
+        for dim, ft_dim, nfft, step in zip(dims, ft_dims, nffts, steps):
+            values = meta.get_coord(ft_dim).values * step
             bins = nft.fftshift(nft.fftfreq(nfft))
             if dim == real:  # the highest may be missing: they count as zero
                 bins = nft.rfftfreq(nfft)[: len(values)]
-            if len(bins) != len(values) or not np.allclose(bins, values):
+            # Spectra of 1.0.0b1 are labelled from a step in whole nanoseconds.
+            if len(bins) != len(values) or not np.allclose(bins, values, rtol=1e-4):
                 msg = f"istft needs all of stft's frequencies, but ft_{dim} lacks some."
                 raise CoordError(msg)
+            cycles.append(bins)
         # The window centres go last, then the frequencies swap with them, so
         # the windows' samples are the last axes whatever order the patch is in.
         base_dims = [d for d in meta.dims if d not in dims]
