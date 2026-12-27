@@ -4522,7 +4522,7 @@ def grid_fits(grid, low, high, dtype=None) -> bool:
     if isinstance(grid, Grid):
         return sorted(grid.labels([0, grid.count - 1], dtype)) == [low, high]
     whole = isinstance(low, int) or _value_family(low) not in ("number", "text")
-    if not isinstance(grid, tuple) or not whole:
+    if not isinstance(grid, tuple) or not whole or pd.isnull(low):
         return False
     num, den, phase, count = grid
     start, end = (int(to_int(x)) for x in ((high, low) if num < 0 else (low, high)))
@@ -4710,19 +4710,20 @@ def _carry_grids(outputs, members, sources, name):
             lattice[pid] = (num, den, ideal % abs(num), ideal)
     first, kinds, held = {}, {}, {}
     rows = zip(members["output_id"], places(members), members[low], members[high])
-    for out, pid, lo, hi in rows:
-        first.setdefault(out, pid)
-        kinds.setdefault(out, set()).add(lattice.get(pid, (None,))[:3])
-        if pid in lattice:
-            k0, k1 = _lattice_span(lattice[pid], to_int(lo), to_int(hi))
+    for (out, pid, lo, hi), full in zip(rows, members[low].notna()):
+        grid = lattice.get(pid) if full else None  # an emptied row has no samples
+        first.setdefault(out, grid)
+        kinds.setdefault(out, set()).add(grid and grid[:3])
+        if grid:
+            k0, k1 = _lattice_span(grid, to_int(lo), to_int(hi))
             held[out] = held.get(out, 0) + k1 - k0 + 1
     grids = []
     for out, lo, hi in zip(outputs["output_id"], outputs[low], outputs[high]):
-        if len(kinds.get(out, ())) != 1 or first[out] not in lattice:
+        if len(kinds.get(out, ())) != 1 or not first[out]:
             grids.append(None)
             continue
-        num, den, _, ideal = lattice[first[out]]
-        k0, k1 = _lattice_span(lattice[first[out]], to_int(lo), to_int(hi))
+        num, den, _, ideal = first[out]
+        k0, k1 = _lattice_span(first[out], to_int(lo), to_int(hi))
         # slicing keeps a reduced grid reduced: num and den set what divides phase
         grid = (num, den, (ideal + k0 * num) % den, k1 - k0 + 1)
         # a fill the members do not hold is padded on whole ticks, off the grid
