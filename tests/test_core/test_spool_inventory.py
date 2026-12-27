@@ -1108,6 +1108,11 @@ class TestInventorySelect:
         assert len(spool.select(gauge_length=10.0)) == 0
         assert len(spool.select(tag="a")) == 0
 
+    def test_emptied_spool(self, two_patch_spool, inventory):
+        """A selection which kept nothing stays one."""
+        spool = two_patch_spool.attach_inventory(inventory).select(tag="no_such")
+        assert len(spool) == len(spool.select(gauge_length=10.0)) == 0
+
     def test_selection_composes(self, two_patch_spool, inventory):
         """A selection is a spool, so it selects again."""
         spool = two_patch_spool.attach_inventory(inventory)
