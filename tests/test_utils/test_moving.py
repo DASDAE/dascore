@@ -329,6 +329,32 @@ class TestMovingWindow:
                 result_bn[tuple(indexer)], result_scipy[tuple(indexer)]
             )
 
+    @pytest.mark.parametrize("operation", ["median", "mean", "sum", "min", "max"])
+    @pytest.mark.parametrize("window", [1, 2, 3, 6, 7, 12])
+    @pytest.mark.parametrize("axis", [0, 1])
+    def test_bottleneck_matches_scipy_at_the_ends(self, operation, window, axis):
+        """Both engines give the same everywhere, for odd and even windows."""
+        pytest.importorskip("bottleneck")
+        data = np.random.default_rng(3).normal(size=(12, 12))
+        out = moving_window(data, window, operation, axis, engine="bottleneck")
+        expected = moving_window(data, window, operation, axis, engine="scipy")
+        np.testing.assert_allclose(out, expected, atol=1e-12)
+
+    @pytest.mark.parametrize("func", [move_sum, move_mean])
+    def test_bottleneck_whole_numbers_do_not_overflow(self, func):
+        """Windows of large whole numbers are summed as floats."""
+        pytest.importorskip("bottleneck")
+        data = np.array([-(2**30), 0, 2**30, 2**30, 2**30, 0, 0, 0], dtype=np.int32)
+        out = func(data, 3, engine="bottleneck")
+        np.testing.assert_allclose(out, func(data, 3, engine="scipy"))
+
+    def test_bottleneck_std_is_centered(self):
+        """The deviation, which scipy lacks, is that of the mirrored windows."""
+        pytest.importorskip("bottleneck")
+        out = move_std(np.array([0.0, 1.0, 3.0, 7.0]), 3)
+        windows = [[0, 0, 1], [0, 1, 3], [1, 3, 7], [3, 7, 7]]
+        np.testing.assert_allclose(out, np.std(windows, axis=1))
+
     def test_bottleneck_median_boundary_options(self):
         """Non-default scipy boundary options should not be ignored."""
         pytest.importorskip("bottleneck")
