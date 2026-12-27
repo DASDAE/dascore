@@ -231,3 +231,11 @@ class TestWienerFilter:
         # Should work with small window
         result = patch.wiener_filter(time=3, samples=True)
         assert result.data.shape == patch.data.shape
+
+    def test_whole_numbers(self):
+        """Whole numbers are squared in double, where they don't wrap around."""
+        data = (30_000 * np.cos(np.arange(400) / 8)).astype("int16")
+        patch = dc.Patch(data, {"time": np.arange(400) / 100}, ("time",))
+        double = patch.new(data=data.astype("float64"))
+        out = patch.wiener_filter(time=5, samples=True)
+        assert np.array_equal(out.data, double.wiener_filter(time=5, samples=True).data)

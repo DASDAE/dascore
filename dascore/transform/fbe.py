@@ -90,7 +90,7 @@ class Fbe(PatchProcessor):
       between theirs in decibels.
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     window: Any
     step: Any = None
     db: Any = True
