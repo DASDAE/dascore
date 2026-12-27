@@ -177,6 +177,7 @@ class HampelFilter(_WindowFilter):
     ... )
     """
 
+    __version__ = "1.1"
     threshold: Any = 10.0
     samples: Any = False
     approximate: Any = True
@@ -217,7 +218,9 @@ class HampelFilter(_WindowFilter):
         # Need to convert ints to float for calculations to avoid roundoff error.
         # There were issues using np.issubdtype not working so this uses kind.
         is_int = data.dtype.kind in {"i", "u"}
-        dataf = data.copy() if not is_int else data.astype(np.float32)
+        # Single precision holds 8 and 16 bits, the wider ones take double.
+        dtype = np.result_type(data.dtype, np.float32) if is_int else data.dtype
+        dataf = data.astype(dtype)
         # Apply hampel filtering using appropriate method
         if self.approximate:
             dataf = _hampel_separable(dataf, size, mode, threshold)
