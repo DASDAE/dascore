@@ -1779,7 +1779,9 @@ def _exact_dtype(start, stop, step, shape) -> np.dtype | None:
     if fraction is None and not _is_int(step):
         return None
     tick = round(fraction) if fraction is not None else _maybe_unpack(step)
-    return np.asarray(_maybe_unpack(anchor) + tick).dtype
+    if isinstance(anchor := _maybe_unpack(anchor), np.integer):
+        tick = 0 * tick  # the sum may be past what its dtype holds
+    return np.asarray(anchor + tick).dtype
 
 
 @dataclass(frozen=True, slots=True)

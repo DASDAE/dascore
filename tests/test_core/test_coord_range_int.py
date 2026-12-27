@@ -286,6 +286,21 @@ class TestConstruction:
             type(getattr(grid, x)) is int for x in ("step_den", "count", "k0", "phase")
         )
 
+    @pytest.mark.parametrize(
+        "start, step", [(np.uint8(19), -1), (np.uint8(255), -5), (np.int8(-100), 200)]
+    )
+    def test_step_past_dtype(self, start, step):
+        """The labels keep the start's dtype, which need not hold the step (#1935)."""
+        coord = get_coord(start=start, step=step, shape=(2,))
+        assert coord.dtype == start.dtype
+        assert coord.values.tolist() == [int(start), int(start) + step]
+
+    def test_python_labels_past_int64(self):
+        """Python integers past int64 take the dtype which holds them."""
+        coord = get_coord(start=2**63 - 1, step=1, shape=(2,))
+        assert coord.dtype == np.uint64
+        assert coord.values.tolist() == [2**63 - 1, 2**63]
+
 
 class TestLabels:
     """Labels come from the ideal grid, quantized once."""
