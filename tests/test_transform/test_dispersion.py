@@ -5,7 +5,7 @@ import pytest
 
 import dascore as dc
 from dascore import get_example_patch
-from dascore.exceptions import ParameterError, PatchCoordinateError
+from dascore.exceptions import CoordError, ParameterError, PatchCoordinateError
 from dascore.transform import dispersion_phase_shift
 from dascore.transform.dispersion import DispersionPhaseShift
 from dascore.utils.misc import suppress_warnings
@@ -141,6 +141,37 @@ class TestDispersion:
         np.testing.assert_allclose(np.diff(freqs), 500.0 / 200)
         column = out.select(frequency=(49.9, 50.1)).squeeze()
         assert column.get_array("velocity")[np.argmax(column.data)] == 500.0
+
+    @pytest.mark.parametrize("scale, units", [(1, None), (1000, "ms")])
+    def test_numbers_for_times(self, scale, units):
+        """Seconds, or numbers with a unit of time, image as times do."""
+        patch = _plane_wave_patch()
+        numbers = np.arange(patch.shape[1]) / 500 * scale
+        vels = np.arange(400.0, 600.0, 5.0)
+        out, expected = (
+            x.dispersion_phase_shift(vels)
+            for x in (patch.update_coords(time=numbers).set_units(time=units), patch)
+        )
+        for name in ("frequency", "velocity"):
+            np.testing.assert_allclose(out.get_array(name), expected.get_array(name))
+        np.testing.assert_allclose(out.data, expected.data, atol=1e-10)
+
+    def test_exact_interval(self):
+        """At 60 Hz, whose interval is no whole nanosecond, frequencies are exact."""
+        start = np.datetime64("2020-01-01", "ns")
+        time = dc.get_coord(start=start, step=(1, 60), shape=200)
+        patch = _plane_wave_patch().update_coords(time=time)
+        vels = np.arange(400.0, 600.0, 5.0)
+        out = patch.dispersion_phase_shift(vels, approx_resolution=0.5)
+        frequency = out.get_array("frequency")
+        np.testing.assert_allclose(frequency, np.arange(60) / 2, rtol=1e-12)
+
+    def test_missing_sample_raises(self):
+        """A record with a gap is refused, rather than imaged at a wrong interval."""
+        patch = _plane_wave_patch()
+        gapped = patch.select(time=np.arange(patch.shape[1]) != 1)
+        with pytest.raises(CoordError, match="not evenly sampled"):
+            gapped.dispersion_phase_shift(np.arange(400.0, 600.0, 5.0))
 
     def test_left_going_wave(self):
         """The far end as source images a wave travelling toward lower distance."""
