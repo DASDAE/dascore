@@ -181,8 +181,8 @@ dascore.Pipeline	class
 dascore.Spool	class
 dascore.Spool.attach_inventory	(self, inventory=None)
 dascore.Spool.backend	attribute
-dascore.Spool.chunk	(self, overlap=None, keep_partial=False, snap_coords=<object>, tolerance=None, conflict='raise', group=None, on_missing_dim='raise', max_shift=None, **kwargs)
-dascore.Spool.chunk_plan	(self, overlap=None, keep_partial=False, snap_coords=<object>, tolerance=None, conflict='raise', group=None, on_missing_dim='raise', max_shift=None, **kwargs)
+dascore.Spool.chunk	(self, overlap=None, keep_partial=False, snap_coords=<object>, tolerance=None, conflict='raise', group=None, on_missing_dim='raise', max_shift=None, origin=None, **kwargs)
+dascore.Spool.chunk_plan	(self, overlap=None, keep_partial=False, snap_coords=<object>, tolerance=None, conflict='raise', group=None, on_missing_dim='raise', max_shift=None, origin=None, **kwargs)
 dascore.Spool.concatenate	(self, check_behavior=None, *, conflict='raise', group=None, join='exact', fill_value=nan, **kwargs)
 dascore.Spool.conform_to_inventory	(self, *, on_unresolved='raise')
 dascore.Spool.cut	(self, annotations=None, /, *, tolerance=None, max_shift=None, conflict='raise', **kwargs)

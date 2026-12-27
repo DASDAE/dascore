@@ -2135,19 +2135,23 @@ def _fill_grids(rows, codes, n_parts, name, dtype, lattice):
     return grids, pos
 
 
-def _grid_windows(grid, value, overlap, keep_partial):
+def _grid_windows(grid, value, overlap, keep_partial, origin):
     """
     The first and last position of each window on a stretch's grid.
 
-    Windows are measured from its first label and hold the samples whose
-    labels fall inside (rule 8); an exact grid places them on its ticks.
+    Windows are measured from ``origin``, or its first label, and hold the
+    samples whose labels fall inside (rule 8); an exact grid places them on
+    its ticks.
     """
     count = grid.count
     length = _numbers(np.asarray(value))[()]
     hop = 0 if overlap is None else _numbers(np.asarray(overlap))[()]
+    sign = 1 if grid.step_num > 0 else -1
+    if origin is not None:  # from the first label, in the grid's direction
+        one = grid.labels(0, "i8" if grid.exact else "f8")
+        origin = sign * (_numbers(np.asarray(origin)) - one)[()]
     if grid.exact:
         one, last, after = (int(x) for x in grid.labels([0, count - 1, count], "i8"))
-        sign = 1 if grid.step_num > 0 else -1
         step = abs(grid.step_num) // grid.step_den
         windows = get_intervals(
             0,
@@ -2157,6 +2161,7 @@ def _grid_windows(grid, value, overlap, keep_partial):
             step=step,
             keep_partials=keep_partial,
             tail=sign * (after - last),
+            origin=origin,
         )
         # an integer label is in a window from the first tick at or past its edge
         whole = windows if windows.dtype.kind in "iu" else np.ceil(windows)
@@ -2166,11 +2171,21 @@ def _grid_windows(grid, value, overlap, keep_partial):
         step = abs(grid.step_num)
         span = (count - 1) * step
         windows = get_intervals(
-            0.0, span, length, overlap=hop, step=step, keep_partials=keep_partial
+            0.0,
+            span,
+            length,
+            overlap=hop,
+            step=step,
+            keep_partials=keep_partial,
+            origin=origin,
         )
         firsts, ends = np.ceil(windows / step - 1e-9).astype(np.int64).T
     lasts = np.minimum(ends - 1, count - 1)
-    keep = lasts >= firsts
+    if keep_partial:  # an origin's first window can lack its first samples
+        firsts = np.maximum(firsts, 0)
+    keep = (lasts >= firsts) & (firsts >= 0)
+    if not keep.any():
+        raise ChunkError("Cant chunk when no window is whole.")
     return firsts[keep], lasts[keep]
 
 
@@ -3154,6 +3169,7 @@ def build_chunk_plan(
     group=None,
     on_missing_dim: Literal["raise", "drop"] = "raise",
     fill_value=None,
+    origin=None,
     **kwargs,
 ) -> ChunkPlan:
     """
@@ -3210,6 +3226,13 @@ def build_chunk_plan(
         if value <= zero:
             msg = "Chunk value must be greater than 0."
             raise ParameterError(msg)
+    sized = isinstance(value, Quantity) and is_data_size(value)
+    if origin is not None and (merge_mode or sized or pd.isnull(origin)):
+        msg = (
+            f"origin must be a label along {name!r}, with a chunk length in its "
+            f"units, not None or a data size; got {origin!r} and {value!r}."
+        )
+        raise ParameterError(msg)
     _validate_on_missing_dim(on_missing_dim)
     min_name, max_name = f"{name}_min", f"{name}_max"
     if min_name not in df.columns and not df.empty:
@@ -3220,6 +3243,7 @@ def build_chunk_plan(
     )
     params = dict(
         overlap=overlap,
+        origin=origin,
         keep_partial=keep_partial,
         tolerance=tolerance,
         max_shift=max_shift,
@@ -3244,6 +3268,7 @@ def build_chunk_plan(
                     build_chunk_plan(
                         part,
                         overlap=overlap,
+                        origin=origin,
                         keep_partial=keep_partial,
                         tolerance=tolerance,
                         max_shift=max_shift,
@@ -3412,6 +3437,10 @@ def build_chunk_plan(
                 break
             if diag is not None:
                 size_diagnostics.append({"first_output_id": next_id, **diag})
+        zero = None
+        if origin is not None:  # in the stretch's own units
+            unit = _partition_unit(sorted_df, name, seg_starts[part])
+            zero, _ = _absolute_bounds((origin, origin), g_starts[part], unit, None)
         if gridded[part]:
             if merge_mode:
                 firsts = np.array([0], dtype=np.int64)
@@ -3420,7 +3449,7 @@ def build_chunk_plan(
                 sub_sample[part] = value_c < abs(part_step)
                 try:
                     firsts, lasts = _grid_windows(
-                        grids[part], value_c, overlap_c, keep_partial
+                        grids[part], value_c, overlap_c, keep_partial, zero
                     )
                 except ChunkError:  # partition too short; skip (D8)
                     continue
@@ -3457,6 +3486,7 @@ def build_chunk_plan(
                     # a stretch with no step has no partial window (rule 9)
                     keep_partials=keep_partial or pd.isnull(part_step),
                     tail=cell,
+                    origin=zero,
                 )
             except ChunkError:  # partition too short; skip (D8)
                 continue
@@ -3652,10 +3682,13 @@ def build_chunk_plan(
                 # name it; the request may be stated in another (#1058)
                 unit = _partition_unit(sorted_df, name, seg_starts[best])
                 longest = f"{longest} {unit}".strip()
+            short = "shorter than the requested chunk value"
+            if origin is not None:  # a longer segment can lack a whole one too
+                short = "with no whole window"
             msg = (
                 f"Could not chunk. The longest contiguous segment along "
-                f"{name!r} is {longest}, shorter than the requested chunk "
-                f"value of {requested}. Use a smaller chunk value, a larger "
+                f"{name!r} is {longest}, {short} of "
+                f"{requested}. Use a smaller chunk value, a larger "
                 f"tolerance to join segments separated by gaps, or "
                 f"keep_partial=True to keep the short segments."
             )

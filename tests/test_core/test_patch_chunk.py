@@ -2879,6 +2879,136 @@ class TestRegularChunkPartition:
 
 
 @pytest.mark.wasm_skip
+class TestChunkOrigin:
+    """Windows counted from a given label rather than each stretch's first."""
+
+    t0 = np.datetime64("2024-01-01", "ns")
+
+    def _record(self, late=0.0, count=1000, step=(1, 10), name="a"):
+        """One station, its first sample ``late`` seconds after midnight."""
+        time = get_coord(start=self.t0 + to_timedelta64(late), step=step, shape=count)
+        coords = {"station": np.array([name]), "time": time}
+        data = np.arange(count)[None]
+        return dc.Patch(data=data, coords=coords, dims=("station", "time"))
+
+    def _windows(self, spool):
+        """The seconds after midnight each window starts at, and its samples."""
+        starts = [(x.get_array("time")[0] - self.t0) / to_timedelta64(1) for x in spool]
+        return list(zip(starts, [x.shape[-1] for x in spool], strict=True))
+
+    @pytest.mark.parametrize(
+        "origin", ("2024-01-01", 0, np.datetime64("2024-01-03T00:00:40"))
+    )
+    def test_stations_share_windows(self, origin):
+        """Stations which started apart have equal windows, and no label moves."""
+        late = self._record(13, name="b")
+        out = dc.spool([self._record(), late]).chunk(time=20, origin=origin)
+        shapes = [x.shape for x in out.concatenate(station=None)]
+        assert shapes == [(1, 200)] + [(2, 200)] * 4
+        window = out.select(station="b")[0]
+        assert window.equals(late.select(time=(70, 270), samples=True))
+
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        (
+            ({}, [(x, 200) for x in (20, 40, 60, 80)]),
+            (
+                {"keep_partial": True},
+                [(13.3, 67), (20, 200), (40, 200), (60, 200), (80, 200), (100, 133)],
+            ),
+            ({"overlap": 10}, [(x, 200) for x in range(20, 100, 10)]),
+            (
+                {"overlap": 10, "keep_partial": True},
+                [(13.3, 167), *((x, 200) for x in range(20, 100, 10)), (100, 133)],
+            ),
+            ({"overlap": -5}, [(x, 200) for x in (25, 50, 75)]),
+            (
+                {"overlap": -10, "origin": -10, "keep_partial": True},
+                [(20, 200), (50, 200), (80, 200), (110, 33)],
+            ),
+        ),
+    )
+    def test_partial_windows(self, kwargs, expected):
+        """A window short of samples at either end goes, or stays if asked."""
+        kwargs = {"origin": 0} | kwargs
+        kwargs["origin"] = self.t0 + to_timedelta64(kwargs["origin"])
+        spool = dc.spool([self._record(13.3)])
+        assert self._windows(spool.chunk(time=20, **kwargs)) == expected
+        outputs = spool.chunk_plan(time=20, **kwargs).outputs
+        assert len(outputs) == len(expected)
+
+    def test_gap(self):
+        """Windows after a gap go on as before it, unless they are filled."""
+        spool = dc.spool([self._record(0, 400), self._record(61.7, 383)])
+        out = spool.chunk(time=20, origin="2024-01-01")
+        assert self._windows(out) == [(0, 200), (20, 200), (80, 200)]
+        filled = spool.fill_gaps(time=30, fill_value=-1)
+        out = filled.chunk(time=20, origin="2024-01-01")
+        assert self._windows(out) == [(x, 200) for x in range(0, 100, 20)]
+
+    @pytest.mark.parametrize(("late", "first"), ((0.003, 0.003), (0.013, 20.003)))
+    def test_samples_off_the_clock(self, late, first):
+        """A window is whole when no sample of the patch's own grid is missing."""
+        spool = dc.spool([self._record(late, 5000, (1, 100))])
+        out = self._windows(spool.chunk(time=20, origin="2024-01-01"))
+        assert out[0] == (first, 2000)
+
+    def test_fractional_rate(self):
+        """One sample of a grid no nanosecond divides is missing, or none."""
+        whole = self._record(0, 3 * 1024, (1, 1024))
+        for lost, expected in ((0, [0, 1, 2]), (1, [1, 2])):
+            spool = dc.spool([whole.select(time=(lost, None), samples=True)])
+            out = self._windows(spool.chunk(time=1, origin="2024-01-01"))
+            assert out == [(x, 1024) for x in expected]
+
+    def test_no_step(self):
+        """Every window holding one of a patch's uneven labels is kept."""
+        time = self.t0 + to_timedelta64(np.array([13, 15, 21, 39.9, 40, 75]))
+        spool = dc.spool([dc.Patch(np.zeros(6), {"time": time}, ("time",))])
+        with suppress_warnings(UserWarning):
+            out = spool.chunk(time=20, origin="2024-01-01")
+        assert self._windows(out) == [(13, 2), (21, 2), (40, 1), (75, 1)]
+
+    @pytest.mark.parametrize(
+        ("labels", "origin", "length", "expected"),
+        (
+            # a label within rounding of a window's start belongs to it
+            (np.arange(3, 33) * 0.1, 0, 0.6, [0.6, 1.2, 1.8, 2.4]),
+            (np.arange(3, 33), 0.5, 10, [11, 21]),
+            # a window over falling labels holds its upper edge
+            (115.75 - np.arange(30) * 0.25, 0, 2, [114, 112]),
+            (np.arange(30) * 10, get_quantity("0.5 m"), 100, [50, 150]),
+        ),
+    )
+    def test_other_dimensions(self, labels, origin, length, expected):
+        """Distances count from a number or a quantity, up or down."""
+        patch = dc.Patch(np.zeros(30), {"distance": labels}, ("distance",))
+        spool = dc.spool([patch.set_units(distance="cm")])
+        out = spool.chunk(distance=length, origin=origin)
+        assert np.allclose([x.get_array("distance")[0] for x in out], expected)
+        assert len({x.shape for x in out}) == 1
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        (
+            {"time": None, "origin": 0},
+            {"time": 1 * get_quantity("MB"), "origin": 0},
+            {"time": 20, "origin": pd.NaT},
+            {"time": 20, "origin": to_timedelta64(3)},
+        ),
+    )
+    def test_refused(self, kwargs):
+        """Merges and data sizes have no windows to count, nor has NaT a place."""
+        with pytest.raises(ParameterError, match=r"origin|instants"):
+            dc.spool([self._record()]).chunk(**kwargs)
+
+    def test_no_whole_window(self):
+        """The error is right for a patch longer than the window."""
+        spool = dc.spool([self._record(11, 280)])
+        with pytest.raises(ChunkError, match=r"28\.0 s, with no whole window of 20"):
+            spool.chunk(time=20, origin="2024-01-01")
+
+
 class TestFilledWindows:
     """Windows of a fill, planned straight onto the files."""
 
