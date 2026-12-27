@@ -231,6 +231,13 @@ class TestCorrelateInternal:
         assert by_label.get_array("source_distance").tolist() == [0, 2, 4, 6]
         assert by_position.get_array("source_distance").tolist() == [0, 1, 2, 3]
 
+    def test_one_sample_along_lags(self):
+        """Along a dimension of one sample the only lag, zero, has the products."""
+        patch = dc.get_example_patch("random_das", shape=(1, 50))
+        out = patch.correlate(time=0, samples=True, lag_dim="distance")
+        assert out.get_array("lag_distance").tolist() == [0]
+        assert np.allclose(out.data[..., 0], patch.data * patch.data[0, 0])
+
     def test_lag_removed(self, corr_patch):
         """Ensure the removed lag parameter is rejected."""
         with pytest.raises(TypeError, match="lag"):

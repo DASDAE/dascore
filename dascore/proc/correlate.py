@@ -84,13 +84,11 @@ class CorrelateShift(PatchProcessor):
         coord = meta.get_coord(dim, require_evenly_sampled=True)
         axis = meta.get_axis(dim)
         step = coord.step
-        new_start = -np.ceil((len(coord) - 1) / 2) * step
-        new_end = np.ceil((len(coord) - 1) / 2) * step
-        _new_coord = dc.get_coord(
-            start=new_start, stop=new_end, step=step, units=coord.units
+        # A float, as lags along whole numbers are floats.
+        new_start = np.float64(-(len(coord) // 2)) * step
+        new_coord = dc.get_coord(
+            start=new_start, step=step, shape=(len(coord),), units=coord.units
         )
-        new_coord = _new_coord.change_length(len(coord))
-        assert len(new_coord) == len(coord)
         # Each lag mixes every sample, so nothing riding them carries over.
         cm = meta.coords.drop_associated(dim, "Correlating along")
         new_cm = cm._update_grid(dim, **{dim: new_coord}).rename_coord(
