@@ -25,7 +25,7 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
 from fractions import Fraction
-from itertools import pairwise
+from itertools import pairwise, repeat
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -195,7 +195,7 @@ def unseen_cuts(df, dim: str, residuals, indexed, key, planned=()) -> set:
     return out
 
 
-def _stretches(df, dim: str, indexed, read, key="_patch_row", loads=False):
+def _stretches(df, dim: str, indexed, read, key="_patch_row", loads=False, exact=False):
     """
     The rows cut between their segments, and each segment clipped to its row.
 
@@ -204,8 +204,9 @@ def _stretches(df, dim: str, indexed, read, key="_patch_row", loads=False):
     envelope, ``first`` being the segment's first label, or None where its
     stated step is rounded off its true spacing, so no lattice counts from
     it. ``loads`` says ``read`` gives a coordinate as its row loads, whose
-    segments are the row's own, however few; one alone states the
-    ``grid`` its ends and step round, as the index does.
+    segments are the row's own, however few; each states the ``grid`` its
+    ends and step round, as the index does for a coordinate of one. With
+    ``exact`` it also reads the coordinates whose segments the index rounds.
     """
     lo, hi = f"{dim}_min", f"{dim}_max"
     cut, out = [], []
@@ -214,20 +215,26 @@ def _stretches(df, dim: str, indexed, read, key="_patch_row", loads=False):
     candidates = df[key].isin(list(indexed)) & df[lo].notna()
     for index in np.flatnonzero(candidates.to_numpy()):
         row = df.iloc[index]
-        stretches, own, grid = indexed[row[key]], False, None
-        if stretches is None and (coord := read(row)) is not None:
+        stretches, own, runs = indexed[row[key]], False, repeat(None)
+        if stretches is not None and not pd.isnull(row.get(f"{dim}_step")):
+            continue  # a plan's member which is one segment, on its own grid
+        rounded = exact and stretches and not all(map(_exact, stretches))
+        coord = read(row) if rounded or stretches is None else None
+        if rounded and coord is not None and not (coord.sorted or coord.reverse_sorted):
+            coord = None  # patches overlap, whose segments only the index tells apart
+        if coord is not None:
             stretches, own = coord._run_records() if len(coord) else (), loads
-            grid = coord._grid if own and len(coord) else None
-            if grid is not None and coord.dtype.kind != "f":
-                # a step of whole ticks says it all
-                grid = _grid_terms(coord) if grid.step_den > 1 else None
+            runs = coord.runs if own else runs
         if stretches is None or (len(stretches) < 2 and not own):
             continue
         cut.append(index)
-        for stretch in stretches:
+        for stretch, run in zip(stretches, runs):
             low, high = stretch.min, stretch.max
             if not own:
                 low, high = _inside(stretch, row[lo], row[hi])
+            elif rounded:  # a plan's member holds its part of its output's
+                low, high = max(low, row[lo]), min(high, row[hi])
+            grid = _grid_terms(run)
             first = stretch.min if grid or _exact(stretch) else None
             if low <= high:
                 out.append((index, low, high, stretch.step, first, grid))
@@ -235,7 +242,14 @@ def _stretches(df, dim: str, indexed, read, key="_patch_row", loads=False):
 
 
 def with_runs(
-    df, dim: str, indexed, read, modified=False, key="_patch_row", whole=False
+    df,
+    dim: str,
+    indexed,
+    read,
+    modified=False,
+    key="_patch_row",
+    whole=False,
+    exact=False,
 ):
     """
     The relation with each row cut into its coordinate's segments.
@@ -249,17 +263,18 @@ def with_runs(
     stretches to load as selections of their patch, and `coalesce_runs`
     reads the stretches landing in one output back as one member. ``key``
     names the column ``indexed`` is keyed by. ``whole`` keeps each row in
-    one piece, from its first segment to its last.
+    one piece, from its first segment to its last, and ``exact`` reads the
+    coordinates whose segments the index states rounded.
     """
-    cut, stretches = _stretches(df, dim, indexed, read, key, loads=True)
+    cut, stretches = _stretches(df, dim, indexed, read, key, loads=True, exact=exact)
     if not cut:
         return df
     if whole:
         pieces = {}
         for index, low, high, *rest in stretches:
             if index in pieces:  # several segments share no step
-                _, a, b, _, *rest = pieces[index]
-                low, high, rest = min(a, low), max(b, high), [None, *rest]
+                _, a, b, _, first, _ = pieces[index]
+                low, high, rest = min(a, low), max(b, high), (None, first, None)
             pieces[index] = (index, low, high, *rest)
         stretches = list(pieces.values())
     split = df.iloc[[x[0] for x in stretches]].copy()
@@ -268,12 +283,11 @@ def with_runs(
     like = df if df[names[0]].dtype != object else df[[]]
     for num, col in enumerate(names, start=1):
         _set_column(split, col, [x[num] for x in stretches], like)
-    # each stretch's samples count from its own first label
-    split[f"_{dim}_source_envelope"] = [{names[0]: x[4]} for x in stretches]
-    grids = [x[5] for x in stretches]
-    if any(x is not None for x in grids):
-        # a series, since a cell may be a tuple
-        split[f"_{dim}_grid"] = pd.Series(grids, index=split.index, dtype=object)
+    # each stretch's samples count from its own first label, on its own grid
+    grid, grids = f"_{dim}_grid", [x[5] for x in stretches]
+    # a series, since a cell may be a tuple
+    split[grid] = pd.Series(grids, index=split.index, dtype=object)
+    split[f"_{dim}_source_envelope"] = [{names[0]: x[4], grid: x[5]} for x in stretches]
     # a segment is no longer its source's whole range
     ends = [f"_{dim}_src_{x}" for x in ("low", "high", "step")]
     split = split.drop(columns=ends, errors="ignore")
@@ -559,10 +573,12 @@ def _set_cells(frame, column, rows, values) -> None:
     frame[column] = cells
 
 
-def _grid_terms(coord) -> tuple | Grid:
-    """The grid a relation row states for a coordinate on one."""
-    run = coord._grid
-    return (*run.canonical()[1:], len(coord)) if run.exact else run
+def _grid_terms(run) -> tuple | Grid | None:
+    """A run's grid as a relation row states it: none for labels or coarse ticks."""
+    if isinstance(run, Grid) and run.exact:
+        return (*run.canonical()[1:], run.count)
+    floats = isinstance(run, Grid) and isinstance(run.step_num, float | np.floating)
+    return run if floats else None
 
 
 def _alike(columns) -> tuple[np.ndarray, np.ndarray]:
@@ -832,7 +848,7 @@ def _kept_samples(row: Mapping, names, axis: str, cuts) -> _Kept:
     ends = {x: tuple(np.sort(y._get_index_values(edges))) for x, y in held.items()}
     ends = {x: y for x, y in (bounds | ends).items() if sure or x in stands}
     stated = [x for x in held if isinstance(row.get(f"_{x}_grid"), tuple | Grid)]
-    grids = {x: _grid_terms(held[x][kept.start : stop]) for x in stated}
+    grids = {x: _grid_terms(held[x][kept.start : stop]._grid) for x in stated}
     whole = sure and len(kept) == size
     return _Kept(ends, grids, sure, whole, trimmed, False, False)
 
@@ -4026,11 +4042,21 @@ def build_concat_plan(
         {"output_id": codes, "_patch_row": sorted_df["_patch_row"].to_numpy()}
     )
     if has_envelope:
-        for col in (min_name, max_name, step_name, unit_col):
+        origin = f"_{name}_source_envelope"  # see `build_chunk_plan`
+        for col in (min_name, max_name, step_name, unit_col, origin):
             if col in sorted_df.columns:
                 members[col] = sorted_df[col].to_numpy()
     modified = sorted_df["_modified"] if "_modified" in sorted_df.columns else False
     members["_modified"] = np.asarray(modified, dtype=bool)
+    grids = sorted_df.get(grid_col := f"_{name}_grid", pd.Series(dtype=object))
+    rounded = grids.map(lambda x: isinstance(x, tuple) and x[1] > 1)
+    if rounded.any() and sorted_df[min_name].dtype.kind in "mM":
+        # patches in turn on one fractional grid are one segment of it, which
+        # steps rounded to whole ticks can't tell
+        outputs = _carry_grids(outputs, members, sorted_df, name)
+        steps = by_output[step_name].first().where(outputs[grid_col].notna())
+        whole = ~rounded.groupby(codes).any()
+        outputs[step_name] = outputs[step_name].where(whole, steps)
     return ChunkPlan(outputs, members, name, value, params)
 
 
@@ -4517,7 +4543,7 @@ def grid_fits(grid, low, high, dtype=None) -> bool:
     if isinstance(grid, Grid):
         return sorted(grid.labels([0, grid.count - 1], dtype)) == [low, high]
     whole = isinstance(low, int) or _value_family(low) not in ("number", "text")
-    if not isinstance(grid, tuple) or not whole:
+    if not isinstance(grid, tuple) or not whole or pd.isnull(low):
         return False
     num, den, phase, count = grid
     start, end = (int(to_int(x)) for x in ((high, low) if num < 0 else (low, high)))
@@ -4677,7 +4703,7 @@ def _carry_grids(outputs, members, sources, name):
     over the output would cut on a drifting lattice. A grid's labels are
     ``(ideal + k * num) // den`` ticks; members on one lattice share num,
     den and ideal origin modulo num. A grid counts only where the row
-    states where it starts and its members hold every sample.
+    states where it starts and its members hold every sample once.
     """
     col, (low, high, _) = f"_{name}_grid", _dim_columns(outputs, name)
     if sources[low].dtype.kind == "f" and col in sources:
@@ -4686,34 +4712,49 @@ def _carry_grids(outputs, members, sources, name):
     fitted = fitted.notna().to_numpy()
     if col not in sources or fitted.all():
         return outputs
-    lattice = {}  # source -> (num, den, ideal % |num|, ideal)
+    origin = f"_{name}_source_envelope"
+
+    def places(rows, key=low):
+        """Each row's source, and what it says of its segment, if members do."""
+        cells = rows[origin] if origin in members else repeat(None)
+        starts = (x.get(key) if isinstance(x, dict) else None for x in cells)
+        return zip(rows["_patch_row"], starts)
+
+    lattice = {}  # place -> (num, den, ideal % |num|, ideal)
     ticks = sources[low].dtype.kind in "mM"
     starts = zip(*(x.tolist() for x in _sample_lattices(sources, name)[:4]))
-    for pid, grid, start in zip(sources["_patch_row"], sources[col], starts):
+    # the segment's grid, else the source's, as `_sample_lattices` takes them
+    grids = (own or x for x, (_, own) in zip(sources[col], places(sources, col)))
+    for pid, grid, start in zip(places(sources), grids, starts):
         base, known, _, phase = start
         if ticks and known and isinstance(grid, tuple):
             num, den, *_ = grid
             ideal = base * den + phase
             lattice[pid] = (num, den, ideal % abs(num), ideal)
     first, kinds, held = {}, {}, {}
-    rows = zip(*(members[x] for x in ("output_id", "_patch_row", low, high)))
-    for out, pid, lo, hi in rows:
-        first.setdefault(out, pid)
-        kinds.setdefault(out, set()).add(lattice.get(pid, (None,))[:3])
-        if pid in lattice:
-            k0, k1 = _lattice_span(lattice[pid], to_int(lo), to_int(hi))
-            held[out] = held.get(out, 0) + k1 - k0 + 1
+    rows = zip(members["output_id"], places(members), members[low], members[high])
+    for (out, pid, lo, hi), full in zip(rows, members[low].notna()):
+        grid = lattice.get(pid) if full else None  # an emptied row has no samples
+        first.setdefault(out, grid)
+        kinds.setdefault(out, set()).add(grid and grid[:3])
+        if grid:
+            k0, k1 = _lattice_span(grid, to_int(lo), to_int(hi))
+            held.setdefault(out, []).append((lo, hi, k1 - k0 + 1))
     grids = []
     for out, lo, hi in zip(outputs["output_id"], outputs[low], outputs[high]):
-        if len(kinds.get(out, ())) != 1 or first[out] not in lattice:
+        if len(kinds.get(out, ())) != 1 or not first[out]:
             grids.append(None)
             continue
-        num, den, _, ideal = lattice[first[out]]
-        k0, k1 = _lattice_span(lattice[first[out]], to_int(lo), to_int(hi))
+        num, den, _, ideal = first[out]
+        k0, k1 = _lattice_span(first[out], to_int(lo), to_int(hi))
         # slicing keeps a reduced grid reduced: num and den set what divides phase
         grid = (num, den, (ideal + k0 * num) % den, k1 - k0 + 1)
-        # a fill the members do not hold is padded on whole ticks, off the grid
-        grids.append(grid if grid[-1] == held[out] else None)
+        # a fill the members do not hold is padded on whole ticks, off the grid,
+        # and joined patches which overlap hold some samples twice
+        parts = sorted(held[out])
+        whole = grid[-1] == sum(x[2] for x in parts)
+        whole &= all(x[1] < y[0] for x, y in pairwise(parts))
+        grids.append(grid if whole else None)
     if fitted.any():  # a stretch's grid states its own (see `_describe_pieces`)
         grids = [x if not y else z for x, y, z in zip(grids, fitted, outputs[col])]
     return outputs.assign(**{col: grids})
@@ -4985,6 +5026,8 @@ def _pieces_plan(df, positions, bounds: Mapping, modified) -> ChunkPlan:
             "_modified": np.asarray(modified, dtype=bool),
         }
     )
-    if (unit := f"_{name}_units") in df:  # the unit trims are in, as in chunk's
-        members[unit] = df[unit].to_numpy()[positions]
+    # the unit trims are in, and where samples count from, as in chunk's
+    for col in (f"_{name}_units", f"_{name}_source_envelope"):
+        if col in df:
+            members[col] = df[col].to_numpy()[positions]
     return ChunkPlan(outputs, members, name, None, {}, tuple(trims))

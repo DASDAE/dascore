@@ -703,6 +703,26 @@ def _with_exact_grids(outputs, members, sources, plan_dim: str):
     return outputs, settled
 
 
+def _with_segment_grids(members: pd.DataFrame, name: str) -> pd.DataFrame:
+    """
+    State the part each member holds of the grid of its segment.
+
+    A source of several segments states no grid. A member cut from one says
+    where the segment starts, and on which grid.
+    """
+    if (stated := members[grid := f"_{name}_grid"]).notna().all():
+        return members
+    held = members[f"_{name}_source_envelope"]
+    held = [x.get(grid) if isinstance(x, dict) else None for x in held]
+    alone = np.arange(len(members))  # each a source, and the output of it
+    # a stretch relabels the output, not what the member loads
+    rows = members.drop(columns=f"_{name}_stretch", errors="ignore")
+    rows = rows.assign(_patch_row=alone, output_id=alone)
+    rows[grid] = pd.Series(held, index=rows.index, dtype=object)
+    own = _carry_grids(rows, rows, rows, name)[grid]
+    return members.assign(**{grid: stated.where(stated.notna(), own)})
+
+
 def _cell_key(value):
     """A cell as a cache key: a float by its bits, so -0.0 is not 0.0."""
     return value.hex() if isinstance(value, float) else (type(value), value)
@@ -861,7 +881,8 @@ class PlanResolver(PatchResolver):
     replaced by the member's trim range; loading goes through ``loader``
     (live registry, files, and nested plan rows), applies the parent
     view's residual selections, then trims/merges via the assembly
-    engine ("chunk" mode) or concatenates in order ("concat" mode).
+    engine ("chunk" mode, and "select" for windows, which keep their
+    patch's gaps) or concatenates in order ("concat" mode).
     """
 
     def __init__(
@@ -1346,7 +1367,7 @@ class PlanResolver(PatchResolver):
         derives that select), and one which fills or restates attrs.
         """
         fills = self.merge_kwargs.get("fill_value") is not None
-        if self.mode != "chunk" or self.stamped or fills:
+        if self.mode not in ("chunk", "select") or self.stamped or fills:
             return None
         records = self._member_records
         rows = [records[x] for x in self._members_by_output[output]]
@@ -1715,6 +1736,8 @@ def derived_catalog(
         held = member_rows[origin]
         fallback = member_rows["_patch_row"].map(stated)
         member_rows[origin] = held.where(held.notna(), fallback)
+    if origin in trim_cols and f"_{name}_grid" in member_rows:
+        member_rows = _with_segment_grids(member_rows, name)
     # the member's trimmed range replaces the source envelope for loading
     member_rows = member_rows.drop(columns=["_patch_row"])
     loader = CompositeResolver()
@@ -1872,7 +1895,8 @@ def _with_parent_runs(
 def _segment_runs(coord, members, runs, index_rows, name: str):
     """A concatenated coordinate's runs: each member's, or the member as one."""
     kind, absolute = coord.value_kind, not coord.is_relative
-    if f"{name}_step" not in members:  # a dimension the concatenation made
+    # a dimension the concatenation made, or one segment on whole ticks
+    if f"{name}_step" not in members or coord.step_int:
         return coord
     records = []
     for row in members.to_dict("records"):
@@ -1930,6 +1954,7 @@ def cut_before_plans(catalog: PatchCatalog, dim: str) -> set:
 
     Such an output states a coordinate with no step as that selection left
     it stated, unless a chunk along ``dim``, which reads its labels, followed.
+    Windows of ``select`` along ``dim`` are such a cut, as they keep gaps.
     """
     dims = catalog.backend.coord_dims_map()
 
@@ -1937,8 +1962,8 @@ def cut_before_plans(catalog: PatchCatalog, dim: str) -> set:
         return getattr(resolver, "plan_entries", dict)()
 
     def cut(plan):
-        if plan.mode == "chunk" and plan.dim == dim:
-            return False
+        if plan.dim == dim and plan.mode in ("chunk", "select"):
+            return plan.mode == "select"
         names = {x for coords, _, _ in plan.parent_residuals for x in coords}
         if any(dim in dims.get(x, x).split(",") for x in names):
             return True

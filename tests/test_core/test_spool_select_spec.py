@@ -2054,6 +2054,19 @@ class TestEmptiedMembers:
         spool = dc.spool([patch]).select(time=(1.2, 1.4), relative=relative)
         assert PLANS["chunk"](spool) == []
 
+    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    def test_emptied_between_nanoseconds(self, verb):
+        """A window left empty is dropped at 300 Hz too, whose step is rounded."""
+        time = dc.get_coord(start=np.datetime64("2020-01-01"), step=(1, 300), shape=24)
+        coords = {"time": time, "rider": ("time", np.arange(24.0))}
+        spool = dc.spool([dc.Patch(np.arange(24), coords=coords, dims=("time",))])
+        windows = time.values[[[8, 11], [12, 14]]]
+        view = getattr(spool, verb)(time=None).cut(time=windows)
+        view = view.select(time=(3, 14), samples=True)
+        assert [x.data.tolist() for x in view] == [[11], []]
+        for got in (view.select(rider=(0, 20)), view.load_coords()):
+            assert [x.data.tolist() for x in got] == [[11]]
+
     @pytest.mark.wasm_skip
     @pytest.mark.parametrize("on_disk", [False, True])
     @pytest.mark.parametrize("stepped", [True, False])
