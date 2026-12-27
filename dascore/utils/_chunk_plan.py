@@ -1014,13 +1014,15 @@ def unknown_riders(df: pd.DataFrame, name: str) -> np.ndarray:
     return (out & df[f"{name}_min"].isna() & df[f"{name}_max"].isna()).to_numpy()
 
 
-def _kind_parts(df: pd.DataFrame) -> list[pd.DataFrame]:
+def _kind_parts(df: pd.DataFrame, name="", group=()) -> list[pd.DataFrame]:
     """
     Split rows stating a coordinate in different kinds, each in its own dtype.
 
     A frame holds such a coordinate's envelope, durations beside numbers
     say, as objects, which arithmetic over the whole column refuses or
     misreads. Empty where no coordinate is held as objects of several kinds.
+    Planned along ``name``, a row not stating the coordinate goes with its
+    group's one kind (see `_group_codes`).
     """
     names = get_dim_names_from_columns(df)
     groups = ([f"{x}_{end}" for end in ("min", "max", "step")] for x in names)
@@ -1038,6 +1040,12 @@ def _kind_parts(df: pd.DataFrame) -> list[pd.DataFrame]:
     # a row's kind is that of the first value its envelope states
     families = [df[x].map(_value_family).to_numpy() for x in groups]
     kinds = [x[np.arange(len(x)), (x != "").argmax(axis=1)] for x in families]
+    if name:
+        base = _group_codes(df, name, group).to_numpy()
+        for num, kind in enumerate(kinds):
+            stated = pd.Series(kind).where(kind != "").groupby(base)
+            fills = (kind == "") & (stated.transform("nunique") == 1)
+            kinds[num] = np.where(fills, stated.transform("first"), kind)
     codes, firsts = _alike(kinds)
     parts = []
     for code, first in enumerate(firsts):
@@ -1249,7 +1257,7 @@ def _dim_def_key_columns(df: pd.DataFrame, name: str) -> list[str]:
     return [f"_{x}_def_key" for x in sorted(dim_names)]
 
 
-def _sampling_group(step: pd.Series, tolerance: float) -> pd.Series:
+def _sampling_group(step: pd.Series, tolerance: float, base=None) -> pd.Series:
     """
     Label rows whose steps are within relative tolerance (spec 2.3).
 
@@ -1257,28 +1265,26 @@ def _sampling_group(step: pd.Series, tolerance: float) -> pd.Series:
     stable group anchor: a group opens at its smallest magnitude and
     admits members up to ``anchor * (1 + tolerance)``, so a chain of
     individually-close steps can never drift a group's endpoints past
-    the tolerance. Unknown (NaN) steps share one group.
+    the tolerance. Unknown (NaN) steps share one group. Rows of another
+    ``base`` code, if codes are given, are labelled apart.
     """
     col = to_float(step.values)
-    sign = np.sign(col)
-    mag = np.abs(col)
-    # orientation-major, magnitude-minor; NaNs sort to the end of both keys
-    order = np.lexsort((mag, sign))
-    sorted_sign, sorted_mag = sign[order], mag[order]
-    labels = np.zeros(len(col), dtype=np.int64)
-    label, i, n = 0, 0, len(col)
-    while i < n:
-        if np.isnan(sorted_mag[i]):
-            # NaN keys sort last, so everything from here on is unknown
-            j = n
-        else:
-            block_end = np.searchsorted(sorted_sign, sorted_sign[i], side="right")
-            bound = sorted_mag[i] * (1 + tolerance)
-            j = np.searchsorted(sorted_mag[:block_end], bound, side="right")
-            j = max(j, i + 1)
-        labels[order[i:j]] = label
-        label += 1
-        i = j
+    sign, mag = np.nan_to_num(np.sign(col), nan=2), np.abs(col)
+    base = np.zeros(len(col), np.int64) if base is None else base.to_numpy()
+    # base- then orientation-major, magnitude-minor; unknown steps come last
+    order = np.lexsort((mag, sign, base))
+    mag, limit = mag[order], 1 + tolerance
+    opens = np.diff(base[order], prepend=-1) != 0
+    opens |= np.diff(sign[order], prepend=0) != 0
+    starts = np.flatnonzero(opens)
+    ends = np.r_[starts, len(col)][1:]
+    splits = mag[ends - 1] > mag[starts] * limit  # few: the rest are one group
+    for i, end in zip(starts[splits], ends[splits]):
+        while i < end:
+            opens[i] = True
+            i += max(np.searchsorted(mag[i:end], mag[i] * limit, side="right"), 1)
+    labels = np.empty(len(col), dtype=np.int64)
+    labels[order] = np.cumsum(opens) - 1
     return pd.Series(labels, index=step.index)
 
 
@@ -1318,19 +1324,20 @@ def _published(steps: np.ndarray, adopted: np.ndarray) -> np.ndarray:
     return np.where(adopted, unknown, steps)
 
 
-def _normalize_chunk_units(df: pd.DataFrame, name: str) -> pd.DataFrame:
+def _normalize_chunk_units(df: pd.DataFrame, name: str, group=()) -> pd.DataFrame:
     """
     Re-express the chunk dim's envelopes in one unit per dimensionality.
 
     Envelope columns are stored in each coordinate's original units, so
     compatible spellings (metres beside feet) are not directly
-    comparable. Rows sharing a dimensionality convert to the unit of
-    their first row — ordered by (envelope min in base units, patch row),
-    the same deterministic order partitions present in — so continuity
-    and instruction math stay valid and the plan speaks one unit per
-    partition. The rewritten ``_{name}_units`` column tells assembly
-    (and quantity-valued sizes) which unit that is. Unitless rows are
-    untouched and never grouped with unitful ones.
+    comparable. Rows of one group (see `_group_codes`) sharing a
+    dimensionality convert to the unit of their first row — ordered by
+    (envelope min in base units, patch row), the same deterministic order
+    partitions present in — so continuity and instruction math stay valid
+    and the plan speaks one unit per partition. The rewritten
+    ``_{name}_units`` column tells assembly (and quantity-valued sizes)
+    which unit that is. Unitless rows are untouched and never grouped with
+    unitful ones.
 
     Steps convert as deltas (an affine unit's offset must not shift a
     difference), which the min+step round trip provides.
@@ -1356,6 +1363,7 @@ def _normalize_chunk_units(df: pd.DataFrame, name: str) -> pd.DataFrame:
         assert quantity is not None
         buckets.setdefault(str(quantity.to_base_units().units), []).append(unit)
     min_name, max_name, step_name = f"{name}_min", f"{name}_max", f"{name}_step"
+    codes = _group_codes(df.drop(columns=unit_col), name, group)
     df = df.copy()
     for base, spellings in buckets.items():
         if len(spellings) < 2:
@@ -1370,11 +1378,12 @@ def _normalize_chunk_units(df: pd.DataFrame, name: str) -> pd.DataFrame:
         order = pd.DataFrame({"_min": base_min, "_pid": sub["_patch_row"]}).sort_values(
             ["_min", "_pid"], kind="stable"
         )
-        target = str(df.at[order.index[0], unit_col])
-        for unit in spellings:
+        targets = sub.loc[order.index, unit_col].groupby(codes).transform("first")
+        targets = targets.reindex(sub.index)
+        for unit, target in set(zip(sub[unit_col], targets, strict=True)):
             if unit == target:
                 continue
-            idx = sub.index[sub[unit_col] == unit]
+            idx = sub.index[(sub[unit_col] == unit) & (targets == target)]
             mins = df.loc[idx, min_name].to_numpy(dtype=float)
             maxs = df.loc[idx, max_name].to_numpy(dtype=float)
             new_min = convert_units(mins, to_units=target, from_units=unit)
@@ -1411,7 +1420,7 @@ def _normalize_chunk_units(df: pd.DataFrame, name: str) -> pd.DataFrame:
                 df.loc[idx, f"_{name}_coord_dtype"] = "float64"
             if (col := f"_{name}_grid") in df.columns:  # it counts the old unit
                 _set_cells(df, col, idx, [None] * len(idx))
-        df.loc[rows, unit_col] = target
+        df.loc[rows, unit_col] = targets
     return df
 
 
@@ -1444,6 +1453,7 @@ def _names_dim(dims: pd.Series, name: str) -> np.ndarray:
 def _prepare_relation(
     df: pd.DataFrame,
     name: str,
+    group: Sequence[str],
     on_missing_dim: str,
     dim_label: str = "chunk dimension",
     operation: str = "chunking",
@@ -1465,7 +1475,7 @@ def _prepare_relation(
     _validate_on_missing_dim(on_missing_dim)
     min_name, max_name = f"{name}_min", f"{name}_max"
     df = _ensure_patch_row(df)
-    df = _normalize_chunk_units(df, name)
+    df = _normalize_chunk_units(df, name, group)
     null_rows = pd.isnull(df[min_name]) | pd.isnull(df[max_name])
     if "dims" in df.columns:
         not_a_dim = pd.Series(~_structural(df, name), index=df.index)
@@ -1521,6 +1531,23 @@ def _cell_columns(df, name) -> list[str]:
     return list(dict.fromkeys(cols))
 
 
+def _group_codes(df, name, group_attrs) -> pd.Series:
+    """
+    Number the groups of rows alike in kind and structure (spec 2.1, 2.2).
+
+    A group plans as it would alone, whatever other rows the relation holds.
+    """
+    keys = [_kind_codes(df, [x for x in group_attrs if x in df.columns])]
+    for col in _cell_columns(df, name):
+        key = df[col]
+        if col.endswith("_def_key"):
+            # it parts the rows it is a dimension of; elsewhere the name is a
+            # non-dimensional coordinate, which `conflict` polices
+            key = key.where(_structural(df, col[1 : -len("_def_key")]))
+        keys.append(key)
+    return df.groupby(keys, dropna=False, sort=False).ngroup()
+
+
 def _cell_labels(df, name, group_attrs, sampling_tolerance) -> pd.Series:
     """
     Label the cells a partition's continuity runs live inside (spec 2).
@@ -1532,10 +1559,8 @@ def _cell_labels(df, name, group_attrs, sampling_tolerance) -> pd.Series:
     can never bridge (or fabricate) a gap.
     """
     start, stop, step = get_interval_columns(df, name)
-    kind = _kind_codes(df, [x for x in group_attrs if x in df.columns])
-    keys = [kind, *(df[x] for x in _cell_columns(df, name))]
-    base = df.groupby(keys, dropna=False, sort=False).ngroup()
-    samp = _sampling_group(step, sampling_tolerance)
+    base = _group_codes(df, name, group_attrs)
+    samp = _sampling_group(step, sampling_tolerance, base)
     # A lone sample states no step but fits any; one in a gap of its
     # cell's only sampling joins it, so the gap it sits in is seen. One
     # inside a stated envelope stays apart, where no overlap trims it.
@@ -2903,7 +2928,9 @@ def _report_preamble(df, name, group, on_missing_dim):
     """
     group_attrs = _resolve_group_attrs(group, set(df.columns))
     names = _report_dim_columns(df, name, group_attrs)
-    df = _prepare_relation(df, name, on_missing_dim, "dimension", "gap reporting")
+    df = _prepare_relation(
+        df, name, group_attrs, on_missing_dim, "dimension", "gap reporting"
+    )
     low = df[names[0]]
     if low.dtype.kind == "O" and any(isinstance(x, str) for x in low):
         msg = (
@@ -2968,7 +2995,8 @@ def _cell_gaps(df: pd.DataFrame, name: str, group_attrs, tolerance, max_shift):
     """
     min_name, max_name, step_name = _dim_columns(df, name)
     carried = _gap_carried_columns(df, name, group_attrs)
-    parts = [_normalize_chunk_units(x, name) for x in _kind_parts(df)] or [df]
+    parts = _kind_parts(df, name, group_attrs)
+    parts = [_normalize_chunk_units(x, name, group_attrs) for x in parts] or [df]
     cells = (y for x in parts for y in _ordered_cells(x, name, group_attrs, carried))
     for group_id, sub in enumerate(cells):
         tol = _cell_tolerance(tolerance, sub, name)
@@ -3218,6 +3246,7 @@ def build_chunk_plan(
     empty_members = pd.DataFrame(
         columns=["output_id", "_patch_row", min_name, max_name, "_modified"]
     )
+    group_attrs = _resolve_group_attrs(group, set(df.columns))
     params = dict(
         overlap=overlap,
         keep_partial=keep_partial,
@@ -3226,15 +3255,15 @@ def build_chunk_plan(
         fill_value=fill_value,
         conflict=conflict,
         on_missing_dim=on_missing_dim,
-        group=_resolve_group_attrs(group, set(df.columns)),
+        group=group_attrs,
         sampling_group_tolerance=dc.get_config().sampling_group_tolerance,
     )
     if not df.empty:
-        df = _prepare_relation(df, name, on_missing_dim)
+        df = _prepare_relation(df, name, group_attrs, on_missing_dim)
     if df.empty:
         outputs = pd.DataFrame(columns=[min_name, max_name, "output_id"])
         return ChunkPlan(outputs, empty_members, name, value, params)
-    if len(parts := _kind_parts(df)) > 1:
+    if len(parts := _kind_parts(df, name, group_attrs)) > 1:
         # each kind plans alone, as a spool of that kind would; one too short
         # for any output is skipped, as a stretch is, unless every kind is
         plans, short = [], []
@@ -3831,7 +3860,7 @@ def build_concat_plan(
         # one spelling per dimensionality, as a chunk plan: metres and
         # centimetres plan together and members convert on loading; only
         # numbers are stored per spelling, so only they convert
-        df = _normalize_numeric_units(df, name)
+        df = _normalize_numeric_units(df, name, names)
     # The concatenated dimension's spelling partitions too: values with no
     # units cannot join values with units (they would be mixed), and a
     # datetime cannot join a number sharing its name and unit. A row with
@@ -4031,7 +4060,7 @@ def build_concat_plan(
     return ChunkPlan(outputs, members, name, value, params)
 
 
-def _normalize_numeric_units(df: pd.DataFrame, name: str) -> pd.DataFrame:
+def _normalize_numeric_units(df: pd.DataFrame, name: str, group=()) -> pd.DataFrame:
     """
     `_normalize_chunk_units` for the numeric rows of an envelope of mixed kinds.
 
@@ -4053,7 +4082,7 @@ def _normalize_numeric_units(df: pd.DataFrame, name: str) -> pd.DataFrame:
     for col in (min_name, max_name, step_name):
         if col in part:
             part[col] = _coerce(part[col], "number")
-    part = _normalize_chunk_units(part, name)
+    part = _normalize_chunk_units(part, name, group)
     if numeric.all():
         return df.assign(**{c: part[c] for c in cols})
     out = df.copy()

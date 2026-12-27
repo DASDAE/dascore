@@ -17,7 +17,13 @@ import pytest
 import dascore as dc
 from dascore.config import config_context
 from dascore.core.coords import get_coord
-from dascore.exceptions import ChunkError, CoordError, ParameterError, UnitError
+from dascore.exceptions import (
+    ChunkError,
+    CoordError,
+    CoordMergeError,
+    ParameterError,
+    UnitError,
+)
 from dascore.units import get_quantity
 from dascore.units import s as seconds
 from dascore.utils._chunk_plan import build_chunk_plan, stretch_coordinate
@@ -990,6 +996,85 @@ class TestSteplessDirection:
         assert np.array_equal(joined.data, _joined(*patches))
         assert spool.get_gaps("time", tolerance=1 * seconds).empty
         assert len(spool.get_coverage("time", tolerance=1 * seconds)) == 1
+
+
+def _along(first, step=1.0, count=10, tag="a", units=None, **riders):
+    """A patch along distance, with coordinates riding it."""
+    distance = get_coord(start=first, step=step, shape=(count,), units=units)
+    coords = {x: ("distance", y) for x, y in riders.items()} | {"distance": distance}
+    data = np.arange(count, dtype=np.float64)
+    return dc.Patch(data=data, coords=coords, dims=("distance",), attrs={"tag": tag})
+
+
+NUMBERS = np.arange(10.0)
+TEXT = np.array(list("abcdefghij"))
+DEEP = dc.Patch(
+    data=np.zeros((4, 10)),
+    coords={"depth": np.arange(4), "distance": NUMBERS},
+    dims=("depth", "distance"),
+)
+# the patches of one group, and others which changed how they join
+OTHER_GROUPS = {
+    # 1.0 and 1.04 lie within 5 %, 1.1 does not; nor do 0.98 and 1.04
+    "step": (
+        [_along(0.0), _along(10.0, 1.04), _along(20.4, 1.1)],
+        [_along(0.0, 0.98, tag="b")],
+    ),
+    "direction": (
+        [_along(0.0), _along(10.0)],
+        [_along(x, -2.0, tag="b") for x in (30.0, 60.0, 90.0)],
+    ),
+    "dimension": (
+        [_along(0.0, depth=NUMBERS), _along(10.0, depth=NUMBERS + 10)],
+        [DEEP],
+    ),
+    "kind": (
+        [_along(0.0, aux=NUMBERS), _along(20.0), _along(40.0, aux=NUMBERS)],
+        [_along(0.0, aux=TEXT, tag="b")],
+    ),
+    "units": (
+        [_along(1.0, units="km"), _along(11.0, units="km")],
+        [_along(0.0, units="m", tag="b")],
+    ),
+}
+
+
+class TestOtherGroups:
+    """A group chunks as it does alone, whatever other patches the spool holds."""
+
+    @pytest.mark.parametrize("case", OTHER_GROUPS)
+    @pytest.mark.parametrize("size", [None, 4])
+    def test_as_alone(self, case, size):
+        """The group's outputs, their labels and their order are its own."""
+        group, others = OTHER_GROUPS[case]
+        alone = dc.spool(group).chunk(distance=size)
+        beside = dc.spool([*others, *group]).chunk(distance=size)
+        assert [x for x in beside if x.attrs.tag == "a"] == list(alone)
+
+    def test_concatenated_units(self):
+        """Concatenating keeps the group's own unit too."""
+        group, others = OTHER_GROUPS["units"]
+        (alone,) = dc.spool(group).concatenate(distance=None)
+        *_, beside = dc.spool([*others, *group]).concatenate(distance=None)
+        assert beside == alone
+
+    @pytest.mark.parametrize("case", OTHER_GROUPS)
+    def test_reports(self, case):
+        """Gaps and coverage are reported as chunk joins."""
+        group, others = OTHER_GROUPS[case]
+        for method in ("get_gaps", "get_coverage"):
+            alone = getattr(dc.spool(group), method)("distance")
+            beside = getattr(dc.spool([*others, *group]), method)("distance")
+            beside = beside[beside["tag"] == "a"].reset_index(drop=True)
+            shared = [x for x in alone if x != "group_id"]
+            pd.testing.assert_frame_equal(beside[shared], alone[shared])
+
+    def test_conflict_is_refused(self):
+        """A coordinate only some of the group's patches hold is a conflict."""
+        group = [_along(0.0, aux=NUMBERS), _along(10.0)]
+        spool = dc.spool([*group, _along(0.0, aux=TEXT, tag="b")])
+        with pytest.raises(CoordMergeError, match="aux"):
+            spool.chunk(distance=None)
 
 
 class TestPlanRecords:
