@@ -142,6 +142,15 @@ class TestInterpolate:
         out = holed_patch.interpolate(time=np.array([70.0, 80.0]))
         assert np.allclose(out.data, [[11 / 41, 21 / 41]])
 
+    @pytest.mark.parametrize("dtype", ("int64", "float64", "m8[ns]"))
+    def test_one_label(self, dtype):
+        """One value is one new label, not a number of labels."""
+        labels = (np.arange(20) * 10).astype(dtype)
+        patch = dc.Patch(np.arange(20.0), {"x": labels}, ("x",))
+        out = patch.interpolate(x=np.array(15).astype(dtype)[()])
+        assert out.data.tolist() == [1.5]
+        assert out.get_array("x") == np.array([15]).astype(dtype)
+
     def test_times_kept_to_the_nanosecond(self):
         """Samples come back at their own labels at 1 MHz. See #1855."""
         noise = np.random.default_rng(0).normal(size=10_000)

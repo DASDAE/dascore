@@ -294,6 +294,8 @@ class Interpolate(PatchProcessor):
         coord = cm.coord_map[dim]
         if samples is None:
             samples = coord.snap().values
+        elif np.ndim(samples) == 0:  # one label, which get_coord takes for a length
+            samples = np.atleast_1d(samples)
         # interp1d does not support datetime64.
         coord_num = to_int(cm.get_array(dim))
         samples_num = to_int(samples)
@@ -301,7 +303,7 @@ class Interpolate(PatchProcessor):
             # Text or objects: let scipy refuse them, as it did unplanned.
             _interp(coord_num, coord_num, samples_num, 0, self.kind)
         if dtype_time_like(coord.dtype) and np.asarray(samples).dtype.kind in "iuf":
-            samples = get_compatible_values(np.atleast_1d(samples), coord.dtype)
+            samples = get_compatible_values(np.asarray(samples), coord.dtype)
             if np.isnat(samples).any():
                 msg = f"Cannot interpolate {dim!r} at NaN or infinity."
                 raise ParameterError(msg)
