@@ -318,6 +318,35 @@ class TestToDateTime64:
         assert np.all(out == expected)
 
 
+class TestDatetimePairs:
+    """Rows of times, as the windows of a selection are given."""
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            [[0, 10], [20, 30]],
+            [[0.5, np.nan], [np.inf, 1]],
+            [[0, 10]],
+            [["1970-01-01", "1970-01-02"]],
+            [[[1, 2], [3, 4]]],
+        ],
+    )
+    @pytest.mark.parametrize("kind", [list, tuple, np.array])
+    def test_pairs(self, values, kind):
+        """Each value converts as it does alone."""
+        out = to_datetime64(kind(values))
+        flat = [to_datetime64(x) for x in np.ravel(values)]
+        assert out.shape == np.shape(values)
+        assert out.dtype == "datetime64[ns]"
+        assert np.array_equal(out.ravel(), flat, equal_nan=True)
+
+    @pytest.mark.parametrize("shape", [(0, 2), (2, 0), (0,)])
+    def test_no_pairs(self, shape):
+        """No values make no times."""
+        out = to_datetime64(np.empty(shape))
+        assert out.shape == shape and out.dtype == "datetime64[ns]"
+
+
 class TestToTimeDelta64:
     """Tests for creating timedeltas."""
 
@@ -462,6 +491,79 @@ class TestToTimeDelta64:
             to_timedelta64("a bad string")
         with pytest.raises(TimeError, match=msg):
             to_timedelta64("abadstring")
+
+    @pytest.mark.parametrize(
+        "text, nanoseconds",
+        [
+            ("2 s", 2 * 10**9),
+            ("-2 s", -2 * 10**9),
+            ("1.5 seconds", 1_500_000_000),
+            ("-0.1 second", -100_000_000),
+            ("1.5e3 s", 1500 * 10**9),
+            ("10 ms", 10**7),
+            ("0.29 s", 290_000_000),
+            ("10 us", 10**4),
+            ("7 ns", 7),
+            ("10 µs", 10**4),
+            ("5 min", 300 * 10**9),
+            ("2 d", 172_800 * 10**9),
+            ("10_000_000_000_000_001 nanoseconds", 10**16 + 1),
+            ("10000000000000001 ns", 10**16 + 1),
+            ("8640000.000000001 seconds", 8_640_000 * 10**9 + 1),
+            ("2 h", 7200 * 10**9),
+            ("0.5 days", 43_200 * 10**9),
+            ("1000000000000000001 nanoseconds", 10**18 + 1),
+        ],
+    )
+    def test_number_and_unit(self, text, nanoseconds):
+        """A number and a unit of time are read, in words or as a symbol."""
+        out = to_timedelta64(text)
+        assert out == np.timedelta64(nanoseconds, "ns")
+        assert out.dtype == "timedelta64[ns]"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            *("2s", "5", "x seconds", "x s", "2 bob", "50 Hz", "5 m", "5 3"),
+            *("nan seconds", "inf s"),
+            *("1,5 s", "2 s s", "1970-01-01 00:00:03", "3 00:00:03", "2 degC"),
+        ],
+    )
+    def test_not_a_duration(self, text):
+        """Other text raises an error which repeats it."""
+        with pytest.raises(TimeError, match=f"Could not convert {text}"):
+            to_timedelta64(text)
+
+    @pytest.mark.parametrize("unit", ["year", "month", "week", "day", "s", "ns"])
+    def test_decimal_count(self, unit):
+        """A decimal count of a unit is that of the whole one."""
+        assert to_timedelta64(f"3.0 {unit}") == to_timedelta64(f"3 {unit}")
+
+    def test_single_precision(self):
+        """Seconds in single precision convert as they do alone."""
+        values = np.array([[0, 60], [0.29, 4097]], dtype="float32")
+        for func in (to_timedelta64, to_datetime64):
+            wanted = [func(x) for x in values.ravel()]
+            for array in (values, values.ravel()):
+                assert func(array).ravel().tolist() == np.array(wanted).tolist()
+
+    @pytest.mark.parametrize(
+        "text", ["1000 years", "1e9 days", "1e99999999 s", "9" * 30 + " s"]
+    )
+    def test_long_duration(self, text):
+        """A duration past what nanoseconds hold says so."""
+        with pytest.raises(TimeOverflowError, match="outside the range"):
+            to_timedelta64(text)
+
+    @pytest.mark.parametrize("values", [[[0, 10], [20, 30]], [[0.5, np.nan]]])
+    def test_pairs(self, values):
+        """Pairs of numbers become pairs of durations."""
+        out = to_timedelta64(values)
+        flat = [to_timedelta64(x) for x in np.ravel(values)]
+        assert out.shape == np.shape(values)
+        assert np.array_equal(out.ravel(), flat, equal_nan=True)
+        assert to_timedelta64(np.empty((0, 2))).shape == (0, 2)
+        assert to_timedelta64(np.empty((2, 0))).shape == (2, 0)
 
     def test_nat(self):
         """Ensure we can initiate NaT."""

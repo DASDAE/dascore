@@ -237,6 +237,30 @@ class TestDataConversionValues:
         if units == "degC":
             assert np.allclose(out.data, [273.15, 293.15, 233.15])
 
+    @pytest.mark.parametrize(
+        ("units", "to_units", "factor"),
+        [("100 count", "count", 100), ("minute", "s", 60), ("1000 m", "0.5 m", 2000)],
+    )
+    @pytest.mark.parametrize("dtype", ["int16", "uint8", "int64", "float32"])
+    def test_whole_factor(self, units, to_units, factor, dtype):
+        """Whole numbers don't wrap around where the factor is one too."""
+        data = np.array([4, 40, 120], dtype=dtype)
+        patch = dc.Patch(data, {"x": data}, ("x",)).set_units(units, x=units)
+        converted = patch.convert_units(to_units, x=to_units)
+        simplified = patch.simplify_units()
+        base = 1000 if to_units == "0.5 m" else factor
+        for out, scale in ((converted, factor), (simplified, base)):
+            assert out.dtype == out.data.dtype == np.result_type(data * 1.0)
+            assert np.array_equal(out.data, [4 * scale, 40 * scale, 120 * scale])
+            assert np.array_equal(out.get_array("x"), out.data)
+
+    def test_simplify_base_units(self):
+        """Whole numbers in base units stay as they are."""
+        data = np.array([4, 40, 120], dtype="int16")
+        patch = dc.Patch(data, {"x": np.arange(3)}, ("x",)).set_units("count")
+        out = patch.simplify_units()
+        assert out.dtype == data.dtype and np.array_equal(out.data, data)
+
     def test_simplify_leaves_decibels(self, patch):
         """Data in dB stay as they are, and the coordinates are simplified."""
         out = patch.set_units("dB", distance="km").simplify_units()

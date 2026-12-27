@@ -82,6 +82,9 @@ class ArraySource:
         The file's modification time and size when the offsets were taken,
         which must still hold for them to be used. These and the offsets
         are excluded from equality: they locate an array, not identify it.
+    planned
+        Whether a plan of a spool (a chunk, a concatenation, a cut) made the
+        patch, which its file's name then does not name.
 
     Examples
     --------
@@ -117,6 +120,11 @@ class ArraySource:
     chunk_rows: int = field(default=0, compare=False)
     mtime_ns: int | None = field(default=None, compare=False)
     size_bytes: int | None = field(default=None, compare=False)
+    planned: bool = field(default=False, compare=False)
+
+    def __setstate__(self, state):
+        """Restore a pickle, also one from before `planned`."""
+        self.__init__(*state)
 
     @classmethod
     def full(

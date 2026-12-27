@@ -303,7 +303,8 @@ def _get_conversion_factors(from_mag, from_unit, to_mag, to_unit):
                 "to one with the same reference."
             )
             raise UnitError(msg)
-        return mult_mag1 * from_quant.magnitude, add_mag, 1 / to_quant.magnitude
+        # a float, as numpy keeps the dtype of whole numbers times an int
+        return 1.0 * mult_mag1 * from_quant.magnitude, add_mag, 1 / to_quant.magnitude
 
 
 def convert_units(

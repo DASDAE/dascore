@@ -89,7 +89,7 @@ An empty ID after a file move is intentional: retaining the path-derived value w
 
 # Merging files from the index
 
-When `chunk` merges whole files, it reads their arrays directly and rebuilds coordinates and scalar attributes from the index. Members needing trims, associated coordinates, or metadata the index cannot reproduce go through the patch reader instead. Index-built results keep patch identities but omit stored history. To keep stored history, load the members first, as in `dc.spool(list(spool)).chunk(time=None)`.
+When `chunk` joins files, it reads their arrays directly and rebuilds coordinates and scalar attributes from the index. Members cut by a selection, with associated coordinates, or with metadata the index cannot reproduce go through the patch reader instead. Index-built results keep patch identities but omit stored history. To keep stored history, load the members first, as in `dc.spool(list(spool)).chunk(time=None)`.
 
 # Filling bridged holes
 

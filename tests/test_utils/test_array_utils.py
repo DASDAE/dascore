@@ -447,11 +447,37 @@ class TestApplyUfunc:
         out = (rooted**power).convert_units("m")
         assert get_quantity(out.attrs.data_units) == get_quantity("m")
 
-    @pytest.mark.parametrize("func", (np.abs, np.arcsin, np.arctan))
+    @pytest.mark.parametrize("func", (np.abs, np.negative, np.floor))
     def test_other_unary_ufuncs_keep_units(self, random_patch, func):
         """A unary ufunc which is not a power leaves the units alone."""
         out = func(random_patch.set_units("0.25"))
         assert get_quantity(out.attrs.data_units) == get_quantity("0.25")
+
+    @pytest.mark.parametrize("func", (np.sign, np.log1p, np.exp, np.sin, np.arctanh))
+    def test_unitless_ufuncs(self, random_patch, func):
+        """A sign, a logarithm and the like have no units. See #1954."""
+        out = func(random_patch.set_units("m/s"))
+        assert out.attrs.data_units is None
+        assert np.array_equal(out.data, func(random_patch.data))
+
+    @pytest.mark.parametrize("units", ("m/s", None))
+    @pytest.mark.parametrize(
+        "func, expected",
+        (
+            (np.angle, "rad"),
+            (np.arctan, "rad"),
+            (np.radians, "rad"),
+            (lambda x: np.arctan2(x, 1), "rad"),
+            (np.degrees, "degree"),
+            (lambda x: np.angle(x, deg=True), "degree"),
+        ),
+    )
+    def test_functions_giving_angles(self, random_patch, units, func, expected):
+        """Angles have units whether or not the data do. See #1954."""
+        patch = -random_patch.set_units(units)
+        out = func(patch)
+        assert get_quantity(out.attrs.data_units) == get_quantity(expected)
+        assert np.allclose(out.data, func(patch.data))
 
     @pytest.mark.parametrize("unit", ("µϵ", "0.25"))
     def test_scaled_dimensionless_floor_and_mod(self, random_patch, unit):
@@ -517,6 +543,21 @@ class TestApplyUfunc:
         input_coord_keys = set(random_dft_patch.coords.coord_map.keys())
         assert out_coord_keys == input_coord_keys
         assert set(out.coords.coord_map) == set(random_dft_patch.coords.coord_map)
+
+    def test_coords_held_differently(self):
+        """Other coordinates which differ are named, and so is the way out."""
+        patch = dc.get_example_patch("random_das", shape=(4, 53))
+        first = patch.select(time=(0, 21), samples=True)
+        second = patch.select(time=(21, 42), samples=True)
+        spectra = [x.dft("time", real=True) for x in (first, second)]
+        with pytest.raises(PatchCoordinateError, match=r"'time'.*drop_coords"):
+            np.add(*spectra)
+        bare = spectra[1].drop_coords("time", "_time_unpadded")
+        out = np.add(spectra[0], bare).idft()
+        assert np.allclose(out.data, first.data + second.data)
+        # Dropping them, a step in the history, loses no note of the transform.
+        assert out.attrs.data_type == first.attrs.data_type
+        assert out.get_coord("time") == first.get_coord("time")
 
     @pytest.mark.parametrize(
         "op, other, expected_units, expected_data",

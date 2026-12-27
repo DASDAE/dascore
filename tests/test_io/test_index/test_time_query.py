@@ -160,6 +160,19 @@ class TestTimeQuery:
         with pytest.raises(TimeOverflowError):
             len(spool.select(time=(None, "3000-01-01")))
 
+    def test_unrepresentable_date_string_beside_durations(self):
+        """It raises too where other patches hold durations, or for an attribute."""
+        start = np.datetime64("2024-01-01", "ns")
+        offsets = np.arange(4) * np.timedelta64(1, "s")
+        patches = [
+            dc.Patch(np.arange(4), {"time": time}, ("time",), {"when": start})
+            for time in (start + offsets, offsets)
+        ]
+        spool = dc.spool(patches)
+        for query in ({"time": ("3000-01-01", None)}, {"when": "3000-01-01"}):
+            with pytest.raises(TimeOverflowError):
+                len(spool.select(**query))
+
 
 class TestNumbersOnTimes:
     """A bare number on a time coordinate reads as `Patch.select` reads it."""

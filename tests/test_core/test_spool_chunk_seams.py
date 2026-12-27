@@ -9,6 +9,7 @@ from __future__ import annotations
 import sqlite3
 import warnings
 from fractions import Fraction
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -17,7 +18,13 @@ import pytest
 import dascore as dc
 from dascore.config import config_context
 from dascore.core.coords import get_coord
-from dascore.exceptions import ChunkError, CoordError, ParameterError, UnitError
+from dascore.exceptions import (
+    ChunkError,
+    CoordError,
+    CoordMergeError,
+    ParameterError,
+    UnitError,
+)
 from dascore.units import get_quantity
 from dascore.units import s as seconds
 from dascore.utils._chunk_plan import build_chunk_plan, stretch_coordinate
@@ -340,6 +347,27 @@ class TestStretchGrid:
         shift = spool.chunk_plan(time=None).members["shift"]
         assert shift.max() == pytest.approx(0.1)
 
+    def test_moves_over_a_step_warn(self):
+        """One warning states the largest move, and rates can be kept apart."""
+        slower = get_coord(start=T0 + 1000 * STEP, step=1.01 * STEP, shape=(1000,))
+        spool = dc.spool([_at(0, 1000), _patch(slower)])
+        window = np.array([[T0, T0 + 3000 * STEP]])
+        for call in (
+            partial(spool.chunk, time=None),
+            partial(spool.chunk, time=0.1),
+            partial(spool.cut, time=window),
+        ):
+            with pytest.warns(UserWarning, match="labels by up to 4.97 steps") as got:
+                call()
+            assert len(got) == 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with dc.config_context(sampling_group_tolerance=0.001):
+                assert len(spool.chunk(time=None)) == 2
+            # files a little late each move no label by a step
+            late = dc.spool([_at(i * 1000 + 0.15 * i, 1000) for i in range(10)])
+            assert len(late.chunk(time=None)) == 1
+
     def test_roundest_stated_step(self):
         """Files stating 29.99999 Hz then 30 Hz give one output at 30 Hz."""
         first = get_coord(start=T0, step=1 / Fraction(2999999, 100000), shape=(300,))
@@ -613,6 +641,24 @@ class TestOverlap:
         values = [(x + np.arange(10)).astype(np.float32) for x in (1e6, 1e6 + 10.25)]
         spool = dc.spool([_patch(get_coord(data=x)) for x in values])
         assert len(spool.chunk(time=None)) == 1
+
+    @pytest.mark.parametrize(
+        ("start", "count", "sizes"), [(3, 4, [7]), (3.4, 3, [6, 1])]
+    )
+    @pytest.mark.parametrize(("step", "dtype"), [(0.35, "float64"), (3.3, "float32")])
+    def test_one_sample_past_the_overlap(self, step, dtype, start, count, sizes):
+        """The one sample an overlap leaves is kept, though its label rounds."""
+        values = [(x + np.arange(n)) * step for x, n in ((0, 6), (start, count))]
+        coords = [get_coord(data=x.astype(dtype)) for x in values]
+        out = dc.spool([_patch(x) for x in coords]).chunk(time=None)
+        assert _lengths(out) == sizes
+        assert out[-1].data[0, -1] == count - 1
+
+    def test_copies_of_rounded_labels(self):
+        """Copies are kept once where labels are too coarse for their step."""
+        labels = (1e6 + 0.3 * np.arange(6)).astype("float32")
+        spool = dc.spool([_patch(get_coord(data=labels)) for _ in range(2)])
+        assert _lengths(spool.chunk(time=None)) == [6]
 
 
 @pytest.fixture(scope="module")
@@ -948,6 +994,50 @@ class TestSteplessDirection:
         got = [(x - start).astype(np.int64).tolist() for x in self._arrays(merged)]
         assert got == [[0, 1, 3], [12, 9, 8, 7]]
 
+    @pytest.mark.parametrize("sign", [1, -1])
+    @pytest.mark.parametrize("size", [None, 2])
+    def test_lone_samples_in_order(self, make, sign, size):
+        """Samples stating no step go in the order of the grid they are on."""
+        patches = []
+        for gain, labels in enumerate(([1, 2], [3], [4])):
+            time = sign * np.array(labels, dtype=float)
+            patch = _patch(time).new(data=np.array([time, time]))
+            patches.append(patch.update_attrs(gain=gain))
+        spool = make(*patches).chunk(time=size, conflict="keep_first")
+        for patch in spool:
+            assert np.array_equal(patch.data[0], patch.get_array("time"))
+        gains = sorted(x.attrs.gain for x in spool)
+        assert gains == ([0] if size is None else [0, 1])
+        assert sorted(spool.get_contents()["gain"]) == gains
+
+    def test_riders_of_lone_samples(self, make):
+        """What rides falling single samples stays beside their data."""
+        patches = [
+            _patch(x).update_coords(number=("time", x))
+            for x in map(np.array, ([4.0, 3.0], [2.0], [1.0]))
+        ]
+        for patch in make(*patches).chunk(time=2, conflict="keep_first"):
+            time = patch.get_array("time")
+            assert np.array_equal(patch.get_array("number"), time)
+            assert time[0] > time[1]
+
+    @pytest.mark.parametrize(
+        "labels", [[[4, 3], [2]], [[4, 3], [2, 1]], [[4, 3], [2], [1]]]
+    )
+    @pytest.mark.parametrize("size", [None, 2])
+    def test_first_of_falling_patches(self, make, labels, size):
+        """The contents state what "keep_first" keeps, that of the top patch."""
+        patches = [
+            _patch(np.array(x, float)).update_coords(
+                depth=("distance", np.arange(2.0) + y)
+            )
+            for y, x in enumerate(labels)
+        ]
+        spool = make(*patches).chunk(time=size, conflict="keep_first")
+        depths = [x.get_coord("depth").min() for x in spool]
+        assert 0 in depths
+        assert spool.get_contents()["depth_min"].tolist() == depths
+
     def test_unordered_joins_as_before(self):
         """Labels in no order run neither way, so go with what they are beside."""
         spool = dc.spool([_patch(x) for x in (self.down, np.array([6.0, 2, 4]))])
@@ -990,6 +1080,74 @@ class TestSteplessDirection:
         assert np.array_equal(joined.data, _joined(*patches))
         assert spool.get_gaps("time", tolerance=1 * seconds).empty
         assert len(spool.get_coverage("time", tolerance=1 * seconds)) == 1
+
+
+def _along(first, step=1.0, count=10, tag="a", **riders):
+    """A patch along distance, with coordinates riding it."""
+    distance = get_coord(start=first, step=step, shape=(count,))
+    coords = {x: ("distance", y) for x, y in riders.items()} | {"distance": distance}
+    data = np.arange(count, dtype=np.float64)
+    return dc.Patch(data=data, coords=coords, dims=("distance",), attrs={"tag": tag})
+
+
+NUMBERS = np.arange(10.0)
+TEXT = np.array(list("abcdefghij"))
+DEEP = dc.Patch(
+    data=np.zeros((4, 10)),
+    coords={"depth": np.arange(4), "distance": NUMBERS},
+    dims=("depth", "distance"),
+)
+# the patches of one group, and others which changed how they join
+OTHER_GROUPS = {
+    # 1.0 and 1.04 lie within 5 %, 1.1 does not; nor do 0.98 and 1.04
+    "step": (
+        [_along(0.0), _along(10.0, 1.04), _along(20.4, 1.1)],
+        [_along(0.0, 0.98, tag="b")],
+    ),
+    "direction": (
+        [_along(0.0), _along(10.0)],
+        [_along(x, -2.0, tag="b") for x in (30.0, 60.0, 90.0)],
+    ),
+    "dimension": (
+        [_along(0.0, depth=NUMBERS), _along(10.0, depth=NUMBERS + 10)],
+        [DEEP],
+    ),
+    "kind": (
+        [_along(0.0, aux=NUMBERS), _along(20.0), _along(40.0, aux=NUMBERS)],
+        [_along(0.0, aux=TEXT, tag="b")],
+    ),
+}
+
+
+class TestOtherGroups:
+    """A group chunks as it does alone, whatever other patches the spool holds."""
+
+    @pytest.mark.parametrize("case", OTHER_GROUPS)
+    @pytest.mark.parametrize("size", [None, 4])
+    def test_as_alone(self, case, size):
+        """The group's outputs, their labels and their order are its own."""
+        group, others = OTHER_GROUPS[case]
+        alone = dc.spool(group).chunk(distance=size)
+        beside = dc.spool([*others, *group]).chunk(distance=size)
+        assert [x for x in beside if x.attrs.tag == "a"] == list(alone)
+
+    @pytest.mark.parametrize("case", OTHER_GROUPS)
+    def test_reports(self, case):
+        """Gaps and coverage are reported as chunk joins."""
+        group, others = OTHER_GROUPS[case]
+        for method in ("get_gaps", "get_coverage"):
+            alone = getattr(dc.spool(group), method)("distance")
+            beside = getattr(dc.spool([*others, *group]), method)("distance")
+            beside = beside[beside["tag"] == "a"].reset_index(drop=True)
+            shared = [x for x in alone if x != "group_id"]
+            pd.testing.assert_frame_equal(beside[shared], alone[shared])
+
+    def test_conflict_is_refused(self):
+        """A coordinate only some of the group's patches hold is a conflict."""
+        group = [_along(0.0, aux=NUMBERS), _along(10.0)]
+        spool = dc.spool([*group, _along(0.0, aux=TEXT, tag="b")])
+        with pytest.raises(CoordMergeError, match="aux"):
+            spool.chunk(distance=None)
 
 
 class TestPlanRecords:

@@ -15,12 +15,14 @@ import numpy as np
 
 import dascore as dc
 from dascore.compat import UPath
-from dascore.constants import PatchType
+from dascore.constants import ONE_BILLION, PatchType
+from dascore.core.attrs import drop_unheld_attrs
 from dascore.exceptions import ParameterError, PatchConversionError
 from dascore.utils.downloader import resolve_example_uri
 from dascore.utils.misc import (
     _maybe_make_parent_directory,
     optional_import,
+    suppress_warnings,
 )
 from dascore.utils.paths import (
     coerce_to_local_path,
@@ -31,7 +33,7 @@ from dascore.utils.paths import (
 )
 from dascore.utils.remote_io import ensure_local_file as _ensure_local_file
 from dascore.utils.remote_io import get_local_handle, remote_first_handle
-from dascore.utils.time import to_float
+from dascore.utils.time import to_int
 from dascore.xarray.patch import (  # noqa: F401  published under this module
     patch_to_xarray,
     xarray_to_patch,
@@ -44,6 +46,9 @@ HANDLE_FUNCTIONS = {
 
 
 RequiredType = typing.TypeVar("RequiredType")
+
+# The codes which make an ObsPy trace's id.
+_SEED_CODES = ("network", "station", "location", "channel")
 
 
 def ensure_local_file(resource) -> Path:
@@ -425,6 +430,12 @@ def patch_to_obspy(patch: PatchType):
     ----------
     patch
         The input patch object.
+
+    Notes
+    -----
+    Each trace's stats hold the patch's attributes, the trace's label along
+    the other dimension, and its network, station, location and channel codes
+    where these are coordinates of text along that dimension.
     """
     obspy = optional_import("obspy")
 
@@ -439,14 +450,10 @@ def patch_to_obspy(patch: PatchType):
     def _get_time_stats(patch):
         """Get stats dict with time values."""
         coord = patch.get_coord("time", require_evenly_sampled=True)
-        tmin = dc.to_datetime64(coord.min())
-        tmax = dc.to_datetime64(coord.max())
-        dt = np.timedelta64(1, "s") / coord.step
-
+        first = dc.to_datetime64(coord[0])
         time_stats = {
-            "starttime": obspy.UTCDateTime(str(tmin)),
-            "endtime": obspy.UTCDateTime(str(tmax)),
-            "sampling_rate": to_float(dt),
+            "starttime": obspy.UTCDateTime(ns=int(to_int(first))),
+            "sampling_rate": float(1 / (coord.step_exact or coord.step)),
         }
         return time_stats
 
@@ -456,12 +463,18 @@ def patch_to_obspy(patch: PatchType):
     other_dim = next(iter(set(patch.dims) - {"time"}))
     other_vals = patch.coords.get_array(other_dim)
     base_stats = _get_time_stats(patch)
+    dim_map, get_array = patch.coords.dim_map, patch.coords.get_array
+    codes = {x: get_array(x) for x in _SEED_CODES if dim_map.get(x) == (other_dim,)}
+    # Only text is a code: a cable's channel numbers are not.
+    codes = {x: y for x, y in codes.items() if any(isinstance(z, str) for z in y)}
 
     traces = []
-    for data, other_val in zip(patch.data, other_vals):
+    for num, (data, other_val) in enumerate(zip(patch.data, other_vals)):
         stats = patch.attrs.model_dump()
         stats.update(base_stats)
         stats[other_dim] = other_val
+        for name, values in codes.items():  # a missing one is blank
+            stats[name] = str(values[num]) if isinstance(values[num], str) else ""
         trace = obspy.Trace(data=data, header=stats)
         traces.append(trace)
     return obspy.Stream(traces)
@@ -472,7 +485,8 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
     Convert an obspy stream to a patch.
 
     Each trace must have some common value in its stats dict which can be used
-    to create a new dimension. Also, each trace must have the same data length.
+    to create a new dimension. Also, the traces must have the same data length,
+    start time and sampling rate.
 
     Parameters
     ----------
@@ -480,16 +494,27 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
         The input ObsPy Stream object.
     dim
         The new dimension whose data is contained in the stats dict.
+
+    Notes
+    -----
+    The ``seed_id`` and the network, station, location and channel codes become
+    coordinates along the new dimension where they differ between traces; the
+    last trace's other stats become attributes, but for those which no attribute
+    can hold, such as ``stats.mseed``.
     """
+    # Imported here, as its module imports this one. A stream read from a
+    # MiniSEED file has the times which DASCore reads from it.
+    from dascore.io.mseed.utils import _step_ns  # noqa: PLC0415
 
     def _check_stream(stream):
         """Run simple checks on stream."""
-        equal_len_data = len({len(x.data) for x in stream}) == 1
+        times = {(len(x.data), x.stats.starttime.ns, x.stats.delta) for x in stream}
         has_dim = all([dim in x.stats for x in stream])
-        if not (equal_len_data and has_dim):
+        if not (len(times) == 1 and has_dim):
             msg = (
                 "Cannot convert stream without specified value in all stats "
-                f"dicts {dim} or with traces of different lengths to a Patch"
+                f"dicts {dim} or with traces of different lengths, start times "
+                "or sampling rates to a Patch"
             )
             raise PatchConversionError(msg)
 
@@ -498,7 +523,9 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
         # these are mainly obspy-specific things.
         to_remove = {"starttime", "endtime", "sampling_rate", "delta", "npts", "calib"}
         attrs = {i: v for i, v in tr.stats.items() if i not in to_remove}
-        return attrs
+        # No attr holds the details of a file, as in stats.mseed.
+        with suppress_warnings(UserWarning):
+            return drop_unheld_attrs(attrs)
 
     if not len(stream):
         return dc.Patch()
@@ -511,11 +538,24 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
         new_dim.append(tr.stats[dim])
 
     dims = (dim, "time")
+    # In ObsPy a negative rate has falling times, in MiniSEED it is a period.
+    rate = tr.stats.sampling_rate
+    step = _step_ns(abs(rate)) * (1 if rate > 0 else -1) / ONE_BILLION
     coords = {
         dim: ((dim,), np.asarray(new_dim)),
-        "time": (("time",), dc.to_datetime64(tr.times("timestamp"))),
+        "time": dc.get_coord(
+            start=np.datetime64(tr.stats.starttime.ns, "ns"),
+            step=step,
+            shape=(len(tr.data),),
+        ),
     }
     attrs = _get_attrs(tr)
+    # The last trace's id or code describes the patch only if all share it.
+    for name in ("seed_id", *_SEED_CODES):
+        values = [x.stats.get(name) for x in stream]
+        if len(set(values)) > 1:
+            coords[name] = ((dim,), np.asarray(values))
+            attrs.pop(name, None)
     patch = dc.Patch(
         data=np.stack(data),
         dims=dims,

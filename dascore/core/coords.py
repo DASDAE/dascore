@@ -734,7 +734,7 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
                 )
                 raise CoordError(msg)
 
-        if self == other:
+        if self == other and self.approx_equal(other):
             return self, other, slice(None), slice(None)
         if self.ndim != 1:
             msg = "can only align 1D coords."
@@ -742,10 +742,12 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         if self._partial or other._partial:
             valid_non_coord(self, other)
             return self, other, slice(None), slice(None)
-        data1, data2 = self.values, other.values
-        intersection = np.intersect1d(data1, data2)
-        coord1, slice1 = self.order(intersection)
-        coord2, slice2 = other.order(intersection)
+        a, b = self.values, np.unique(other.values)
+        if slack := _label_slack(self, other):
+            near = b[np.searchsorted((b[1:] + b[:-1]) / 2, a)]
+            a = np.where(np.abs(near - a) < slack, near, a)
+        coord1, slice1 = self.order(np.unique(self.values[np.isin(a, b)]))
+        coord2, slice2 = other.order(b[np.isin(b, a)])
         return coord1, coord2, slice1, slice2
 
     @overload
@@ -1461,8 +1463,9 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         """
         Return True if the coordinates are approximately equal.
 
-        This is a tolerant comparison helper. It is intentionally distinct
-        from `data_id`, which is stricter and intended for stable ids.
+        Labels are equal where they differ little for their size and by less
+        than half a step; with no step, the least distance of two labels stands
+        in for it. Times must match exactly. Units are not compared.
 
         Parameters
         ----------
@@ -1484,7 +1487,19 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         grids = all(isinstance(x, Grid) for x in (mine or ()) + (theirs or ()))
         if mine is not None and theirs is not None and grids and mine == theirs:
             return True
-        return all_close(self.values, other.values)
+        a, b = self.values, other.values
+        close, kinds = bool(all_close(a, b)), {a.dtype.kind, b.dtype.kind}
+        if not close or not kinds <= {*"fiu"}:
+            return close
+        if "f" not in kinds:
+            return np.array_equal(a, b)
+        # close for their size, but labels half a step off are others
+        gaps = np.abs(a - b)
+        off = np.max(gaps, initial=0.0, where=gaps > 0)
+        if not off:
+            return True
+        step = _least_step(self, other)
+        return bool(off < step / 2 if step else off <= _label_slack(self, other))
 
     def change_length(self, length: int) -> Self:
         """
@@ -1661,6 +1676,32 @@ def _float_allowance(values, step, dtype=None) -> float:
     return max(_GRID_RTOL * abs(float(step)), ulps)
 
 
+def _least_step(*coords) -> float:
+    """The least step; with none, the least distance of two labels, 0 for one."""
+    steps = [x.step for x in coords if x.step is not None]
+    gaps = [np.diff(np.unique(x.values)) for x in coords if x.step is None]
+    steps = np.abs(np.concatenate([steps, *gaps], dtype=np.float64))
+    steps = steps[steps > 0]
+    return float(steps.min()) if len(steps) else 0.0
+
+
+def _label_slack(coord1, coord2) -> float:
+    """
+    How far apart float labels of two coordinates may be and be the same: twice
+    the float allowance in the coarser type, but always less than half a step.
+    """
+    arrays = [x.values.ravel() for x in (coord1, coord2)]
+    floats = [x.dtype for x in arrays if x.dtype.kind == "f"]
+    values = np.concatenate(arrays) if floats else np.empty(0)
+    values = values[np.isfinite(values)] if values.dtype.kind == "f" else values
+    if not len(values) or not floats:
+        return 0.0
+    step = _least_step(coord1, coord2)
+    dtype = max(floats, key=lambda x: np.finfo(x).eps)
+    slack = 2 * _float_allowance(values, step, dtype)
+    return min(slack, step / 2) if step else slack
+
+
 def _onto_grid(coord, values):
     """Float values within a float grid's building allowance of a label, as it."""
     grid, array = getattr(coord, "_grid", None), np.asarray(values)
@@ -1779,7 +1820,9 @@ def _exact_dtype(start, stop, step, shape) -> np.dtype | None:
     if fraction is None and not _is_int(step):
         return None
     tick = round(fraction) if fraction is not None else _maybe_unpack(step)
-    return np.asarray(_maybe_unpack(anchor) + tick).dtype
+    if isinstance(anchor := _maybe_unpack(anchor), np.integer):
+        tick = 0 * tick  # the sum may be past what its dtype holds
+    return np.asarray(anchor + tick).dtype
 
 
 @dataclass(frozen=True, slots=True)
