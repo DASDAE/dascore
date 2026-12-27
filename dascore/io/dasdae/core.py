@@ -98,7 +98,10 @@ class DASDAEV1(FiberIO):
             }
             names = get_patch_names(pd.DataFrame([summary]))
         else:
-            names = _unique_patch_names(get_patch_names(patches))
+            names = get_patch_names(patches)
+        # A name is a group's, so it is not empty and holds no path.
+        names = [str(x).replace("/", "%2F") or "patch" for x in names]
+        names = _unique_patch_names(names)
         variables = {"data"}  # a variable need only belong to one patch
         # Strict zip keeps streaming (no spool materialization) yet fails
         # loudly if the name and patch passes ever disagree in length.

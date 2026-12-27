@@ -793,7 +793,8 @@ def _text_dim_names(df, prefix, attrs, coords, sep) -> dict[int, str]:
             continue
         stated = [str(row[x]) for x in attrs if not _is_missing(row.get(x))]
         times = [_end_field(row.get(x)) for x in ends]
-        out[num] = _shorten(sep.join([prefix, *stated, ",".join(labels), *times]))
+        name = sep.join([prefix, *stated, ",".join(labels), *times])
+        out[num] = _shorten(name.replace("/", "%2F"))
     return out
 
 
@@ -918,10 +919,11 @@ def get_patch_names(
         return df["name"].astype(str)
     path_ser = df.reindex(columns=["source_path"], fill_value="")["source_path"]
     path_ser = path_ser.astype(str)
-    # synthetic in-memory and planned identities are not real file names
+    # synthetic in-memory and planned identities are not real file names,
+    # nor is ".", the path of a store in itself
     planned = path_ser.str.startswith(PLAN_SCHEME)
     file_names = _get_filename(path_ser, strip_extension)
-    usable = path_ser.str.len().gt(0) & ~path_ser.map(is_memory_uri) & ~planned
+    usable = file_names.ne("").to_numpy() & ~path_ser.map(is_memory_uri) & ~planned
     if usable.all():
         return file_names
     text_names = _text_dim_names(df, prefix, attrs, coords, sep)
@@ -936,6 +938,7 @@ def get_patch_names(
     fields = list(attrs) + [field for pair in coord_fields for field in pair]
     sub = df.reindex(columns=fields).pipe(_format_time_columns).astype(str).fillna("")
     out = f"{prefix}_{sep}" + sub[fields[0]].str.cat(sub[fields[1:]], sep=sep)
+    out = out.str.replace("/", "%2F")
     return _with_names(out, text_names)
 
 

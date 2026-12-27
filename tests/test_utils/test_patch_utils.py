@@ -1192,6 +1192,22 @@ class TestGetPatchName:
         later = patch.update_coords(time_min="2024-01-01T10:00:00")
         assert dc.spool([patch, later]).get_patch_names().iloc[0] == name
 
+    @pytest.mark.parametrize("planned", [False, True])
+    def test_slash_in_tag(self, random_patch, tmp_path, planned):
+        """A slash is quoted, so files can have the name and hold the patch."""
+        patch = random_patch.update_attrs(tag="raw/filtered")
+        spool = dc.spool(patch)
+        spool = spool.chunk(time=2) if planned else spool
+        assert spool.get_patch_names().str.contains("raw%2Ffiltered").all()
+        dc.write(spool, tmp_path / "slash.h5", "dasdae")
+        read = dc.spool(tmp_path / "slash.h5")
+        assert all(x.equals(y) for x, y in zip(read, spool, strict=True))
+
+    def test_path_without_a_file_name(self, random_patch):
+        """A path which names no file, as a lone zarr store's, gives no name."""
+        df = dc.scan_to_df(random_patch, exclude=()).assign(source_path=".")
+        assert get_patch_names(df).tolist() == [random_patch.get_patch_name()]
+
 
 class TestTextDimNames:
     """Names of patches with a dimension of text."""

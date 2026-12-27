@@ -133,6 +133,20 @@ class TestWriteDASDAE:
         read_patch = dc.spool(written_dascore_v1_random)[0]
         assert random_patch == read_patch
 
+    def test_names_which_are_no_groups(self, random_patch, tmp_path):
+        """An empty name, or one with a slash, leaves the file's patches alone."""
+        pytest.importorskip("zarr")
+        path, store = tmp_path / "kept.h5", tmp_path / "lone.zarr"
+        random_patch.io.write(path, "DASDAE")
+        other = random_patch.update_attrs(tag="other")
+        other.io.write(store, "ZARR")
+        dc.write(dc.spool(store), path, "DASDAE")
+        named = [other.update_attrs(name=x, tag=x) for x in ("", "a/b")]
+        dc.write(dc.spool(named), path, "DASDAE")
+        read = dc.spool(path)
+        assert len(read) == 4
+        assert any(x.equals(random_patch) for x in read)
+
     def test_write_cc_patch(self, written_dascore_correlate):
         """Ensure cross correlated patches can be written and read."""
         sp_cc = dc.spool(written_dascore_correlate)
