@@ -4194,7 +4194,9 @@ def _concatenated_steps(sorted_df: pd.DataFrame, codes: np.ndarray, name: str):
     follows |= ~same_output
     contiguous = pd.Series(follows).groupby(codes).all()
     first = by_output.first()
-    return first.where(one_step & contiguous).to_numpy()
+    # equal labels stating a step of zero are not even once there are several
+    even = pd.notna(_directions(first)) | (by_output.size() == 1)
+    return first.where(one_step & contiguous & even).to_numpy()
 
 
 def _sample_lattices(rows: pd.DataFrame, name: str):

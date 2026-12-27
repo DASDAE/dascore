@@ -1881,7 +1881,8 @@ def _segment_runs(coord, members, runs, index_rows, name: str):
                 records.append(run)
             continue
         low, high, step = (row[f"{name}_{x}"] for x in ("min", "max", "step"))
-        if pd.isnull(step):  # its count is unknown, so its runs are too
+        # with no step, or a step of zero, its count is unknown, so its runs are too
+        if pd.isnull(step) or not to_float(step):
             return coord
         count = round(to_float(high - low) / abs(to_float(step))) + 1
         if records and (prev := records[-1]).step == step:
