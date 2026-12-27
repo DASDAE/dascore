@@ -1557,6 +1557,25 @@ class TestObsPy:
         assert isinstance(st, obspy.Stream)
         assert len(st) == len(patch.get_coord("distance"))
 
+    @pytest.mark.parametrize("name", ["MSEED", "SAC"])
+    def test_stream_of_a_file(self, tmp_path, name):
+        """A file's own details in the stats are left out. See #1973."""
+        obspy = pytest.importorskip("obspy")
+        header = {"network": "XX", "station": "AAA", "channel": "HHZ"}
+        data = np.arange(100, dtype="float32")
+        stream = obspy.Stream([obspy.Trace(data, header)])
+        stream.write(str(tmp_path / "a"), format=name)
+        read = obspy.read(str(tmp_path / "a"))
+        out = dc.io.obspy_to_patch(read, dim="channel")
+        assert np.array_equal(out.data, [data])
+        assert out.get_coord("time").step == dc.to_timedelta64(1)
+        assert (out.attrs["network"], out.attrs["station"]) == ("XX", "AAA")
+        assert name.lower() not in dict(out.attrs)
+        # A processed patch keeps its history, of one step or of several.
+        for patch in (out.abs(), out.abs().abs()):
+            back = dc.io.obspy_to_patch(patch.io.to_obspy(), dim="channel")
+            assert back.attrs.history == patch.attrs.history
+
     def test_codes_there_and_back(self, tmp_path):
         """The codes of a file of three stations are in the traces and back."""
         obspy = pytest.importorskip("obspy")

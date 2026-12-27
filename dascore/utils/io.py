@@ -17,11 +17,13 @@ import numpy as np
 import dascore as dc
 from dascore.compat import UPath
 from dascore.constants import PatchType
+from dascore.core.attrs import drop_unheld_attrs
 from dascore.exceptions import ParameterError, PatchConversionError
 from dascore.utils.downloader import resolve_example_uri
 from dascore.utils.misc import (
     _maybe_make_parent_directory,
     optional_import,
+    suppress_warnings,
 )
 from dascore.utils.paths import (
     coerce_to_local_path,
@@ -497,8 +499,9 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
     Notes
     -----
     The ``seed_id`` and the network, station, location and channel codes become
-    coordinates along the new dimension where they differ between traces; other
-    stats become attributes.
+    coordinates along the new dimension where they differ between traces; the
+    last trace's other stats become attributes, but for those which no attribute
+    can hold, such as ``stats.mseed``.
     """
 
     def _check_stream(stream):
@@ -518,7 +521,9 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
         # these are mainly obspy-specific things.
         to_remove = {"starttime", "endtime", "sampling_rate", "delta", "npts", "calib"}
         attrs = {i: v for i, v in tr.stats.items() if i not in to_remove}
-        return attrs
+        # No attr holds the details of a file, as in stats.mseed.
+        with suppress_warnings(UserWarning):
+            return drop_unheld_attrs(attrs)
 
     if not len(stream):
         return dc.Patch()
