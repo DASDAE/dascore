@@ -224,6 +224,19 @@ class TestDataConversionValues:
         out = patch.set_units("km/s").simplify_units()
         assert np.allclose(out.data, np.asarray(patch.data) * 1000)
 
+    @pytest.mark.parametrize("units", ["degC", "degF", "10 degC"])
+    @pytest.mark.parametrize("dtype", ["int16", "float32", "float64"])
+    def test_simplify_adds_the_offset(self, units, dtype):
+        """Simplifying converts as `convert_units` does, a unit's zero included."""
+        data = np.array([0, 20, -40], dtype=dtype)
+        patch = dc.Patch(data, {"time": np.arange(3)}, ("time",)).set_units(units)
+        out = patch.simplify_units()
+        expected = patch.convert_units(out.attrs.data_units)
+        assert np.allclose(out.data, expected.data)
+        assert out.dtype == expected.dtype
+        if units == "degC":
+            assert np.allclose(out.data, [273.15, 293.15, 233.15])
+
     def test_simplify_scales_timedeltas(self, patch):
         """Timedelta data scale into timedeltas, as NumPy scales them."""
         data = (np.asarray(patch.data) * 1e6).astype("m8[ns]")
