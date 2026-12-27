@@ -988,7 +988,7 @@ class Istft(PatchProcessor):
     [Patch.stft](`dascore.Patch.stft`), [Patch.idft](`dascore.Patch.idft`)
     """
 
-    __version__ = "2.1"
+    __version__ = "2.2"
 
     def check(self, patch):
         """Refuse a patch stft did not make, or made past inverting."""
@@ -1053,7 +1053,9 @@ class Istft(PatchProcessor):
         """Return each window's inverse, blended back by reassemble."""
         tail = tuple(range(-len(centres), 0))
         spectra = _swap_window_axes(np.moveaxis(data, centres, tail), swap)
-        spectra = spectra / _centre_phase(cycles, sizes, steps, spectra.dtype)
+        # The phase is complex for real spectra, such as magnitudes, too.
+        dtype = np.result_type(spectra.dtype, np.complex64)
+        spectra = spectra / _centre_phase(cycles, sizes, steps, dtype)
         centred = tail[:-1] if real else tail
         if centred:
             spectra = nft.ifftshift(spectra, axes=centred)

@@ -1031,6 +1031,14 @@ class TestInverseSTFT:
         with pytest.raises(PatchError, match=msg):
             chirp_stft_detrend_patch.istft()
 
+    @pytest.mark.parametrize("size", [4, 5])
+    def test_real_spectra(self, size):
+        """Magnitudes come back as the same numbers held as complex. See #1852."""
+        patch = dc.get_example_patch("random_das", shape=(2, 30))
+        magnitudes = patch.stft(time=size, samples=True).abs()
+        held = magnitudes.new(data=magnitudes.data.astype(np.complex128))
+        assert np.allclose(magnitudes.istft().data, held.istft().data)
+
 
 class TestInverseSTFTAssociatedCoords:
     """Tests that istft round-trips patches with associated coordinates."""
