@@ -1135,6 +1135,18 @@ def _get_data_units_from_dims(patch, dims, operator):
     return data_units
 
 
+def _exact_step(coord) -> float:
+    """
+    Return an evenly sampled coordinate's step as a float, in seconds for time.
+
+    From the exact step where there is one: `coord.step` is that step
+    rounded to a whole tick, a nanosecond or one.
+    """
+    step, exact = to_float(coord.step), coord.step_exact
+    # The type stays, as a numpy scalar sets the dtype of what it scales.
+    return step if exact is None else type(step)(exact)
+
+
 @overload
 def _get_dx_or_spacing_and_axes(
     patch,
@@ -1151,6 +1163,7 @@ def _get_dx_or_spacing_and_axes(
     dim,
     require_sorted: bool = ...,
     require_evenly_spaced: bool = ...,
+    exact: bool = ...,
 ) -> tuple[tuple[float | np.ndarray, ...], tuple[int, ...]]: ...
 
 
@@ -1159,6 +1172,7 @@ def _get_dx_or_spacing_and_axes(
     dim,
     require_sorted=True,
     require_evenly_spaced=False,
+    exact=False,
 ) -> tuple[tuple[float | np.ndarray, ...], tuple[int, ...]]:
     """
     Return dx (spacing) or values for a list of dims and corresponding axes.
@@ -1175,6 +1189,9 @@ def _get_dx_or_spacing_and_axes(
         If True, raise an error if all requested dimensions are not evenly sampled.
         Every returned value is then a scalar spacing rather than an array of
         values, which the overloads above make visible to callers.
+    exact
+        If True, a spacing is the exact step, not `coord.step`. The Fourier
+        transforms take the latter, as saved spectra are scaled by it.
     """
     dims = iterate(dim if dim is not None else patch.dims)
     out = []
@@ -1186,15 +1203,16 @@ def _get_dx_or_spacing_and_axes(
             require_evenly_sampled=require_evenly_spaced,
         )
         if coord.evenly_sampled:
-            val = coord.step
+            val = _exact_step(coord) if exact else to_float(coord.step)
         else:
             val = coord.values
             # Offsets from the first label keep a fine datetime spacing,
             # which float seconds since 1970 would round away.
             if val.dtype.kind == "M" and val.size:
                 val = val - val[0]
-        # need to convert val to float so datetimes work
-        out.append(to_float(val))
+            # need to convert val to float so datetimes work
+            val = to_float(val)
+        out.append(val)
         axes.append(patch.get_axis(dim_))
 
     return tuple(out), tuple(axes)
