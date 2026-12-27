@@ -1341,20 +1341,19 @@ def _published(steps: np.ndarray, adopted: np.ndarray) -> np.ndarray:
     return np.where(adopted, unknown, steps)
 
 
-def _normalize_chunk_units(df: pd.DataFrame, name: str, group=()) -> pd.DataFrame:
+def _normalize_chunk_units(df: pd.DataFrame, name: str) -> pd.DataFrame:
     """
     Re-express the chunk dim's envelopes in one unit per dimensionality.
 
     Envelope columns are stored in each coordinate's original units, so
     compatible spellings (metres beside feet) are not directly
-    comparable. Rows of one group (see `_group_codes`) sharing a
-    dimensionality convert to the unit of their first row — ordered by
-    (envelope min in base units, patch row), the same deterministic order
-    partitions present in — so continuity and instruction math stay valid
-    and the plan speaks one unit per partition. The rewritten
-    ``_{name}_units`` column tells assembly (and quantity-valued sizes)
-    which unit that is. Unitless rows are untouched and never grouped with
-    unitful ones.
+    comparable. Rows sharing a dimensionality convert to the unit of
+    their first row — ordered by (envelope min in base units, patch row),
+    the same deterministic order partitions present in — so continuity
+    and instruction math stay valid and the plan speaks one unit per
+    partition. The rewritten ``_{name}_units`` column tells assembly
+    (and quantity-valued sizes) which unit that is. Unitless rows are
+    untouched and never grouped with unitful ones.
 
     Steps convert as deltas (an affine unit's offset must not shift a
     difference), which the min+step round trip provides.
@@ -1380,7 +1379,6 @@ def _normalize_chunk_units(df: pd.DataFrame, name: str, group=()) -> pd.DataFram
         assert quantity is not None
         buckets.setdefault(str(quantity.to_base_units().units), []).append(unit)
     min_name, max_name, step_name = f"{name}_min", f"{name}_max", f"{name}_step"
-    codes = _group_codes(df.drop(columns=unit_col), name, group)
     df = df.copy()
     for base, spellings in buckets.items():
         if len(spellings) < 2:
@@ -1395,12 +1393,11 @@ def _normalize_chunk_units(df: pd.DataFrame, name: str, group=()) -> pd.DataFram
         order = pd.DataFrame({"_min": base_min, "_pid": sub["_patch_row"]}).sort_values(
             ["_min", "_pid"], kind="stable"
         )
-        targets = sub.loc[order.index, unit_col].groupby(codes).transform("first")
-        targets = targets.reindex(sub.index)
-        for unit, target in set(zip(sub[unit_col], targets, strict=True)):
+        target = str(df.at[order.index[0], unit_col])
+        for unit in spellings:
             if unit == target:
                 continue
-            idx = sub.index[(sub[unit_col] == unit) & (targets == target)]
+            idx = sub.index[sub[unit_col] == unit]
             mins = df.loc[idx, min_name].to_numpy(dtype=float)
             maxs = df.loc[idx, max_name].to_numpy(dtype=float)
             new_min = convert_units(mins, to_units=target, from_units=unit)
@@ -1437,7 +1434,7 @@ def _normalize_chunk_units(df: pd.DataFrame, name: str, group=()) -> pd.DataFram
                 df.loc[idx, f"_{name}_coord_dtype"] = "float64"
             if (col := f"_{name}_grid") in df.columns:  # it counts the old unit
                 _set_cells(df, col, idx, [None] * len(idx))
-        df.loc[rows, unit_col] = targets
+        df.loc[rows, unit_col] = target
     return df
 
 
@@ -1470,7 +1467,6 @@ def _names_dim(dims: pd.Series, name: str) -> np.ndarray:
 def _prepare_relation(
     df: pd.DataFrame,
     name: str,
-    group: Sequence[str],
     on_missing_dim: str,
     dim_label: str = "chunk dimension",
     operation: str = "chunking",
@@ -1492,7 +1488,7 @@ def _prepare_relation(
     _validate_on_missing_dim(on_missing_dim)
     min_name, max_name = f"{name}_min", f"{name}_max"
     df = _ensure_patch_row(df)
-    df = _normalize_chunk_units(df, name, group)
+    df = _normalize_chunk_units(df, name)
     null_rows = pd.isnull(df[min_name]) | pd.isnull(df[max_name])
     if "dims" in df.columns:
         not_a_dim = pd.Series(~_structural(df, name), index=df.index)
@@ -2937,9 +2933,7 @@ def _report_preamble(df, name, group, on_missing_dim):
     """
     group_attrs = _resolve_group_attrs(group, set(df.columns))
     names = _report_dim_columns(df, name, group_attrs)
-    df = _prepare_relation(
-        df, name, group_attrs, on_missing_dim, "dimension", "gap reporting"
-    )
+    df = _prepare_relation(df, name, on_missing_dim, "dimension", "gap reporting")
     low = df[names[0]]
     if low.dtype.kind == "O" and any(isinstance(x, str) for x in low):
         msg = (
@@ -3004,7 +2998,7 @@ def _cell_gaps(df: pd.DataFrame, name: str, group_attrs, tolerance, max_shift):
     min_name, max_name, step_name = _dim_columns(df, name)
     carried = _gap_carried_columns(df, name, group_attrs)
     parts = _kind_parts(df, name, group_attrs)
-    parts = [_normalize_chunk_units(x, name, group_attrs) for x in parts] or [df]
+    parts = [_normalize_chunk_units(x, name) for x in parts] or [df]
     cells = (y for x in parts for y in _ordered_cells(x, name, group_attrs, carried))
     for group_id, sub in enumerate(cells):
         tol = _cell_tolerance(tolerance, sub, name)
@@ -3267,7 +3261,7 @@ def build_chunk_plan(
         sampling_group_tolerance=dc.get_config().sampling_group_tolerance,
     )
     if not df.empty:
-        df = _prepare_relation(df, name, group_attrs, on_missing_dim)
+        df = _prepare_relation(df, name, on_missing_dim)
     if df.empty:
         outputs = pd.DataFrame(columns=[min_name, max_name, "output_id"])
         return ChunkPlan(outputs, empty_members, name, value, params)
@@ -3868,7 +3862,7 @@ def build_concat_plan(
         # one spelling per dimensionality, as a chunk plan: metres and
         # centimetres plan together and members convert on loading; only
         # numbers are stored per spelling, so only they convert
-        df = _normalize_numeric_units(df, name, names)
+        df = _normalize_numeric_units(df, name)
     # The concatenated dimension's spelling partitions too: values with no
     # units cannot join values with units (they would be mixed), and a
     # datetime cannot join a number sharing its name and unit. A row with
@@ -4055,7 +4049,7 @@ def build_concat_plan(
     return ChunkPlan(outputs, members, name, value, params)
 
 
-def _normalize_numeric_units(df: pd.DataFrame, name: str, group=()) -> pd.DataFrame:
+def _normalize_numeric_units(df: pd.DataFrame, name: str) -> pd.DataFrame:
     """
     `_normalize_chunk_units` for the numeric rows of an envelope of mixed kinds.
 
@@ -4077,7 +4071,7 @@ def _normalize_numeric_units(df: pd.DataFrame, name: str, group=()) -> pd.DataFr
     for col in (min_name, max_name, step_name):
         if col in part:
             part[col] = _coerce(part[col], "number")
-    part = _normalize_chunk_units(part, name, group)
+    part = _normalize_chunk_units(part, name)
     if numeric.all():
         return df.assign(**{c: part[c] for c in cols})
     out = df.copy()

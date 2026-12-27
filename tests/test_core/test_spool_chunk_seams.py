@@ -998,9 +998,9 @@ class TestSteplessDirection:
         assert len(spool.get_coverage("time", tolerance=1 * seconds)) == 1
 
 
-def _along(first, step=1.0, count=10, tag="a", units=None, **riders):
+def _along(first, step=1.0, count=10, tag="a", **riders):
     """A patch along distance, with coordinates riding it."""
-    distance = get_coord(start=first, step=step, shape=(count,), units=units)
+    distance = get_coord(start=first, step=step, shape=(count,))
     coords = {x: ("distance", y) for x, y in riders.items()} | {"distance": distance}
     data = np.arange(count, dtype=np.float64)
     return dc.Patch(data=data, coords=coords, dims=("distance",), attrs={"tag": tag})
@@ -1032,10 +1032,6 @@ OTHER_GROUPS = {
         [_along(0.0, aux=NUMBERS), _along(20.0), _along(40.0, aux=NUMBERS)],
         [_along(0.0, aux=TEXT, tag="b")],
     ),
-    "units": (
-        [_along(1.0, units="km"), _along(11.0, units="km")],
-        [_along(0.0, units="m", tag="b")],
-    ),
 }
 
 
@@ -1050,13 +1046,6 @@ class TestOtherGroups:
         alone = dc.spool(group).chunk(distance=size)
         beside = dc.spool([*others, *group]).chunk(distance=size)
         assert [x for x in beside if x.attrs.tag == "a"] == list(alone)
-
-    def test_concatenated_units(self):
-        """Concatenating keeps the group's own unit too."""
-        group, others = OTHER_GROUPS["units"]
-        (alone,) = dc.spool(group).concatenate(distance=None)
-        *_, beside = dc.spool([*others, *group]).concatenate(distance=None)
-        assert beside == alone
 
     @pytest.mark.parametrize("case", OTHER_GROUPS)
     def test_reports(self, case):
