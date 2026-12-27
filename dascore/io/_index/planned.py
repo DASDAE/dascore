@@ -707,13 +707,16 @@ def _with_segment_grids(members: pd.DataFrame, name: str) -> pd.DataFrame:
     """
     State the part each member holds of the grid of its segment.
 
-    A source of several segments states no grid. A member cut from one says
-    where the segment starts, and on which grid.
+    A source of several segments states no grid, and one whose samples a
+    selection thinned a finer one. A member cut from either says where the
+    segment starts, and on which grid.
     """
-    if (stated := members[grid := f"_{name}_grid"]).notna().all():
-        return members
-    held = members[f"_{name}_source_envelope"]
+    grid, held = f"_{name}_grid", members[f"_{name}_source_envelope"]
     held = [x.get(grid) if isinstance(x, dict) else None for x in held]
+    # floats keep their source's grid, whose labels are theirs bit for bit
+    fractional = np.array([isinstance(x, tuple) for x in held], dtype=bool)
+    if (stated := members[grid].where(~fractional)).notna().all():
+        return members
     alone = np.arange(len(members))  # each a source, and the output of it
     # a stretch relabels the output, not what the member loads
     rows = members.drop(columns=f"_{name}_stretch", errors="ignore")

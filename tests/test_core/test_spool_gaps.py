@@ -831,6 +831,20 @@ class TestSegmentsBetweenNanoseconds:
             (out,) = plan.cut(time=ends[None])
             assert out.data.tolist() == [*range(4, 31, 2)]
 
+    @pytest.mark.parametrize("rate", [300, 48_000])
+    def test_range_from_a_dropped_sample(self, rate):
+        """A range of merged samples begins on one the flag kept."""
+        patch = _numbered_patch(rate, 21, half=np.arange(21) % 2)
+        labels = patch.get_array("time")
+        merged = dc.spool(patch).select(half=(0, 0)).chunk(time=None)
+        view = merged.select(time=(labels[3], labels[10]))
+        for length, count in ((18, 1), (4, 2)):
+            out = list(view.chunk(time=length / rate, keep_partial=True))
+            assert len(out) == count
+            assert [y for x in out for y in x.data] == [4, 6, 8, 10]
+            for part in out:
+                assert np.array_equal(part.get_array("time"), labels[part.data])
+
     @pytest.mark.parametrize("number", [127, 300])
     def test_one_label(self, spool, number):
         """A range of one label finds its sample in a planned stretch."""
