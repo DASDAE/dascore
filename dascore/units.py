@@ -101,6 +101,8 @@ def get_registry():
             ureg.define("Radian=radians")
             # define strain
             ureg.define("strain=[]=ϵ")
+            # Building without a disk cache keeps root units from before these.
+            ureg._cache.root_units.clear()
             ureg.preprocessors.append(_normalize_temperature)
             # allow multiplication with offset units.
             ureg.autoconvert_offset_to_baseunit = True

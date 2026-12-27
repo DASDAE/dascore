@@ -94,6 +94,21 @@ class TestUnitInit:
             assert out.returncode == 0, out.stderr
             assert out.stdout.strip() == "s"
 
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="sets pint's cache folder through XDG"
+    )
+    def test_strain_simplifies_alike_with_and_without_cache(self, tmp_path):
+        """The first session, which fills pint's disk cache, is no different."""
+        env = dict(os.environ, XDG_CACHE_HOME=str(tmp_path), PYTHONIOENCODING="utf-8")
+        code = (
+            "from dascore.units import get_factor_and_unit as f;"
+            "print(*f('strain', simplify=True))"
+        )
+        command = [sys.executable, "-c", code]
+        for _ in range(2):
+            out = subprocess.run(command, env=env, capture_output=True, check=True)
+            assert out.stdout.decode("utf-8").split() == ["1", "ϵ"]
+
     def test_unreadable_pint_cache_is_skipped(self, monkeypatch, tmp_path):
         """
         A cache which cannot be loaded or even found is not used at all.
