@@ -26,7 +26,13 @@ from dascore.constants import samples_arg_description
 from dascore.core.processor import PatchProcessor, _position_free_off_frequencies
 from dascore.exceptions import FilterValueError, ParameterError, UnitError
 from dascore.proc.basic import Real
-from dascore.transform.fourier import Dft, Idft, _dft_kernel, _idft_kernel
+from dascore.transform.fourier import (
+    Dft,
+    Idft,
+    _dft_kernel,
+    _idft_kernel,
+    _is_complex,
+)
 from dascore.units import (
     convert_units,
     get_filter_units,
@@ -823,9 +829,10 @@ class SlopeFilter(PatchProcessor):
         out = out.new(dtype=_result_dtype(out.dtype, mask.dtype))
         plan = {"transform": transform, "mask": mask, "dft": dft_plan, "idft": None}
         if transform:
-            back = [x for x in out.dims if x in freq_dims]
+            back = [x for x in out.dims if x not in meta.dims]
             out, plan["idft"] = Idft(dim=back).get_metadata(out)
-            out = out.new(dtype=_result_dtype(out.dtype, real=True))
+            real = not _is_complex(meta.dtype)
+            out = out.new(dtype=_result_dtype(out.dtype, real=real))
         return out, plan
 
     def kernel(self, data, **plan):
@@ -840,9 +847,11 @@ class SlopeFilter(PatchProcessor):
     @staticmethod
     def _filtered(data, xp, fft, cast, *, transform, mask, dft, idft):
         """Return the data transformed, masked and transformed back."""
+        real = not _is_complex(data.dtype)
         if transform:
             data = _dft_kernel(data, xp, fft, cast=cast, **dft)
         data = data * asarray_like(mask, data)
         if not transform:
             return data
-        return Real().kernel(_idft_kernel(data, xp, fft, cast=cast, **idft))
+        data = _idft_kernel(data, xp, fft, cast=cast, **idft)
+        return Real().kernel(data) if real else data

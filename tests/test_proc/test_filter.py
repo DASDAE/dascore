@@ -751,16 +751,18 @@ class TestSlopeFilter:
         assert "ft_time" in dims
         assert "ft_distance" in dims
 
-    def test_other_transformed_dimension_stays(self):
-        """Only the two dimensions of the slope are inverted."""
+    @pytest.mark.parametrize("dim", ["shot", "time"])
+    def test_transformed_dimension_stays(self, dim):
+        """What was transformed before the call stays, and complex. See #1943."""
         coords = {"shot": np.arange(3), "distance": np.arange(8), "time": range(20)}
         data = np.random.default_rng(0).random((3, 8, 20))
-        amplitudes = dc.Patch(data, coords, tuple(coords)).dft("shot").abs()
-        out = amplitudes.slope_filter(filt=[0.1, 0.2, 3, 4])
-        assert out.dims == amplitudes.dims
-        plain = amplitudes.rename_coords(ft_shot="wavenumber")
-        expected = plain.slope_filter(filt=[0.1, 0.2, 3, 4])
+        patch = dc.Patch(data, coords, tuple(coords))
+        filt = [0.1, 0.2, 3, 4]
+        out = patch.dft(dim).slope_filter(filt=filt)
+        expected = patch.slope_filter(filt=filt).dft(dim)
+        assert out.dims == expected.dims
         assert np.allclose(out.data, expected.data)
+        assert patch.dft("shot").abs().slope_filter(filt=filt).dtype == patch.dtype
 
     def test_other_dims(self, example_patch):
         """Ensure dims other than time and distance work."""
