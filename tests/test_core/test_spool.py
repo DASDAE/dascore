@@ -1611,6 +1611,87 @@ class TestUnknownRiders:
                     )
 
 
+@pytest.mark.wasm_skip
+class TestContentsStateWhatLoads:
+    """The contents state of each coordinate and attribute what the patch holds."""
+
+    @staticmethod
+    def line(x, dims=("x",), **along_x):
+        """A patch along x, with more coordinates along it."""
+        coords = {"x": np.asarray(x, dtype=float), "y": np.arange(2.0)}
+        coords |= {name: ("x", np.asarray(y)) for name, y in along_x.items()}
+        coords = {x: y for x, y in coords.items() if x in (*dims, *along_x)}
+        shape = [len(coords[x]) for x in dims]
+        return dc.Patch(np.zeros(shape), coords=coords, dims=dims)
+
+    @staticmethod
+    def section(start, depth=(0, 1, 2.5, 3), **attrs):
+        """Ten seconds of four channels, with a depth along distance."""
+        time = dc.to_datetime64(np.arange(start, start + 10))
+        coords = {"time": time, "distance": np.arange(4.0)}
+        coords["depth"] = ("distance", np.array(depth, dtype=float))
+        return dc.Patch(np.zeros((10, 4)), coords, ("time", "distance"), attrs)
+
+    @pytest.fixture(params=["memory", "directory"])
+    def spool_of(self, request, tmp_path):
+        """Return a function putting patches in memory or in files into a spool."""
+
+        def spool(*patches):
+            if request.param == "memory":
+                return dc.spool(patches)
+            for num, patch in enumerate(patches):
+                dc.write(patch, tmp_path / f"{num}.h5", "DASDAE")
+            return dc.spool(tmp_path).update()
+
+        return spool
+
+    @staticmethod
+    def assert_stated(spool, *names):
+        """Assert each row states the ends and step of ``names`` its patch holds."""
+        contents = spool.get_contents()
+        assert len(contents) == len(spool)
+        for (_, row), patch in zip(contents.iterrows(), spool, strict=True):
+            for name in names:
+                coord = patch.get_coord(name)
+                held = [coord.min(), coord.max(), coord.step]
+                stated = [row[f"{name}_{x}"] for x in ("min", "max", "step")]
+                for one, two in zip(stated, held, strict=True):
+                    assert one == two or (pd.isnull(one) and pd.isnull(two))
+
+    @pytest.mark.parametrize(
+        "derive",
+        [
+            lambda x: x.chunk(time=None),
+            lambda x: x.chunk(time=3),
+            lambda x: x.concatenate(time=None),
+            lambda x: x.cut(time=[[2, 14]]),
+            lambda x: x.chunk(time=None).chunk(distance=2),
+        ],
+    )
+    def test_shared_duration_attr(self, spool_of, derive):
+        """A plan's outputs state an attribute which is a duration."""
+        span = np.timedelta64(1500, "ms")
+        spool = spool_of(self.section(0, span=span), self.section(10, span=span))
+        out = derive(spool)
+        assert {x.attrs.span for x in out} == {span}
+        assert (out.get_contents()["span"] == span).all()
+        assert len(out.select(span=span)) == len(out)
+        assert not len(out.select(span=(np.timedelta64(2, "s"), None)))
+
+    def test_differing_duration_attr(self, spool_of):
+        """Patches of different durations merge as those of different texts do."""
+        spans = [np.timedelta64(x, "s") for x in (1, 2)]
+        spool = spool_of(*[self.section(10 * x, span=spans[x]) for x in range(2)])
+        parts = spool.chunk(distance=None)
+        assert len(parts) == 2
+        with pytest.raises(CoordMergeError, match="span"):
+            parts.chunk(time=None)
+        first = spool.chunk(time=None, conflict="keep_first")
+        assert first.get_contents()["span"].tolist() == [first[0].attrs.span]
+        dropped = spool.chunk(time=None, conflict="drop")
+        assert "span" not in dropped.get_contents()
+
+
 class TestSelectAfterTrimOnExactGrid:
     """Selections after a trim on an exact grid count from its samples."""
 
