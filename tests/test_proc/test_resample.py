@@ -514,6 +514,25 @@ class TestResample:
         assert out.get_coord("time").step == -np.timedelta64(15, "ms")
         assert out.shape == (66,)
 
+    @pytest.mark.parametrize(("kind", "sample"), (("previous", 2), ("next", 1)))
+    def test_sample_beside_falling_labels(self, kind, sample):
+        """The previous sample is the one at the lower label, as in interpolate."""
+        time = np.arange(12.0)[::-1]
+        patch = dc.Patch(time, {"distance": time}, ("distance",))
+        whole = patch.resample(distance=9, samples=True)
+        out = patch.resample(distance=1.4, interp_kind=kind)
+        # The second label, 9.6, lies between 9.67 and 8.33.
+        assert out.data[1] == whole.data[sample]
+
+    @pytest.mark.parametrize(
+        ("step", "period", "samples"), ((0.1, 0.15, 200), (0.7, 0.35, 600))
+    )
+    def test_single_precision_labels(self, step, period, samples):
+        """Their rounded step costs no sample."""
+        distance = np.arange(300, dtype="float32") * np.float32(step)
+        patch = dc.Patch(np.ones(300), {"distance": distance}, ("distance",))
+        assert patch.resample(distance=period).shape == (samples,)
+
     @pytest.mark.parametrize("sign", (1, -1))
     @pytest.mark.parametrize(
         ("rate", "period", "new_rate"),

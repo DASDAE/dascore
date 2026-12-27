@@ -230,6 +230,14 @@ class TestStaggeredStrainRateConversion:
         assert out.dtype == np.float32
         np.testing.assert_allclose(out.data, 1e-30, rtol=1e-6)
 
+    def test_single_precision_step(self):
+        """Both functions state the gauge length of a float32 step alike."""
+        distance = np.arange(20, dtype="float32") * np.float32(0.1)
+        attrs = {"data_type": "velocity"}
+        patch = dc.Patch(np.arange(20.0), {"distance": distance}, ("distance",), attrs)
+        for func in ("velocity_to_strain_rate", "velocity_to_strain_rate_edgeless"):
+            assert getattr(patch, func)(step_multiple=10).attrs.gauge_length == 1
+
     def test_exact_step(self):
         """Neither function rounds the step along whole numbers. See #1845."""
         step = Fraction(10_207, 10)

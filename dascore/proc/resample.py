@@ -451,7 +451,7 @@ class Resample(PatchProcessor):
         dim, axis, value = get_dim_axis_value(meta, kwargs=self.model_extra or {})[0]
         coord = meta.get_coord(dim, require_sorted=True, require_evenly_sampled=True)
         # `coord.step` can be rounded to a whole tick, which adds up to samples.
-        step = new_step = coord.step_exact or coord.step
+        step = new_step = coord.step_exact or float(coord.step)
         new_len = value
         if not self.samples:
             coord_units = dc.get_quantity(coord.units)
@@ -481,14 +481,19 @@ class Resample(PatchProcessor):
             raise ParameterError(msg)
         plan = {"axis": axis, "num": num, "coord": None, "samples": None}
         # Interpolate unless the length asked for is within a small part of a
-        # sample of a whole number, however long the record.
-        if self.samples or abs(new_len - num) <= 1e-6:
+        # sample of a whole number, however long the record. A float32 step is
+        # itself off by its last digit, once for each sample.
+        eps = np.finfo(coord.step).eps if coord.dtype.kind == "f" else 0
+        if self.samples or abs(new_len - num) <= max(1e-6, num * eps):
             new_step = step * len(coord) / num  # scipy's own spacing
         elif num > 1:  # one sample is at the first label already
             # As many labels as end before scipy's last, counted in its samples.
             count = num if new_len > num else num - 1
             each = float(new_step) * num / (float(step) * len(coord))
-            plan |= {"coord": np.arange(num), "samples": np.arange(count) * each}
+            # They fall with the labels, for the previous and the next sample.
+            sign = -1 if coord.reverse_sorted else 1
+            positions = sign * np.arange(num), sign * np.arange(count) * each
+            plan |= dict(zip(("coord", "samples"), positions))
         cm = meta.coords.drop_associated(dim, "Resampling")
         cm = cm._update_grid(dim, **{dim: _spaced(coord, new_step, count)})
         # The dtype scipy's FFT computes in, at least single precision.

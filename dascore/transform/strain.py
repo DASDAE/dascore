@@ -38,6 +38,11 @@ def _check_step_multiple(step_multiple) -> None:
         raise ParameterError(msg)
 
 
+def _channel_step(coord):
+    """Return the exact step of the channels; a float step keeps its type."""
+    return _exact_step(coord) if coord.step_exact else coord.step
+
+
 class VelocityToStrainRate(_Derivative):
     r"""
     Convert velocity DAS data to strain rate using central differences.
@@ -135,7 +140,7 @@ class VelocityToStrainRate(_Derivative):
         attrs = attrs.update(data_type="strain_rate")
         coord = meta.get_coord("distance")
         if coord.step is not None:
-            gauge_length = _exact_step(coord) * self.step_multiple
+            gauge_length = _channel_step(coord) * self.step_multiple
             return meta.new(attrs=attrs.update(gauge_length=gauge_length)), plan
         if self.step_multiple != 2:
             raise CoordError(_UNEVEN_MSG)
@@ -209,9 +214,7 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
         if meta.get_coord("distance").step is None:
             raise CoordError(_UNEVEN_MSG)
         coord = meta.get_coord("distance", require_evenly_sampled=True)
-        # A float step keeps its type, which widens half precision.
-        distance_step = _exact_step(coord) if coord.step_exact else coord.step
-        gauge_length = step_multiple * distance_step
+        gauge_length = step_multiple * _channel_step(coord)
         # The two samples, step_multiple apart, which straddle each new one.
         keys = [
             meta.coords.select_indexers(distance=x, samples=True)[1]
@@ -233,7 +236,7 @@ class VelocityToStrainRateEdgeless(PatchProcessor):
 
         new_attrs = meta.attrs.update(
             data_type="strain_rate",
-            gauge_length=distance_step * step_multiple,
+            gauge_length=gauge_length,
             data_units=new_data_units,
         )
         # A difference divided by the gauge length, promoted with it; single
