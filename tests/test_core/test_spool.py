@@ -1125,6 +1125,81 @@ class TestSelect:
             assert np.array_equal(lag, lag_expected)
 
 
+class TestSelectFromEmptySpool:
+    """A spool without patches knows no names, so any may select from it."""
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"distance": (0, 10)},
+            {"tag": "a*"},
+            {"_coords": {"distance": (0, 10)}},
+            {"_coords": {"distance": [[0, 1], [4, 6]]}},
+            {"_attrs": {"tag": "a"}},
+            {"distance": (0, 10), "samples": True},
+            {"distance": (0, 10), "relative": True},
+            {"distance": [[0, 1], [4, 6]]},
+        ],
+    )
+    def test_any_name(self, kwargs):
+        """The selection is an empty spool, which selects again."""
+        out = dc.spool([]).select(**kwargs)
+        assert len(out) == len(out.select(**kwargs)) == 0
+        with pytest.raises(InvalidSpoolError, match="root spool"):
+            out.update()  # as for any selection
+
+    @pytest.mark.parametrize("read_only", [True, False])
+    def test_folder_without_files(self, tmp_path, read_only, random_patch):
+        """A folder may yet get files, so a name it lacks raises until then."""
+        spool = dc.spool(tmp_path).update()
+        if read_only:
+            spool = dc.spool(index=tmp_path / ".dascore_index.sqlite3")
+        for method in (spool.select, spool.unselect):
+            with pytest.raises(InvalidSpoolQueryError, match="neither an attribute"):
+                method(tag="random")
+        random_patch.io.write(tmp_path / "patch.h5", "dasdae")
+        assert len(dc.spool(tmp_path).update().select(tag="random")) == 1
+
+    @pytest.mark.parametrize("counted", [True, False])
+    def test_emptied_by_windows(self, random_spool, counted):
+        """Windows which keep nothing leave a spool which selects by any name."""
+        out = random_spool.select(distance=[[-20, -10]])
+        assert not (counted and len(out))  # counting plans the windows
+        assert len(out.select(distance=(0, 10))) == 0
+
+    @pytest.mark.parametrize("counted", [True, False])
+    def test_malformed_query_raises(self, random_spool, counted):
+        """What no spool accepts is refused here too, counted before or not."""
+        emptied = random_spool.select(distance=[[-20, -10]])
+        assert not (counted and len(emptied))
+        for spool in (dc.spool([]), emptied):
+            with pytest.raises(InvalidSpoolQueryError, match="both _attrs and _coords"):
+                len(spool.select(_attrs={"x": 1}, _coords={"x": (0, 1)}))
+            with pytest.raises(ParameterError, match="require samples=False"):
+                spool.select(distance=[[0, 1]], samples=True)
+            with pytest.raises(ParameterError, match="needs something to remove"):
+                spool.unselect(tag=None)
+
+    def test_patch_without_names(self):
+        """A spool may know no names and hold a patch, which it keeps."""
+        flag, other = np.array([True, False]), np.arange(2)
+        patches = [
+            dc.Patch(np.zeros(2), {name: values}, (name,))
+            for name, values in {"distance": other, "flag": flag}.items()
+        ]
+        spool = dc.spool(patches)[1:].select(distance=[[None, None]])
+        assert len(spool) == len(spool.select(source_path="*")) == 1
+        for method in (spool.select, spool.unselect):
+            with pytest.raises(InvalidSpoolQueryError, match="neither an attribute"):
+                len(method(tga="a"))
+
+    def test_emptied_spool_checks_names(self, random_spool):
+        """A spool a selection emptied knows its names, so a wrong one raises."""
+        emptied = random_spool.select(tag="not_a_tag")
+        with pytest.raises(InvalidSpoolQueryError, match="neither an attribute"):
+            emptied.select(distnce=(0, 10))
+
+
 class TestSelectSourcePath:
     """Tests for selecting on the stored source path."""
 
@@ -2589,9 +2664,8 @@ class TestUnselect:
         assert len(diverse_spool) == before
 
     def test_empty_spool_names_nothing(self):
-        """A spool with no patches has no attrs, exactly as for select."""
-        with pytest.raises(InvalidSpoolQueryError, match="neither an attribute"):
-            dc.spool([]).unselect(tag="anything")
+        """A spool with no patches stays empty, exactly as for select."""
+        assert len(dc.spool([]).unselect(tag="anything")) == 0
 
     def test_naming_nothing_raises(self, diverse_spool):
         """Emptying a spool is not something to guess at."""

@@ -117,6 +117,7 @@ class ExplicitSelectCatalog:
         if (
             self._cached is not None
             and self._source_revision == self.parent._revision.value
+            and len(self._cached)  # no pieces state no names
         ):
             return self._cached.backend
         return _SchemaBackend(self)

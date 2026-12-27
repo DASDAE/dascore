@@ -4229,7 +4229,9 @@ def _concatenated_steps(sorted_df: pd.DataFrame, codes: np.ndarray, name: str):
     follows |= ~same_output
     contiguous = pd.Series(follows).groupby(codes).all()
     first = by_output.first()
-    return first.where(one_step & contiguous).to_numpy()
+    # equal labels stating a step of zero are not even once there are several
+    even = pd.notna(_directions(first)) | (by_output.size() == 1)
+    return first.where(one_step & contiguous & even).to_numpy()
 
 
 def _sample_lattices(rows: pd.DataFrame, name: str):
@@ -4914,6 +4916,10 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
     operations, never a window at a time; the first dim is the plan's.
     """
     df = _drop_patch_local_empty(_ensure_patch_row(df)).reset_index(drop=True)
+    for x in windows:  # a dim none of the rows holds has no columns
+        ends = [f"{x}_{end}" for end in ("min", "max", "step")]
+        if not {*ends} & {*df}:  # an attr may be named like one
+            df = df.reindex(columns=[*df, *ends])
     for x in list(windows) if len(windows) > 1 else ():  # beside another window
         if (
             df.get(f"{x}_min", pd.Series(dtype=float)).notna() & ~_structural(df, x)

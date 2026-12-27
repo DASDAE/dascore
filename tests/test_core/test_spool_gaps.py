@@ -1367,6 +1367,35 @@ class TestConcatenatedRuns:
         assert merged.get_contents()["x_step"].tolist() == [step]
         assert merged[0].get_coord("x").step == step
 
+    @pytest.mark.parametrize("dtype", ["float64", "int64", "M8[ns]"])
+    def test_one_sample_members_with_a_step_of_zero(self, dtype):
+        """Single labels stating a step of zero join as those stating none."""
+        spools = []
+        for step in (None, 0):
+            labels = [np.array([x]).astype(dtype) for x in (15, 25)]
+            zero = np.zeros(1, dtype).view("m8[ns]")[0] if dtype[0] == "M" else 0
+            stated = {} if step is None else {"step": zero}
+            coords = [{"x": get_coord(data=x, **stated)} for x in labels]
+            patches = [dc.Patch(np.ones(1), x, ("x",)) for x in coords]
+            spools.append(dc.spool(patches).concatenate(x=None))
+        without, zeros = spools
+        assert len(zeros) == 1
+        assert zeros[0].get_coord("x") == without[0].get_coord("x")
+        assert zeros[0].get_array("x").tolist() == np.concatenate(labels).tolist()
+        assert zeros.get_contents()["x_step"].isna().all()
+
+    @pytest.mark.parametrize("count", [1, 2])
+    def test_equal_labels_with_a_step_of_zero(self, count):
+        """The contents state the step which the joined patch has."""
+        coord = get_coord(start=0, step=0, shape=(3,))
+        patches = [
+            dc.Patch(x + np.arange(3), {"x": coord}, ("x",)) for x in range(count)
+        ]
+        merged = dc.spool(patches).concatenate(x=None)
+        assert merged[0].shape == (3 * count,)
+        (stated,), step = merged.get_contents()["x_step"], merged[0].get_coord("x").step
+        assert pd.isnull(stated) if step is None else stated == step
+
     @pytest.mark.parametrize("length", [None, 4])
     def test_chunk_splits_at_members_gaps(self, length):
         """A chunk of a concatenation splits where the joined patch's does."""
