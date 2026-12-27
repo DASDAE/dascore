@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -10,6 +11,7 @@ from pydantic import ConfigDict
 
 import dascore as dc
 import dascore.compat as compat
+from dascore.core.coords import _grid_coord, _tick_scale
 from dascore.core.processor import PatchProcessor, _via_numpy
 from dascore.exceptions import FilterValueError, ParameterError
 from dascore.units import get_filter_units
@@ -22,7 +24,12 @@ from dascore.utils.array_api import (
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import suppress_warnings
 from dascore.utils.patch import _refuse_segments, get_dim_axis_value
-from dascore.utils.time import dtype_time_like, to_int, to_timedelta64
+from dascore.utils.time import (
+    dtype_time_like,
+    to_exact_fraction,
+    to_int,
+    to_timedelta64,
+)
 
 scipy_decimate = lazy_import("scipy.signal", "decimate")
 
@@ -327,6 +334,42 @@ def _interp(data, coord, samples, axis, kind):
     return out.astype(_float_dtype(data.dtype)) if _is_single(data.dtype) else out
 
 
+def _exact_period(period, coord):
+    """Return a period as a float, or along time as a fraction of seconds."""
+    if not dtype_time_like(coord.dtype):
+        return float(period)
+    step, rounded = coord.step_exact, to_timedelta64(period)
+    floating = isinstance(period, float | np.floating)
+    # The old one, as far as whole nanoseconds or the digits of a float32 tell.
+    if rounded == coord.step or (floating and type(period)(step) == period):
+        return step
+    # That of 3000 Hz is 1/3000 s, not a whole nanosecond. The tolerance is the
+    # last digit, which converting units can cost.
+    exact = floating and to_exact_fraction(period, max_term=10**6, rel_tol=1e-15)
+    return exact or Fraction(int(to_int(rounded)), 10**9)
+
+
+def _spaced(coord, step, count):
+    """Return `count` labels from the first of a coordinate on, `step` apart."""
+    start, grid = coord[0], coord._grid
+    spec: dict[str, Any] = {"shape": (count,), "units": coord.units}
+    if not dtype_time_like(coord.dtype):
+        return dc.core.get_coord(start=np.float64(start), step=np.float64(step), **spec)
+    # A long merge states so fine a step that int64 can only number one close.
+    step = (step * 10**9).limit_denominator(2**62 // count)
+    if not grid.exact:
+        # Labels in milliseconds stay so where these hold the step.
+        whole = np.timedelta64(int(step), "ns").astype(coord.step.dtype)
+        step = whole if to_int(whole) == step else step / 10**9
+        return dc.core.get_coord(start=start, step=step, **spec)
+    # The first label is cut to a whole nanosecond, its place on the grid is not.
+    start = np.int64(grid.origin).view(f"{coord.dtype.kind}8[ns]")
+    offset = grid.phase * step.denominator // grid.step_den
+    # A coarser unit stays, too, unless its labels would be equal.
+    spec["dtype"] = coord.dtype if abs(step) >= _tick_scale(coord.dtype) else None
+    return _grid_coord((step.numerator, step.denominator, offset), start=start, **spec)
+
+
 class Resample(PatchProcessor):
     """
     Resample along a single dimension using Fourier Method and interpolation.
@@ -369,7 +412,9 @@ class Resample(PatchProcessor):
       step times the old length over the new one.
     - The sampling period is a size: along falling labels, the new labels fall
       by it.
-    - The resulting Patch can be slightly shorter than the input Patch.
+    - The resulting Patch can be slightly shorter than the input Patch. A period
+      between two thirds of the record and twice the record leaves one sample,
+      the mean at the first label, and a longer one raises an error.
     - Coordinates associated with the resampled dimension are dropped because
       resampling cannot safely infer their new values. A `DASCoreWarning` names
       any coordinates which were dropped.
@@ -396,7 +441,7 @@ class Resample(PatchProcessor):
     [interpolate](`dascore.Patch.interpolate`)
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     window: Any = None
     interp_kind: Any = "linear"
     samples: Any = False
@@ -407,47 +452,66 @@ class Resample(PatchProcessor):
         """Return the resampled coordinates, and the length and positions to hit."""
         dim, axis, value = get_dim_axis_value(meta, kwargs=self.model_extra or {})[0]
         coord = meta.get_coord(dim, require_sorted=True, require_evenly_sampled=True)
-        new_step = None
+        # `coord.step` can be rounded to a whole tick, which adds up to samples.
+        step = new_step = coord.step_exact or coord.step
+        new_len = value
         if not self.samples:
-            step = coord.step
             coord_units = dc.get_quantity(coord.units)
             # inverse coord unit to trick filter units into giving correct units.
             if coord_units is not None:
                 coord_units = 1 / coord_units
             new_step, _ = get_filter_units(value, value, to_unit=coord_units)
-            if new_step is None:
+            if new_step is None or isinstance(new_step, tuple | list):
                 msg = (
                     f"resample requires a sampling period for dimension {dim!r}; "
-                    f"got {value!r}. Pass samples=True to resample by length."
+                    f"got {value!r}. Give a rate as one quantity, eg 50 * Hz along "
+                    "time. Pass samples=True to resample by length."
                 )
                 raise ParameterError(msg)
-            # nasty hack so that ints/floats get converted to seconds.
-            if isinstance(step, np.timedelta64):
-                new_step = to_timedelta64(new_step)
             # The period is a size; the new labels run the way the old ones do.
             new_step = -abs(new_step) if coord.reverse_sorted else abs(new_step)
-            new_len = meta.shape[axis] * (step / new_step)
-        else:
-            new_len = value
-        num = int(np.round(new_len))
-        # The positions scipy's resample gives for its output.
-        start = coord[0]
-        new_coord = start + (coord[1] - start) * (len(coord) / num) * np.arange(num)
-        cm = meta.coords.drop_associated(dim, "Resampling")
-        # The dtype scipy's FFT computes in, at least single precision.
-        dtype = _float_dtype(meta.dtype, np.float32)
-        new = dc.core.get_coord(data=new_coord, units=coord.units)
-        out = meta.new(coords=cm._update_grid(dim, **{dim: new}), dtype=dtype)
+            if coord.step_exact:
+                new_step = _exact_period(new_step, coord)
+            ratio = step / new_step if new_step else 0
+            ratio = float(ratio) if isinstance(ratio, Fraction) else ratio
+            new_len = meta.shape[axis] * ratio
+        num = count = int(np.round(new_len))
+        if num < 1:
+            msg = (
+                f"Can't resample dimension {dim!r} to {value!r}: a sampling period or "
+                "number of samples must be more than zero, and a period less than "
+                "twice the record."
+            )
+            raise ParameterError(msg)
         plan = {"axis": axis, "num": num, "coord": None, "samples": None}
         # Interpolate unless the length asked for is within a small part of a
         # sample of a whole number, however long the record.
-        if not self.samples and abs(new_len - num) > 1e-6:
-            labels = out.get_coord(dim)
-            new_coord = np.arange(labels[0], labels[-1], new_step)
-            interp = Interpolate(kind=self.interp_kind, **{dim: new_coord})
-            out, interp_plan = interp._resolved(out)
-            plan |= {"coord": interp_plan["coord"], "samples": interp_plan["samples"]}
-        return out, plan
+        whole = self.samples or abs(new_len - num) <= 1e-6
+        cm = meta.coords.drop_associated(dim, "Resampling")
+        # The dtype scipy's FFT computes in, at least single precision.
+        out = meta.new(dtype=_float_dtype(meta.dtype, np.float32))
+        if not coord.step_exact:  # float labels hold no better step than their own
+            new = coord[0] + (coord[1] - coord[0]) * (len(coord) / num) * np.arange(num)
+            new = dc.core.get_coord(data=new, units=coord.units)
+            out = out.new(coords=cm._update_grid(dim, **{dim: new}))
+            if whole or num == 1:
+                return out, plan
+            labels = np.arange(new[0], new[-1], new_step)
+            interp = Interpolate(kind=self.interp_kind, **{dim: labels})
+            out, positions = interp._resolved(out)
+            return out, plan | {x: positions[x] for x in ("coord", "samples")}
+        if whole:
+            new_step = step * len(coord) / num  # scipy's own spacing
+        elif num > 1:  # one sample is at the first label already
+            # As many labels as end before scipy's last, counted in its samples.
+            count = num if new_len > num else num - 1
+            each = float(new_step) * num / (float(step) * len(coord))
+            # They fall with the labels, for the previous and the next sample.
+            sign = -1 if coord.reverse_sorted else 1
+            positions = sign * np.arange(num), sign * np.arange(count) * each
+            plan |= dict(zip(("coord", "samples"), positions))
+        cm = cm._update_grid(dim, **{dim: _spaced(coord, new_step, count)})
+        return out.new(coords=cm), plan
 
     def numpy_kernel(self, data, *, axis, num, coord, samples):
         """Return the data resampled by scipy, then interpolated if needed."""

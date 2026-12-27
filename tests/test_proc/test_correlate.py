@@ -78,6 +78,13 @@ class TestCorrelateShift:
         idft = dft_sq.idft()
         assert isinstance(idft.correlate_shift(dim="time"), dc.Patch)
 
+    def test_auto_correlation_falling_labels(self, random_patch_odd):
+        """The weighting undone is the one dft gave, also along falling labels."""
+        patch = random_patch_odd.sort_coords("time", reverse=True)
+        dft_patch = patch.dft("time", real=True, pad=False)
+        out = (dft_patch * dft_patch.conj()).idft().correlate_shift("time")
+        assert np.allclose(out.data.max(axis=1), (patch.data**2).sum(axis=1))
+
 
 class TestCorrelateInternal:
     """Tests case of intra-patch correlation function."""
@@ -152,6 +159,14 @@ class TestCorrelateInternal:
         # get calculated times, they should be close to lag times
         expected_times = distances / self.moveout_velocity
         assert np.allclose(lag_times.flatten(), expected_times)
+
+    def test_falling_labels(self):
+        """Labels which fall give the same lags, listed backwards. See #1846."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        falling = patch.sort_coords("time", reverse=True)
+        expected = patch.correlate(distance=0, samples=True)
+        out = falling.correlate(distance=0, samples=True)
+        assert out.sort_coords("lag_time").equals(expected, close=True)
 
     def test_units(self, random_patch):
         """Ensure units can be passed as kwarg params."""
@@ -366,6 +381,13 @@ class TestCorrelateND:
         out = spectra.correlate(distance=0, samples=True, lag_dim="time")
         assert out.dims[0] == "ft_source"
         self._assert_matches_2d(out, spectra, ["ft_source"])
+
+    def test_transformed_batch_dim_of_amplitudes(self, patch_3d):
+        """One transformed before the values were real is no obstacle either."""
+        amplitudes = patch_3d.dft("source").abs()
+        out = amplitudes.correlate(distance=0, samples=True, lag_dim="time")
+        assert out.dims[0] == "ft_source"
+        self._assert_matches_2d(out, amplitudes, ["ft_source"])
 
     def test_padded_batch_dim_inverts_to_its_length(self, patch_3d):
         """Inverting a padded batch dim after correlating restores its length."""

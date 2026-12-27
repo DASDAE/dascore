@@ -5,12 +5,14 @@ from __future__ import annotations
 import gc
 import os
 import threading
+import warnings
 from contextlib import closing
 from io import BufferedReader, BufferedWriter, BytesIO, StringIO, TextIOBase
 from pathlib import Path
 from tempfile import gettempdir
 
 import h5py
+import numpy as np
 import pytest
 from fsspec.asyn import AsyncFileSystem
 from upath import UPath
@@ -1512,6 +1514,41 @@ class TestObsPy:
         with pytest.raises(PatchConversionError):
             dc.io.obspy_to_patch(st)
 
+    @pytest.mark.parametrize(
+        "rate",
+        [10, -10, 1 / (1 / 99.98), 100, 1024, 200.0003, 100.00000001, 44100.1015625],
+    )
+    def test_times_there_and_back(self, rate):
+        """The times are on the exact grid the stream's rate states."""
+        obspy = pytest.importorskip("obspy")
+        header = {
+            "station": "AAA",
+            "sampling_rate": rate,
+            "starttime": obspy.UTCDateTime(ns=1_767_225_600_123_456_789),
+        }
+        stream = obspy.Stream([obspy.Trace(np.arange(2000.0), header)])
+        patch = dc.io.obspy_to_patch(stream, dim="station")
+        labels = np.round(np.arange(2000) * 1e9 / rate).astype("timedelta64[ns]")
+        off = patch.get_array("time") - np.datetime64("2026-01-01T00:00:00.123456789")
+        assert abs(off - labels).max() <= np.timedelta64(1, "ns")
+        (back,) = patch.io.to_obspy()
+        assert back.stats.starttime.ns == stream[0].stats.starttime.ns
+        assert back.stats.delta == stream[0].stats.delta
+
+    def test_rate_and_interval(self):
+        """Traces made from a rate and from its interval go together."""
+        obspy = pytest.importorskip("obspy")
+        headers = [{"sampling_rate": 50_000}, {"delta": 0.00002}]
+        stream = obspy.Stream([obspy.Trace(np.arange(4.0), x) for x in headers])
+        assert dc.io.obspy_to_patch(stream, dim="network").shape == (2, 4)
+
+    @pytest.mark.parametrize("name, value", [("starttime", 1), ("sampling_rate", 50)])
+    def test_traces_of_other_times_raise(self, stream_from_patch, name, value):
+        """Traces which start apart or have another rate make no patch."""
+        stream_from_patch[0].stats[name] += value
+        with pytest.raises(PatchConversionError, match="start times or sampling"):
+            dc.io.obspy_to_patch(stream_from_patch)
+
     def test_empty_stream(self):
         """An empty Stream should return an empty Patch."""
         obspy = pytest.importorskip("obspy")
@@ -1527,6 +1564,87 @@ class TestObsPy:
         st = patch.io.to_obspy()
         assert isinstance(st, obspy.Stream)
         assert len(st) == len(patch.get_coord("distance"))
+
+    @pytest.mark.parametrize("name", ["MSEED", "SAC"])
+    def test_stream_of_a_file(self, tmp_path, name):
+        """A file's own details in the stats are left out. See #1973."""
+        obspy = pytest.importorskip("obspy")
+        header = {"network": "XX", "station": "AAA", "channel": "HHZ"}
+        data = np.arange(100, dtype="float32")
+        stream = obspy.Stream([obspy.Trace(data, header)])
+        stream.write(str(tmp_path / "a"), format=name)
+        read = obspy.read(str(tmp_path / "a"))
+        out = dc.io.obspy_to_patch(read, dim="channel")
+        assert np.array_equal(out.data, [data])
+        assert out.get_coord("time").step == dc.to_timedelta64(1)
+        assert (out.attrs["network"], out.attrs["station"]) == ("XX", "AAA")
+        assert name.lower() not in dict(out.attrs)
+        # A processed patch keeps its history, of one step or of several.
+        for patch in (out.abs(), out.abs().abs()):
+            back = dc.io.obspy_to_patch(patch.io.to_obspy(), dim="channel")
+            assert back.attrs.history == patch.attrs.history
+
+    def test_codes_there_and_back(self, tmp_path):
+        """The codes of a file of three stations are in the traces and back."""
+        obspy = pytest.importorskip("obspy")
+        pytest.importorskip("pymseed")
+        header = {"network": "XX", "location": "00", "channel": "HHZ"}
+        stream = obspy.Stream(
+            [
+                obspy.Trace(np.arange(10, dtype="int32"), {**header, "station": x})
+                for x in ("AAA", "BBB", "CCC")
+            ]
+        )
+        stream.write(str(tmp_path / "three.mseed"), format="MSEED")
+        patch = dc.read(tmp_path / "three.mseed")[0]
+        out = patch.io.to_obspy()
+        assert [x.id for x in out] == [x.id for x in stream]
+        assert all(type(x.stats.station) is str for x in out)
+        back = dc.io.obspy_to_patch(out, dim="seed_id")
+        for name in ("seed_id", "station"):
+            assert back.get_array(name).tolist() == patch.get_array(name).tolist()
+        assert not {"seed_id", "station"} & set(dict(back.attrs))
+        back = dc.io.obspy_to_patch(out, dim="station")
+        assert back.get_array("station").tolist() == ["AAA", "BBB", "CCC"]
+        assert back.get_array("seed_id").tolist() == [x.id for x in stream]
+        assert not {"seed_id", "station"} & set(dict(back.attrs))
+        # What all traces share describes the patch.
+        assert back.attrs["network"] == "XX"
+        assert np.array_equal(back.data, patch.data)
+
+    def test_codes_of_sac(self, tmp_path):
+        """The trace of a SAC file has its codes, also in a file ObsPy writes."""
+        obspy = pytest.importorskip("obspy")
+        header = {"network": "XX", "station": "AAA", "channel": "HHZ"}
+        trace = obspy.Trace(np.arange(10, dtype="float32"), header)
+        trace.write(str(tmp_path / "one.sac"), format="SAC")
+        out = dc.read(tmp_path / "one.sac")[0].io.to_obspy()
+        out.write(str(tmp_path / "two.mseed"), format="MSEED")
+        for stream in (out, obspy.read(str(tmp_path / "two.mseed"))):
+            assert [x.id for x in stream] == ["XX.AAA..HHZ"]
+
+    def test_numbered_channels(self, short_patch):
+        """Coordinates of a cable, its channel numbers too, change no header."""
+        pytest.importorskip("obspy")
+        numbers = ("distance", np.arange(len(short_patch.get_array("distance"))))
+        patch = short_patch.update_coords(channel=numbers, delta=numbers, x=numbers)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = patch.io.to_obspy()
+        made = {"history", "origin_id", "data_id"}  # by update_coords
+        for old, new in zip(short_patch.io.to_obspy(), out, strict=True):
+            assert old.stats.keys() == new.stats.keys()
+            assert all(new.stats[x] == old.stats[x] for x in old.stats.keys() - made)
+
+    @pytest.mark.parametrize("missing", [None, np.nan])
+    def test_missing_code_is_blank(self, short_patch, missing):
+        """A trace without a code has a blank one, as in ObsPy."""
+        pytest.importorskip("obspy")
+        patch = short_patch.select(distance=(0, 2), samples=True)
+        codes = np.array(["AAA", missing], dtype=object)
+        patch = patch.update_attrs(station="ZZZ")
+        out = patch.update_coords(station=("distance", codes)).io.to_obspy()
+        assert [x.stats.station for x in out] == ["AAA", ""]
 
 
 class TestRemoteCacheConcurrency:

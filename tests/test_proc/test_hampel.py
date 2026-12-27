@@ -162,6 +162,16 @@ class TestHampelFilter:
         assert out.dtype == data.dtype
         assert np.array_equal(out.data, expected)
 
+    @pytest.mark.parametrize("window", [5, 11])
+    def test_approximate_matches_exact_at_the_ends(self, window):
+        """Along one dimension both ways are the same filter, ends included."""
+        data = np.sin(np.arange(300).reshape(3, 100) / 8)
+        coords = {"distance": np.arange(3), "time": np.arange(100)}
+        patch = dc.Patch(data, coords, ("distance", "time"))
+        fast = patch.hampel_filter(time=window, samples=True)
+        exact = patch.hampel_filter(time=window, samples=True, approximate=False)
+        assert np.allclose(fast.data, exact.data)
+
     def test_approximate_parameter(self, patch_with_spikes):
         """Test the approximate parameter for faster processing."""
         # Standard 2D filtering

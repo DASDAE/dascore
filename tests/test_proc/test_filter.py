@@ -90,6 +90,32 @@ class TestPassFilterChecks:
         with pytest.raises(FilterValueError, match="possible filter bounds"):
             _ = random_patch.pass_filter(distance=[None, -10])
 
+    @pytest.mark.parametrize("dim, unit", [("time", "Hz"), ("distance", "1/m")])
+    @pytest.mark.parametrize("quantity", [False, True])
+    def test_band_edges(self, random_patch, dim, unit, quantity):
+        """Zero and the Nyquist frequency are no limits; those between are."""
+        patch = random_patch.set_units(time="s", distance="m")
+        unit = dc.get_quantity(unit) if quantity else 1
+        nyquist = 0.5 / dc.to_float(patch.get_coord(dim).step)
+        low, high = nyquist * 0.01, nyquist * 0.99
+        match = f"above 0 and below {nyquist}"
+        for bad in (0, nyquist):
+            for limits in ((bad, None), (None, bad), (bad, bad), (low, bad)):
+                limits = [x if x is None else x * unit for x in limits]
+                with pytest.raises(FilterValueError, match=match):
+                    patch.pass_filter(**{dim: limits})
+        for limits in ((low, ...), (None, high), (low, high)):
+            limits = [x * unit if isinstance(x, float) else x for x in limits]
+            out = patch.pass_filter(**{dim: limits}, corners=1)
+            assert np.isfinite(out.data).all()
+
+    def test_period_at_nyquist(self, random_patch):
+        """A period of two samples is the Nyquist frequency."""
+        patch = random_patch.set_units(time="s")
+        period = 2 * dc.to_float(patch.get_coord("time").step) * dc.get_quantity("s")
+        with pytest.raises(FilterValueError, match="above 0 and below"):
+            patch.pass_filter(time=(period, None))
+
     def test_bad_units_error(self, random_patch):
         """Ensure incompatible units raise an Error."""
         m = dc.units.get_quantity("m")
@@ -841,6 +867,19 @@ class TestSlopeFilter:
         dims = set(out.dims)
         assert "ft_time" in dims
         assert "ft_distance" in dims
+
+    @pytest.mark.parametrize("dim", ["shot", "time"])
+    def test_transformed_dimension_stays(self, dim):
+        """What was transformed before the call stays, and complex. See #1943."""
+        coords = {"shot": np.arange(3), "distance": np.arange(8), "time": range(20)}
+        data = np.random.default_rng(0).random((3, 8, 20))
+        patch = dc.Patch(data, coords, tuple(coords))
+        filt = [0.1, 0.2, 3, 4]
+        out = patch.dft(dim).slope_filter(filt=filt)
+        expected = patch.slope_filter(filt=filt).dft(dim)
+        assert out.dims == expected.dims
+        assert np.allclose(out.data, expected.data)
+        assert patch.dft("shot").abs().slope_filter(filt=filt).dtype == patch.dtype
 
     def test_other_dims(self, example_patch):
         """Ensure dims other than time and distance work."""

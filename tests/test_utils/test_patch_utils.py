@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pickle
 import warnings
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal, get_type_hints
@@ -21,6 +22,7 @@ from dascore.exceptions import (
     ParameterError,
     PatchAttributeError,
     PatchCoordinateError,
+    UnitError,
 )
 from dascore.models import ArrayLike
 from dascore.utils.misc import suppress_warnings
@@ -479,6 +481,36 @@ class TestAlignPatches:
         desired_shape = tuple(max(x, y) for x, y in zip(out1.shape, out2.shape))
         # This will raise if the shapes aren't broadcastable
         np.broadcast_shapes(out1.shape, out2.shape, desired_shape)
+
+    def test_later_window_in_epoch_seconds(self):
+        """Windows share the times both have, however large. See #1963."""
+        times = 1_700_000_000.0 + np.arange(40) * 0.1
+        patch = dc.Patch(np.arange(40.0), {"time": times}, ("time",))
+        first, second = (patch.select(time=x, samples=True) for x in ((0, 20), (5, 25)))
+        assert first != second.new(data=first.data)
+        assert (first - second).shape == (15,)
+        assert np.all((first - second).data == 0)
+        # The same labels, written down after a detour through other units.
+        second = second.set_units(time="s").convert_units(time="min")
+        assert (first - second.convert_units(time="s")).shape == (15,)
+        with pytest.raises(PatchCoordinateError, match="share no values"):
+            first + patch.select(time=(20, 40), samples=True)
+
+    def test_labels_in_two_units(self):
+        """Labels are matched in the units of the first patch. See #1962."""
+        patch = dc.Patch(np.arange(5.0), {"distance": np.arange(5.0)}, ("distance",))
+        patch = patch.set_units(distance="m")
+        feet = patch.convert_units(distance="ft")
+        for out in (patch - feet, patch.where(patch >= 0, feet) - patch):
+            assert out.get_coord("distance") == patch.get_coord("distance")
+            assert np.all(out.data == 0)
+        out = patch.where(patch < 0, feet + 10)
+        assert np.array_equal(out.data, patch.data + 10)
+        # Zero is the one place which the same numbers mean in both units.
+        assert (patch + patch.set_units(distance="ft")).shape == (1,)
+        with pytest.raises(UnitError, match="Cannot convert"):
+            patch + patch.set_units(distance="s")
+        assert (patch + patch.set_units(distance=None)).shape == (5,)
 
 
 class TestCheckKind:
@@ -1106,6 +1138,106 @@ class TestGetPatchName:
         df = dc.scan_to_df(random_patch, exclude=()).assign(source_path=path)
         assert get_patch_names(df).tolist() == ["some.file"]
         assert get_patch_names(df, strip_extension=False).tolist() == ["some.file.h5"]
+
+    @pytest.mark.parametrize(
+        ("file_name", "expected"),
+        [
+            ("XX.AAA.00.BHE.D.2026.060", "XX.AAA.00.BHE.D.2026.060"),
+            ("XX.AAA.00.BHE.D.2026.061", "XX.AAA.00.BHE.D.2026.061"),
+            ("a.b.hdf5", "a.b"),
+            ("a.h5", "a"),
+        ],
+    )
+    def test_day_is_no_extension(self, random_patch, tmp_path, file_name, expected):
+        """The day which ends a name of an SDS archive stays in the name."""
+        random_patch.io.write(tmp_path / file_name, "dasdae")
+        spool = dc.spool(tmp_path)
+        assert spool.get_patch_names().tolist() == [expected]
+        assert spool[0].get_patch_name() == expected
+
+    @pytest.mark.parametrize("on_disk", [False, True])
+    def test_planned_patches_are_named_by_content(self, tmp_path, on_disk):
+        """Patches which a plan makes have the names of the same ones in memory."""
+        spool = dc.get_example_spool("random_das")
+        if on_disk:
+            for num, patch in enumerate(spool):
+                patch.io.write(tmp_path / f"file_{num}.h5", "dasdae")
+            spool = dc.spool(tmp_path).update(progress=None)
+            # The rows of the folder keep the names of their files.
+            assert spool.get_patch_names().tolist() == ["file_0", "file_1", "file_2"]
+        merged = spool.chunk(time=None)
+        start = merged[0].get_coord("time").min()
+        cut = merged.select(time=(start + dc.to_timedelta64(4), None))
+        for planned in (spool.chunk(time=4), merged, spool.concatenate(time=None), cut):
+            in_memory = dc.spool([x.new(data=x.data) for x in planned])
+            names = planned.get_patch_names().tolist()
+            assert names == in_memory.get_patch_names().tolist()
+            assert names == [x.get_patch_name() for x in planned]
+            assert all(x.startswith("DAS__") for x in names)
+            assert len(set(names)) == len(names)
+
+    def test_windows_of_one_file(self, random_patch, tmp_path):
+        """A window of a file is not named by it, also processed or pickled."""
+        path = tmp_path / "one_file.h5"
+        random_patch.io.write(path, "dasdae")
+        spool = dc.spool(path)
+        windows = spool.chunk(time=2)
+        names = windows.get_patch_names().tolist()
+        assert len(set(names)) == len(windows) == 4
+        for func in (
+            lambda x: x,
+            lambda x: x.pass_filter(time=(None, 10)),
+            lambda x: pickle.loads(pickle.dumps(x)),
+        ):
+            assert [func(x).get_patch_name() for x in windows] == names
+        # The whole file has its name, and keeps it beside its windows.
+        assert spool[0].get_patch_name() == "one_file"
+        assert (spool + windows).get_patch_names().tolist() == ["one_file", *names]
+
+    def test_files_in_another_order(self, random_patch, tmp_path):
+        """Whole files keep their names when sorted and joined."""
+        folder = tmp_path / "in"
+        folder.mkdir()
+        for num, name in enumerate("ab"):
+            (random_patch * (num + 1)).io.write(folder / f"{name}.h5", "dasdae")
+        joined = dc.spool(folder).update(progress=None)[::-1] + dc.spool([])
+        assert [x.get_patch_name() for x in joined] == ["b", "a"]
+        out = dc.examples.spool_to_directory(joined, tmp_path)
+        assert {x.name for x in out.glob("*.hdf5")} == {"a.hdf5", "b.hdf5"}
+
+    def test_naming_changes_no_window(self, random_patch, tmp_path):
+        """A window of a loaded file is the one of its data, and of no path."""
+        path = tmp_path / "one.h5"
+        random_patch.pass_filter(time=(None, 10)).io.write(path, "dasdae")
+        whole = dc.spool(path)[0]
+        out = dc.spool(whole).chunk(time=None)[0]
+        assert whole.summary.source_path and not out.summary.source_path
+        assert out.attrs == whole.attrs and out.data is whole.data
+        assert len(dc.spool([whole, out])) == 2
+
+    def test_midnight_has_its_time(self, random_patch):
+        """Midnight is spelled alike whatever stands beside it."""
+        patch = random_patch.update_coords(time_min="2024-01-01")
+        name = "DAS_____random__2024_01_01T00_00_00__2024_01_01T00_00_07"
+        assert patch.get_patch_name() == name
+        later = patch.update_coords(time_min="2024-01-01T10:00:00")
+        assert dc.spool([patch, later]).get_patch_names().iloc[0] == name
+
+    @pytest.mark.parametrize("planned", [False, True])
+    def test_slash_in_tag(self, random_patch, tmp_path, planned):
+        """A slash is quoted, so files can have the name and hold the patch."""
+        patch = random_patch.update_attrs(tag="raw/filtered")
+        spool = dc.spool(patch)
+        spool = spool.chunk(time=2) if planned else spool
+        assert spool.get_patch_names().str.contains("raw%2Ffiltered").all()
+        dc.write(spool, tmp_path / "slash.h5", "dasdae")
+        read = dc.spool(tmp_path / "slash.h5")
+        assert all(x.equals(y) for x, y in zip(read, spool, strict=True))
+
+    def test_path_without_a_file_name(self, random_patch):
+        """A path which names no file, as a lone zarr store's, gives no name."""
+        df = dc.scan_to_df(random_patch, exclude=()).assign(source_path=".")
+        assert get_patch_names(df).tolist() == [random_patch.get_patch_name()]
 
 
 class TestTextDimNames:
