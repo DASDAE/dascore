@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import InvalidSpoolQueryError
+from dascore.exceptions import CoordError, InvalidSpoolQueryError
 from dascore.utils._text_labels import may_hold_label
 from dascore.utils.misc import suppress_warnings
 from dascore.warnings import DASCoreWarning
@@ -357,6 +357,23 @@ class TestRefused:
             spool.select(depth="HHZ")
         with pytest.raises(InvalidSpoolQueryError, match="text coordinates only"):
             spool.select(depth={"HHZ"})
+
+    @pytest.mark.parametrize(
+        "value", [(1, 2), (None, 1), [1, 2], slice(0, 1), (1.5, np.datetime64(1, "s"))]
+    )
+    def test_range_of_numbers(self, spool, value):
+        """A range of numbers holds no label, so it raises as on a patch."""
+        with pytest.raises(InvalidSpoolQueryError, match="Pass a label, a pattern"):
+            spool.select(station=value)
+        with pytest.raises(CoordError, match="Pass a label, a pattern"):
+            next(iter(spool)).select(station=value)
+
+    def test_range_kept(self, spool):
+        """Open ranges, positions, and names some patches hold numbers by still do."""
+        assert len(spool.select(station=(None, ...))) == len(spool)
+        cut = spool.select(station=(0, 1), samples=True)
+        assert {x.shape[0] for x in cut} == {1}
+        assert [x.shape for x in spool.select(channel=(0, 0))] == [(1, 4)]
 
     def test_unselect(self, spool):
         """Removing labels would cut the patches."""

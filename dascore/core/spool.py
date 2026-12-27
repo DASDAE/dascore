@@ -1796,6 +1796,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             # No row holds it -- a view can drop every row which did --
             # so there is nothing for the index to judge.
             return self._select_channels({name: value})
+        if catalog.number_ranges({name: value}) and catalog.backend.is_text(name):
+            # Text holds no number, so only the inventory can answer.
+            held = self._restrict_to_rows(ids[lacking])
+            return held._select_channels({name: value})
         matched = np.isin(ids, catalog.select(_coords={name: value}).ordered_rows())
         # The trim leaves the rows lacking the coordinate untouched on load.
         trimmed = catalog.trim({name: value}).restrict(matched | lacking, ids=ids)

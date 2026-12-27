@@ -156,18 +156,20 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
     return query_coords, residual_coords
 
 
-def _reject_string_coords(backend, coords: dict) -> None:
-    """Refuse a relative selection a string coordinate cannot answer.
+def _reject_string_coords(backend, coords: dict, operation: str) -> None:
+    """Refuse a relative or range selection a string coordinate cannot answer.
 
-    `Patch.select` has no offset arithmetic for strings, so such a view
-    could only raise at load. The index records each definition's kind,
+    `Patch.select` has no offsets or ranges for strings, so such a view
+    could only raise at load, or seem empty. The index records each definition's kind,
     and a name spelled as a string everywhere can be answered now.
     """
-    meta = backend._coord_rows(coords)
     for name in coords:
-        kinds = set(meta.named(name)["value_kind"])
-        if kinds and kinds <= {"str"}:
-            msg = f"String coordinate {name!r} does not support relative selection."
+        if backend.is_text(name):
+            msg = (
+                f"String coordinate {name!r} does not support {operation} selection. "
+                "Pass a label, a pattern such as 'HH*', or an array of labels; "
+                "samples=True selects by position."
+            )
             raise InvalidSpoolQueryError(msg)
 
 
@@ -1504,6 +1506,19 @@ class PatchCatalog:
 
     # --- selection ------------------------------------------------------
 
+    def number_ranges(self, coords: dict) -> dict:
+        """
+        The selectors, validated, which are ranges of anything but text.
+
+        A range of text still filters rows, and loading refuses to cut by it.
+        """
+        query = resolve_query(set(), set(coords), self._takes_labels, _coords=coords)
+        return {
+            k: v
+            for k, v in query.coords.items()
+            if is_range(v) and not any(isinstance(x, str) for x in v)
+        }
+
     def _takes_labels(self, name: str) -> bool:
         """Whether labels may select a coordinate; an empty view states no kind."""
         return name in self.backend.text_coord_names() or not len(self)
@@ -1546,7 +1561,7 @@ class PatchCatalog:
             residual = (dict(query.coords), True, relative)
             return self._view(self._queries, (*self._residuals, residual))
         if relative and query.coords:
-            _reject_string_coords(self.backend, query.coords)
+            _reject_string_coords(self.backend, query.coords, "relative")
             residual = (dict(query.coords), False, True)
             exists = {
                 name: CoordExists(value if is_range(value) else None)
@@ -1560,6 +1575,9 @@ class PatchCatalog:
         # patch converts them to its own units.
         residuals = self._residuals
         if query.coords:
+            _reject_string_coords(
+                self.backend, self.number_ranges(query.coords), "range"
+            )
             si_coords, residual_coords = _canonical_coord_selectors(
                 self.backend, query.coords
             )

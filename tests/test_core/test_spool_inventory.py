@@ -1491,6 +1491,17 @@ class TestSelectPartlyHeldCoord:
         out = enriched.select(_coords={"y": y})
         assert self._extents(out) == self._extents(expected)
 
+    def test_held_as_text(self, patch, inventory):
+        """Numbers leave out a patch holding text, and ask the fiber of the rest."""
+        text = patch.update_coords(y=("distance", ["north"] * 300))
+        y = (39, 41)
+        spool = dc.spool([text.update_attrs(tag="text"), patch])
+        bare = dc.spool(patch).attach_inventory(inventory).select(y=y)
+        out = spool.attach_inventory(inventory).select(y=y)
+        assert self._extents(out) == self._extents(bare) != []
+        with pytest.raises(InvalidSpoolQueryError, match="Pass a label"):
+            spool.select(y=y)
+
     def test_held_rows_trim_by_their_own(self, spool):
         """A holding patch is trimmed on its values, the other on the fiber's."""
         out = spool.select(y=(40.005, 40.02))
