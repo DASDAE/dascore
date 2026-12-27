@@ -37,6 +37,7 @@ from dascore.exceptions import (
     CoordMergeError,
     InvalidFiberIOError,
     LazyOperationError,
+    MissingPatchError,
     ParameterError,
     UnitError,
 )
@@ -6557,6 +6558,13 @@ class TestTextWidths:
     def test_coverage(self, spool):
         """Reports see one group."""
         assert len(spool.get_coverage()) == 1
+
+    @pytest.mark.parametrize("dim_vary", [None, "time", "bob"])
+    def test_stack_nothing(self, spool, dim_vary):
+        """A spool a selection emptied says so, as an IndexError still."""
+        empty = spool.select(time=(100, 200))
+        with pytest.raises(MissingPatchError, match="spool is empty"):
+            empty.stack(dim_vary=dim_vary)
 
     def test_stack(self, spool):
         """Stacking leaves neither out."""

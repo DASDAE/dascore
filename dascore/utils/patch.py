@@ -36,6 +36,7 @@ from dascore.exceptions import (
     CoordError,
     CoordMergeError,
     IncompatiblePatchError,
+    MissingPatchError,
     ParameterError,
     PatchAttributeError,
     PatchCoordinateError,
@@ -1916,6 +1917,9 @@ def stack_patches(
     >>> spool = dc.get_example_spool()
     >>> stacked_patch = spool.stack(dim_vary='time')
     """
+    if not len(patches):
+        msg = "The spool is empty, so it holds no patches to stack."
+        raise MissingPatchError(msg)
     # check the dims/coords of first patch (considered to be standard for rest)
     init_patch = patches[0]
     # Adding arrays reads them, and zeros_like reads one for its shape. Each
