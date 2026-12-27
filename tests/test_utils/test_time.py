@@ -548,7 +548,7 @@ class TestToTimeDelta64:
                 assert func(array).ravel().tolist() == np.array(wanted).tolist()
 
     @pytest.mark.parametrize(
-        "text", ["1000 years", "1e9 days", "1e999999999 s", "9" * 30 + " s"]
+        "text", ["1000 years", "1e9 days", "1e99999999 s", "9" * 30 + " s"]
     )
     def test_long_duration(self, text):
         """A duration past what nanoseconds hold says so."""
