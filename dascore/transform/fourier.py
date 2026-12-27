@@ -178,8 +178,12 @@ def _get_dft_attrs(patch, dims, new_coords, output="FFT"):
     new["_pre_dft_data_type"] = new.get("data_type")
     new["data_type"] = "fourier_transform"
     new["_dft_output"] = output
+    before = _transformed_dims(patch)
     if not _is_complex(patch.dtype):
-        new["_dft_real_after"] = ",".join(_transformed_dims(patch))
+        real_after = ",".join(before)
+    else:  # never real, or made complex by the transforms before
+        real_after = new.get("_dft_real_after", "") if before else None
+    new["_dft_real_after"] = real_after
     return PatchAttrs(**new)
 
 
@@ -491,23 +495,30 @@ def _get_idft_dims_steps_axis(patch, dim):
     dims = [x if x in current_dims else ft.rename_dims(x)[0] for x in iterate(dim)]
     patch.check_coords(dims=dims)
     coords = [patch.get_coord(x, require_evenly_sampled=True) for x in dims]
-    is_real = [1 if to_float(x.min()) == 0 else 0 for x in coords]
-    real_sum = sum(is_real)
-    assert real_sum <= 1, "only one real axis allowed."
-    has_real = bool(real_sum)
-    # we need to move the real dim to the end of the list
-    if has_real:
-        real_ind = is_real.index(1)
-        dims.append(dims.pop(real_ind))
-        if left := _complex_over(patch, dims, "_dft_real_after"):
+    # One-sided frequencies start at zero. So does a lone one, which is a whole
+    # spectrum too and counts only to give real samples back as real.
+    sizes = {x: len(y) for x, y in zip(dims, coords) if to_float(y[0]) == 0}
+    half = [x for x, size in sizes.items() if size > 1] or list(sizes)[-1:]
+    assert len(half) <= 1, "only one real axis allowed."
+    left = _complex_over(patch, dims, "_dft_real_after")
+    never_real = patch.attrs.get("_dft_real_after", "") is None
+    if half and (left or never_real):
+        if sizes[half[0]] > 1:
             msg = (
-                f"{dims[-1]} holds only the frequencies from zero up, which give "
-                f"back real samples; they are complex while {left} is transformed. "
-                "Invert that first, or both in one call."
+                f"{half[0]} holds only the frequencies from zero up, which give "
+                "back real samples, not complex ones."
             )
+            if left:
+                msg += (
+                    f" They are complex while {left} is transformed: invert that "
+                    "first, or both in one call."
+                )
             raise ParameterError(msg)
+        half = []
+    # we need to move the real dim to the end of the list
+    dims = [x for x in dims if x not in half] + half
     steps, axis = _get_dx_or_spacing_and_axes(patch, dims)
-    return dims, steps, axis, has_real
+    return dims, steps, axis, bool(half)
 
 
 def _get_idft_coords_and_sizes(patch, dims, new_dims, axes, real):
@@ -588,9 +599,9 @@ class Idft(PatchProcessor):
 
     Notes
     -----
-    - Real transforms are determined by transformed coordinates which have
-      no negative values. One is inverted after, or in one call with, every
-      dimension which was transformed with it or later.
+    - A dimension whose frequencies start at zero is inverted as a real
+      transform, which gives back real samples. It is inverted after, or in one
+      call with, every dimension which was transformed with it or later.
 
     - A complex64 spectrum inverts in single precision; others in double.
 
@@ -620,7 +631,7 @@ class Idft(PatchProcessor):
 
     dim: Any = None
 
-    __version__ = "1.1"
+    __version__ = "1.2"
 
     def get_metadata(self, meta):
         """Return the restored metadata, and the axes, sizes and trim."""
@@ -1090,8 +1101,8 @@ def _stft_dims(patch) -> list[str]:
     if left and (real := patch.attrs["_stft_real"]):
         msg = (
             f"ft_{real} holds only the frequencies from zero up, which give back "
-            f"real samples; they are complex while {left} is transformed. Invert "
-            "that first, with idft."
+            f"real samples, not complex ones. They are complex while {left} is "
+            "transformed: invert that first, with idft."
         )
         raise PatchError(msg)
     return dims

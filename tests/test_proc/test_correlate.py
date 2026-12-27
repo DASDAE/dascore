@@ -153,6 +153,14 @@ class TestCorrelateInternal:
         expected_times = distances / self.moveout_velocity
         assert np.allclose(lag_times.flatten(), expected_times)
 
+    def test_falling_labels(self):
+        """Labels which fall give the same lags, listed backwards. See #1846."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        falling = patch.sort_coords("time", reverse=True)
+        expected = patch.correlate(distance=0, samples=True)
+        out = falling.correlate(distance=0, samples=True)
+        assert out.sort_coords("lag_time").equals(expected, close=True)
+
     def test_units(self, random_patch):
         """Ensure units can be passed as kwarg params."""
         c_patch = random_patch.correlate(distance=10 * m)

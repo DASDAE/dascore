@@ -241,7 +241,7 @@ class Correlate(PatchProcessor):
     correlate many sources in less memory, and window after window.
     """
 
-    __version__ = "1.3"
+    __version__ = "1.4"
     samples: Any = False
     lag_dim: Any = None
     normalize: bool = False

@@ -505,6 +505,40 @@ class TestInverseDiscreteFourierTransform:
         out = amplitude.dft("time", real=True).idft("time")
         self._patches_about_equal(out, amplitude)
 
+    @pytest.mark.parametrize("options", [{}, {"pad": False}, {"real": True}])
+    @pytest.mark.parametrize("size", [1, 2, 3, 50])
+    @pytest.mark.parametrize("step", [1.0, -1.0])
+    def test_round_trip_either_way(self, size, step, options):
+        """The samples come back along falling labels too. See #1846."""
+        time = dc.get_coord(start=0.0, step=step, shape=(size,))
+        coords = {"distance": [0.0, 1.0], "time": time}
+        data = random_state.random((2, size))
+        patch = dc.Patch(data=data, coords=coords, dims=("distance", "time"))
+        out = patch.dft("time", **options).idft()
+        self._patches_about_equal(out, patch)
+
+    def test_one_sample_is_a_whole_spectrum(self):
+        """The frequencies of one channel are not half of a spectrum. See #1846."""
+        patch = dc.get_example_patch("random_das", shape=(1, 50))
+        out = patch.dft(None, real="time")
+        self._patches_about_equal(out.idft(), patch)
+        self._patches_about_equal(out.idft("distance"), patch.dft("time", real=True))
+        analytic = patch.hilbert("time")
+        self._patches_about_equal(analytic.dft("distance").idft(), analytic)
+        windows = patch.stft(time=16, samples=True)
+        out = windows.dft("distance").idft("distance")
+        self._patches_about_equal(out, windows)
+
+    def test_half_the_spectrum_of_complex_samples(self):
+        """Complex samples need every frequency, real ones half of them."""
+        patch = dc.get_example_patch("random_das", shape=(4, 51))
+        analytic = patch.hilbert("time")
+        half = analytic.dft("time", pad=False).select(ft_time=(0, None))
+        with pytest.raises(ParameterError, match="not complex ones"):
+            half.idft()
+        half = patch.dft("time", pad=False).select(ft_time=(0, None))
+        self._patches_about_equal(half.idft(), patch)
+
     def test_data_type_restored(self, fft_sin_patch_time, sin_patch):
         """Ensure data_type attr is restored."""
         out = fft_sin_patch_time.idft("time")
