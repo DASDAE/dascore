@@ -177,7 +177,7 @@ class PassFilter(PatchProcessor):
     filtering, bandpass, low pass, high pass, frequency
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     # Loose here and below, so values reach scipy, history and ids as given.
     corners: Any = 4
     zerophase: Any = True
@@ -210,9 +210,11 @@ class PassFilter(PatchProcessor):
     def numpy_kernel(self, data, *, axis, sos):
         """Return the data filtered along the axis."""
         apply_sos = sosfiltfilt if self.zerophase else sosfilt
-        # Filtered in double, then cast back.
-        out = apply_sos(sos, data, axis=axis)
-        return out.astype(self.get_dtype(data.dtype), copy=False)
+        dtype = self.get_dtype(data.dtype)
+        # Made floats first: scipy pads the ends in the data's dtype, in which
+        # whole numbers wrap around. Filtered in double, then cast back.
+        out = apply_sos(sos, data.astype(dtype, copy=False), axis=axis)
+        return out.astype(dtype, copy=False)
 
 
 class SobelFilter(PatchProcessor):
@@ -415,7 +417,7 @@ class NotchFilter(PatchProcessor):
     >>> filtered = pa.notch_filter(distance=5 * m, q=30)
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     q: Any
 
     model_config = ConfigDict(extra="allow")
@@ -460,6 +462,8 @@ class NotchFilter(PatchProcessor):
     def numpy_kernel(self, data, *, filters):
         """Return the data with each notch applied in turn."""
         dtype = self.get_dtype(data.dtype)
+        # Made floats first, as in pass_filter: scipy pads the ends.
+        data = data.astype(dtype, copy=False)
         for axis, b, a in filters:
             data = filtfilt(b, a, data, axis=axis)
         # Filtered in double, which a low notch needs, then cast back.
