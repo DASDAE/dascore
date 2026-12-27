@@ -507,8 +507,11 @@ class TestInverseDiscreteFourierTransform:
         """Neither way makes a second dimension of one name. See #1850."""
         patch = dc.get_example_patch("random_das", shape=(4, 50))
         windows = patch.stft(time=10, samples=True)
-        with pytest.raises(ParameterError, match=r"ft_time would become time.*istft"):
+        with pytest.raises(ParameterError, match=r"become time.*already\. Use istft"):
             windows.idft()
+        spectrum = patch.dft("time").update_coords(time=("distance", np.arange(4)))
+        with pytest.raises(ParameterError, match=r"become time.*already\. Rename"):
+            spectrum.idft()
         with pytest.raises(ParameterError, match=r"time would become ft_time.*Rename"):
             windows.dft("time")
         out = windows.rename_coords(ft_time="frequency").dft("time")
