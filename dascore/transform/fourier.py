@@ -605,10 +605,9 @@ class Idft(PatchProcessor):
 
     Notes
     -----
-    - A dimension whose frequencies start at zero is inverted as a real
-      transform, which gives back real samples, unless it had only one. It is
-      inverted after, or in one call with, every dimension which was transformed
-      with it or later.
+    - A dimension of more than one sample whose frequencies start at zero is
+      inverted as a real transform, which gives back real samples. It is inverted
+      after, or in one call with, every dimension transformed with it or later.
 
     - A complex64 spectrum inverts in single precision; others in double.
 
