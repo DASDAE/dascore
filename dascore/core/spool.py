@@ -1709,6 +1709,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         backend = self._catalog.backend
         known_attrs = set(backend.attr_names()) | SOURCE_ATTRS
         known_coords = set(backend.coord_names())
+        if known_attrs == SOURCE_ATTRS and not (known_coords or len(self)):
+            # no patches, so any name may be one
+            known_attrs, known_coords = known_attrs | requested, set(requested)
         channels: dict = {}
         selectable: set = set()
         if self._inventory is not None:

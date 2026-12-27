@@ -1106,6 +1106,7 @@ class TestInventorySelect:
         """Nothing to select from stays nothing."""
         spool = dc.spool([]).attach_inventory(inventory)
         assert len(spool.select(gauge_length=10.0)) == 0
+        assert len(spool.select(tag="a")) == 0
 
     def test_selection_composes(self, two_patch_spool, inventory):
         """A selection is a spool, so it selects again."""
