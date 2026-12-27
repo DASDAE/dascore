@@ -3342,6 +3342,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         or any chunk once a selection cuts it, reads its labels from each
         source, with a warning.
 
+        The index holds no `history`, so a patch joined from several files of
+        a directory usually has none. `dc.spool(list(spool)).chunk(time=None)`
+        loads the patches first and keeps it.
+
         Data-size chunks measure only the data array and round sample counts down.
         Mixed dtypes are sized after promotion.
 
