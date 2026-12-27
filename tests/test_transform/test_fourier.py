@@ -537,9 +537,12 @@ class TestInverseDiscreteFourierTransform:
 
         assert "_dft_output" not in out.attrs
 
-    def test_partial_inverse_leaves_a_spectrum(self):
+    @pytest.mark.parametrize("windows", [False, True])
+    def test_partial_inverse_leaves_a_spectrum(self, windows):
         """What is still transformed goes on being read as a spectrum."""
-        patch = dc.get_example_patch("random_das", shape=(4, 20)).dft("time")
+        patch = dc.get_example_patch("random_das", shape=(4, 20))
+        patch = patch.new(data=patch.data + 0j)
+        patch = patch.stft(time=6, samples=True) if windows else patch.dft("time")
         back = patch.dft("distance").idft("distance")
         centroid, expected = back.spectral_centroid(), patch.spectral_centroid()
         assert np.allclose(centroid.data, expected.data)

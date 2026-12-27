@@ -118,7 +118,8 @@ def _rename_dims(patch, axes, forward=True) -> tuple[str, ...]:
                 f"{patch.dims[axis]} would become {out[axis]}, a coordinate the "
                 "patch has already. "
             )
-            msg += "Rename that one." if forward else "Use istft for stft's windows."
+            msg += "Rename that one."
+            msg += "" if forward else " For stft's windows, use istft."
             raise ParameterError(msg)
     return out
 
@@ -190,8 +191,8 @@ def _get_dft_attrs(patch, dims, new_coords, output="FFT"):
     """Get new attributes for transformed patch."""
     new = dict(patch.attrs)
     new["data_units"] = _get_dft_data_units(patch, dims)
-    if new.get("data_type") != "fourier_transform":
-        # What is transformed already keeps this type when idft restores it.
+    # A second dft keeps the first one's note; the windows of stft have none.
+    if new.get("data_type") != "fourier_transform" or "_pre_dft_data_type" not in new:
         new["_pre_dft_data_type"] = new.get("data_type")
         new["_pre_dft_dims"] = ",".join(_transformed_dims(patch))
     new["data_type"] = "fourier_transform"
