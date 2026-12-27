@@ -814,8 +814,9 @@ class TestBoundBetweenSamples:
         second = first.update_coords(time=labels[:12] + (low - labels[2]))
         spool = dc.spool([first, second])
         if on_disk:
-            path = dc.examples.spool_to_directory(spool, path=tmp_path)
-            spool = dc.spool(path).update()
+            for num, patch in enumerate(spool):  # of one second, so one name
+                patch.io.write(tmp_path / f"{num}.h5", "dasdae")
+            spool = dc.spool(tmp_path).update()
         step = labels[1] - labels[0]
         out = spool.select(time=(low - step / 5, low + step / 5))
         assert len(out) == 1
