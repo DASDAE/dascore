@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import typing
 from contextlib import contextmanager, suppress
-from fractions import Fraction
 from functools import cache
 from inspect import isfunction, ismethod
 from pathlib import Path
@@ -16,7 +15,7 @@ import numpy as np
 
 import dascore as dc
 from dascore.compat import UPath
-from dascore.constants import PatchType
+from dascore.constants import ONE_BILLION, PatchType
 from dascore.core.attrs import drop_unheld_attrs
 from dascore.exceptions import ParameterError, PatchConversionError
 from dascore.utils.downloader import resolve_example_uri
@@ -503,6 +502,9 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
     last trace's other stats become attributes, but for those which no attribute
     can hold, such as ``stats.mseed``.
     """
+    # Imported here, as its module imports this one. A stream read from a
+    # MiniSEED file has the times which DASCore reads from it.
+    from dascore.io.mseed.utils import _step_ns  # noqa: PLC0415
 
     def _check_stream(stream):
         """Run simple checks on stream."""
@@ -540,9 +542,7 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
         dim: ((dim,), np.asarray(new_dim)),
         "time": dc.get_coord(
             start=np.datetime64(tr.stats.starttime.ns, "ns"),
-            # The simple fraction the interval was rounded from, or one so near
-            # that it is the interval.
-            step=Fraction(tr.stats.delta).limit_denominator(10**9),
+            step=_step_ns(tr.stats.sampling_rate) / ONE_BILLION,
             shape=(len(tr.data),),
         ),
     }

@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
 from itertools import groupby
+from math import ceil
 from struct import unpack
 from typing import Any, Literal, TypeVar
 
@@ -118,7 +119,10 @@ def _step_ns(sample_rate: float) -> Fraction:
     # rate is the simple fraction it was rounded from, as 1/3 Hz is, if any,
     # else its shortest decimal, as SAC's are.
     rate = to_exact_fraction(sample_rate) or Fraction(str(sample_rate))
-    return ONE_BILLION * (1 / rate if rate > 0 else abs(rate))
+    step = ONE_BILLION * (1 / rate if rate > 0 else abs(rate))
+    # Of many decimals the closest step is taken which a grid can count in 64
+    # bits over a billion samples, and an index can store.
+    return step.limit_denominator(min(ONE_BILLION, 2**62 // ceil(step)))
 
 
 def _continues(expected_start_ns: int, start_ns: int, sample_rate: float) -> bool:

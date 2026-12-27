@@ -1515,7 +1515,7 @@ class TestObsPy:
             dc.io.obspy_to_patch(st)
 
     @pytest.mark.parametrize(
-        "rate", [10, 1 / (1 / 99.98), 100, 1024, 200.0003, 44100.1015625]
+        "rate", [10, 1 / (1 / 99.98), 100, 1024, 200.0003, 100.00000001, 44100.1015625]
     )
     def test_times_there_and_back(self, rate):
         """The times are on the exact grid the stream's rate states."""

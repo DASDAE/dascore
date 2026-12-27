@@ -547,6 +547,37 @@ class TestMiniSeedRead:
         assert time.step_exact == step
         assert len(dc.spool(path).get_contents()) == 1
 
+    @pytest.mark.parametrize(
+        ("version", "rate"),
+        [(3, 0.999987123456789), (3, 250.00010681152344), (2, 99.9998), (2, 1000.002)],
+    )
+    def test_corrected_rate(self, tmp_path, version, rate):
+        """A rate with many decimals is read, indexed and joined. See #1974."""
+        # More than a day at the first rate. A version 2 header has 32 bit rates.
+        count, rate = 90_000, float(np.float32(rate)) if version == 2 else rate
+        start, step = 1_704_067_200_000_000_000, 10**9 / Fraction(rate)
+        for first, last in ((0, 50_000), (50_000, count)):
+            starts = [start + round(first * step / 1000) * 1000]
+            data = [np.arange(first, last, dtype=np.int32)]
+            path = tmp_path / f"{first}.mseed"
+            _write_mseed(path, version, starts, [rate], ["FDSN:XX_0__H_S_F"], data)
+        read = dc.read(tmp_path / "0.mseed")
+        assert sum(x.shape[1] for x in read) == 50_000
+        spool = dc.spool(tmp_path).update(progress=None)
+        length = float(30_000 * step / 10**9)
+        windows = spool.chunk(time=length, keep_partial=True)
+        for joined in (spool.chunk(time=None), windows.chunk(time=None)):
+            (patch,) = joined
+            assert np.array_equal(patch.data[0], np.arange(count))
+            off = patch.get_array("time")[-1].astype("int64") - start
+            assert abs(off - (count - 1) * step) <= 1_000
+
+    def test_slow_corrected_rate(self, tmp_path):
+        """A step of many digits and decimals fits the index. See #1974."""
+        path = _write_mseed(tmp_path / "a.mseed", sample_rates=[0.0100001234567] * 3)
+        (patch,) = dc.spool(path)
+        assert patch.get_coord("time") == dc.read(path)[0].get_coord("time")
+
     def test_trim_keeps_grid_and_boundary_sample(self, tmp_path):
         """Trimming at a whole second keeps that sample and the grid's phase."""
         pymseed = pytest.importorskip("pymseed")
