@@ -350,6 +350,9 @@ def _row_values(row: Mapping, dim: str) -> tuple[Any, Any, Any] | None:
     """
     A dimension's (min, max, step) envelope in the file's dtype, or None.
 
+    An integer coordinate's step is a Python integer, since the labels'
+    dtype need not hold it: no unsigned one holds a descending step.
+
     The frame hands datetimes back as pandas scalars, which `get_coord`
     would keep as an object array; numpy scalars make the coordinate a
     datetime64 one, as the patch path builds it.
@@ -379,7 +382,13 @@ def _row_values(row: Mapping, dim: str) -> tuple[Any, Any, Any] | None:
         return None
     if np.issubdtype(kind, np.integer) and max(abs(lo), abs(hi)) > 2**53:
         return None
-    return kind(lo), kind(hi), kind(step)
+    step = int(step) if dtype.kind in "iu" else kind(step)
+    return kind(lo), kind(hi), step
+
+
+def _one_past(end, step):
+    """The label a step past ``end``, which an integer dtype may not hold."""
+    return (int(end) if np.asarray(end).dtype.kind in "iu" else end) + step
 
 
 def _row_bounds(row: Mapping, dim: str) -> tuple[Any, Any] | None:
@@ -536,7 +545,7 @@ def coord_from_row(row: Mapping, dim: str, units=None):
         if not (last - first) % tick:
             grid = Grid(first, tick, 1, (last - first) // tick + 1)
             return _time_coord(units)._on_grid(grid)
-    return get_coord(start=lo, stop=hi + step, step=step, units=units)
+    return get_coord(start=lo, stop=_one_past(hi, step), step=step, units=units)
 
 
 @cache
@@ -554,7 +563,8 @@ def _sized_coord(row: Mapping, dim: str, units=None):
     )
     if _is_null(step) or to_float(step) == 0:
         return get_coord(data=[low], units=units) if low == high else None
-    start, stop = (high, low + step) if to_float(step) < 0 else (low, high + step)
+    start, end = (high, low) if to_float(step) < 0 else (low, high)
+    stop = _one_past(end, step)
     return get_coord(start=start, stop=stop, step=step, units=units)
 
 
