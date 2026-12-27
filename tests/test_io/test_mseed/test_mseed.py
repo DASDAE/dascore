@@ -547,6 +547,37 @@ class TestMiniSeedRead:
         assert time.step_exact == step
         assert len(dc.spool(path).get_contents()) == 1
 
+    @pytest.mark.parametrize(
+        ("version", "rate"),
+        [(3, 0.999987123456789), (3, 250.00010681152344), (2, 99.9998), (2, 1000.002)],
+    )
+    def test_corrected_rate(self, tmp_path, version, rate):
+        """A rate with many decimals is read, indexed and joined. See #1974."""
+        # More than a day at the first rate. A version 2 header has 32 bit rates.
+        count, rate = 90_000, float(np.float32(rate)) if version == 2 else rate
+        start, step = 1_704_067_200_000_000_000, 10**9 / Fraction(rate)
+        for first, last in ((0, 50_000), (50_000, count)):
+            starts = [start + round(first * step / 1000) * 1000]
+            data = [np.arange(first, last, dtype=np.int32)]
+            path = tmp_path / f"{first}.mseed"
+            _write_mseed(path, version, starts, [rate], ["FDSN:XX_0__H_S_F"], data)
+        read = dc.read(tmp_path / "0.mseed")
+        assert sum(x.shape[1] for x in read) == 50_000
+        spool = dc.spool(tmp_path).update(progress=None)
+        length = float(30_000 * step / 10**9)
+        windows = spool.chunk(time=length, keep_partial=True)
+        for joined in (spool.chunk(time=None), windows.chunk(time=None)):
+            (patch,) = joined
+            assert np.array_equal(patch.data[0], np.arange(count))
+            off = patch.get_array("time")[-1].astype("int64") - start
+            assert abs(off - (count - 1) * step) <= 1_000
+
+    def test_slow_corrected_rate(self, tmp_path):
+        """A step of many digits and decimals fits the index. See #1974."""
+        path = _write_mseed(tmp_path / "a.mseed", sample_rates=[0.0100001234567] * 3)
+        (patch,) = dc.spool(path)
+        assert patch.get_coord("time") == dc.read(path)[0].get_coord("time")
+
     def test_trim_keeps_grid_and_boundary_sample(self, tmp_path):
         """Trimming at a whole second keeps that sample and the grid's phase."""
         pymseed = pytest.importorskip("pymseed")
@@ -1367,15 +1398,45 @@ class TestMiniSeedUtils:
         assert patch.get_array("seed_id").tolist() == ["BP.D0000.."]
 
     @pytest.mark.parametrize(
+        "codes, seed_id",
+        [
+            (b"STA  00HHZ  ", ".STA.00.HHZ"),
+            (b"       HHZXX", "XX...HHZ"),
+            (b"            ", "..."),
+            (b"sta  00hhzxx", "xx.sta.00.hhz"),
+            (b"B-12 00HHZX-", "X-.B-12.00.HHZ"),
+            (b"STA\0\0\0\0HHZXX", "XX.STA..HHZ"),
+            (b"STA  00H ZXX", "XX.STA.00.H__Z"),
+        ],
+    )
+    def test_blank_and_unusual_codes(self, tmp_path, codes, seed_id):
+        """A file is found, alone and in its folder, whatever its codes are."""
+        path = _write_mseed(
+            tmp_path / "codes.mseed",
+            format_version=2,
+            source_ids=["FDSN:BP_D0000__H_S_F"],
+        )
+        with path.open("r+b") as stream:
+            stream.seek(8)
+            stream.write(codes)
+        assert dc.get_format(path) == ("MSEED", "2")
+        for patch in (dc.read(path)[0], dc.spool(tmp_path)[0]):
+            assert np.array_equal(patch.data, np.arange(10)[None, :])
+            assert patch.get_array("seed_id").tolist() == [seed_id]
+
+    @pytest.mark.parametrize("fill", [b"0", b"\t"])
+    def test_text_is_not_mseed(self, tmp_path, fill):
+        """Text which starts as a MiniSEED 2 record does is still text."""
+        path = tmp_path / "table.txt"
+        path.write_bytes(b"000001D " + fill * 100)
+        assert MSeedV2().get_format(path) is False
+
+    @pytest.mark.parametrize(
         "field,value",
         (
             ("sequence", b"A00001"),
             ("record_type", b"X"),
             ("reserved", b"X"),
-            ("station", b"     "),
-            ("channel", b"H F"),
-            ("channel", b" Z "),
-            ("network", b"  "),
             ("year", bytes.fromhex("0700")),
             ("data_offset", bytes.fromhex("002f")),
             ("sample_count", bytes.fromhex("0000")),
@@ -1388,9 +1449,6 @@ class TestMiniSeedUtils:
             "sequence": slice(0, 6),
             "record_type": slice(6, 7),
             "reserved": slice(7, 8),
-            "station": slice(8, 13),
-            "channel": slice(15, 18),
-            "network": slice(18, 20),
             "year": slice(20, 22),
             "data_offset": slice(44, 46),
             "sample_count": slice(30, 32),

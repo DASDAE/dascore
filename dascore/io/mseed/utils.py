@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from functools import lru_cache
 from itertools import groupby
+from math import ceil
 from struct import unpack
 from typing import Any, Literal, TypeVar
 
@@ -51,8 +52,6 @@ _SAMPLE_TYPE_DTYPE_MAP = {
     "d": "float64",
     "t": "S1",
 }
-_SEED_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-_SEED_CHARS_WITH_SPACE = _SEED_CHARS + b" "
 
 
 @dataclass(frozen=True)
@@ -122,7 +121,10 @@ def _step_ns(sample_rate: float) -> Fraction:
     # rate is the simple fraction it was rounded from, as 1/3 Hz is, if any,
     # else its shortest decimal, as SAC's are.
     rate = to_exact_fraction(sample_rate) or Fraction(str(sample_rate))
-    return ONE_BILLION * (1 / rate if rate > 0 else abs(rate))
+    step = ONE_BILLION * (1 / rate if rate > 0 else abs(rate))
+    # Of many decimals the closest step is taken which a grid can count in 64
+    # bits over a billion samples, and an index can store.
+    return step.limit_denominator(min(ONE_BILLION, 2**62 // ceil(step)))
 
 
 def _continues(expected_start_ns: int, start_ns: int, sample_rate: float) -> bool:
@@ -439,12 +441,6 @@ def _metadata_from_groups(groups: dict[str, list]) -> list[dc.PatchMeta]:
     return [_metadata_from_segments(key, rows) for key, rows in groups.items()]
 
 
-def _is_seed_code(value: bytes, *, allow_space: bool = True) -> bool:
-    """Return True if bytes are plausible SEED code bytes."""
-    allowed = _SEED_CHARS_WITH_SPACE if allow_space else _SEED_CHARS
-    return bool(value.strip()) and all(char in allowed for char in value)
-
-
 def _detect_mseed_v2_header(header: bytes) -> bool:
     """Return True if a fixed MiniSEED 2 header looks valid."""
     if len(header) < 48:
@@ -455,13 +451,8 @@ def _detect_mseed_v2_header(header: bytes) -> bool:
         return False
     if header[7] not in (0, 32):
         return False
-    if not _is_seed_code(header[8:13]):
-        return False
-    channel = header[15:18].rstrip(b" ")
-    if channel and not _is_seed_code(channel, allow_space=False):
-        return False
-    if not _is_seed_code(header[18:20]):
-        return False
+    # Codes may be blank or of any characters, so they tell nothing. The numbers
+    # do: no two characters of text give a day of a year.
     # The numbers are big-endian or, as some writers store them, little-endian.
     return any(_v2_numbers_valid(header, order) for order in "><")
 

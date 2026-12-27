@@ -43,9 +43,10 @@ inside a network, station or channel code is written ``%2E`` in the label, so
 two sources never share one. See
 https://docs.fdsn.org/projects/source-identifiers/en/latest/definition.html.
 
-Legacy MiniSEED 2 channel codes may be right-padded with spaces or blank.
-Detection accepts those codes without accepting internally spaced codes, and
-they are read without the padding: ``HZ`` gives ``UU.AR.01.HZ``.
+MiniSEED 2 codes are read as they are, in lower case or with a hyphen too, and
+any may be blank: a station alone gives ``.AR..``. Channel codes may be
+right-padded with spaces, and are read without the padding: ``HZ`` gives
+``UU.AR.01.HZ``.
 
 MiniSEED holds no optical distance. It is usually stored in companion DAS
 metadata rather than MiniSEED record headers and should be attached from that
