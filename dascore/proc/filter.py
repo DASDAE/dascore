@@ -211,9 +211,10 @@ class PassFilter(PatchProcessor):
         """Return the data filtered along the axis."""
         apply_sos = sosfiltfilt if self.zerophase else sosfilt
         dtype = self.get_dtype(data.dtype)
-        # Made floats first: scipy pads the ends in the data's dtype, in which
-        # whole numbers wrap around. Filtered in double, then cast back.
-        out = apply_sos(sos, data.astype(dtype, copy=False), axis=axis)
+        if self.zerophase:  # it pads in the data's dtype, where whole numbers wrap
+            data = data.astype(dtype, copy=False)
+        # Filtered in double, then cast back.
+        out = apply_sos(sos, data, axis=axis)
         return out.astype(dtype, copy=False)
 
 
