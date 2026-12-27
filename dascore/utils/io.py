@@ -31,7 +31,7 @@ from dascore.utils.paths import (
 )
 from dascore.utils.remote_io import ensure_local_file as _ensure_local_file
 from dascore.utils.remote_io import get_local_handle, remote_first_handle
-from dascore.utils.time import to_float
+from dascore.utils.time import to_int
 from dascore.xarray.patch import (  # noqa: F401  published under this module
     patch_to_xarray,
     xarray_to_patch,
@@ -449,13 +449,9 @@ def patch_to_obspy(patch: PatchType):
         """Get stats dict with time values."""
         coord = patch.get_coord("time", require_evenly_sampled=True)
         tmin = dc.to_datetime64(coord.min())
-        tmax = dc.to_datetime64(coord.max())
-        dt = np.timedelta64(1, "s") / coord.step
-
         time_stats = {
-            "starttime": obspy.UTCDateTime(str(tmin)),
-            "endtime": obspy.UTCDateTime(str(tmax)),
-            "sampling_rate": to_float(dt),
+            "starttime": obspy.UTCDateTime(ns=int(to_int(tmin))),
+            "sampling_rate": float(1 / (coord.step_exact or coord.step)),
         }
         return time_stats
 
@@ -487,7 +483,8 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
     Convert an obspy stream to a patch.
 
     Each trace must have some common value in its stats dict which can be used
-    to create a new dimension. Also, each trace must have the same data length.
+    to create a new dimension. Also, the traces must have the same data length,
+    start time and sampling rate.
 
     Parameters
     ----------
@@ -502,15 +499,18 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
     coordinates along the new dimension where they differ between traces; other
     stats become attributes.
     """
+    # Imported here, as dascore.io imports this module.
+    from dascore.io.utils import step_from_interval  # noqa: PLC0415
 
     def _check_stream(stream):
         """Run simple checks on stream."""
-        equal_len_data = len({len(x.data) for x in stream}) == 1
+        times = {(len(x.data), x.stats.starttime.ns, x.stats.delta) for x in stream}
         has_dim = all([dim in x.stats for x in stream])
-        if not (equal_len_data and has_dim):
+        if not (len(times) == 1 and has_dim):
             msg = (
                 "Cannot convert stream without specified value in all stats "
-                f"dicts {dim} or with traces of different lengths to a Patch"
+                f"dicts {dim} or with traces of different lengths, start times "
+                "or sampling rates to a Patch"
             )
             raise PatchConversionError(msg)
 
@@ -534,7 +534,11 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
     dims = (dim, "time")
     coords = {
         dim: ((dim,), np.asarray(new_dim)),
-        "time": (("time",), dc.to_datetime64(tr.times("timestamp"))),
+        "time": dc.get_coord(
+            start=np.datetime64(tr.stats.starttime.ns, "ns"),
+            step=step_from_interval(tr.stats.delta),
+            shape=(len(tr.data),),
+        ),
     }
     attrs = _get_attrs(tr)
     # The last trace's id or code describes the patch only if all share it.

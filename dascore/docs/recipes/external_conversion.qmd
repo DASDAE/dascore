@@ -68,7 +68,7 @@ patch_from_stream = dc.io.obspy_to_patch(stream)
 ```
 
 :::{.callout-note}
-`obspy_to_patch` requires every trace to have the same data length and the requested dimension in `stats` (`distance` by default).
+`obspy_to_patch` requires every trace to have the same data length, start time and sampling rate, and the requested dimension in `stats` (`distance` by default).
 
 A miniSEED or SAC patch keeps the network, station, location and channel codes of its traces. Use `obspy_to_patch(stream, dim="seed_id")` to convert its stream back.
 :::

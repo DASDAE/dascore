@@ -1514,6 +1514,31 @@ class TestObsPy:
         with pytest.raises(PatchConversionError):
             dc.io.obspy_to_patch(st)
 
+    @pytest.mark.parametrize("rate", [10, 1 / (1 / 99.98), 100, 1024])
+    def test_times_there_and_back(self, rate):
+        """The times are on the exact grid the stream's rate states."""
+        obspy = pytest.importorskip("obspy")
+        header = {
+            "station": "AAA",
+            "sampling_rate": rate,
+            "starttime": obspy.UTCDateTime(ns=1_767_225_600_123_456_789),
+        }
+        stream = obspy.Stream([obspy.Trace(np.arange(2000.0), header)])
+        patch = dc.io.obspy_to_patch(stream, dim="station")
+        labels = np.round(np.arange(2000) * 1e9 / rate).astype("timedelta64[ns]")
+        off = patch.get_array("time") - np.datetime64("2026-01-01T00:00:00.123456789")
+        assert abs(off - labels).max() <= np.timedelta64(1, "ns")
+        (back,) = patch.io.to_obspy()
+        assert back.stats.starttime.ns == stream[0].stats.starttime.ns
+        assert back.stats.delta == stream[0].stats.delta
+
+    @pytest.mark.parametrize("name, value", [("starttime", 1), ("sampling_rate", 50)])
+    def test_traces_of_other_times_raise(self, stream_from_patch, name, value):
+        """Traces which start apart or have another rate make no patch."""
+        stream_from_patch[0].stats[name] += value
+        with pytest.raises(PatchConversionError, match="start times or sampling"):
+            dc.io.obspy_to_patch(stream_from_patch)
+
     def test_empty_stream(self):
         """An empty Stream should return an empty Patch."""
         obspy = pytest.importorskip("obspy")
