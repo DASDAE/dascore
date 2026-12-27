@@ -171,7 +171,8 @@ class Correlate(PatchProcessor):
         that much later in the patch than in ``other``. Cannot be combined
         with sources, or with a patch transformed along ``lag_dim``.
     **kwargs
-        Source dimension mapped to one or more source values or indices.
+        Source dimension mapped to one or more source values or indices, or
+        to None for all of them.
 
     Examples
     --------
@@ -292,7 +293,8 @@ class Correlate(PatchProcessor):
         if other is None:
             # Get the sources.
             coord = meta.get_coord(dim)
-            source = coord.values if source is None else source
+            if source is None:  # every trace
+                source = np.arange(len(coord)) if self.samples else coord.values
             index = coord.get_next_index(source, samples=self.samples)
             plan["index"] = np.atleast_1d(index)
             if self.samples:  # the sources are positions, which have no units

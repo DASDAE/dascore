@@ -221,6 +221,16 @@ class TestCorrelateInternal:
         out2 = patch.correlate(distance=np.array([1, 2]) * m)
         assert isinstance(out2, dc.Patch)
 
+    def test_every_source(self):
+        """None takes every trace as a source, by label or by position."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        patch = patch.update_coords(distance=np.arange(4) * 2.0)
+        by_label = patch.correlate(distance=None)
+        by_position = patch.correlate(distance=None, samples=True)
+        assert np.array_equal(by_position.data, by_label.data)
+        assert by_label.get_array("source_distance").tolist() == [0, 2, 4, 6]
+        assert by_position.get_array("source_distance").tolist() == [0, 1, 2, 3]
+
     def test_lag_removed(self, corr_patch):
         """Ensure the removed lag parameter is rejected."""
         with pytest.raises(TypeError, match="lag"):
