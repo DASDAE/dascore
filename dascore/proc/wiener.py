@@ -93,6 +93,6 @@ class WienerFilter(_WindowFilter):
         """Return the Wiener-filtered data."""
         dtype = self.get_dtype(data.dtype)
         # Made floats first: scipy squares the data in their dtype, in which
-        # whole numbers wrap around. It filters single data in double.
+        # whole numbers wrap around.
         out = wiener(data.astype(dtype, copy=False), mysize=size, noise=self.noise)
         return out.astype(dtype, copy=False)
