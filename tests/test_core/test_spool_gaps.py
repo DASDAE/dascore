@@ -812,6 +812,16 @@ class TestSegmentsBetweenNanoseconds:
             pd.Timestamp(x) for x in ends
         ]
 
+    @pytest.mark.parametrize("rate", [300, 1024])
+    def test_cut_of_windows(self, rate):
+        """A cut joins windows on the coarser step a flag leaves."""
+        patch = _numbered_patch(rate, 40, half=np.arange(40) % 2)
+        spool = dc.spool(patch).select(half=(0, 0))
+        ends = patch.get_array("time")[[4, 30]]
+        for plan in (spool, spool.chunk(time=5 / rate, keep_partial=True)):
+            (out,) = plan.cut(time=ends[None])
+            assert out.data.tolist() == [*range(4, 31, 2)]
+
     @pytest.mark.parametrize("number", [1, 127, 300])
     def test_one_label(self, spool, number):
         """A range of one label finds its sample in a planned stretch."""

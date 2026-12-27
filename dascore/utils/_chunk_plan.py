@@ -4703,16 +4703,18 @@ def _carry_grids(outputs, members, sources, name):
         return outputs
     origin = f"_{name}_source_envelope"
 
-    def places(rows):
-        """Each row's source, and where the segment of it starts, if members say."""
+    def places(rows, key=low):
+        """Each row's source, and what it says of its segment, if members do."""
         cells = rows[origin] if origin in members else repeat(None)
-        starts = (x.get(low) if isinstance(x, dict) else None for x in cells)
+        starts = (x.get(key) if isinstance(x, dict) else None for x in cells)
         return zip(rows["_patch_row"], starts)
 
     lattice = {}  # place -> (num, den, ideal % |num|, ideal)
     ticks = sources[low].dtype.kind in "mM"
     starts = zip(*(x.tolist() for x in _sample_lattices(sources, name)[:4]))
-    for pid, grid, start in zip(places(sources), sources[col], starts):
+    # the segment's grid, else the source's, as `_sample_lattices` takes them
+    grids = (own or x for x, (_, own) in zip(sources[col], places(sources, col)))
+    for pid, grid, start in zip(places(sources), grids, starts):
         base, known, _, phase = start
         if ticks and known and isinstance(grid, tuple):
             num, den, *_ = grid
