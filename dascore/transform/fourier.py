@@ -189,10 +189,18 @@ def _get_dft_attrs(patch, dims, new_coords, output="FFT"):
     """Get new attributes for transformed patch."""
     new = dict(patch.attrs)
     new["data_units"] = _get_dft_data_units(patch, dims)
-    new["_pre_dft_data_type"] = new.get("data_type")
+    if new.get("data_type") != "fourier_transform":
+        # What is transformed already keeps this type when idft restores it.
+        new["_pre_dft_data_type"] = new.get("data_type")
+        new["_pre_dft_dims"] = ",".join(_transformed_dims(patch))
     new["data_type"] = "fourier_transform"
     new["_dft_output"] = output
     return PatchAttrs(**new)
+
+
+def _transformed_dims(patch) -> list[str]:
+    """Return the dimensions which hold the frequencies of a transform."""
+    return [x for x in patch.dims if x.startswith("ft_")]
 
 
 def _get_untransformed_dims(patch, dims):
@@ -477,7 +485,7 @@ def _get_idft_dims_steps_axis(patch, dim):
     """
     ft = FourierTransformatter()
     if dim is None:
-        dim = [x for x in patch.dims if x.startswith("ft_")]
+        dim = _transformed_dims(patch)
     # try to get pre-transformed names if used. EG "time" might refer to
     # ft_time for brevity.
     current_dims = set(patch.dims)
@@ -537,9 +545,15 @@ def _get_idft_attrs(patch, dims, new_coords):
     new = dict(patch.attrs)
     new.pop("coords", None)
     new["data_units"] = _get_data_units_from_dims(patch, dims, mul)
-    # Restore the pre-dft datatype.
-    if "_pre_dft_data_type" in new:
-        new["data_type"] = new.pop("_pre_dft_data_type", None)
+    # Restore the pre-dft datatype, with the last dimension transformed since,
+    # unless something else, such as a correlation, has set one.
+    before = new.get("_pre_dft_dims", "").split(",")
+    left = set(_transformed_dims(new_coords)).difference(before)
+    if "_pre_dft_data_type" in new and not left:
+        old = new.pop("_pre_dft_data_type")
+        new.pop("_pre_dft_dims", None)
+        if new["data_type"] == "fourier_transform":
+            new["data_type"] = old
     new.pop("_dft_output", None)
     new.pop("_dft_padded", None)
     return PatchAttrs(**new)
@@ -602,7 +616,7 @@ class Idft(PatchProcessor):
 
     dim: Any = None
 
-    __version__ = "1.1"
+    __version__ = "1.2"
 
     def get_metadata(self, meta):
         """Return the restored metadata, and the axes, sizes and trim."""

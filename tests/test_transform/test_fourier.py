@@ -504,6 +504,28 @@ class TestInverseDiscreteFourierTransform:
         out = fft_sin_patch_time.idft("time")
         assert out.attrs.data_type == sin_patch.attrs.data_type
 
+    @pytest.mark.parametrize("dims", [("time", "distance"), ("distance", "time")])
+    def test_data_type_restored_by_the_last(self, sin_patch, dims):
+        """Dimensions transformed in turn restore the data_type too. See #1851."""
+        first, second = dims
+        for patch in (sin_patch.dft(dims), sin_patch.dft(first).dft(second)):
+            assert patch.idft().attrs.data_type == "strain_rate"
+            part = patch.idft(second)
+            assert part.attrs.data_type == "fourier_transform"
+            assert part.idft(first).attrs.data_type == "strain_rate"
+        # What was a spectrum of another kind before stays one.
+        patch = sin_patch.dft(first, output="AS")
+        back = patch.dft(second).idft(second)
+        assert back.attrs.data_type == patch.attrs.data_type
+
+    @pytest.mark.parametrize(
+        "dim, source", [("time", "distance"), ("distance", "ft_distance")]
+    )
+    def test_data_type_set_since_stays(self, sin_patch, dim, source):
+        """Correlated spectra, inverted, are a correlation and no strain rate."""
+        out = sin_patch.dft(dim).correlate(**{source: 0}, samples=True).idft()
+        assert out.attrs.data_type == "correlation"
+
     def test_dft_output_attr_removed_after_idft(self, fft_sin_patch_time):
         """Ensure inverse DFT removes private DFT output metadata."""
         out = fft_sin_patch_time.idft("time")
