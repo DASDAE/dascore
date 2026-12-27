@@ -503,6 +503,8 @@ class TestAlignPatches:
         for out in (patch - feet, patch.where(patch >= 0, feet) - patch):
             assert out.get_coord("distance") == patch.get_coord("distance")
             assert np.all(out.data == 0)
+        out = patch.where(patch < 0, feet + 10)
+        assert np.array_equal(out.data, patch.data + 10)
         # Zero is the one place which the same numbers mean in both units.
         assert (patch + patch.set_units(distance="ft")).shape == (1,)
         with pytest.raises(UnitError, match="Cannot convert"):

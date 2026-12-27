@@ -714,9 +714,12 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         if self._partial or other._partial:
             valid_non_coord(self, other)
             return self, other, slice(None), slice(None)
-        labels1, labels2 = _shared_labels(self, other)
-        coord1, slice1 = self.order(labels1)
-        coord2, slice2 = other.order(labels2)
+        a, b = self.values, np.unique(other.values)
+        if slack := _label_slack(self, other):
+            near = b[np.searchsorted((b[1:] + b[:-1]) / 2, a)]
+            a = np.where(np.abs(near - a) < slack, near, a)
+        coord1, slice1 = self.order(np.unique(self.values[np.isin(a, b)]))
+        coord2, slice2 = other.order(b[np.isin(b, a)])
         return coord1, coord2, slice1, slice2
 
     @overload
@@ -1429,8 +1432,9 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         """
         Return True if the coordinates are approximately equal.
 
-        Float labels are equal within twice the float allowance, as a value
-        looked up is; all others must match exactly. Units are not compared.
+        Labels are equal where they differ little for their size and by less
+        than half a step; with no step, the least distance of two labels stands
+        in for it. Times must match exactly. Units are not compared.
 
         Parameters
         ----------
@@ -1452,7 +1456,14 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         grids = all(isinstance(x, Grid) for x in (mine or ()) + (theirs or ()))
         if mine is not None and theirs is not None and grids and mine == theirs:
             return True
-        return _labels_match(self, other)
+        a, b = self.values, other.values
+        if a.dtype.kind not in "fiu" or not all_close(a, b):
+            return all_close(a, b)
+        # close for their size, but labels half a step off are others
+        off = np.abs(np.subtract(a, b, dtype=np.float64)).ravel()
+        off = np.max(off[off == off], initial=0.0)
+        step = _least_step(self, other)
+        return bool(off < step / 2 if step else off <= _label_slack(self, other))
 
     def change_length(self, length: int) -> Self:
         """
@@ -1629,43 +1640,29 @@ def _float_allowance(values, step, dtype=None) -> float:
     return max(_GRID_RTOL * abs(float(step)), ulps)
 
 
+def _least_step(*coords) -> float:
+    """The least step; with none, the least distance of two labels, 0 for one."""
+    steps = [x.step for x in coords if x.step is not None]
+    gaps = [np.diff(np.unique(x.values)) for x in coords if x.step is None]
+    steps = np.abs(np.concatenate([steps, *gaps], dtype=np.float64))
+    steps = steps[steps > 0]
+    return float(steps.min()) if len(steps) else 0.0
+
+
 def _label_slack(coord1, coord2) -> float:
-    """How far apart float labels of two coordinates may be and be the same."""
+    """
+    How far apart float labels of two coordinates may be and be the same: twice
+    the float allowance in the coarser type, but always less than half a step.
+    """
     arrays = [x.values.ravel() for x in (coord1, coord2)]
-    floats = [x.dtype for x in arrays if x.dtype.kind == "f"]
-    if not floats or any(x.dtype.kind not in "fiu" for x in arrays):
+    floats = [_stored_float_dtype(x) for x in arrays if x.dtype.kind == "f"]
+    values = np.concatenate(arrays) if floats else np.empty(0)
+    if values.dtype.kind != "f" or not np.isfinite(values).any():
         return 0.0
-    arrays = [np.sort(x[np.isfinite(x)]) for x in arrays]
-    if not all(map(len, arrays)):
-        return 0.0
-    # with no step, the smallest distance between two labels stands in for it,
-    # which is none where labels repeat
-    gaps = [np.diff(x).min() if len(x) > 1 else 0 for x in arrays]
-    steps = [y if x.step is None else x.step for x, y in zip((coord1, coord2), gaps)]
-    step = max(abs(float(x)) for x in steps) if all(steps) else 0.0
-    dtype = max(floats, key=lambda x: np.finfo(x).eps)  # the coarser
-    slack = 2 * _float_allowance(np.concatenate(arrays), step, dtype)
-    # labels half a step off are others, however coarse the type
+    step = _least_step(coord1, coord2)
+    dtype = max(floats, key=lambda x: np.finfo(x).eps)
+    slack = 2 * _float_allowance(values[np.isfinite(values)], step, dtype)
     return min(slack, step / 2) if step else slack
-
-
-def _labels_match(coord1, coord2) -> bool:
-    """Whether two coordinates hold the same labels, but for float rounding."""
-    ar1, ar2 = coord1.values, coord2.values
-    same = np.asarray((ar1 == ar2) | pd.isnull(ar1) | pd.isnull(ar2))
-    if not same.all() and (slack := _label_slack(coord1, coord2)):
-        same |= np.abs(ar1 - ar2) < slack
-    return bool(same.all())
-
-
-def _shared_labels(coord1, coord2) -> tuple[np.ndarray, np.ndarray]:
-    """The labels two coordinates share, as each of them has them."""
-    ar1, ar2 = coord1.values, np.unique(coord2.values)
-    if len(ar2) and (slack := _label_slack(coord1, coord2)):
-        near = ar2[np.searchsorted((ar2[1:] + ar2[:-1]) / 2, ar1)]
-        ar1 = np.where(np.abs(near - ar1) < slack, near, ar1)
-    own = np.unique(coord1.values[np.isin(ar1, ar2)])
-    return own, ar2[np.isin(ar2, ar1)]
 
 
 def _onto_grid(coord, values):

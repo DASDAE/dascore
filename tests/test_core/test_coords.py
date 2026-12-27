@@ -1512,6 +1512,8 @@ class TestApproxEqual:
         coord, single = get_coord(data=labels), get_coord(data=labels.astype("f4"))
         assert coord.approx_equal(single) and single.approx_equal(coord)
         assert not coord.approx_equal(get_coord(data=(labels + step).astype("f4")))
+        widened = get_coord(data=labels.astype("f4").astype("f8"))
+        assert coord.approx_equal(widened) and widened.approx_equal(coord)
 
 
 class TestReduceCoord:
@@ -3072,6 +3074,21 @@ class TestAlignTo:
         single = get_coord(data=labels[5:].astype("f4"))
         for first, second in ((coord, single), (single, coord)):
             assert len(first.align_to(second)[0]) == 10
+
+    @pytest.mark.parametrize(
+        "labels, other",
+        [
+            (np.array([25_000, 25_000.01, 25_000.02], "f4"), slice(1, 2)),
+            (np.array([0, 1, 2, 2.999999, 3, 5]), [0, 1, 2, 4]),
+        ],
+    )
+    def test_close_labels(self, labels, other):
+        """Each label is matched to one, however close the next is."""
+        first, second = get_coord(data=labels), get_coord(data=labels[other])
+        for one, two in ((first, second), (second, first)):
+            out1, out2, *_ = one.align_to(two)
+            assert np.array_equal(out1.values, labels[other])
+            assert np.array_equal(out2.values, labels[other])
 
     def test_irregular_labels_computed_twice(self):
         """Labels in no regular step are matched all, though some differ a bit."""
