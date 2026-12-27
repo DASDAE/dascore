@@ -4886,7 +4886,7 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
     own = own.reindex(df["_patch_row"]).reset_index(drop=True)
     edges = {dim: _window_edges(df, dim, x) for dim, x in windows.items()}
     name, count = next(iter(windows)), len(next(iter(windows.values())).rows)
-    block = max(1, 4_000_000 // max(len(df), 1))  # pairs held at once
+    block = max(1, 400_000 // max(len(df), 1))  # pairs held at once
     found = [(np.empty(0, np.int64),) * 2]
     for begin in range(0, count, block):
         req = np.repeat(np.arange(begin, min(begin + block, count)), len(df))

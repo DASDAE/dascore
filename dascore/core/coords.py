@@ -578,9 +578,31 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         inds = np.concatenate([np.arange(x[0], x[1]) for x in ar])
         return inds
 
+    def _can_search(self, labels) -> bool:
+        """Whether a sorted search finds labels as `np.isin` does, but sooner."""
+        plain = labels.dtype == self.dtype and labels.dtype.kind in "iufmM"
+        if not plain or labels.ndim != 1 or self.ndim != 1 or not len(self):
+            return False
+        # a fine float grid is sorted, yet can round neighbours to one label
+        before, after = self.values[:-1], self.values[1:]
+        if self.reverse_sorted:
+            before, after = after, before
+        return (self.sorted or self.reverse_sorted) and bool((before < after).all())
+
+    def _search(self, labels):
+        """Where a sorted coordinate holds each label, and whether it does."""
+        down, last = self.reverse_sorted, len(self) - 1
+        array = self.values[::-1] if down else self.values
+        at = np.minimum(np.searchsorted(array, labels), last)
+        return last - at if down else at, array[at] == labels
+
     def _order_by_value_array(self, values_to_find):
         """Select values based on an array of values."""
         coord_array, values_to_find = self.values, _onto_grid(self, values_to_find)
+        if self._can_search(labels := np.asarray(values_to_find)):
+            inds, held = self._search(labels)
+            _refuse_order_missing(values_to_find[~held])
+            return self[inds], inds
         _refuse_order_missing(values_to_find[~np.isin(values_to_find, coord_array)])
         # Handle fast cases for sorted and reverse sorted coords.
         if self.sorted:
@@ -612,7 +634,13 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         """Select values based on an array of values."""
         values = self.values
         # First simply filter arg values to only include those in the index
-        valid_values = np.isin(values, _onto_grid(self, array))
+        labels = np.asarray(_onto_grid(self, array))
+        if self._can_search(labels):
+            inds, held = self._search(labels)
+            valid_values = np.zeros(len(values), dtype=bool)
+            valid_values[inds[held]] = True
+        else:
+            valid_values = np.isin(values, labels)
         return self[valid_values], valid_values
 
     def _select_by_sample_array(self, array):
@@ -2292,6 +2320,13 @@ def _fractional_grid(values) -> Grid | None:
         return None  # a span the count divides admits only a whole-tick grid
     if abs(Fraction(span, count - 1)) < _MIN_FRACTION_TICKS:
         return None
+    # A step which holds every label moves the last by less than a tick and each
+    # by less than one, so none is two ticks off the straight line.
+    # The first labels of an uneven clock tell.
+    last, limit = count - 1, 2 * (count - 1)
+    head = [(k, x) for k, x in enumerate(wide[:100].tolist()) if x is not None]
+    if any(abs((x - first) * last - k * span) >= limit for k, x in head):
+        return None  # above, a masked label is None
     ticks = wide - wide[0]
     index = np.arange(count, dtype=np.int64)
     offsets, scratch = np.empty_like(ticks), np.empty_like(ticks)
@@ -2331,15 +2366,19 @@ def _grid_holds(grid: Grid, values, dtype) -> bool:
     one, so a grid stands in for stored labels only where it holds all of
     them.
     """
+    count = len(values)
     try:
-        labels = grid.labels(np.arange(len(values)), dtype)
+        # the first labels tell where an uneven clock leaves the grid
+        for stop in (min(count, 1_000), count):
+            if not np.array_equal(grid.labels(np.arange(stop), dtype), values[:stop]):
+                return False
         if grid.exact:
             _check_grid(grid, dtype)
     except (CoordError, OverflowError):
         # Labels at the edge of their dtype can name a grid which cannot be
         # built, or whose arithmetic cannot reach them.
         return False
-    return len(grid) == len(values) and bool(np.array_equal(labels, values))
+    return len(grid) == count
 
 
 def _fuse_runs(runs: tuple) -> tuple:
