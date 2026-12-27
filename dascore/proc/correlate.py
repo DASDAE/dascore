@@ -19,6 +19,7 @@ from dascore.transform.fourier import (
     _dft_kernel,
     _is_complex,
     _operand,
+    _undo_dft,
 )
 from dascore.units import convert_units, get_quantity, get_quantity_str
 from dascore.utils.array_api import _result_dtype, array_namespace, to_numpy
@@ -320,7 +321,7 @@ class Correlate(PatchProcessor):
             plan["energy"] = Idft(dim=fft_dim).get_metadata(out)[1]
         # Undo fft if this function did one, shift, and update coord.
         if transform:
-            out, idft = Idft(dim=fft_dim).get_metadata(out)
+            out, idft = _undo_dft(out, fft_dim, plan["dft"])
             out, shift = CorrelateShift(dim=fft_dim).get_metadata(out)
             plan |= {"idft": idft, "shift": shift}
         if other is not None and (roll := plan["pair"]["roll"]):

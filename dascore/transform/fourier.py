@@ -191,10 +191,9 @@ def _get_dft_attrs(patch, dims, new_coords, output="FFT"):
     new["_dft_output"] = output
     before = _transformed_dims(patch)
     if not _is_complex(patch.dtype):
-        real_after = ",".join(before)
-    else:  # never real, or made complex by the transforms before
-        real_after = new.get("_dft_real_after", "") if before else None
-    new["_dft_real_after"] = real_after
+        new["_dft_real_after"] = ",".join(before)
+    elif not before:  # never real
+        new["_dft_real_after"] = None
     return PatchAttrs(**new)
 
 
@@ -503,24 +502,20 @@ def _get_idft_dims_steps_axis(patch, dim):
     dims = [x if x in current_dims else ft.rename_dims(x)[0] for x in iterate(dim)]
     patch.check_coords(dims=dims)
     coords = [patch.get_coord(x, require_evenly_sampled=True) for x in dims]
-    # One-sided frequencies start at zero. So does a lone one, which is a whole
-    # spectrum too and counts only to give real samples back as real.
-    sizes = {x: len(y) for x, y in zip(dims, coords) if to_float(y[0]) == 0}
-    half = [x for x, size in sizes.items() if size > 1] or list(sizes)[-1:]
+    # One-sided frequencies start at zero; a lone one is a whole spectrum.
+    half = [x for x, y in zip(dims, coords) if len(y) > 1 and to_float(y[0]) == 0]
     assert len(half) <= 1, "only one real axis allowed."
     left = _complex_over(patch, dims, "_dft_real_after")
     never_real = patch.attrs.get("_dft_real_after", "") is None
     if half and (left or never_real):
-        if sizes[half[0]] > 1:
-            way = f"Invert {left} first, or both in one call."
-            if never_real:
-                way = "The ones transformed were complex."
-            msg = (
-                f"{half[0]} holds only the frequencies from zero up, which give "
-                f"back real samples. {way}"
-            )
-            raise ParameterError(msg)
-        half = []
+        way = f"Invert {left} first, or both in one call."
+        if never_real:
+            way = "The ones transformed were complex."
+        msg = (
+            f"{half[0]} holds only the frequencies from zero up, which give back "
+            f"real samples. {way}"
+        )
+        raise ParameterError(msg)
     # we need to move the real dim to the end of the list
     dims = [x for x in dims if x not in half] + half
     steps, axis = _get_dx_or_spacing_and_axes(patch, dims)
@@ -606,8 +601,9 @@ class Idft(PatchProcessor):
     Notes
     -----
     - A dimension whose frequencies start at zero is inverted as a real
-      transform, which gives back real samples. It is inverted after, or in one
-      call with, every dimension which was transformed with it or later.
+      transform, which gives back real samples, unless zero is the only one. It
+      is inverted after, or in one call with, every dimension which was
+      transformed with it or later.
 
     - A complex64 spectrum inverts in single precision; others in double.
 
@@ -672,6 +668,14 @@ class Idft(PatchProcessor):
     def numpy_kernel(self, data, **plan):
         """As `kernel`, with scipy's transforms, which cast as numpy does."""
         return _idft_kernel(data, array_namespace(data), sft, cast=False, **plan)
+
+
+def _undo_dft(meta, dim, dft):
+    """Return Idft's metadata and plan along `dim`, real where dft's plan is."""
+    out, plan = Idft(dim=dim).get_metadata(meta)
+    # The lone frequency of one sample does not tell.
+    plan["real"] = dft["real"]
+    return out.new(dtype=_result_dtype(out.dtype, real=plan["real"])), plan
 
 
 def _idft_kernel(data, xp, fft, *, cast, axes, real, step, sizes, indexer):

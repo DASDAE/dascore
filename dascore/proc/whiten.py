@@ -13,7 +13,14 @@ from dascore.core.processor import PatchProcessor, _position_free_off_frequencie
 from dascore.exceptions import ParameterError
 from dascore.proc.basic import Angle
 from dascore.proc.taper import TaperRange, _scale_by
-from dascore.transform.fourier import Dft, Idft, _dft_kernel, _fft_input, _is_complex
+from dascore.transform.fourier import (
+    Dft,
+    Idft,
+    _dft_kernel,
+    _fft_input,
+    _is_complex,
+    _undo_dft,
+)
 from dascore.utils.array_api import (
     _as_numpy_dtype,
     _result_dtype,
@@ -190,7 +197,7 @@ class Whiten(PatchProcessor):
             )
         # Convert back to time domain if input was in time-domain.
         if transform:
-            out, plan["idft"] = Idft(dim=fft_dim).get_metadata(out)
+            out, plan["idft"] = _undo_dft(out, fft_dim, dft_plan)
         else:  # Unit phases of the data, at their precision.
             out = out.new(dtype=_result_dtype(meta.dtype, np.complex64))
         return out, plan

@@ -555,6 +555,23 @@ class TestInverseDiscreteFourierTransform:
         windows = patch.stft(time=16, samples=True)
         out = windows.dft("distance").idft("distance")
         self._patches_about_equal(out, windows)
+        # Also where joined patches no longer say what the samples were.
+        moment = analytic.transpose().append_dims(shot=2)
+        spectra = moment.dft("distance")
+        halves = [spectra.select(shot=x, samples=True) for x in (0, 1)]
+        joined = dc.spool(halves).concatenate(shot=None)[0]
+        assert np.allclose(joined.idft().data, moment.data)
+
+    def test_real_data_of_one_sample(self):
+        """What transforms real data and back gives real data."""
+        patch = dc.get_example_patch("random_das", shape=(4, 1))
+        filt = [0.1, 0.2, 3, 4]
+        for out in (
+            patch.correlate(distance=0, samples=True),
+            patch.whiten(time=None),
+            patch.slope_filter(filt=filt),
+        ):
+            assert out.dtype == patch.dtype
 
     def test_half_the_spectrum_of_complex_samples(self):
         """Complex samples need every frequency, real ones half of them."""
