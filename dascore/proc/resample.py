@@ -413,10 +413,11 @@ class Resample(PatchProcessor):
             if coord_units is not None:
                 coord_units = 1 / coord_units
             new_step, _ = get_filter_units(value, value, to_unit=coord_units)
-            if new_step is None:
+            if new_step is None or isinstance(new_step, tuple | list):
                 msg = (
                     f"resample requires a sampling period for dimension {dim!r}; "
-                    f"got {value!r}. Pass samples=True to resample by length."
+                    f"got {value!r}. Give a rate as one quantity, eg 50 * Hz along "
+                    "time. Pass samples=True to resample by length."
                 )
                 raise ParameterError(msg)
             # nasty hack so that ints/floats get converted to seconds.
