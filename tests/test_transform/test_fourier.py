@@ -519,8 +519,9 @@ class TestInverseDiscreteFourierTransform:
         at_once = patch.dft(None, real="time")
         one_by_one = patch.dft("time", real=True).dft("distance")
         for spectrum in (at_once, one_by_one):
-            with pytest.raises(ParameterError, match="ft_distance is transformed"):
-                spectrum.idft("time")
+            for made in (spectrum, spectrum * spectrum.conj()):
+                with pytest.raises(ParameterError, match="Invert ft_distance first"):
+                    made.idft("time")
             self._patches_about_equal(spectrum.idft(), patch)
             self._patches_about_equal(spectrum.idft("distance").idft("time"), patch)
 
@@ -560,7 +561,7 @@ class TestInverseDiscreteFourierTransform:
         patch = dc.get_example_patch("random_das", shape=(4, 51))
         analytic = patch.hilbert("time")
         half = analytic.dft("time", pad=False).select(ft_time=(0, None))
-        with pytest.raises(ParameterError, match="not complex ones"):
+        with pytest.raises(ParameterError, match="were complex"):
             half.idft()
         half = patch.dft("time", pad=False).select(ft_time=(0, None))
         self._patches_about_equal(half.idft(), patch)
@@ -1061,7 +1062,7 @@ class TestInverseSTFT:
         """Windows transformed along another dimension are complex. See #1847."""
         patch = dc.get_example_patch("random_das", shape=(4, 50))
         spectrum = patch.stft(time=16, samples=True).dft("distance")
-        with pytest.raises(PatchError, match="ft_distance is transformed"):
+        with pytest.raises(PatchError, match="Invert ft_distance first"):
             spectrum.istft()
         assert spectrum.idft("distance").istft().equals(patch, close=True)
         # One transformed before the windows were cut is no obstacle.

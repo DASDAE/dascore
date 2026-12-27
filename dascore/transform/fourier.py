@@ -205,15 +205,12 @@ def _transformed_dims(patch) -> list[str]:
 
 def _complex_over(patch, dims, note) -> str:
     """
-    Name the dimensions which leave the samples complex once `dims` are inverted.
+    Name the dimensions to invert before `dims`, or in one call with them.
 
     They are the ones transformed since the samples were real; the attr `note`
-    names those transformed before. A patch without it, merged or of an older
-    version, is not judged.
+    names those transformed before. Without it, as in a product, there are none.
     """
-    if (before := patch.attrs.get(note)) is None:
-        return ""
-    known = {*dims, *before.split(",")}
+    known = {*dims, *(patch.attrs.get(note) or "").split(",")}
     return ", ".join(x for x in _transformed_dims(patch) if x not in known)
 
 
@@ -515,15 +512,13 @@ def _get_idft_dims_steps_axis(patch, dim):
     never_real = patch.attrs.get("_dft_real_after", "") is None
     if half and (left or never_real):
         if sizes[half[0]] > 1:
+            way = f"Invert {left} first, or both in one call."
+            if never_real:
+                way = "The ones transformed were complex."
             msg = (
                 f"{half[0]} holds only the frequencies from zero up, which give "
-                "back real samples, not complex ones."
+                f"back real samples. {way}"
             )
-            if left:
-                msg += (
-                    f" They are complex while {left} is transformed: invert that "
-                    "first, or both in one call."
-                )
             raise ParameterError(msg)
         half = []
     # we need to move the real dim to the end of the list
@@ -1113,8 +1108,7 @@ def _stft_dims(patch) -> list[str]:
     if left and (real := patch.attrs["_stft_real"]):
         msg = (
             f"ft_{real} holds only the frequencies from zero up, which give back "
-            f"real samples, not complex ones. They are complex while {left} is "
-            "transformed: invert that first, with idft."
+            f"real samples. Invert {left} first, with idft."
         )
         raise PatchError(msg)
     return dims
