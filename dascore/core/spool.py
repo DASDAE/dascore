@@ -3560,6 +3560,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         resolver, residuals = self._catalog.resolver, self._catalog.residuals
         kwargs = dict(reverse=reverse, **kwargs)
         dims = rows["dims"].fillna("").astype(str).str.split(",")
+        riders = {x[1:-5]: rows[x] for x in rows if x[:1] == "_" and x[-5:] == "_dims"}
         snapped: dict[int, dict] = {}
         for dim in coords or sorted({x for row in dims for x in row if x}):
             self._check_dimension(rows, dim)
@@ -3568,15 +3569,23 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             steps = rows[f"{dim}_step"]
             moves = steps.isna() | (to_float(steps.to_numpy()) < 0) | reverse
             moves |= step is not None
+            ways = pd.Series(np.sign(to_float(steps.to_numpy())), rows.index)
+            ways = ways.fillna(rows.get(f"_{dim}_direction", np.nan))
+            turns = ways != (-1 if reverse else 1)
             for index in np.flatnonzero(dims.map(lambda x, d=dim: d in x) & moves):
                 row = rows.iloc[index].to_dict()
                 # a selection on another coordinate needs that one to replay
                 whole = any(set(x) - {dim} for x, _, _ in residuals)
+                # what lies along the dimension alone turns round with it
+                on = [x for x, y in riders.items() if turns[index] and y[index] == dim]
+                whole |= bool(set(on) - {dim})
                 manager = _source_manager(resolver, row, files, None if whole else dim)
                 manager = _select_manager(manager, residuals)
                 with suppress_warnings(UserWarning):  # warned as patches load
                     manager = manager.snap(dim, **kwargs)[0]
-                snapped.setdefault(int(index), {})[dim] = manager.coord_map[dim]
+                held = manager.coord_map
+                turned = {x: held[x] for x in on if x in held and len(held[x])}
+                snapped.setdefault(int(index), {}).update(turned, **{dim: held[dim]})
         catalog = self._materialize_lossy(snapped=snapped, snap=(coords, kwargs))
         return self._new_from_catalog(catalog)
 

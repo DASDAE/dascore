@@ -1739,6 +1739,43 @@ class TestContentsStateWhatLoads:
         assert (out.get_contents()["channel_step"] == 2.0).all()
         assert len(out.select(channel_step=2.0)) == len(out)
 
+    @pytest.mark.parametrize("reverse", (False, True))
+    @pytest.mark.parametrize("x", ([9.5, 8, 7, 6, 5], [5, 4, 3, 2, 1], [1, 2, 3, 4, 5]))
+    def test_snap_turns_riders(self, spool_of, x, reverse):
+        """A snap which turns a dimension round turns what lies along it."""
+        riders = {
+            "depth": [0.0, 2, 4, 6, 8],
+            "uneven": [0.0, 1, 5, 6, 9],
+            "when": dc.to_datetime64(np.arange(5)),
+            "word": np.array(list("abcde")),
+        }
+        spool = spool_of(self.line(x, ("x", "y"), **riders))
+        for view in (spool, spool.select(x=(1, 4), samples=True)):
+            for coords in ((), ("x",)):
+                out = view.snap_coords(*coords, reverse=reverse)
+                self.assert_stated(out, "x", "depth", "when", "y")
+                assert out == dc.spool(list(out))
+        # what is known of a turned rider places a later selection
+        out = spool.snap_coords("x", reverse=reverse).select(depth=(2, 6))
+        self.assert_stated(out, "x", "depth", "when")
+
+    def test_snap_reads_no_rider_needlessly(self, spool_of, monkeypatch):
+        """
+        A snap which turns nothing round leaves the riders to the index.
+
+        A performance guard (rule C): reading them changes no output.
+        """
+        spool = spool_of(self.line([1, 2, 3, 4, 5.5], depth=[0.0, 2, 4, 6, 8]))
+        read, asked = spool_module._source_manager, []
+
+        def spy(resolver, row, files, projection=None):
+            asked.append(projection)
+            return read(resolver, row, files, projection)
+
+        monkeypatch.setattr(spool_module, "_source_manager", spy)
+        self.assert_stated(spool.snap_coords("x"), "x", "depth")
+        assert asked == ["x"]
+
 
 class TestSelectAfterTrimOnExactGrid:
     """Selections after a trim on an exact grid count from its samples."""
