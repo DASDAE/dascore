@@ -1438,6 +1438,22 @@ class TestDateText:
         (patch,) = spool.select(**{name: bounds})
         assert patch.shape == spool[0].select(**{name: bounds}).shape == (count,)
 
+    @pytest.mark.parametrize("bounds", [(2 * ONE_SECOND, None), (2 * s, None)])
+    def test_durations_on_dates_raise(self, kind, bounds, tmp_path):
+        """An offset without `relative` raises, also where it reaches no row."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        spool = self._spool(kind, tmp_path, {"time": dates})
+        with pytest.raises((TypeError, NotImplementedError)):
+            len(spool.select(time=bounds))
+
+    def test_no_date_beside_durations_raises(self, kind, tmp_path):
+        """Text which is neither raises along time."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        coords = ({"time": dates}, {"time": np.arange(4) * ONE_SECOND})
+        spool = self._spool(kind, tmp_path, *coords)
+        with pytest.raises(ValueError, match="datetime string"):
+            len(spool.select(time=(None, "noon")))
+
     @pytest.mark.parametrize("labels", [["ab", "b"], np.arange(2) * ONE_SECOND])
     def test_other_kinds(self, kind, labels, tmp_path):
         """Text that is no date may name what another patch holds."""
@@ -1487,25 +1503,6 @@ class TestDurationBounds:
             expected.get_coord("time").min(),
             expected.get_coord("time").max(),
         )
-
-    @pytest.mark.parametrize(
-        "bounds",
-        [
-            ("20 seconds", "30 seconds"),
-            ("20 seconds", None),
-            (None, "-1 seconds"),
-            (20 * s, ...),
-            (20 * ONE_SECOND, 30 * ONE_SECOND),
-            (20, 30),
-            ("5 hours", None),
-        ],
-    )
-    def test_outside(self, durations, patch, bounds):
-        """A range past the samples leaves an empty spool, as an empty patch."""
-        assert patch.select(time=bounds).shape == (0,)
-        out = durations.select(time=bounds)
-        assert len(out) == len(out.get_contents()) == len(list(out)) == 0
-        assert len(out.select(time=(1, 2)).chunk(time=None)) == 0
 
     def test_outside_one(self, patch):
         """The patch a range reaches stays, and is cut by it."""

@@ -478,7 +478,7 @@ def _adjust_absolute_envelopes(df, coords):
         held = df if lacking is None else df[~missing]
         if isinstance(value, _CanonicalRange):
             held = _adjust_unit_segments(held, name, value)
-        elif is_range(value) and len(held):
+        elif is_range(value):
             held = adjust_segments(held, ignore_bad_kwargs=True, **{name: value})
         df = held
         if lacking is not None:
