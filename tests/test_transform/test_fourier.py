@@ -507,8 +507,11 @@ class TestInverseDiscreteFourierTransform:
         """Neither way makes a second dimension of one name. See #1850."""
         patch = dc.get_example_patch("random_das", shape=(4, 50))
         windows = patch.stft(time=10, samples=True)
-        with pytest.raises(ParameterError, match=r"ft_time would become time.*istft"):
+        with pytest.raises(ParameterError, match=r"become time.*already\. Use istft"):
             windows.idft()
+        spectrum = patch.dft("time").update_coords(time=("distance", np.arange(4)))
+        with pytest.raises(ParameterError, match=r"become time.*already\. Rename"):
+            spectrum.idft()
         with pytest.raises(ParameterError, match=r"time would become ft_time.*Rename"):
             windows.dft("time")
         out = windows.rename_coords(ft_time="frequency").dft("time")
@@ -771,6 +774,37 @@ class TestInverseDiscreteFourierTransform:
         assert not diff, "attr keys shouldn't change"
         # Test no extra coords
         assert set(sin_patch.coords.coord_map) == set(idft.coords.coord_map)
+
+
+class TestCombinedSpectra:
+    """Spectra combined by an operator keep how they were made."""
+
+    @pytest.fixture(scope="class")
+    def shots(self, random_patch):
+        """Two patches that differ in an attribute."""
+        patch = random_patch.update_attrs(data_type="velocity", shot=1)
+        return patch, patch.update_attrs(shot=2)
+
+    @pytest.mark.parametrize("real", [True, False])
+    def test_sum_is_inverted(self, shots, real):
+        """The sum of two spectra gives the sum of the patches back."""
+        first, second = (x.dft("time", real=real) for x in shots)
+        out = (first + second).idft()
+        assert out.attrs.data_type == "velocity"
+        assert np.allclose(out.data, 2 * shots[0].data)
+
+    def test_power_is_refused(self, shots):
+        """The sum of two power spectra has no phase to invert."""
+        first, second = (x.dft("time", output="PS") for x in shots)
+        with pytest.raises(ValueError, match="Only dft"):
+            (first + second).idft()
+
+    def test_unequal_notes_are_dropped(self, shots):
+        """Where the two were made differently, nothing is said of either."""
+        out = shots[0].dft("time") + shots[1].update_attrs(data_type="").dft("time")
+        back = out.idft()
+        assert np.allclose(back.data, 2 * shots[0].data)
+        assert not [x for x in back.attrs.model_dump() if "dft" in x]
 
 
 class TestSTFT:

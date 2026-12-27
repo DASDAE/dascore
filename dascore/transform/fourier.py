@@ -128,8 +128,8 @@ def _rename_dims(patch, axes, forward=True) -> tuple[str, ...]:
                 f"{patch.dims[axis]} would become {out[axis]}, a coordinate the "
                 "patch has already. "
             )
-            msg += "Rename that one."
-            msg += "" if forward else " For stft's windows, use istft."
+            windows = not forward and hasattr(patch.attrs, "_stft_real")
+            msg += "Use istft for stft's windows." if windows else "Rename that one."
             raise ParameterError(msg)
     return out
 
