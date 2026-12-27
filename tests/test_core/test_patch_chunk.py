@@ -4053,9 +4053,11 @@ class TestChunkFromIndex:
         base = {"x_min": 0.0, "x_max": 4.0, "x_step": 1.0}
         # no stored dtype: the envelope is taken as it stands
         assert row_values(base, "x") == (0.0, 4.0, 1.0)
-        # an integer coordinate comes back an integer one
+        # an integer coordinate comes back an integer one; its dtype need not
+        # hold the step, so that is a Python integer
         typed = base | {"_x_coord_dtype": "int64"}
-        assert [type(x).__name__ for x in row_values(typed, "x")] == ["int64"] * 3
+        kinds = [type(x) for x in row_values(typed, "x")]
+        assert kinds == [np.int64, np.int64, int]
         # a converted envelope is float in truth, whatever the file held
         converted = typed | {"_x_units_source": "cm", "_x_units": "m"}
         assert row_values(converted, "x") is None

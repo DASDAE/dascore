@@ -6,10 +6,11 @@ import re
 import struct
 import warnings
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from functools import lru_cache
 from itertools import groupby
+from math import ceil
 from struct import unpack
 from typing import Any, Literal, TypeVar
 
@@ -20,6 +21,7 @@ from dascore.constants import _DASCORE_DIR, ONE_BILLION
 from dascore.core import get_coord, get_coord_manager
 from dascore.core.source import ArraySource
 from dascore.io.utils import windows_to_slices
+from dascore.utils.identity import H
 from dascore.utils.io import BinaryReader, LocalPath, read_exactly
 from dascore.utils.time import to_exact_fraction
 from dascore.warnings import DASCoreWarning
@@ -50,8 +52,6 @@ _SAMPLE_TYPE_DTYPE_MAP = {
     "d": "float64",
     "t": "S1",
 }
-_SEED_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-_SEED_CHARS_WITH_SPACE = _SEED_CHARS + b" "
 
 
 @dataclass(frozen=True)
@@ -68,6 +68,9 @@ class _SourceTrace:
     sample_rate: float
     sample_count: int
     dtype: str
+    # Which record of its source and start its first one is, in file order.
+    # Records added at the end of the file leave it as it is.
+    repeat: int = field(default=0, kw_only=True)
 
     @property
     def sample_step_ns(self) -> int:
@@ -92,6 +95,8 @@ class _TraceSummary(_SourceTrace):
     sample_type: str
     encoding: str
     publication_version: int
+    # The unit a version 2 header states its start in; 0 for version 3.
+    precision_ns: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True, order=True)
@@ -105,8 +110,6 @@ class _TraceGroupKey:
     start_ns: int
     sample_rate: float
     sample_count: int
-    # Which recording of its sources, where a file holds them more than once.
-    repeat: int = 0
 
 
 # Cached, as every record of a file asks for the step of the same few rates.
@@ -120,10 +123,15 @@ def _step_ns(sample_rate: float) -> Fraction:
     # rate is the simple fraction it was rounded from, as 1/3 Hz is, if any,
     # else its shortest decimal, as SAC's are.
     rate = to_exact_fraction(sample_rate) or Fraction(str(sample_rate))
-    return ONE_BILLION * (1 / rate if rate > 0 else abs(rate))
+    step = ONE_BILLION * (1 / rate if rate > 0 else abs(rate))
+    # Of many decimals the closest step is taken which a grid can count in 64
+    # bits over a billion samples, and an index can store.
+    return step.limit_denominator(min(ONE_BILLION, 2**62 // ceil(step)))
 
 
-def _continues(expected_start_ns: int, start_ns: int, sample_rate: float) -> bool:
+def _continues(
+    expected_start_ns: int, start_ns: int, sample_rate: float, precision_ns: int = 0
+) -> bool:
     """
     Whether a record starting at start_ns continues a trace.
 
@@ -131,9 +139,16 @@ def _continues(expected_start_ns: int, start_ns: int, sample_rate: float) -> boo
     start time is the writer's rounding of a fractional time and may differ
     from the expected start by one nanosecond either way (1009 samples at
     1024 Hz end at .5 ns). On a whole-nanosecond grid a nanosecond is a gap.
+
+    Headers of a coarser precision round this start and the trace's own, which
+    may put them off by that precision in all. More is a gap, and so is as much
+    as one missing or repeated sample can leave after the same rounding.
     """
-    tolerance = 0 if _step_ns(sample_rate).denominator == 1 else 1
-    return abs(expected_start_ns - start_ns) <= tolerance
+    step, off = _step_ns(sample_rate), abs(expected_start_ns - start_ns)
+    if off <= (0 if step.denominator == 1 else 1):
+        return True
+    # The expected start is rounded, so a nanosecond is kept from the step.
+    return off <= precision_ns and off < step - precision_ns - 1
 
 
 def _duration_ns(sample_rate: float, sample_count: int = 1) -> int:
@@ -181,6 +196,10 @@ def _header_fields(record, pymseed) -> dict[str, Any]:
         pymseed, str(record.sourceid)
     )
     dtype = _record_dtype(record)
+    precision_ns = 0
+    if record.formatversion == 2:
+        # Only blockette 1001, which has the timing quality, adds microseconds.
+        precision_ns = 1_000 if '"Quality"' in (record.extra or "") else 100_000
     return dict(
         source_id=str(record.sourceid),
         network=network,
@@ -200,6 +219,7 @@ def _header_fields(record, pymseed) -> dict[str, Any]:
         ),
         encoding=str(record.encoding),
         publication_version=int(getattr(record, "pubversion", 0) or 0),
+        precision_ns=precision_ns,
     )
 
 
@@ -212,16 +232,16 @@ def _coalesce_source_traces(
     traces = sorted(traces, key=lambda x: (x.source_id, x.start_ns))
     out = []
     for _, source_group in groupby(traces, key=lambda x: x.source_id):
-        pending = None
+        pending, start_ns, repeat = None, None, 0
         for trace in source_group:
-            if pending is None:
-                pending = trace
-                continue
-            if can_merge(pending, trace):
+            repeat = repeat + 1 if trace.start_ns == start_ns else 0
+            start_ns = trace.start_ns
+            if pending is not None and can_merge(pending, trace):
                 pending = merge(pending, trace)
-            else:
+                continue
+            if pending is not None:
                 out.append(pending)
-                pending = trace
+            pending = replace(trace, repeat=repeat) if repeat else trace
         if pending is not None:
             out.append(pending)
     return out
@@ -229,10 +249,13 @@ def _coalesce_source_traces(
 
 def _can_merge_summaries(pending: _TraceSummary, summary: _TraceSummary) -> bool:
     """Whether two headers belong to the same contiguous source segment."""
+    precision_ns = max(pending.precision_ns, summary.precision_ns)
     return (
         pending.sample_rate == summary.sample_rate
         and pending.format_version == summary.format_version
-        and _continues(pending.next_start_ns, summary.start_ns, pending.sample_rate)
+        and _continues(
+            pending.next_start_ns, summary.start_ns, pending.sample_rate, precision_ns
+        )
         and pending.dtype == summary.dtype
         and pending.encoding == summary.encoding
     )
@@ -317,13 +340,24 @@ def _split_repeats(groups):
         for trace in group:
             num = seen[trace.source_id] = seen.get(trace.source_id, -1) + 1
             parts.setdefault(num, []).append(trace)
-        out.extend((replace(key, repeat=num), part) for num, part in parts.items())
+        out.extend((key, part) for part in parts.values())
     return out
 
 
-def _get_mseed_groups(segments: Sequence[_SourceTrace]):
-    """Return MiniSEED's compatible groups, each holding a source once."""
-    return _split_repeats(_group_segments(segments))
+def _get_mseed_groups(segments: Sequence[_SourceTrace]) -> dict[str, list]:
+    """Return MiniSEED's compatible groups by key, each holding a source once."""
+    groups = _split_repeats(_group_segments(segments))
+    return {_source_patch_key(key, rows): rows for key, rows in groups}
+
+
+def _add_listed(groups: dict[str, list], keys) -> None:
+    """Add the patches of `keys` which grew since, cut to their samples then."""
+    for key in keys - groups.keys():
+        name, _, count = str(key).rpartition(":")
+        for held, rows in groups.items():
+            if held.rpartition(":")[0] == name and rows[0].sample_count > int(count):
+                groups[key] = [replace(x, sample_count=int(count)) for x in rows]
+                break
 
 
 def _allocate_rows(
@@ -336,14 +370,20 @@ def _allocate_rows(
     return selected, time, np.empty((len(selected), time.stop - time.start), dtype)
 
 
-def _source_patch_key(group_key: _TraceGroupKey) -> str:
-    """Return a stable source patch ID for a MiniSEED group."""
+def _source_patch_key(group_key: _TraceGroupKey, rows: Sequence[_SourceTrace]) -> str:
+    """
+    Return a group's source patch ID, which names its rows by a digest.
+
+    Records added at the end of a file which lengthen a patch change only the
+    count of samples at the end; see `_add_listed`.
+    """
     source_key = ".".join((group_key.network, group_key.location, group_key.channel))
     rate_key = format(group_key.sample_rate, ".17g")
-    repeat = f":{group_key.repeat}" if group_key.repeat else ""
+    ids = [[x.source_id, x.repeat] for x in rows]
+    digest = H("mseed_rows", ids, encoded=True)[:16]
     return (
         f"v{group_key.format_version}:{source_key}:"
-        f"{group_key.start_ns}:{rate_key}:{group_key.sample_count}{repeat}"
+        f"{group_key.start_ns}:{rate_key}:{digest}:{group_key.sample_count}"
     )
 
 
@@ -383,10 +423,7 @@ def _get_coords(segments: Sequence[_SourceTrace]):
     return _get_source_coords(segments) | {"time": time}
 
 
-def _metadata_from_segments(
-    group_key,
-    segments: list[_TraceSummary],
-) -> dc.PatchMeta:
+def _metadata_from_segments(key: str, segments: list[_TraceSummary]) -> dc.PatchMeta:
     """Create the metadata of compatible MiniSEED record summaries."""
     first = min(segments, key=_row_order)
     attrs = {
@@ -395,7 +432,7 @@ def _metadata_from_segments(
         "sample_type": first.sample_type,
         "mseed_publication_version": first.publication_version,
     }
-    return _patch_meta(segments, attrs, _source_patch_key(group_key))
+    return _patch_meta(segments, attrs, key)
 
 
 def _patch_meta(
@@ -415,19 +452,12 @@ def _patch_meta(
 
 def _scan_patches(path, pymseed) -> list[dc.PatchMeta]:
     """Return the metadata of each patch in a MiniSEED file."""
-    return _metadata_from_summaries(_scan_segments(path, pymseed))
+    return _metadata_from_groups(_get_mseed_groups(_scan_segments(path, pymseed)))
 
 
-def _metadata_from_summaries(all_segments) -> list[dc.PatchMeta]:
+def _metadata_from_groups(groups: dict[str, list]) -> list[dc.PatchMeta]:
     """Build metadata without repeating the record scan."""
-    groups = _get_mseed_groups(all_segments)
-    return [_metadata_from_segments(key, segments) for key, segments in groups]
-
-
-def _is_seed_code(value: bytes, *, allow_space: bool = True) -> bool:
-    """Return True if bytes are plausible SEED code bytes."""
-    allowed = _SEED_CHARS_WITH_SPACE if allow_space else _SEED_CHARS
-    return bool(value.strip()) and all(char in allowed for char in value)
+    return [_metadata_from_segments(key, rows) for key, rows in groups.items()]
 
 
 def _detect_mseed_v2_header(header: bytes) -> bool:
@@ -440,13 +470,8 @@ def _detect_mseed_v2_header(header: bytes) -> bool:
         return False
     if header[7] not in (0, 32):
         return False
-    if not _is_seed_code(header[8:13]):
-        return False
-    channel = header[15:18].rstrip(b" ")
-    if channel and not _is_seed_code(channel, allow_space=False):
-        return False
-    if not _is_seed_code(header[18:20]):
-        return False
+    # Codes may be blank or of any characters, so they tell nothing. The numbers
+    # do: no two characters of text give a day of a year.
     # The numbers are big-endian or, as some writers store them, little-endian.
     return any(_v2_numbers_valid(header, order) for order in "><")
 

@@ -226,6 +226,14 @@ class TestDecimate:
         assert out.dtype == np.float32
         assert np.allclose(out.data, expected, rtol=0, atol=1e-3)
 
+    def test_whole_numbers_filtered_in_double(self):
+        """Whole numbers which fill their type don't wrap around at the ends."""
+        data = (30_000 * np.cos(np.arange(400) / 8)).astype("int16")
+        patch = dc.Patch(data, {"time": np.arange(400) / 100}, ("time",))
+        double = patch.new(data=data.astype("float64"))
+        out = patch.decimate(time=2)
+        assert np.array_equal(out.data, double.decimate(time=2).data)
+
     def test_decimate_small_dimension(self, random_patch):
         """Ensure decimation raises helpful error on small dimensions."""
         small_patch = random_patch.select(distance=(0, 10), samples=True)

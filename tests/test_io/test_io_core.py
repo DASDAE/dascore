@@ -1466,6 +1466,17 @@ class TestFormatter:
         fio = _FiberImplementer()
         assert fio.implements_write
 
+    @pytest.mark.parametrize("version", [("MSEED", "2"), ("TDMS",), ("PRODML", "2.0")])
+    @pytest.mark.parametrize("count", [1, 2])
+    def test_write_unsupported(self, random_patch, tmp_path, version, count):
+        """A format without a writer says so, for however many patches."""
+        path = tmp_path / "out"
+        spool = dc.spool([random_patch] * count)
+        for kwargs in ({}, {"encoding": {}}):
+            with pytest.raises(NotImplementedError, match="can't write format"):
+                dc.write(spool, path, *version, **kwargs)
+        assert not path.exists()
+
 
 class TestGetFormat:
     """Tests to ensure formats can be retrieved."""

@@ -303,9 +303,12 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
             coords = coords._update_grid(dim, **{dim: grid})
     if plan.merge_kwargs.get("fill_value") is None or plan.dim not in coords.dims:
         return _project_manager(coords, requested_projection)
+    current, spec = coords.coord_map[plan.dim], rows[0].get(f"_{plan.dim}_stretch")
+    if isinstance(spec, tuple) and spec[6] == len(current):
+        # nothing filled, though the row may state the part a later plan cuts
+        return _project_manager(coords, requested_projection)
     # A filled output takes its grid from the output, not its anchor.
     filled = _row_coordinate(row, plan.dim)
-    current = coords.coord_map[plan.dim]
     if filled is None or filled == current:  # nothing filled, riders keep
         return _project_manager(coords, requested_projection)
     riding = [
@@ -332,10 +335,22 @@ def _row_dims(row, name: str, dims_map: Mapping) -> set[str]:
 
 def known_coordinates(catalog, rows, name: str) -> dict:
     """Find exact coordinates, replaying shared-dimension residuals in metadata."""
+    # Circular import: planned catalogs plan through this module.
+    from dascore.io._index.planned import (  # noqa: PLC0415
+        _member_residuals,
+        _value_residuals_on,
+    )
+
     out = {}
     files = {}
-    residuals = getattr(catalog, "residuals", ())
-    selectors = {x for coords, _, _ in residuals for x in coords}
+    # a plan's members load under the selections made before it, too
+    residuals = _member_residuals(catalog, rows)
+    own = len(residuals) - len(catalog.residuals)
+    selectors = {x for coords, _, _ in residuals[own:] for x in coords}
+    for coords, *how in residuals[:own]:
+        # a member's ends state a plain range on the coordinate itself already
+        ranged = _value_residuals_on([({name: coords.get(name)}, *how)], name)
+        selectors |= {x for x in coords if x != name or not ranged}
     dims_map = catalog.backend.coord_dims_map() if selectors else {}
     for row in rows.to_dict("records"):
         target = _row_dims(row, name, dims_map)

@@ -302,7 +302,7 @@ def typed_value(value) -> TypedValue | None:
         return TypedValue("bool", bool(value))
     if isinstance(value, np.datetime64):
         return TypedValue("time", _to_ns(value))
-    if isinstance(value, np.timedelta64):
+    if isinstance(value, np.timedelta64 | pd.Timedelta):
         return TypedValue("dur", _to_ns(value))
     # pint scalar quantity or unit.
     if hasattr(value, "units"):

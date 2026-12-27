@@ -54,7 +54,7 @@ from dascore.utils.array import (
     convert_strings_to_bytes,
     is_string_byte_serializable_array,
 )
-from dascore.utils.hdf5 import create_dataset, staged_group
+from dascore.utils.hdf5 import create_dataset
 from dascore.utils.misc import suppress_warnings, unbyte
 from dascore.utils.patch import _uneven_message
 from dascore.utils.time import to_int
@@ -313,13 +313,14 @@ def _save_patch(patch, wave_group, name, compact: bool = False, options=None):
     if not compact:
         _check_storable(patch)
     options = options or {}
-    with staged_group(wave_group.file, f"{wave_group.name}/{name}") as patch_group:
-        # Per-group marker: groups appended to a legacy file are still written
-        # in the separated-attrs form and must not be legacy-stripped on read.
-        patch_group.attrs[_SEPARATE_ATTRS_KEY] = True
-        _save_attrs_and_dims(patch, patch_group)
-        _save_coords(patch, patch_group, compact, options)
-        _save_array(patch.data, "data", patch_group, options.get("data"))
+    wave_group.pop(name, None)
+    patch_group = wave_group.create_group(name)
+    # Per-group marker: groups appended to a legacy file are still written
+    # in the separated-attrs form and must not be legacy-stripped on read.
+    patch_group.attrs[_SEPARATE_ATTRS_KEY] = True
+    _save_attrs_and_dims(patch, patch_group)
+    _save_coords(patch, patch_group, compact, options)
+    _save_array(patch.data, "data", patch_group, options.get("data"))
 
 
 # --- Functions for reading

@@ -1840,16 +1840,19 @@ def _cell_seams(sub, name, tolerance, max_shift, cells=None) -> pd.DataFrame:
     narrow = _narrow(sub, name)[order]
     prec = _precision(ticks, seam_step, narrow | narrow[owner], reach, first)
     stepless = np.isnan(own_o)
+
+    def label_past(offset):
+        """Each row's first own label at or past ``first + offset``."""
+        label = _own_label_at(offset, lattice, order, ticks, forward, first, own_o)
+        # the last one, computed, may round to past the one recorded
+        return np.where(np.abs(label - last) < own_o / 2, last, label)
+
     with np.errstate(invalid="ignore"):
         # how far past each row's first label its seam asks it to start
         behind = (reach - first).astype(np.float64)
         threshold = behind + np.nan_to_num((1 - max_shift) * seam_step - prec)
         ahead = threshold <= 0
-        eff = np.where(
-            ahead,
-            first,
-            _own_label_at(threshold, lattice, order, ticks, forward, first, own_o),
-        )
+        eff = np.where(ahead, first, label_past(threshold))
         delta = (eff - reach).astype(np.float64)
         has = (eff <= last) & ~stepless
         by_shift = has & (np.abs(delta - seam_step) <= max_shift * seam_step + prec)
@@ -1863,14 +1866,14 @@ def _cell_seams(sub, name, tolerance, max_shift, cells=None) -> pd.DataFrame:
         joins = by_shift | by_tolerance
         joins[heads] = False
         past = behind + (1 if ticks else prec)
-        beyond = _own_label_at(past, lattice, order, ticks, forward, first, own_o)
+        beyond = label_past(past)
         # labels with no step lose what an earlier row already reached
         next_up = reach + 1 if ticks else np.nextafter(reach, np.inf)
         unstepped = np.where(first > reach, first, next_up)
         fresh = np.where(stepless, unstepped, np.where(first > reach, first, beyond))
     lo = np.where(joins & ~stepless, eff, fresh)
     lo[heads] = first[heads]
-    keep = lo <= last
+    keep = extends & (lo <= last)
     opens = ~joins & keep
     opens[heads] = True
     stretch = np.cumsum(opens) - 1
@@ -4892,7 +4895,7 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
     own = own.reindex(df["_patch_row"]).reset_index(drop=True)
     edges = {dim: _window_edges(df, dim, x) for dim, x in windows.items()}
     name, count = next(iter(windows)), len(next(iter(windows.values())).rows)
-    block = max(1, 4_000_000 // max(len(df), 1))  # pairs held at once
+    block = max(1, 400_000 // max(len(df), 1))  # pairs held at once
     found = [(np.empty(0, np.int64),) * 2]
     for begin in range(0, count, block):
         req = np.repeat(np.arange(begin, min(begin + block, count)), len(df))
@@ -4943,7 +4946,8 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
                 keep[trim[at]] &= held
         changed = (lo != mins[pos]) | (hi != maxs[pos])
         modified |= changed
-        holes = own.get(f"{dim}_min", df[f"{dim}_min"]) != df[f"{dim}_min"]
+        ends = [f"{dim}_min", f"{dim}_max"]  # the first piece differs in its last
+        holes = (own.get(ends, df[ends]) != df[ends]).any(axis=1)
         if ((changed | holes.to_numpy()[pos]) & keep & has[pos]).any():
             narrowed.add(dim)  # a trim; a dim left whole keeps its identity
         clipped[dim] = tuple(pd.Series(x).where(has[pos]).to_numpy() for x in (lo, hi))

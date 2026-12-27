@@ -1650,6 +1650,10 @@ class SQLiteIndexBackend:
         rows = self._coord_rows()
         return {str(x) for x, y in rows.items() if "str" in y["value_kind"]}
 
+    def is_text(self, name: str) -> bool:
+        """Whether every patch which holds the coord holds it as text."""
+        return {*self._coord_rows((name,)).named(name)["value_kind"]} == {"str"}
+
     def associated_coord_names(self) -> set[str]:
         """Return every coord name some patch holds on a dimension not its own.
 

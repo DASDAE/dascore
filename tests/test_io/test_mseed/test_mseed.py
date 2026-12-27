@@ -17,6 +17,7 @@ from dascore.exceptions import (
     CoordError,
     InvalidFiberFileError,
     MissingOptionalDependencyError,
+    PatchAttributeError,
 )
 from dascore.io.mseed import core as mseed_core
 from dascore.io.mseed import utils as mseed_utils
@@ -244,8 +245,7 @@ class TestReadWork:
         """
         Another station's samples never come under the labels of the old file.
 
-        At the same rate the new file has an array of the same key, which
-        doesn't name the station. Fault injection (rule B): nothing else
+        Fault injection (rule B): nothing else
         replaces a file between the pass which describes it and the next.
         """
         pymseed = pytest.importorskip("pymseed")
@@ -547,6 +547,37 @@ class TestMiniSeedRead:
         assert time.step_exact == step
         assert len(dc.spool(path).get_contents()) == 1
 
+    @pytest.mark.parametrize(
+        ("version", "rate"),
+        [(3, 0.999987123456789), (3, 250.00010681152344), (2, 99.9998), (2, 1000.002)],
+    )
+    def test_corrected_rate(self, tmp_path, version, rate):
+        """A rate with many decimals is read, indexed and joined. See #1974."""
+        # More than a day at the first rate. A version 2 header has 32 bit rates.
+        count, rate = 90_000, float(np.float32(rate)) if version == 2 else rate
+        start, step = 1_704_067_200_000_000_000, 10**9 / Fraction(rate)
+        for first, last in ((0, 50_000), (50_000, count)):
+            starts = [start + round(first * step / 1000) * 1000]
+            data = [np.arange(first, last, dtype=np.int32)]
+            path = tmp_path / f"{first}.mseed"
+            _write_mseed(path, version, starts, [rate], ["FDSN:XX_0__H_S_F"], data)
+        read = dc.read(tmp_path / "0.mseed")
+        assert sum(x.shape[1] for x in read) == 50_000
+        spool = dc.spool(tmp_path).update(progress=None)
+        length = float(30_000 * step / 10**9)
+        windows = spool.chunk(time=length, keep_partial=True)
+        for joined in (spool.chunk(time=None), windows.chunk(time=None)):
+            (patch,) = joined
+            assert np.array_equal(patch.data[0], np.arange(count))
+            off = patch.get_array("time")[-1].astype("int64") - start
+            assert abs(off - (count - 1) * step) <= 1_000
+
+    def test_slow_corrected_rate(self, tmp_path):
+        """A step of many digits and decimals fits the index. See #1974."""
+        path = _write_mseed(tmp_path / "a.mseed", sample_rates=[0.0100001234567] * 3)
+        (patch,) = dc.spool(path)
+        assert patch.get_coord("time") == dc.read(path)[0].get_coord("time")
+
     def test_trim_keeps_grid_and_boundary_sample(self, tmp_path):
         """Trimming at a whole second keeps that sample and the grid's phase."""
         pymseed = pytest.importorskip("pymseed")
@@ -666,11 +697,9 @@ class TestMiniSeedRead:
             _MiniSeedRecord("FDSN:XX_00000__H_S_F", samprate=10.0),
             _MiniSeedRecord("FDSN:XX_00001__H_S_F", samprate=20.0, fail_unpack=True),
         ]
-        target = "v3:XX..HSF:0:10:3"
-        monkeypatch.setattr(
-            "dascore.io.mseed.core.optional_import",
-            lambda name: _pymseed_for_records(records),
-        )
+        pymseed = _pymseed_for_records(records)
+        monkeypatch.setattr(mseed_core, "optional_import", lambda name: pymseed)
+        target = MSeedV3().get_metadata("unused")[0]._source.key
         patches = list(
             MSeedV3().read(
                 "unused",
@@ -800,6 +829,110 @@ class TestUnsampledRecords:
             assert len(dc.read(path)) == 0
 
 
+class TestVersion2Starts:
+    """Version 2 headers state starts in microseconds, or in tenths of a ms."""
+
+    start = 1_704_067_200_000_000_000
+
+    @staticmethod
+    def _coarse(path):
+        """Return a record without blockette 1001, which has the microseconds."""
+        record = bytearray(path.read_bytes())
+        if record[56:58] == b"\x03\xe9":  # the second blockette is unlinked
+            record[39], record[50:52] = 1, b"\0\0"
+        return bytes(record)
+
+    def _write(self, path, rate, unit, firsts, count=99, shifts=None, version=2):
+        """Write a record of count samples from each sample number in firsts."""
+        content = b""
+        for ind, first in enumerate(firsts):
+            exact = self.start + 123_456_789 + first * Fraction(10**9, rate)
+            start = round(exact / unit) * unit + (shifts[ind] if shifts else 0)
+            data = np.arange(first, first + count, dtype=np.int32)
+            _write_mseed(
+                path, version, [start], [float(rate)], ["FDSN:XX_00000__H_S_F"], [data]
+            )
+            content += self._coarse(path) if unit == 100_000 else path.read_bytes()
+        path.write_bytes(content)
+        return path
+
+    @pytest.mark.parametrize("unit", [1_000, 100_000])
+    @pytest.mark.parametrize("rate", [128, 512, 1024])
+    def test_recording_is_one_patch(self, tmp_path, rate, unit):
+        """Rounded starts don't split a recording, however it is read (#1960)."""
+        path = self._write(tmp_path / "a.mseed", rate, unit, range(0, 99 * 60, 99))
+        (patch,) = dc.read(path)
+        assert np.array_equal(patch.data[0], np.arange(99 * 60))
+        time = patch.get_coord("time")
+        assert time.step_exact == Fraction(1, rate)
+        (summary,) = dc.scan(path)
+        assert summary.shape == patch.shape
+        window = (time[2_000], time[4_000])
+        spool = dc.spool(tmp_path).update()
+        lazy = spool.set_backend("lazy")
+        parts = (dc.read(path, time=window), spool.select(time=window))
+        for (part,) in (*parts, lazy.select(time=window)):
+            assert np.array_equal(part.load().data[0], np.arange(2_000, 4_001))
+            assert np.array_equal(part.get_array("time"), time.values[2_000:4_001])
+
+    @pytest.mark.parametrize("unit", [1_000, 100_000])
+    @pytest.mark.parametrize(
+        "rate", [100, 128, 1_024, 5_000, 8_192, 10_000, 300_000, 1_000_000]
+    )
+    @pytest.mark.parametrize("off", [-1, 1])
+    def test_one_sample_is_a_gap_or_overlap(self, tmp_path, rate, unit, off):
+        """One missing or repeated sample splits where the header can show it."""
+        if Fraction(10**9, rate) < unit:
+            pytest.skip("Headers of this unit do not tell the samples apart.")
+        path = tmp_path / "a.mseed"
+        for count in range(20, 60, 3):
+            self._write(path, rate, unit, [0, count + off], count=count)
+            assert len(dc.read(path)) == 2
+
+    @pytest.mark.parametrize(
+        "rate, count, start, first",
+        [
+            (9_990, 2, 200_000, 1),  # repeated
+            (8_192, 513, 62_600_000, 512),  # repeated
+            (8_192, 511, 62_400_000, 512),  # missing
+        ],
+    )
+    def test_boundary_of_coarse_starts(self, tmp_path, rate, count, start, first):
+        """A sample too many or few, just within the rounding, still splits."""
+        path, content = tmp_path / "a.mseed", b""
+        for ns, num in ((0, 0), (start, first)):
+            data = np.arange(num, num + count, dtype=np.int32)
+            starts = [self.start + ns]
+            _write_mseed(path, 2, starts, [rate], ["FDSN:XX_0__H_S_F"], [data])
+            content += self._coarse(path)
+        path.write_bytes(content)
+        assert len(dc.read(path)) == 2
+
+    @pytest.mark.parametrize("units", [(100_000, 1_000), (1_000, 100_000)])
+    @pytest.mark.parametrize("rate, skip, parts", [(128, 0, 1), (23_150, 1, 2)])
+    def test_mixed_precision(self, tmp_path, units, rate, skip, parts):
+        """Of two headers the coarser says what is rounding, and what may be a gap."""
+        content = b""
+        for ind, unit in enumerate(units):
+            path = self._write(tmp_path / "a.mseed", rate, unit, [ind * (99 + skip)])
+            content += path.read_bytes()
+        path.write_bytes(content)
+        assert len(dc.read(path)) == parts
+
+    def test_drift_is_not_followed(self, tmp_path):
+        """Starts are held to the stretch's first, not each to the one before."""
+        firsts, shifts = range(0, 990, 99), range(0, 10_000, 1_000)
+        path = self._write(tmp_path / "a.mseed", 100, 1_000, firsts, shifts=shifts)
+        # A record a microsecond late is within the precision, one of two is not.
+        assert [x.shape[1] for x in dc.read(path)] == [198] * 5
+
+    def test_version_3_is_exact(self, tmp_path):
+        """Version 3 states nanoseconds, so a microsecond is a gap there."""
+        path = tmp_path / "a.mseed"
+        self._write(path, 128, 1, [0, 99], shifts=[0, 1_000], version=3)
+        assert len(dc.read(path)) == 2
+
+
 class TestSeedIds:
     """How a MiniSEED source identifier becomes a label and codes."""
 
@@ -916,6 +1049,135 @@ class TestSeedIds:
         assert patch.get_array("station").tolist() == ["00001", "00002"]
         for value in (..., (None, None)):
             assert dc.read(mseed_v3_path, channel=value)[0].shape == (3, 10)
+
+
+class TestGrowingFile:
+    """A file which gets records after it was indexed. See #1925."""
+
+    a, b = "FDSN:XX_A__H_S_F", "FDSN:XX_B__H_S_F"
+    match = r"day\.mseed changed since it was indexed, call update\(\)"
+
+    @staticmethod
+    def _add(path, *parts):
+        """Add (source, first second, first value, count) at 10 Hz to a file."""
+        start, part = 1_704_067_200_000_000_000, path.with_suffix(".part")
+        for source, second, value, count in parts:
+            _write_mseed(
+                part,
+                source_ids=[source],
+                starts=[start + second * 1_000_000_000],
+                data_samples=[np.arange(value, value + count, dtype=np.int32)],
+            )
+            with path.open("ab") as file:
+                file.write(part.read_bytes())
+            part.unlink()
+
+    @pytest.fixture
+    def path(self, tmp_path):
+        """The path of a file to grow, in a folder of its own."""
+        return tmp_path / "day.mseed"
+
+    def _spool(self, path, *parts):
+        """Write a file, and index its folder."""
+        self._add(path, *parts)
+        return dc.spool(path.parent).update(progress=None)
+
+    @pytest.mark.parametrize("gap", [False, True], ids=["one patch", "gap"])
+    def test_windows_listed_before(self, path, gap):
+        """The windows and patches listed before hold the samples they held."""
+        parts = [(self.a, 0, 0, 60), (self.a, 20, 200, 60)][: 1 + gap]
+        spool = self._spool(path, *parts)
+        chunked = spool.chunk(time=2)
+        windows = [x.data for x in chunked]
+        assert len(windows) == 3 * len(parts)
+        lazy = list(spool.set_backend("lazy"))
+        second = 26 if gap else 6
+        self._add(path, (self.a, second, 1_000, 60))
+        for new, old in zip(chunked, windows, strict=True):
+            np.testing.assert_array_equal(new.data, old)
+        for patch, (_, _, value, count) in zip(lazy, parts, strict=True):
+            expected = [np.arange(value, value + count)]
+            np.testing.assert_array_equal(patch.load().data, expected)
+        updated = spool.update(progress=None)
+        assert [x.shape[1] for x in updated] == [60] * gap + [120]
+
+    def test_station_ahead(self, path):
+        """A patch one of whose stations got ahead is refused, naming the file."""
+        parts = [(x, y, 0, 60) for x in (self.a, self.b) for y in (0, 20)]
+        spool = self._spool(path, *parts)
+        chunked, lazy = spool.chunk(time=2), spool.set_backend("lazy")[1]
+        self._add(path, (self.a, 26, 60, 60))
+        with pytest.warns(UserWarning, match=self.match) as record:
+            windows = list(chunked)
+        assert len(record) == 3
+        assert [x.shape for x in windows] == [(2, 20)] * 3
+        with pytest.raises(PatchAttributeError, match=self.match):
+            lazy.load()
+        assert len(spool.update(progress=None)) == 3
+
+    def test_station_ahead_in_only_patch(self, path):
+        """Of a file indexed with one patch, which has two now, the error says so."""
+        spool = self._spool(path, (self.a, 0, 0, 60), (self.b, 0, 0, 60))
+        self._add(path, (self.a, 6, 60, 60))
+        with pytest.raises(PatchAttributeError, match=self.match):
+            list(spool.chunk(time=2))
+        assert len(spool.update(progress=None)) == 2
+
+    def test_station_added(self, path):
+        """A new station's samples never come under another one's label."""
+        after = path.with_name("next.mseed")
+        self._add(after, (self.b, 26, 60, 60))
+        spool = self._spool(path, (self.b, 0, 0, 60), (self.b, 20, 0, 60))
+        lazy = spool.set_backend("lazy")
+        patches = [lazy[1], lazy.chunk(time=None)[1]]
+        assert [x.shape for x in patches] == [(1, 60), (1, 120)]
+        self._add(path, (self.a, 20, 900, 60))
+        for patch in patches:
+            with pytest.raises(PatchAttributeError, match=self.match):
+                patch.load()
+
+    def test_patch_cut_by_another_recording(self, path):
+        """The windows of a patch which a record amid it cuts are refused."""
+        spool = self._spool(path, *[(self.a, x, 0, 30) for x in (0, 20, 23)])
+        chunked = spool.chunk(time=2)
+        assert len(chunked) == 4
+        self._add(path, (self.a, 21, 900, 30))
+        with pytest.warns(UserWarning, match=self.match) as record:
+            windows = list(chunked)
+        assert len(record) == 3
+        assert [x.shape for x in windows] == [(1, 20)]
+
+    @pytest.mark.parametrize(
+        "second, count",
+        [(26, 5), (26, 60), (6, 140)],
+        ids=["five samples", "a record", "the gap"],
+    )
+    def test_loads_what_was_listed(self, path, second, count):
+        """No window grows or moves with its patch, however it was selected."""
+        spool = self._spool(path, (self.a, 0, 0, 60), (self.a, 20, 200, 60))
+        tail = spool.select(time=(-20, None), samples=True)
+        spools = [spool, spool.chunk(time=6), tail, tail.chunk(time=1)]
+        spools += [tail.chunk(time=None), spool.select(time=(-1, None), relative=True)]
+        listed = [list(x) for x in spools]
+        assert [len(x) for x in listed] == [2, 2, 2, 4, 2, 2]
+        self._add(path, (self.a, second, 1_000, count))
+        if second == 6:  # the second stretch is the end of the first now
+            spools, listed = [x[:1] for x in spools], [x[:1] for x in listed]
+        for old, new in zip(listed, spools, strict=True):
+            for before, after in zip(old, new, strict=True):
+                assert after.coords == before.coords
+                np.testing.assert_array_equal(after.data, before.data)
+
+    def test_recordings_of_one_start(self, path):
+        """The shorter of two recordings of one start grows, and both are found."""
+        parts = [(self.a, 0, 100, 60), (self.a, 0, 200, 30)]
+        spool = self._spool(path, *parts)
+        listed = {x.shape[1]: x.data for x in spool}
+        assert set(listed) == {30, 60}
+        self._add(path, (self.a, 3, 230, 30))
+        for patch in spool:
+            np.testing.assert_array_equal(patch.data, listed[patch.shape[1]])
+        assert [x.shape[1] for x in spool.update(progress=None)] == [60, 60]
 
 
 class TestMiniSeedScan:
@@ -1192,7 +1454,8 @@ class TestMiniSeedUtils:
             sample_rate=10.0,
             sample_count=12,
         )
-        assert mseed_utils._source_patch_key(group_key) == "v3:XX..HSF:10:10:12"
+        key = mseed_utils._source_patch_key(group_key, [_trace_summary()])
+        assert key.startswith("v3:XX..HSF:10:10:") and key.endswith(":12")
 
     def test_detect_format_no_records(self):
         """Streams with no records are not MiniSEED."""
@@ -1239,15 +1502,45 @@ class TestMiniSeedUtils:
         assert patch.get_array("seed_id").tolist() == ["BP.D0000.."]
 
     @pytest.mark.parametrize(
+        "codes, seed_id",
+        [
+            (b"STA  00HHZ  ", ".STA.00.HHZ"),
+            (b"       HHZXX", "XX...HHZ"),
+            (b"            ", "..."),
+            (b"sta  00hhzxx", "xx.sta.00.hhz"),
+            (b"B-12 00HHZX-", "X-.B-12.00.HHZ"),
+            (b"STA\0\0\0\0HHZXX", "XX.STA..HHZ"),
+            (b"STA  00H ZXX", "XX.STA.00.H__Z"),
+        ],
+    )
+    def test_blank_and_unusual_codes(self, tmp_path, codes, seed_id):
+        """A file is found, alone and in its folder, whatever its codes are."""
+        path = _write_mseed(
+            tmp_path / "codes.mseed",
+            format_version=2,
+            source_ids=["FDSN:BP_D0000__H_S_F"],
+        )
+        with path.open("r+b") as stream:
+            stream.seek(8)
+            stream.write(codes)
+        assert dc.get_format(path) == ("MSEED", "2")
+        for patch in (dc.read(path)[0], dc.spool(tmp_path)[0]):
+            assert np.array_equal(patch.data, np.arange(10)[None, :])
+            assert patch.get_array("seed_id").tolist() == [seed_id]
+
+    @pytest.mark.parametrize("fill", [b"0", b"\t"])
+    def test_text_is_not_mseed(self, tmp_path, fill):
+        """Text which starts as a MiniSEED 2 record does is still text."""
+        path = tmp_path / "table.txt"
+        path.write_bytes(b"000001D " + fill * 100)
+        assert MSeedV2().get_format(path) is False
+
+    @pytest.mark.parametrize(
         "field,value",
         (
             ("sequence", b"A00001"),
             ("record_type", b"X"),
             ("reserved", b"X"),
-            ("station", b"     "),
-            ("channel", b"H F"),
-            ("channel", b" Z "),
-            ("network", b"  "),
             ("year", bytes.fromhex("0700")),
             ("data_offset", bytes.fromhex("002f")),
             ("sample_count", bytes.fromhex("0000")),
@@ -1260,9 +1553,6 @@ class TestMiniSeedUtils:
             "sequence": slice(0, 6),
             "record_type": slice(6, 7),
             "reserved": slice(7, 8),
-            "station": slice(8, 13),
-            "channel": slice(15, 18),
-            "network": slice(18, 20),
             "year": slice(20, 22),
             "data_offset": slice(44, 46),
             "sample_count": slice(30, 32),
@@ -1287,9 +1577,11 @@ class TestMiniSeedUtils:
         """Full precision sample rates avoid source patch ID collisions."""
         group_a = mseed_utils._TraceGroupKey("3", "XX", "", "HSF", 0, 1.00000001, 10)
         group_b = mseed_utils._TraceGroupKey("3", "XX", "", "HSF", 0, 1.00000002, 10)
-        assert mseed_utils._source_patch_key(group_a) != mseed_utils._source_patch_key(
-            group_b
+        rows = [_trace_summary()]
+        key_a, key_b = (
+            mseed_utils._source_patch_key(x, rows) for x in (group_a, group_b)
         )
+        assert key_a != key_b
 
 
 class TestRealMiniSeed:

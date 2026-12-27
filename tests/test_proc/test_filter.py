@@ -509,6 +509,27 @@ class TestSingleIIR:
         np.testing.assert_allclose(out.data, expected.data, atol=1e-5 * scale)
 
 
+class TestWholeNumbers:
+    """Whole numbers are filtered as the same numbers in double."""
+
+    @pytest.mark.parametrize("dtype", ("int8", "int16", "int64", "uint16"))
+    @pytest.mark.parametrize(
+        "call",
+        [lambda p: p.pass_filter(time=(1, 10)), lambda p: p.notch_filter(time=20, q=3)],
+        ids=("pass", "notch"),
+    )
+    def test_wave_which_fills_its_type(self, call, dtype):
+        """The ends are padded without wrapping around, see #1914."""
+        info = np.iinfo(dtype)
+        ends = 0.9 * info.min, 0.9 * info.max
+        data = np.interp(np.cos(np.arange(400) / 8), (-1, 1), ends).astype(dtype)
+        patch = dc.Patch(data, {"time": np.arange(400) / 100}, ("time",))
+        expected = call(patch.new(data=data.astype(np.float64)))
+        out = call(patch)
+        assert out.dtype == np.float64
+        assert np.array_equal(out.data, expected.data)
+
+
 class TestSavgolFilter:
     """Simple tests on Savgol filter."""
 
@@ -776,6 +797,19 @@ class TestSlopeFilter:
         dims = set(out.dims)
         assert "ft_time" in dims
         assert "ft_distance" in dims
+
+    @pytest.mark.parametrize("dim", ["shot", "time"])
+    def test_transformed_dimension_stays(self, dim):
+        """What was transformed before the call stays, and complex. See #1943."""
+        coords = {"shot": np.arange(3), "distance": np.arange(8), "time": range(20)}
+        data = np.random.default_rng(0).random((3, 8, 20))
+        patch = dc.Patch(data, coords, tuple(coords))
+        filt = [0.1, 0.2, 3, 4]
+        out = patch.dft(dim).slope_filter(filt=filt)
+        expected = patch.slope_filter(filt=filt).dft(dim)
+        assert out.dims == expected.dims
+        assert np.allclose(out.data, expected.data)
+        assert patch.dft("shot").abs().slope_filter(filt=filt).dtype == patch.dtype
 
     def test_other_dims(self, example_patch):
         """Ensure dims other than time and distance work."""

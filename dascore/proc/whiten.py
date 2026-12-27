@@ -13,7 +13,14 @@ from dascore.core.processor import PatchProcessor, _position_free_off_frequencie
 from dascore.exceptions import ParameterError
 from dascore.proc.basic import Angle
 from dascore.proc.taper import TaperRange, _scale_by
-from dascore.transform.fourier import Dft, Idft, _dft_kernel, _fft_input, _is_complex
+from dascore.transform.fourier import (
+    Dft,
+    Idft,
+    _dft_kernel,
+    _fft_input,
+    _is_complex,
+    _undo_dft,
+)
 from dascore.utils.array_api import (
     _as_numpy_dtype,
     _result_dtype,
@@ -81,7 +88,7 @@ def _check_smooth(fft_coord, smooth_size, water_level):
     if smooth_size <= 0:
         msg = "Frequency smoothing size must be positive"
         raise ParameterError(msg)
-    if smooth_size >= fft_coord.max():
+    if smooth_size >= abs(fft_coord.values).max():
         msg = "Frequency smoothing size is larger than Nyquist"
         raise ParameterError(msg)
 
@@ -153,7 +160,7 @@ class Whiten(PatchProcessor):
     >>> white_patch = patch.whiten(smooth_size=0.1, distance=None)
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     smooth_size: Any = None
     water_level: Any = None
 
@@ -190,7 +197,7 @@ class Whiten(PatchProcessor):
             )
         # Convert back to time domain if input was in time-domain.
         if transform:
-            out, plan["idft"] = Idft().get_metadata(out)
+            out, plan["idft"] = _undo_dft(out, fft_dim, dft_plan)
         else:  # Unit phases of the data, at their precision.
             out = out.new(dtype=_result_dtype(meta.dtype, np.complex64))
         return out, plan

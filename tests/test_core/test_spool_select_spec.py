@@ -816,8 +816,9 @@ class TestBoundBetweenSamples:
         second = first.update_coords(time=labels[:12] + (low - labels[2]))
         spool = dc.spool([first, second])
         if on_disk:
-            path = dc.examples.spool_to_directory(spool, path=tmp_path)
-            spool = dc.spool(path).update()
+            for num, patch in enumerate(spool):  # of one second, so one name
+                patch.io.write(tmp_path / f"{num}.h5", "dasdae")
+            spool = dc.spool(tmp_path).update()
         step = labels[1] - labels[0]
         out = spool.select(time=(low - step / 5, low + step / 5))
         assert len(out) == 1
@@ -1065,6 +1066,36 @@ class TestRangeOnRider:
         view = spool.select(num=(3.0, 39.0)).select(time=bounds)
         (row,) = view.get_contents().itertuples()
         assert (row.time_min, row.time_max) == (labels[5], labels[9])
+
+
+class TestIntegerLabelsAtTheirLimits:
+    """A range holds any integer labels its patch's own select holds (#1935)."""
+
+    @pytest.fixture(params=["uint8", "int8"])
+    def dtype(self, request):
+        """An integer type of few numbers."""
+        return request.param
+
+    @pytest.fixture(params=[1, -1], ids=["rising", "falling"])
+    def patch(self, request, dtype):
+        """A patch whose labels are all the numbers of their type."""
+        limits = np.iinfo(dtype)
+        labels = np.arange(limits.min, limits.max + 1, dtype=dtype)[:: request.param]
+        data = np.arange(len(labels))
+        return dc.Patch(data=data, coords={"channel": labels}, dims=("channel",))
+
+    @pytest.mark.parametrize("bounds", [(5, None), (0, 100), (None, 50)])
+    def test_as_the_patch_selects(self, patch, bounds):
+        """The spool loads the patch's own selection, and its contents state it."""
+        expected = patch.select(channel=bounds)
+        spool = dc.spool(patch).select(channel=bounds)
+        (loaded,) = spool
+        labels = expected.get_array("channel")
+        assert loaded.get_array("channel").dtype == labels.dtype
+        assert np.array_equal(loaded.get_array("channel"), labels)
+        assert np.array_equal(loaded.data, expected.data)
+        (row,) = spool.get_contents().itertuples()
+        assert (row.channel_min, row.channel_max) == (labels.min(), labels.max())
 
 
 class TestContentsStateWhatLoads:
@@ -2203,7 +2234,10 @@ class TestUnitAttrSelection:
 
     def test_glob_spelling_a_unit(self, unit_spool):
         """A glob which spells a unit is read as that unit: m*s is not m / s."""
-        assert self._tags(unit_spool.select(data_units="m*s")) == []
+        for value in ("m*s", ["m*s"], get_quantity("m*s")):
+            assert self._tags(unit_spool.select(data_units=value)) == []
+        patch = dc.get_example_patch().update_attrs(extra_units="m*s")
+        assert len(dc.spool([patch]).select(extra_units="m*s")) == 1
 
     @pytest.mark.parametrize("glob", ["m?", "m[ms]"])
     def test_glob_only_syntax(self, glob):
