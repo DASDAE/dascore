@@ -477,6 +477,18 @@ class TestInverseDiscreteFourierTransform:
         with pytest.raises(NotImplementedError):
             sin_patch.idft("time")
 
+    def test_name_already_taken(self):
+        """Neither way makes a second dimension of one name. See #1850."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        windows = patch.stft(time=10, samples=True)
+        with pytest.raises(ParameterError, match=r"ft_time would become time.*istft"):
+            windows.idft()
+        with pytest.raises(ParameterError, match=r"time would become ft_time.*Rename"):
+            windows.dft("time")
+        out = windows.rename_coords(ft_time="frequency").dft("time")
+        assert out.dims == ("distance", "frequency", "ft_time")
+        assert windows.dft(None).dims == ("ft_distance", "ft_ft_time", "ft_time")
+
     def test_partial_inverse(self, fft_sin_patch_all, sin_patch):
         """Ensure inverse works on only a single axis."""
         # since we only reverse time it should be the same as forward distance.

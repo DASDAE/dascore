@@ -107,6 +107,21 @@ def _get_dft_data_units(patch, dims, output="FFT", coords=None):
     return output_units[output]
 
 
+def _rename_dims(patch, axes, forward=True) -> tuple[str, ...]:
+    """Return the dimensions as a transform along `axes` names them."""
+    ft = FourierTransformatter()
+    out = ft.rename_dims(patch.dims, index=axes, forward=forward)
+    for axis in axes:
+        if out.count(out[axis]) > 1:
+            msg = (
+                f"{patch.dims[axis]} would become {out[axis]}, a dimension the "
+                "patch has already. "
+            )
+            msg += "Rename that one." if forward else "Use istft for stft's windows."
+            raise ParameterError(msg)
+    return out
+
+
 def _get_dft_new_coords(patch, dxs, dims, axes, real, original_cm=None):
     """
     Create coordinates based on dxs and patch shape.
@@ -166,8 +181,7 @@ def _get_dft_new_coords(patch, dxs, dims, axes, real, original_cm=None):
         # Add padded coordinates
         if original_cm is not None:
             new_coords[f"_{dim}_unpadded"] = (None, original_cm.get_coord(dim))
-    new_dims = ft.rename_dims(patch.dims, index=axes)
-    cm = get_coord_manager(new_coords, dims=new_dims)
+    cm = get_coord_manager(new_coords, dims=_rename_dims(patch, axes))
     return cm
 
 
@@ -511,8 +525,7 @@ def _get_idft_coords_and_sizes(patch, dims, new_dims, axes, real):
         diff = len(unpadded[1]) - len(coord_map[new_dim][1])
         if diff < 0:
             padding[new_dim] = (0, diff)
-    ft = FourierTransformatter()
-    new_dims = ft.rename_dims(patch.dims, index=axes, forward=False)
+    new_dims = _rename_dims(patch, axes, forward=False)
     cm = get_coord_manager(coord_map, dims=new_dims).drop_coords(*dims)[0]
     out_size = np.asarray(sizes) if len(sizes) else None
     return cm, out_size, padding
