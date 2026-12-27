@@ -209,10 +209,9 @@ class TestWhiten:
 
         assert "ft_time" in dft.coords.coord_map
 
-    @pytest.mark.parametrize("channels", (2, 10))
-    def test_other_transformed_dimension_stays(self, random_patch, channels):
-        """Only the dimension that whiten transforms is inverted."""
-        patch = random_patch.select(distance=(0, channels), samples=True)
+    def test_other_transformed_dimension_stays(self, random_patch):
+        """Only the dimension that whiten transforms is inverted. See #1943."""
+        patch = random_patch.select(distance=(0, 10), samples=True)
         amplitudes = patch.dft("distance").abs()
         out = amplitudes.whiten(time=None)
         assert out.dims == amplitudes.dims

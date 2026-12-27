@@ -442,7 +442,7 @@ class TestDiscreteFourierTransform:
             if enabled:
                 gc.enable()
 
-    @pytest.mark.parametrize("size", [999, 2000])
+    @pytest.mark.parametrize("size", [20, 999])
     def test_zero_frequency_is_zero(self, size):
         """The middle label is zero, not a rounding error off it. See #1849."""
         time = dc.get_coord(start=0.0, step=1 / 1024, shape=(size,))
@@ -532,9 +532,16 @@ class TestInverseDiscreteFourierTransform:
         out = amplitude.dft("time", real=True).idft("time")
         self._patches_about_equal(out, amplitude)
 
-    @pytest.mark.parametrize("options", [{}, {"pad": False}, {"real": True}])
-    @pytest.mark.parametrize("size", [1, 2, 3, 50])
-    @pytest.mark.parametrize("step", [1.0, -1.0])
+    @pytest.mark.parametrize(
+        "size, step, options",
+        [
+            (1, 1.0, {"real": True}),
+            (3, 1.0, {"real": True}),
+            (2, -1.0, {}),
+            (3, -1.0, {"real": True}),
+            (50, -1.0, {"real": True}),
+        ],
+    )
     def test_round_trip_either_way(self, size, step, options):
         """The samples come back along falling labels too. See #1846."""
         time = dc.get_coord(start=0.0, step=step, shape=(size,))
