@@ -6,7 +6,7 @@ title: Spool Selection
 
 ## Names
 
-A bare name like `select(station=...)` is looked up as an attribute first, then as a coordinate. Unknown names raise immediately rather than being ignored. Only a spool made without patches takes any name, as it knows none, and gives an empty spool; one that a selection emptied still knows its names.
+A bare name like `select(station=...)` is looked up as an attribute first, then as a coordinate. Unknown names raise immediately rather than being ignored. Only a spool made without patches takes any name, as it knows none, and gives an empty spool; so does one that windows such as `[[0, 1], [2, 3]]` emptied. One that any other selection emptied still knows its names.
 
 To be explicit, use `_attrs` or `_coords`, in either of two forms:
 
@@ -130,7 +130,7 @@ assert view == dc.spool(list(view))
 
 Operations that make new patches (chunking, concatenation) produce a new in-memory catalog whose rows are the planned outputs, so selecting on a chunked spool uses the same engine. Sorting, slicing, and array selection never restructure; they stack lazy order and membership onto the current catalog. Selections attached to a parent view still apply when its source patches load.
 
-Views share their source catalog. Adding, removing, or rescanning sources clears cached metadata, so existing views see the updated catalog through their own filters.
+Views share their source catalog. Adding, removing, or rescanning sources clears cached metadata, so existing views see the updated catalog through their own filters. The empty spool that a name gives before there are any patches is no such view and stays empty: select again after the update.
 
 ## Examples
 
