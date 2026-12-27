@@ -344,6 +344,16 @@ class TestCorrelateND:
         assert out.dims[0] == "ft_source"
         self._assert_matches_2d(out, spectra, ["ft_source"])
 
+    @pytest.mark.parametrize("count", (2, 3))
+    def test_transformed_batch_dim_of_amplitudes(self, patch_3d, count):
+        """One transformed before the values were real is no obstacle either."""
+        amplitudes = (
+            patch_3d.select(source=(0, count), samples=True).dft("source").abs()
+        )
+        out = amplitudes.correlate(distance=0, samples=True, lag_dim="time")
+        assert out.dims[0] == "ft_source"
+        self._assert_matches_2d(out, amplitudes, ["ft_source"])
+
     def test_padded_batch_dim_inverts_to_its_length(self, patch_3d):
         """Inverting a padded batch dim after correlating restores its length."""
         # 17 sources, which dft pads to 18.

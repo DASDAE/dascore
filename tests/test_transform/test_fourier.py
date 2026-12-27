@@ -487,6 +487,24 @@ class TestInverseDiscreteFourierTransform:
         full_inverse = ift.idft("distance")
         self._patches_about_equal(full_inverse, sin_patch)
 
+    def test_one_sided_dimension_is_inverted_last(self):
+        """The half `real` keeps gives back real samples only. See #1847."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        at_once = patch.dft(None, real="time")
+        one_by_one = patch.dft("time", real=True).dft("distance")
+        for spectrum in (at_once, one_by_one):
+            with pytest.raises(ParameterError, match="ft_distance is transformed"):
+                spectrum.idft("time")
+            self._patches_about_equal(spectrum.idft(), patch)
+            self._patches_about_equal(spectrum.idft("distance").idft("time"), patch)
+
+    def test_one_sided_dimension_beside_real_samples(self):
+        """A dimension transformed before the samples were real is no obstacle."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        amplitude = patch.dft("distance").abs()
+        out = amplitude.dft("time", real=True).idft("time")
+        self._patches_about_equal(out, amplitude)
+
     def test_data_type_restored(self, fft_sin_patch_time, sin_patch):
         """Ensure data_type attr is restored."""
         out = fft_sin_patch_time.idft("time")
@@ -978,6 +996,18 @@ class TestInverseSTFT:
         pa2 = pa1.istft()
         assert pa2.equals(random_patch, close=True)
         assert not any(k.startswith("_stft") for k in dict(pa2.attrs))
+
+    def test_transformed_dimension_is_inverted_first(self):
+        """Windows transformed along another dimension are complex. See #1847."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        spectrum = patch.stft(time=16, samples=True).dft("distance")
+        with pytest.raises(PatchError, match="ft_distance is transformed"):
+            spectrum.istft()
+        assert spectrum.idft("distance").istft().equals(patch, close=True)
+        # One transformed before the windows were cut is no obstacle.
+        amplitude = patch.dft("distance").abs()
+        out = amplitude.stft(time=16, samples=True).istft()
+        assert out.equals(amplitude, close=True)
 
     def test_non_transformed_raises(self, random_patch):
         """Test that a patch that hasn't undergone stft can't be used."""

@@ -178,7 +178,28 @@ def _get_dft_attrs(patch, dims, new_coords, output="FFT"):
     new["_pre_dft_data_type"] = new.get("data_type")
     new["data_type"] = "fourier_transform"
     new["_dft_output"] = output
+    if not _is_complex(patch.dtype):
+        new["_dft_real_after"] = ",".join(_transformed_dims(patch))
     return PatchAttrs(**new)
+
+
+def _transformed_dims(patch) -> list[str]:
+    """Return the dimensions which hold the frequencies of a transform."""
+    return [x for x in patch.dims if x.startswith("ft_")]
+
+
+def _complex_over(patch, dims, note) -> str:
+    """
+    Name the dimensions which leave the samples complex once `dims` are inverted.
+
+    They are the ones transformed since the samples were real; the attr `note`
+    names those transformed before. A patch without it, merged or of an older
+    version, is not judged.
+    """
+    if (before := patch.attrs.get(note)) is None:
+        return ""
+    known = {*dims, *before.split(",")}
+    return ", ".join(x for x in _transformed_dims(patch) if x not in known)
 
 
 def _get_untransformed_dims(patch, dims):
@@ -463,7 +484,7 @@ def _get_idft_dims_steps_axis(patch, dim):
     """
     ft = FourierTransformatter()
     if dim is None:
-        dim = [x for x in patch.dims if x.startswith("ft_")]
+        dim = _transformed_dims(patch)
     # try to get pre-transformed names if used. EG "time" might refer to
     # ft_time for brevity.
     current_dims = set(patch.dims)
@@ -478,6 +499,13 @@ def _get_idft_dims_steps_axis(patch, dim):
     if has_real:
         real_ind = is_real.index(1)
         dims.append(dims.pop(real_ind))
+        if left := _complex_over(patch, dims, "_dft_real_after"):
+            msg = (
+                f"{dims[-1]} holds only the frequencies from zero up, which give "
+                f"back real samples; they are complex while {left} is transformed. "
+                "Invert that first, or both in one call."
+            )
+            raise ParameterError(msg)
     steps, axis = _get_dx_or_spacing_and_axes(patch, dims)
     return dims, steps, axis, has_real
 
@@ -529,6 +557,8 @@ def _get_idft_attrs(patch, dims, new_coords):
         new["data_type"] = new.pop("_pre_dft_data_type", None)
     new.pop("_dft_output", None)
     new.pop("_dft_padded", None)
+    if not _transformed_dims(new_coords):
+        new.pop("_dft_real_after", None)
     return PatchAttrs(**new)
 
 
@@ -559,7 +589,8 @@ class Idft(PatchProcessor):
     Notes
     -----
     - Real transforms are determined by transformed coordinates which have
-      no negative values.
+      no negative values. One is inverted after, or in one call with, every
+      dimension which was transformed with it or later.
 
     - A complex64 spectrum inverts in single precision; others in double.
 
@@ -897,6 +928,7 @@ class Stft(PatchProcessor):
         attrs = stack.attrs.update(
             _stft_detrended=self.detrend,
             _stft_real=dims[-1] if real else None,
+            _stft_real_after=",".join(_transformed_dims(meta)),
             _pre_stft_data_type=meta.attrs.get("data_type"),
             data_units=_get_data_units_from_dims(meta, dims, mul),
             **{f"_stft_mfft_{dim}": n for dim, n in zip(dims, nffts)},
@@ -1052,6 +1084,15 @@ def _stft_dims(patch) -> list[str]:
     if patch.attrs["_stft_detrended"] or any(w not in coord_map for w in windows):
         # The patch itself, as the message has always shown it.
         msg = f"Inverse stft not possible for patch {patch}."
+        raise PatchError(msg)
+    ft_dims = FourierTransformatter().rename_dims(dims)
+    left = _complex_over(patch, ft_dims, "_stft_real_after")
+    if left and (real := patch.attrs["_stft_real"]):
+        msg = (
+            f"ft_{real} holds only the frequencies from zero up, which give back "
+            f"real samples; they are complex while {left} is transformed. Invert "
+            "that first, with idft."
+        )
         raise PatchError(msg)
     return dims
 
