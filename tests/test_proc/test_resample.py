@@ -142,6 +142,15 @@ class TestInterpolate:
         out = holed_patch.interpolate(time=np.array([70.0, 80.0]))
         assert np.allclose(out.data, [[11 / 41, 21 / 41]])
 
+    @pytest.mark.parametrize("dtype", ("int64", "float64", "m8[ns]"))
+    def test_one_label(self, dtype):
+        """One value is one new label, not a number of labels."""
+        labels = (np.arange(20) * 10).astype(dtype)
+        patch = dc.Patch(np.arange(20.0), {"x": labels}, ("x",))
+        out = patch.interpolate(x=np.array(15).astype(dtype)[()])
+        assert out.data.tolist() == [1.5]
+        assert out.get_array("x") == np.array([15]).astype(dtype)
+
     def test_times_kept_to_the_nanosecond(self):
         """Samples come back at their own labels at 1 MHz. See #1855."""
         noise = np.random.default_rng(0).normal(size=10_000)
@@ -150,6 +159,20 @@ class TestInterpolate:
         patch = dc.Patch(noise, {"time": time}, ("time",))
         out = patch.interpolate(time=time)
         assert np.allclose(out.data, noise)
+
+    @pytest.mark.parametrize("to_time", [dc.to_timedelta64, dc.to_datetime64])
+    @pytest.mark.parametrize("numbers", [np.arange(9) + 0.5, [1, 2, 3], 1.5])
+    def test_numbers_for_times(self, to_time, numbers):
+        """Numbers are seconds, and give what the times they stand for give."""
+        noise = np.random.default_rng(0).normal(size=100)
+        patch = dc.Patch(noise, {"time": to_time(np.arange(100) / 8)}, ("time",))
+        expected = patch.interpolate(time=to_time(np.atleast_1d(numbers)))
+        assert patch.interpolate(time=numbers).equals(expected)
+
+    def test_nan_for_a_time_raises(self, random_patch):
+        """NaN is refused, rather than taken for a time far away."""
+        with pytest.raises(ParameterError, match="NaN"):
+            random_patch.interpolate(time=[1.0, np.nan])
 
     def test_time_centuries_away(self):
         """A time too far to count from the first label still finds its sample."""

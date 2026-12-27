@@ -11,7 +11,7 @@ from pydantic import ConfigDict
 
 import dascore as dc
 import dascore.compat as compat
-from dascore.core.coords import _grid_coord, _tick_scale
+from dascore.core.coords import _grid_coord, _tick_scale, get_compatible_values
 from dascore.core.processor import PatchProcessor, _via_numpy
 from dascore.exceptions import FilterValueError, ParameterError
 from dascore.units import get_filter_units
@@ -229,6 +229,8 @@ class Interpolate(PatchProcessor):
     **kwargs
         Used to specify dimension and interpolation values. Use a value of
         None to "snap" coordinate to evenly sampled points along coordinate.
+        Along times, numbers are seconds, counted from 1970 where the times
+        are dates.
 
     Notes
     -----
@@ -279,7 +281,7 @@ class Interpolate(PatchProcessor):
     >>> patch_time_even = patch.interpolate(time=None)
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     kind: Any = "linear"
 
     model_config = ConfigDict(extra="allow")
@@ -289,20 +291,27 @@ class Interpolate(PatchProcessor):
         extras = self.model_extra or {}
         dim, axis, samples = get_dim_axis_value(meta, kwargs=extras)[0]
         cm = meta.coords
+        coord = cm.coord_map[dim]
         if samples is None:
-            samples = cm.coord_map[dim].snap().values
+            samples = coord.snap().values
+        elif np.ndim(samples) == 0:  # one label, which get_coord takes for a length
+            samples = np.atleast_1d(samples)
         # interp1d does not support datetime64.
         coord_num = to_int(cm.get_array(dim))
         samples_num = to_int(samples)
         if np.asarray(samples_num).dtype.kind not in "biufc":
             # Text or objects: let scipy refuse them, as it did unplanned.
             _interp(coord_num, coord_num, samples_num, 0, self.kind)
-        units = cm.coord_map[dim].units
-        coord_new = dc.core.get_coord(data=samples, snap=True, units=units)
+        if dtype_time_like(coord.dtype) and np.asarray(samples).dtype.kind in "iuf":
+            samples = get_compatible_values(np.asarray(samples), coord.dtype)
+            if np.isnat(samples).any():
+                msg = f"Cannot interpolate {dim!r} at NaN or infinity."
+                raise ParameterError(msg)
+        coord_new = dc.core.get_coord(data=samples, snap=True, units=coord.units)
         # evaluated at the labels the samples become, which the released
         # snap may move
         samples_num = to_int(coord_new.values)
-        if dtype_time_like(cm.coord_map[dim].dtype) and len(coord_num):
+        if dtype_time_like(coord.dtype) and len(coord_num):
             # scipy makes these nanoseconds floats, 256 ns apart in this
             # century; counted from the first label they keep every one.
             coord_num, samples_num = _count_from_first(coord_num, samples_num)
