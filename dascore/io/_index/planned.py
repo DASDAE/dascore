@@ -737,13 +737,15 @@ def _output_records(
     aux_info: Mapping[int, Mapping[str, Mapping]] | None = None,
     sizes: Mapping[int, int] | None = None,
     planned: Set[str] = frozenset(),
+    coord_names: Set[str] = frozenset(),
 ) -> list[SourceRecord]:
     """
     Convert plan output rows into ingestible source records.
 
     ``sizes`` names the outputs whose sample count is known (see
     `_whole_member_sizes`); every other output states none. ``planned``
-    names the dimensions whose grids are the outputs' own.
+    names the dimensions whose grids are the outputs' own, ``coord_names``
+    the members' coordinates: a range of one the outputs dropped is no attr.
     """
     sizes = sizes or {}
     records = []
@@ -758,7 +760,7 @@ def _output_records(
         for key in outputs.columns
         if key.startswith("_") and key.endswith("_def_key")
     }
-    base_names |= {"time", "distance"}  # the flat relation always has them
+    base_names |= coord_names | {"time", "distance"}  # the relation always has these
     public = [x for x in outputs.columns if not (x in _NON_ATTR or x.startswith("_"))]
     attr_cache: dict[tuple, list[str]] = {}
     coord_cache: dict[tuple, CoordRecord | None] = {}
@@ -1773,12 +1775,16 @@ def derived_catalog(
     outputs = _with_windowed_dims(outputs, aux_info, name)
     outputs, settled = _with_exact_grids(outputs, trims, sources, name)
     padded = snapped if "pad" in merge_kwargs and snapped else ()
+    used = sources[sources["_patch_row"].isin(trims["_patch_row"])].dropna(
+        axis=1, how="all"
+    )
     records = _output_records(
         outputs,
         token,
         aux_info=aux_info,
         sizes=_whole_member_sizes(trims[~trims["output_id"].isin(padded)], sources),
         planned={name, *settled},
+        coord_names={x for x in coord_dims_map if f"_{x}_dims" in used} - {name},
     )
     if parent is not None and "_index_row" in sources.columns:
         concat = mode == "concat"
