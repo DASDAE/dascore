@@ -24,7 +24,7 @@ from dascore.core.coordmanager import get_coord_manager
 from dascore.core.coords import get_coord
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import CoordError, ParameterError, PatchError
-from dascore.proc.basic import Pad, _pad_array
+from dascore.proc.basic import Pad, _pad_array, _padded_coord
 from dascore.proc.tile_apply import Reassemble, TileApply
 from dascore.proc.units import _replace_data_units
 from dascore.units import Quantity, _quantities_equal, invert_quantity, percent
@@ -76,6 +76,16 @@ def _get_dft_coord_units(units):
     return new_units
 
 
+def _zero_at(coord, index):
+    """Return frequencies whose label at `index` is zero, not a rounding off it."""
+    if not coord[index]:
+        return coord
+    # The grid from zero up, read on below it.
+    count = len(coord) - index
+    up = get_coord(start=0, step=coord.step, shape=count, units=coord.units)
+    return _padded_coord(up, (index, 0), True)
+
+
 def _get_dft_coord_unit_product(patch, dims, transformed=False, coords=None):
     """Get the product of original or transformed coordinate units."""
     coord_source = patch if coords is None else coords
@@ -122,7 +132,8 @@ def _get_dft_new_coords(patch, dxs, dims, axes, real, original_cm=None):
         start = 0 if is_real else -(x_len // 2) * new_dx
         stop = (x_len // 2 + 1) * new_dx if is_real else ((x_len - 1) // 2 + 1) * new_dx
         units = _get_dft_coord_units(units)
-        return get_coord(start=start, stop=stop, step=new_dx, units=units)
+        coord = get_coord(start=start, stop=stop, step=new_dx, units=units)
+        return _zero_at(coord, 0 if is_real else x_len // 2)
 
     # first disassociate old coordinates. We do this rather than drop them
     # so the idft can find them and exactly restore old coords.
@@ -934,7 +945,7 @@ class Stft(PatchProcessor):
         for dim, ft_dim, values, coord in zip(dims, ft_dims, freqs, coords):
             coord_map.pop(f"{dim}_offset")
             freq_coord = get_coord(data=values, units=invert_quantity(coord.units))
-            coord_map[ft_dim] = ((ft_dim,), freq_coord)
+            coord_map[ft_dim] = ((ft_dim,), _zero_at(freq_coord, abs(values).argmin()))
         cm = get_coord_manager(coords=coord_map, dims=new_dims)
         attrs = stack.attrs.update(
             _stft_detrended=self.detrend,

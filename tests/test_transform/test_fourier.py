@@ -442,6 +442,18 @@ class TestDiscreteFourierTransform:
             if enabled:
                 gc.enable()
 
+    @pytest.mark.parametrize("size", [999, 2000])
+    def test_zero_frequency_is_zero(self, size):
+        """The middle label is zero, not a rounding error off it. See #1849."""
+        time = dc.get_coord(start=0.0, step=1 / 1024, shape=(size,))
+        patch = dc.Patch(np.ones(size) + 0j, {"time": time}, ("time",))
+        window = patch.stft(time=size, overlap=None, samples=True)
+        for out in (patch.dft("time", pad=False), window):
+            coord = out.get_coord("ft_time")
+            assert coord.evenly_sampled and coord[size // 2] == 0
+            expected = np.fft.fftshift(np.fft.fftfreq(size, 1 / 1024))
+            assert np.allclose(coord.values, expected)
+
     @pytest.mark.parametrize("transform", ["dft", "stft"])
     def test_falling_labels_keep_the_sign(self, transform):
         """The zero frequency is the integral, however it is listed. See #1848."""
