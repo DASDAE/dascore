@@ -633,6 +633,27 @@ class TestResample:
         # Away from the ends, where the record is no whole number of periods.
         assert np.allclose(out.data[50:-50], expected[50:-50], atol=0.01)
 
+    @pytest.mark.parametrize(
+        ("kwargs", "unit"),
+        (
+            ({"samples": True, "time": 999}, "us"),
+            ({"time": 1 / 1024}, "us"),
+            ({"time": 1e-6 / 2}, "ns"),
+        ),
+    )
+    def test_start_between_microseconds(self, kwargs, unit):
+        """The first label stays, and its unit where that holds the step."""
+        time = dc.get_coord(
+            start=np.datetime64("2026-01-01", "ns"), step=Fraction(1, 128), shape=1000
+        )
+        coord = dc.get_coord(data=time.values.astype("M8[us]"))[1:]
+        patch = dc.Patch(np.arange(999.0), {"time": coord}, ("time",))
+        if unit == "ns":
+            patch = patch.select(time=(0, 3), samples=True)
+        out = patch.resample(**kwargs).get_coord("time")
+        assert out.dtype == f"M8[{unit}]"
+        assert out[0].astype("M8[us]") == coord[0]
+
     def test_labels_keep_their_unit(self):
         """Labels in milliseconds stay so where these hold the new step."""
         time = np.datetime64("2026-01-01", "ms") + np.arange(100) * 10
