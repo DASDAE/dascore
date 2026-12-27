@@ -143,7 +143,8 @@ class Correlate(PatchProcessor):
     ----------
     samples
         Interpret source selectors as sample indices rather than coordinate
-        values.
+        values. A dimension of text, such as ``seed_id``, needs it, and
+        its labels sorted.
     lag_dim
         The dimension to correlate along. A 2D patch defaults to the
         dimension not named in ``kwargs``; a patch with more dimensions

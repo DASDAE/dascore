@@ -415,6 +415,11 @@ def build_attr_clause(
             marks = ", ".join("?" for _ in vals)
             subclauses.append(f"{col(kind)} IN ({marks})")
             params.extend(vals)
+            globs = [x for x in vals if kind == "str" and _GLOB_CHARS & set(x)]
+            if globs:  # one clause, since SQLite bounds how deep an OR may go
+                each = "SELECT 1 FROM json_each(?) g"
+                subclauses.append(f"EXISTS ({each} WHERE {col(kind)} GLOB g.value)")
+                params.append(json.dumps(globs))
         if not subclauses:
             where.add("FALSE")
         else:
@@ -523,6 +528,9 @@ def evaluate_attr_predicate(values, name: str, value, units=None) -> np.ndarray:
         out = np.zeros(len(values), dtype=bool)
         for item in value:
             out |= compare(item, operator.eq)
+            if isinstance(item, str) and _GLOB_CHARS & set(item):
+                pattern = glob_to_regex(item)
+                out |= each(lambda x, p=pattern: x.kind == "str" and p.match(x.value))
         return out
     if isinstance(value, str) and _GLOB_CHARS & set(value):
         pattern = glob_to_regex(value)

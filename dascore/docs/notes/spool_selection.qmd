@@ -15,7 +15,7 @@ To be explicit, use `_attrs` or `_coords`, in either of two forms:
 
 ## Attribute selectors
 
-The index evaluates equality, membership, ranges, and glob patterns. Regular expressions use a rough SQL filter followed by an exact check in Python; several regular expressions combine with AND.
+The index evaluates equality, membership, ranges, and glob patterns. A list or set of strings matches text that equals any of them, or matches any of them as a glob. Regular expressions use a rough SQL filter followed by an exact check in Python; several regular expressions combine with AND.
 
 `source_path` takes the same string selectors, matched against the `source_path` column of `get_contents()` (relative to the directory for a directory spool, normalised for other spools); check that column for the exact spelling.
 
@@ -65,7 +65,7 @@ Attribute filters, including on `data_id`, always match what the index says of e
 
 ## Selecting by label
 
-A text coordinate takes a label, a list or array of labels, a glob, or a compiled regular expression, which match as in `Patch.select`. Tuples and slices stay ranges. Patches without the coordinate, or holding numbers under its name, are left out. `samples=True`, `relative=True` and `unselect` refuse labels.
+A text coordinate takes a label, a list, set or array of labels, a glob, or a compiled regular expression, which match as in `Patch.select`. Items of a list, set or array may be globs too, and also select the label they equal. Tuples and slices stay ranges, and one of numbers raises where every patch holds the name as text. Patches without the coordinate, or holding numbers under its name, are left out. `samples=True`, `relative=True` and `unselect` refuse labels.
 
 The index holds the smallest and largest label of each text coordinate. Where they are equal, as for files of one channel each, the selection is exact and opens no file. A patch holding several labels is left out if none of those asked for lies between its ends, and is cut as it loads otherwise. If none matches then, the patch still counts in `len` and the contents, and loads empty.
 

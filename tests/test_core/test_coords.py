@@ -3417,13 +3417,46 @@ class TestStringCoords:
         [
             *(1, 1.5, np.datetime64(1, "s"), np.array([0, 1])),
             *(np.array([1], object), np.array(["alpha", 2.0], object)),
+            *({1}, {"alpha", 1}, frozenset([2.0, "beta"])),
         ],
-        ids=repr,
+        ids=lambda x: type(x).__name__,  # a set has no order to name it by
     )
     def test_number_raises(self, string_coord, value):
         """A number equals no label, so it raises rather than select nothing."""
         with pytest.raises(CoordError, match=r"selection by number\. Pass a label"):
             string_coord.select(value)
+
+    @pytest.mark.parametrize("kind", [set, frozenset])
+    def test_set_select(self, string_coord, kind):
+        """A set of labels selects as a list of them does."""
+        for labels in (["alpha", "delta", "none"], ["none"], []):
+            out, indexer = string_coord.select(kind(labels))
+            expected, wanted = string_coord.select(labels)
+            assert out == expected and np.array_equal(indexer, wanted)
+
+    @pytest.mark.parametrize("kind", [list, set, np.array])
+    def test_select_any_pattern(self, kind):
+        """Items select the labels they match, and the one they equal."""
+        coord = get_coord(data=np.array(["AB1", "AB2", "CD1", "[x"]))
+        for items, expected in (
+            (["AB*"], ["AB1", "AB2"]),
+            (["CD?", "AB2"], ["AB2", "CD1"]),
+            (["[x", "Z*"], ["[x"]),
+            (["AB", "Z*"], []),
+        ):
+            assert coord.select(kind(items))[0].values.tolist() == expected
+
+    def test_variable_width_array(self, string_coord):
+        """An array of variable-width text may hold patterns, matched or not."""
+        for items, expected in ((["beta", "Z*"], ["beta"]), (["g*"], ["gamma"])):
+            array = np.array(items, dtype="T")
+            assert string_coord.select(array)[0].values.tolist() == expected
+
+    def test_pattern_matches_once(self):
+        """The labels a pattern finds are not patterns themselves."""
+        coord = get_coord(data=np.array(["A*", "AB"]))
+        for selector in ("A[*]", re.compile(r"\*"), ["A[*]"]):
+            assert coord.select(selector)[0].values.tolist() == ["A*"]
 
     @pytest.mark.parametrize("dtype", [float, object])
     def test_empty_array_selects_nothing(self, string_coord, dtype):
