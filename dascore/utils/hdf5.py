@@ -371,6 +371,7 @@ class H5Writer(H5Reader):
 
         def __init__(self, resource: UPath, mode: str):
             self._resource = resource
+            self.filename = str(resource)  # which messages name, not the local file
             suffix = resource.suffix or ".h5"
             fd, temp_name = tempfile.mkstemp(suffix=suffix)
             os.close(fd)

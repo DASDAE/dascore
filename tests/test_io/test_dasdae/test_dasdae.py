@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 
 import dascore as dc
-from dascore.compat import random_state
+from dascore.compat import UPath, random_state
 from dascore.config import config_context
 from dascore.core.coords import NumericCoord
 from dascore.exceptions import (
@@ -158,6 +158,13 @@ class TestWriteDASDAE:
             with pytest.raises(DASCoreWarning, match="Replaced another patch"):
                 dc.write(random_patch, path, "DASDAE")
         assert dc.spool(path).select(tag="random")[0].equals(new[0])
+
+    def test_replacing_in_a_remote_file_names_it(self, random_patch):
+        """The warning names the remote file, not the local one it is written by."""
+        path = UPath("memory://dascore/replaced.h5")
+        dc.write(random_patch, path, "DASDAE")
+        with pytest.warns(DASCoreWarning, match=f"in {path}"):
+            dc.write(random_patch * 2, path, "DASDAE")
 
     def test_replacing_a_patch_without_an_id_warns(self, random_patch, tmp_path):
         """A stored patch without an id may be another, so it is told of."""
