@@ -29,6 +29,8 @@ from dascore.utils.downloader import fetch
 from dascore.utils.misc import suppress_warnings
 from dascore.warnings import DASCoreWarning
 
+ONE_SECOND = np.timedelta64(1, "s")
+
 
 @pytest.fixture(
     scope="module",
@@ -1331,6 +1333,75 @@ class TestContentsStateWhatLoads:
         assert len(view) == 3
         view = view.select(shot=bounds, relative=relative)
         assert len(view) == len(view.get_contents()) == len(list(view)) == 2
+
+
+class TestDateText:
+    """Text on a date coordinate is read as `Patch.select` reads it."""
+
+    @staticmethod
+    def _spool(kind, path, *coords):
+        """A spool of a patch for each mapping of one dimension to its labels."""
+        patches = [
+            dc.Patch(np.zeros(len(*x.values())), coords=x, dims=tuple(x))
+            for x in coords
+        ]
+        if kind == "memory":
+            return dc.spool(patches)
+        for num, patch in enumerate(patches):
+            patch.io.write(path / f"{num}.h5", "DASDAE")
+        return dc.spool(path).update(progress=None)
+
+    @pytest.fixture(params=["memory", "directory"])
+    def kind(self, request):
+        """Where the patches are."""
+        return request.param
+
+    @pytest.mark.parametrize("name", ["time", "origin"])
+    @pytest.mark.parametrize(
+        "bounds",
+        [
+            ("2024-13-01", None),
+            (None, "2024-02-30"),
+            slice("bob", None),
+            ("2024-01-01T00:00:60", ...),
+            (np.datetime64("2024-01-01"), "2024-13-01"),
+        ],
+    )
+    def test_no_date_raises(self, kind, name, bounds, tmp_path):
+        """A date that doesn't exist raises, whatever the coordinate's name."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        spool = self._spool(kind, tmp_path, {name: dates}, {"x": np.arange(3.0)})
+        with pytest.raises(ValueError, match="datetime string") as wanted:
+            spool[0].select(**{name: bounds})
+        with pytest.raises(ValueError, match="datetime string") as info:
+            spool.select(**{name: bounds})
+        assert str(info.value) == str(wanted.value)
+
+    @pytest.mark.parametrize("name", ["time", "origin"])
+    @pytest.mark.parametrize(
+        "bounds, count",
+        [
+            (("2024-01-02", None), 3),
+            (("2024-01-02 00:00:00", "2024-01-03T00Z"), 2),
+            ((None, "2024-01-02T02:00:00+02:00"), 2),
+            (("2024", "2025"), 4),
+            ((None, ...), 4),
+        ],
+    )
+    def test_dates_select(self, kind, name, bounds, count, tmp_path):
+        """Dates that exist select as they do on the patch."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        spool = self._spool(kind, tmp_path, {name: dates})
+        (patch,) = spool.select(**{name: bounds})
+        assert patch.shape == spool[0].select(**{name: bounds}).shape == (count,)
+
+    @pytest.mark.parametrize("labels", [["ab", "b"], np.arange(2) * ONE_SECOND])
+    def test_other_kinds(self, kind, labels, tmp_path):
+        """Text that is no date may name what another patch holds."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        coords = ({"origin": dates}, {"origin": np.asarray(labels)})
+        spool = self._spool(kind, tmp_path, *coords)
+        assert len(spool.select(origin=("aa", None))) == (labels[1] == "b")
 
 
 class TestDurationBounds:
