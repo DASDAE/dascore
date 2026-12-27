@@ -45,6 +45,9 @@ HANDLE_FUNCTIONS = {
 
 RequiredType = typing.TypeVar("RequiredType")
 
+# The codes which make an ObsPy trace's id.
+_SEED_CODES = ("network", "station", "location", "channel")
+
 
 def ensure_local_file(resource) -> Path:
     """Return a stable local path for one resource for the current session."""
@@ -425,6 +428,12 @@ def patch_to_obspy(patch: PatchType):
     ----------
     patch
         The input patch object.
+
+    Notes
+    -----
+    Each trace's stats hold the patch's attributes, the trace's label along
+    the other dimension, and its network, station, location and channel codes
+    where these are coordinates of text along that dimension.
     """
     obspy = optional_import("obspy")
 
@@ -456,12 +465,18 @@ def patch_to_obspy(patch: PatchType):
     other_dim = next(iter(set(patch.dims) - {"time"}))
     other_vals = patch.coords.get_array(other_dim)
     base_stats = _get_time_stats(patch)
+    dim_map, get_array = patch.coords.dim_map, patch.coords.get_array
+    codes = {x: get_array(x) for x in _SEED_CODES if dim_map.get(x) == (other_dim,)}
 
     traces = []
-    for data, other_val in zip(patch.data, other_vals):
+    for num, (data, other_val) in enumerate(zip(patch.data, other_vals)):
         stats = patch.attrs.model_dump()
         stats.update(base_stats)
         stats[other_dim] = other_val
+        # Only text is a code: a cable's channel numbers are not.
+        for name, values in codes.items():
+            if isinstance(values[num], str):
+                stats[name] = str(values[num])
         trace = obspy.Trace(data=data, header=stats)
         traces.append(trace)
     return obspy.Stream(traces)
@@ -480,6 +495,12 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
         The input ObsPy Stream object.
     dim
         The new dimension whose data is contained in the stats dict.
+
+    Notes
+    -----
+    The ``seed_id`` and the network, station, location and channel codes become
+    coordinates along the new dimension where they differ between traces; other
+    stats become attributes.
     """
 
     def _check_stream(stream):
@@ -516,6 +537,12 @@ def obspy_to_patch(stream, dim="distance") -> dc.Patch:
         "time": (("time",), dc.to_datetime64(tr.times("timestamp"))),
     }
     attrs = _get_attrs(tr)
+    # The last trace's id or code describes the patch only if all share it.
+    for name in ("seed_id", *_SEED_CODES):
+        values = [x.stats.get(name) for x in stream]
+        if len(set(values)) > 1:
+            coords[name] = ((dim,), np.asarray(values))
+            attrs.pop(name, None)
     patch = dc.Patch(
         data=np.stack(data),
         dims=dims,

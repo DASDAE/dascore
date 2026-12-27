@@ -5,12 +5,14 @@ from __future__ import annotations
 import gc
 import os
 import threading
+import warnings
 from contextlib import closing
 from io import BufferedReader, BufferedWriter, BytesIO, StringIO, TextIOBase
 from pathlib import Path
 from tempfile import gettempdir
 
 import h5py
+import numpy as np
 import pytest
 from fsspec.asyn import AsyncFileSystem
 from upath import UPath
@@ -1527,6 +1529,66 @@ class TestObsPy:
         st = patch.io.to_obspy()
         assert isinstance(st, obspy.Stream)
         assert len(st) == len(patch.get_coord("distance"))
+
+    def test_codes_there_and_back(self, tmp_path):
+        """The codes of a file of three stations are in the traces and back."""
+        obspy = pytest.importorskip("obspy")
+        pytest.importorskip("pymseed")
+        header = {"network": "XX", "location": "00", "channel": "HHZ"}
+        stream = obspy.Stream(
+            [
+                obspy.Trace(np.arange(10, dtype="int32"), {**header, "station": x})
+                for x in ("AAA", "BBB", "CCC")
+            ]
+        )
+        stream.write(str(tmp_path / "three.mseed"), format="MSEED")
+        patch = dc.read(tmp_path / "three.mseed")[0]
+        out = patch.io.to_obspy()
+        assert [x.id for x in out] == [x.id for x in stream]
+        assert all(type(x.stats.station) is str for x in out)
+        back = dc.io.obspy_to_patch(out, dim="seed_id")
+        for name in ("seed_id", "station"):
+            assert back.get_array(name).tolist() == patch.get_array(name).tolist()
+        assert not {"seed_id", "station"} & set(dict(back.attrs))
+        back = dc.io.obspy_to_patch(out, dim="station")
+        assert back.get_array("station").tolist() == ["AAA", "BBB", "CCC"]
+        assert back.get_array("seed_id").tolist() == [x.id for x in stream]
+        assert not {"seed_id", "station"} & set(dict(back.attrs))
+        # What all traces share describes the patch.
+        assert back.attrs["network"] == "XX"
+        assert np.array_equal(back.data, patch.data)
+
+    def test_codes_of_sac(self, tmp_path):
+        """The trace of a SAC file has its codes, also in a file ObsPy writes."""
+        obspy = pytest.importorskip("obspy")
+        header = {"network": "XX", "station": "AAA", "channel": "HHZ"}
+        trace = obspy.Trace(np.arange(10, dtype="float32"), header)
+        trace.write(str(tmp_path / "one.sac"), format="SAC")
+        out = dc.read(tmp_path / "one.sac")[0].io.to_obspy()
+        out.write(str(tmp_path / "two.mseed"), format="MSEED")
+        for stream in (out, obspy.read(str(tmp_path / "two.mseed"))):
+            assert [x.id for x in stream] == ["XX.AAA..HHZ"]
+
+    def test_numbered_channels(self, short_patch):
+        """Coordinates of a cable, its channel numbers too, change no header."""
+        pytest.importorskip("obspy")
+        numbers = ("distance", np.arange(len(short_patch.get_array("distance"))))
+        patch = short_patch.update_coords(channel=numbers, delta=numbers, x=numbers)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = patch.io.to_obspy()
+        made = {"history", "origin_id", "data_id"}  # by update_coords
+        for old, new in zip(short_patch.io.to_obspy(), out, strict=True):
+            assert old.stats.keys() == new.stats.keys()
+            assert all(new.stats[x] == old.stats[x] for x in old.stats.keys() - made)
+
+    def test_missing_code_is_blank(self, short_patch):
+        """A trace without a code has a blank one, as in ObsPy."""
+        pytest.importorskip("obspy")
+        patch = short_patch.select(distance=(0, 2), samples=True)
+        codes = np.array(["AAA", None], dtype=object)
+        out = patch.update_coords(station=("distance", codes)).io.to_obspy()
+        assert [x.stats.station for x in out] == ["AAA", ""]
 
 
 class TestRemoteCacheConcurrency:
