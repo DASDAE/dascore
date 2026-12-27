@@ -3353,13 +3353,22 @@ class TestStringCoords:
         [
             *(1, 1.5, np.datetime64(1, "s"), np.array([0, 1])),
             *(np.array([1], object), np.array(["alpha", 2.0], object)),
+            *({1}, {"alpha", 1}, frozenset([2.0, "beta"])),
         ],
-        ids=repr,
+        ids=lambda x: type(x).__name__,  # a set has no order to name it by
     )
     def test_number_raises(self, string_coord, value):
         """A number equals no label, so it raises rather than select nothing."""
         with pytest.raises(CoordError, match=r"selection by number\. Pass a label"):
             string_coord.select(value)
+
+    @pytest.mark.parametrize("kind", [set, frozenset])
+    def test_set_select(self, string_coord, kind):
+        """A set of labels selects as a list of them does."""
+        for labels in (["alpha", "delta", "none"], ["none"], []):
+            out, indexer = string_coord.select(kind(labels))
+            expected, wanted = string_coord.select(labels)
+            assert out == expected and np.array_equal(indexer, wanted)
 
     @pytest.mark.parametrize("dtype", [float, object])
     def test_empty_array_selects_nothing(self, string_coord, dtype):

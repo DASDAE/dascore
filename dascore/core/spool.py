@@ -1393,8 +1393,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             [`Spool.cut`](`dascore.Spool.cut`) joins each row's pieces.
             Array ranges do not support ``samples=True`` or
             ``relative=True``. Attribute selectors retain their usual meaning.
-            A text coordinate takes a label, a list or array of labels, a
-            glob, or a compiled pattern, as `Patch.select` does. A patch
+            A text coordinate takes a label, a list, set or array of labels,
+            a glob, or a compiled pattern, as `Patch.select` does. A patch
             holding several labels, none of them selected, may count in the
             spool and load empty.
 

@@ -100,6 +100,8 @@ class TestLoads:
         {"channel": "HH[EN]"},
         {"channel": "X*"},
         {"channel": []},
+        {"channel": {"HHZ"}},
+        {"channel": frozenset()},
         {"channel": re.compile("z$|e", re.IGNORECASE)},
         {"channel": np.array(["HHE", "HHZ", "none"])},
         {"channel": "HHZ", "time": (2, 9)},
@@ -353,6 +355,8 @@ class TestRefused:
         """A label selects no numeric coordinate."""
         with pytest.raises(InvalidSpoolQueryError, match="text coordinates only"):
             spool.select(depth="HHZ")
+        with pytest.raises(InvalidSpoolQueryError, match="text coordinates only"):
+            spool.select(depth={"HHZ"})
 
     def test_unselect(self, spool):
         """Removing labels would cut the patches."""

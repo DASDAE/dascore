@@ -24,6 +24,8 @@ def as_labels(value) -> str | list[str] | re.Pattern | None:
     """The labels or pattern a selector names, or None for any other selector."""
     if isinstance(value, np.ndarray) and value.ndim == 1:
         value = value.tolist()
+    if isinstance(value, set | frozenset) and all(isinstance(x, str) for x in value):
+        value = sorted(value)
     if isinstance(value, list) and all(isinstance(x, str) for x in value):
         return [str(x) for x in value]
     return value if isinstance(value, str | re.Pattern) else None

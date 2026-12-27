@@ -4115,6 +4115,8 @@ class CoordString(_CoordModel, BaseStringCoord):
             if not stepped and all(x is None for x in sanitize_range_param(args)):
                 return self, slice(None)
             _raise_string_coord_error(f"range selection. {_TEXT_SELECTORS}")
+        if isinstance(args, set | frozenset):  # objects, so a number stays one
+            return self._select_by_value_array(np.array(list(args), object))
         labels = self.values.ravel()  # patterns match labels, whatever the shape
         if isinstance(args, re.Pattern):
             mask = np.array([bool(args.search(value)) for value in labels], bool)
