@@ -589,7 +589,7 @@ class TestResample:
 
     def test_own_period_of_few_whole_nanoseconds(self):
         """Ten times cut to nanoseconds don't tell their rate, but keep it."""
-        time = np.arange(10) * 10**9 // 44_100
+        time = np.arange(10, dtype="int64") * 10**9 // 44_100
         patch = dc.Patch(np.arange(10.0), {"time": time.astype("M8[ns]")}, ("time",))
         assert patch.resample(time=1 / 44_100).shape == (10,)
 
