@@ -410,7 +410,9 @@ class Resample(PatchProcessor):
       step times the old length over the new one.
     - The sampling period is a size: along falling labels, the new labels fall
       by it.
-    - The resulting Patch can be slightly shorter than the input Patch.
+    - The resulting Patch can be slightly shorter than the input Patch. A period
+      between two thirds of the record and twice the record leaves one sample,
+      the mean at the first label, and a longer one raises an error.
     - Coordinates associated with the resampled dimension are dropped because
       resampling cannot safely infer their new values. A `DASCoreWarning` names
       any coordinates which were dropped.
@@ -466,16 +468,23 @@ class Resample(PatchProcessor):
             # The period is a size; the new labels run the way the old ones do.
             new_step = -abs(new_step) if coord.reverse_sorted else abs(new_step)
             new_step = _exact_period(new_step, coord)
-            ratio = step / new_step
+            ratio = step / new_step if new_step else 0
             ratio = float(ratio) if isinstance(ratio, Fraction) else ratio
             new_len = meta.shape[axis] * ratio
         num = count = int(np.round(new_len))
+        if num < 1:
+            msg = (
+                f"Can't resample dimension {dim!r} to {value!r}: a sampling period or "
+                "number of samples must be more than zero, and a period less than "
+                "twice the record."
+            )
+            raise ParameterError(msg)
         plan = {"axis": axis, "num": num, "coord": None, "samples": None}
         # Interpolate unless the length asked for is within a small part of a
         # sample of a whole number, however long the record.
         if self.samples or abs(new_len - num) <= 1e-6:
             new_step = step * len(coord) / num  # scipy's own spacing
-        else:
+        elif num > 1:  # one sample is at the first label already
             # As many labels as end before scipy's last, counted in its samples.
             count = num if new_len > num else num - 1
             each = float(new_step) * num / (float(step) * len(coord))

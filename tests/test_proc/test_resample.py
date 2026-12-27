@@ -607,6 +607,27 @@ class TestResample:
         coord = patch.resample(time=999, samples=True).get_coord("time")
         assert np.isclose(float(coord.step_exact), 1 / 999, rtol=1e-15, atol=0)
 
+    @pytest.mark.parametrize("period", (0.67, 0.999995, 1.0, 1.9))
+    def test_one_sample(self, period):
+        """Where one sample is left, it is at the first label. See #1917."""
+        time = np.arange(1000) / 1000
+        patch = dc.Patch(np.arange(1000.0), {"time": time}, ("time",))
+        out = patch.resample(time=period)
+        assert out.get_array("time").tolist() == [0]
+        assert np.allclose(out.data, 499.5)
+
+    @pytest.mark.parametrize(
+        ("value", "samples"), ((2, False), (3, False), (0, False), (0, True))
+    )
+    @pytest.mark.parametrize("datetimes", (True, False))
+    def test_no_sample_raises(self, value, samples, datetimes):
+        """Neither twice the record nor zero leaves a sample to return."""
+        patch = _at_rate(1000, 1000)
+        if not datetimes:
+            patch = patch.update_coords(time=np.arange(1000) / 1000)
+        with pytest.raises(ParameterError, match=f"'time' to {value}: .* than zero"):
+            patch.resample(time=value, samples=samples)
+
 
 class TestDecimateHoles:
     """Filtered decimation must not filter across a coordinate hole."""
