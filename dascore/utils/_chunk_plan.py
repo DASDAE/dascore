@@ -1835,8 +1835,7 @@ def _cell_seams(sub, name, tolerance, max_shift, cells=None) -> pd.DataFrame:
 
     def label_past(offset):
         """Each row's first own label at or past ``first + offset``."""
-        args = (lattice, order, ticks, forward, first, own_o)
-        label = _own_label_at(offset, *args)
+        label = _own_label_at(offset, lattice, order, ticks, forward, first, own_o)
         # the last one, computed, may round to past the one recorded
         return np.where(np.abs(label - last) < own_o / 2, last, label)
 
@@ -1866,7 +1865,7 @@ def _cell_seams(sub, name, tolerance, max_shift, cells=None) -> pd.DataFrame:
         fresh = np.where(stepless, unstepped, np.where(first > reach, first, beyond))
     lo = np.where(joins & ~stepless, eff, fresh)
     lo[heads] = first[heads]
-    keep = lo <= last
+    keep = extends & (lo <= last)
     opens = ~joins & keep
     opens[heads] = True
     stretch = np.cumsum(opens) - 1
