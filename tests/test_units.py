@@ -629,6 +629,40 @@ class TestConvertUnits:
         np.allclose(array.magnitude, out * 3.28084)
 
 
+class TestSimplifiedFactor:
+    """The factor to base units."""
+
+    def test_array_of_quantities(self):
+        """Each number of an array is scaled."""
+        quantity = np.array([1.0, 2.0]) * get_quantity("km")
+        factor, unit = units.get_factor_and_unit(quantity, simplify=True)
+        assert np.array_equal(factor, [1000, 2000]) and unit == "m"
+
+
+class TestLogarithmicUnits:
+    """Decibels convert to other levels, but not to linear units."""
+
+    @pytest.mark.parametrize(
+        ("from_units", "to_units"),
+        [
+            ("dB", "dimensionless"),
+            ("dimensionless", "dB"),
+            ("dB", "percent"),
+            ("W/pW", "dB"),
+        ],
+    )
+    def test_refused(self, from_units, to_units):
+        """No factor fits all values, so none is used."""
+        with pytest.raises(UnitError, match="logarithmic"):
+            convert_units(np.array([0.0, 20.0]), to_units, from_units)
+
+    def test_between_levels(self):
+        """Decibels stay decibels, and become nepers."""
+        data = np.array([0.0, 20.0])
+        assert np.array_equal(convert_units(data, "dB", "dB"), data)
+        assert np.allclose(convert_units(data, "Np", "dB"), data * np.log(10) / 20)
+
+
 class TestEarlierConversions:
     """A conversion does not depend on the ones made before it."""
 

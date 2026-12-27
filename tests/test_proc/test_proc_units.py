@@ -8,7 +8,7 @@ import pytest
 import dascore as dc
 from dascore.exceptions import UnitError
 from dascore.proc.units import SetUnits
-from dascore.units import get_quantity
+from dascore.units import get_quantity, units_match
 from dascore.utils.time import dtype_time_like
 
 
@@ -236,6 +236,13 @@ class TestDataConversionValues:
         assert out.dtype == expected.dtype
         if units == "degC":
             assert np.allclose(out.data, [273.15, 293.15, 233.15])
+
+    def test_simplify_leaves_decibels(self, patch):
+        """Data in dB stay as they are, and the coordinates are simplified."""
+        out = patch.set_units("dB", distance="km").simplify_units()
+        assert np.array_equal(out.data, patch.data)
+        assert units_match(out.attrs.data_units, "dB")
+        assert out.get_coord("distance").units == get_quantity("m")
 
     def test_simplify_scales_timedeltas(self, patch):
         """Timedelta data scale into timedeltas, as NumPy scales them."""
