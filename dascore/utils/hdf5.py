@@ -371,6 +371,7 @@ class H5Writer(H5Reader):
 
         def __init__(self, resource: UPath, mode: str):
             self._resource = resource
+            self.filename = str(resource)  # which messages name, not the local file
             suffix = resource.suffix or ".h5"
             fd, temp_name = tempfile.mkstemp(suffix=suffix)
             os.close(fd)
@@ -621,13 +622,19 @@ def create_dataset(group, name, data, options=None):
 
 
 @contextmanager
-def staged_group(h5, dest: str):
-    """Yield a root group which replaces ``dest`` once the block succeeds."""
+def staged_group(h5, dest: str, members: bool = False):
+    """
+    Yield a root group which replaces ``dest`` once the block succeeds.
+
+    With ``members``, its members replace those of ``dest`` of their names.
+    """
     staging = "/_dascore_partial"
     h5.pop(staging, None)  # left by a killed write
     try:
-        yield h5.create_group(staging)
-        h5.pop(dest, None)
-        h5.move(staging, dest)
+        group = h5.create_group(staging)
+        yield group
+        for part in [f"/{x}" for x in group] if members else [""]:
+            h5.pop(f"{dest}{part}", None)
+            h5.move(f"{staging}{part}", f"{dest}{part}")
     finally:
         h5.pop(staging, None)

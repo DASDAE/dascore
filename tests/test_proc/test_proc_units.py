@@ -8,7 +8,7 @@ import pytest
 import dascore as dc
 from dascore.exceptions import UnitError
 from dascore.proc.units import SetUnits
-from dascore.units import get_quantity
+from dascore.units import get_quantity, units_match
 from dascore.utils.time import dtype_time_like
 
 
@@ -223,6 +223,50 @@ class TestDataConversionValues:
         """Kilometres simplify to metres, and the data scale with them."""
         out = patch.set_units("km/s").simplify_units()
         assert np.allclose(out.data, np.asarray(patch.data) * 1000)
+
+    @pytest.mark.parametrize("units", ["degC", "degF", "10 degC"])
+    @pytest.mark.parametrize("dtype", ["int16", "float32", "float64"])
+    def test_simplify_adds_the_offset(self, units, dtype):
+        """Simplifying converts as `convert_units` does, a unit's zero included."""
+        data = np.array([0, 20, -40], dtype=dtype)
+        patch = dc.Patch(data, {"time": np.arange(3)}, ("time",)).set_units(units)
+        out = patch.simplify_units()
+        expected = patch.convert_units(out.attrs.data_units)
+        assert np.allclose(out.data, expected.data)
+        assert out.dtype == expected.dtype
+        if units == "degC":
+            assert np.allclose(out.data, [273.15, 293.15, 233.15])
+
+    @pytest.mark.parametrize(
+        ("units", "to_units", "factor"),
+        [("100 count", "count", 100), ("minute", "s", 60), ("1000 m", "0.5 m", 2000)],
+    )
+    @pytest.mark.parametrize("dtype", ["int16", "uint8", "int64", "float32"])
+    def test_whole_factor(self, units, to_units, factor, dtype):
+        """Whole numbers don't wrap around where the factor is one too."""
+        data = np.array([4, 40, 120], dtype=dtype)
+        patch = dc.Patch(data, {"x": data}, ("x",)).set_units(units, x=units)
+        converted = patch.convert_units(to_units, x=to_units)
+        simplified = patch.simplify_units()
+        base = 1000 if to_units == "0.5 m" else factor
+        for out, scale in ((converted, factor), (simplified, base)):
+            assert out.dtype == out.data.dtype == np.result_type(data * 1.0)
+            assert np.array_equal(out.data, [4 * scale, 40 * scale, 120 * scale])
+            assert np.array_equal(out.get_array("x"), out.data)
+
+    def test_simplify_base_units(self):
+        """Whole numbers in base units stay as they are."""
+        data = np.array([4, 40, 120], dtype="int16")
+        patch = dc.Patch(data, {"x": np.arange(3)}, ("x",)).set_units("count")
+        out = patch.simplify_units()
+        assert out.dtype == data.dtype and np.array_equal(out.data, data)
+
+    def test_simplify_leaves_decibels(self, patch):
+        """Data in dB stay as they are, and the coordinates are simplified."""
+        out = patch.set_units("dB", distance="km").simplify_units()
+        assert np.array_equal(out.data, patch.data)
+        assert units_match(out.attrs.data_units, "dB")
+        assert out.get_coord("distance").units == get_quantity("m")
 
     def test_simplify_scales_timedeltas(self, patch):
         """Timedelta data scale into timedeltas, as NumPy scales them."""

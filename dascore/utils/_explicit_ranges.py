@@ -326,10 +326,22 @@ def _row_dims(row, name: str, dims_map: Mapping) -> set[str]:
 
 def known_coordinates(catalog, rows, name: str) -> dict:
     """Find exact coordinates, replaying shared-dimension residuals in metadata."""
+    # Circular import: planned catalogs plan through this module.
+    from dascore.io._index.planned import (  # noqa: PLC0415
+        _member_residuals,
+        _value_residuals_on,
+    )
+
     out = {}
     files = {}
-    residuals = getattr(catalog, "residuals", ())
-    selectors = {x for coords, _, _ in residuals for x in coords}
+    # a plan's members load under the selections made before it, too
+    residuals = _member_residuals(catalog, rows)
+    own = len(residuals) - len(catalog.residuals)
+    selectors = {x for coords, _, _ in residuals[own:] for x in coords}
+    for coords, *how in residuals[:own]:
+        # a member's ends state a plain range on the coordinate itself already
+        ranged = _value_residuals_on([({name: coords.get(name)}, *how)], name)
+        selectors |= {x for x in coords if x != name or not ranged}
     dims_map = catalog.backend.coord_dims_map() if selectors else {}
     for row in rows.to_dict("records"):
         target = _row_dims(row, name, dims_map)

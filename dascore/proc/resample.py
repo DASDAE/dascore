@@ -28,13 +28,13 @@ scipy_decimate = lazy_import("scipy.signal", "decimate")
 
 
 def _apply_scipy_decimation(data, factor, ftype, axis):
-    """Apply decimation along an axis, filtering single precision in double."""
+    """Apply decimation along an axis, filtering in double."""
     # scipy filters in the data's precision, and single precision loses a
-    # small signal on a large offset; filter in double, return single.
+    # small signal on a large offset; filter in double, return single. It also
+    # pads the ends in the data's dtype, in which whole numbers wrap around.
     single = _is_single(data.dtype)
     dtype = _single_or_double(data.dtype)
-    if single:
-        data = data.astype(np.result_type(data.dtype, np.float64))
+    data = data.astype(np.result_type(data.dtype, np.float64), copy=False)
     try:
         data = scipy_decimate(data, factor, ftype=ftype, axis=axis)
     except ValueError as e:
@@ -114,6 +114,8 @@ class Decimate(_DecimateFields):
     >>> # Example using fir along distance dimension
     >>> decimated_fir = patch.decimate(distance=10, filter_type='fir')
     """
+
+    __version__ = "1.1"
 
     model_config = ConfigDict(extra="allow")
     # The factor counts samples, wherever the coordinate starts.

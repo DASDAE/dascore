@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import ParameterError, UnitError
+from dascore.exceptions import CoordError, ParameterError, UnitError
 from dascore.proc.correlate import Correlate
 from dascore.units import get_quantity, m
 from dascore.utils.time import to_float
@@ -77,6 +77,13 @@ class TestCorrelateShift:
         dft_sq = dft * dft_conj
         idft = dft_sq.idft()
         assert isinstance(idft.correlate_shift(dim="time"), dc.Patch)
+
+    def test_auto_correlation_falling_labels(self, random_patch_odd):
+        """The weighting undone is the one dft gave, also along falling labels."""
+        patch = random_patch_odd.sort_coords("time", reverse=True)
+        dft_patch = patch.dft("time", real=True, pad=False)
+        out = (dft_patch * dft_patch.conj()).idft().correlate_shift("time")
+        assert np.allclose(out.data.max(axis=1), (patch.data**2).sum(axis=1))
 
 
 class TestCorrelateInternal:
@@ -152,6 +159,14 @@ class TestCorrelateInternal:
         # get calculated times, they should be close to lag times
         expected_times = distances / self.moveout_velocity
         assert np.allclose(lag_times.flatten(), expected_times)
+
+    def test_falling_labels(self):
+        """Labels which fall give the same lags, listed backwards. See #1846."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        falling = patch.sort_coords("time", reverse=True)
+        expected = patch.correlate(distance=0, samples=True)
+        out = falling.correlate(distance=0, samples=True)
+        assert out.sort_coords("lag_time").equals(expected, close=True)
 
     def test_units(self, random_patch):
         """Ensure units can be passed as kwarg params."""
@@ -291,6 +306,29 @@ class TestCorrelateErrors:
         with pytest.raises(ParameterError, match="2D patch"):
             patch_1d.correlate(time=0, samples=True)
 
+    @pytest.fixture()
+    def text_patch(self):
+        """A patch of two traces, whose ids are not sorted."""
+        coords = {"seed_id": ["XX.B.00.HHZ", "XX.A.00.HHZ"], "time": np.arange(8.0)}
+        data = np.random.default_rng(0).random((2, 8))
+        return dc.Patch(data=data, coords=coords, dims=("seed_id", "time"))
+
+    @pytest.mark.parametrize("source", [0, [0, 1], "XX.A.00.HHZ", ["XX.A.00.HHZ"]])
+    def test_text_values_raise(self, text_patch, source):
+        """Labels and numbers name no source, and the error says what does."""
+        for patch in (text_patch, text_patch.sort_coords("seed_id")):
+            with pytest.raises(CoordError, match="samples=True, along sorted labels"):
+                patch.correlate(seed_id=source)
+
+    def test_text_positions(self, text_patch):
+        """Positions along sorted labels do, and unsorted ones say to sort."""
+        with pytest.raises(CoordError, match="must be sorted"):
+            text_patch.correlate(seed_id=[0, 1], samples=True)
+        patch = text_patch.sort_coords("seed_id")
+        out = patch.correlate(seed_id=[0, 1], samples=True)
+        expected = patch.update_coords(seed_id=[0, 1]).correlate(seed_id=[0, 1])
+        assert np.array_equal(out.data, expected.data)
+
 
 class TestCorrelateND:
     """Patches with more than 2 dims correlate each batch separately."""
@@ -343,6 +381,13 @@ class TestCorrelateND:
         out = spectra.correlate(distance=0, samples=True, lag_dim="time")
         assert out.dims[0] == "ft_source"
         self._assert_matches_2d(out, spectra, ["ft_source"])
+
+    def test_transformed_batch_dim_of_amplitudes(self, patch_3d):
+        """One transformed before the values were real is no obstacle either."""
+        amplitudes = patch_3d.dft("source").abs()
+        out = amplitudes.correlate(distance=0, samples=True, lag_dim="time")
+        assert out.dims[0] == "ft_source"
+        self._assert_matches_2d(out, amplitudes, ["ft_source"])
 
     def test_padded_batch_dim_inverts_to_its_length(self, patch_3d):
         """Inverting a padded batch dim after correlating restores its length."""

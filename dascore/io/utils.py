@@ -299,6 +299,14 @@ def windows_to_slices(
     return tuple(out)
 
 
+def _changed_hint(path) -> str:
+    """Say what to do where a file doesn't hold what a spool listed of it."""
+    return (
+        f"If {path} changed since it was indexed, call update() on the spool of "
+        "its folder."
+    )
+
+
 def resolve_keyed_source(
     sources: Mapping[str, Any] | Iterable[tuple[str, Any]],
     key,
@@ -325,7 +333,8 @@ def resolve_keyed_source(
             raise MissingPatchError(f"No patches in {where}.")
         if key:
             if key not in mapping:
-                raise PatchAttributeError(f"No patch named '{key}' in {where}.")
+                msg = f"No patch named '{key}' in {where}. {_changed_hint(where)}"
+                raise PatchAttributeError(msg)
             return mapping[key]
         if len(mapping) > 1:
             msg = f"{where} holds several patches; pass an explicit key."

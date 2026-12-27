@@ -281,6 +281,31 @@ class TestPlansAsLoaded:
         view = store(*patches).chunk(distance=None).select(distance=(3, 8))
         _assert_as_loaded(view, verb, 1, time=None)
 
+    @pytest.mark.parametrize("dim", ["time", "distance"])
+    @pytest.mark.parametrize("plan", ["concatenate", "chunk", "pieces"])
+    def test_windows_after_a_rider(self, store, plan, dim):
+        """A window ends on samples that a selection before the plan left (#1940)."""
+        patches = []
+        for place in (np.arange(60), np.arange(60, 120)):  # seconds or metres
+            labels = {"time": place * 1000, "distance": NEAR}
+            if dim == "distance":
+                labels = {"time": _ticks(0), "distance": place * 1.0}
+            patches.append(_patch(**labels, source=(dim, place % 2)))
+        view = store(*patches).select(source=(0, 0))
+        if plan == "pieces":
+            joined = view.chunk(**{dim: 30})
+        else:
+            joined = getattr(view, plan)(**{dim: None})
+        # the selection left out the sample at either end of the window
+        window, kept = (21, 101), np.arange(22, 101, 2)
+        if dim == "time":
+            window, kept = _window(21_000, 101_000), _at(kept * 1000)
+        cut = joined.cut(**{dim: [window]})
+        (patch,), (row,) = cut, cut.get_contents().to_dict("records")
+        assert np.array_equal(patch.get_array(dim), kept)
+        assert (row[f"{dim}_min"], row[f"{dim}_max"]) == (kept[0], kept[-1])
+        _assert_labelled(patch)
+
 
 class TestRiders:
     """Coordinates riding a cut dimension are policed by the labels that load."""
@@ -340,6 +365,17 @@ class TestRiders:
         assert patch.shape == (8, 51)
         assert "temp" not in patch.coords.coord_map
         _assert_labelled(patch)
+
+    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("first", [0, 2], ids=["equal", "equal once cut"])
+    def test_along_no_dimension(self, store, first, verb):
+        """A coordinate on no dimension, as a spectrum's times, is cut as well."""
+        view = store(
+            _patch(_ticks(0), NEAR, corner=(None, np.arange(6.0))),
+            _patch(_ticks(0), FAR, corner=(None, np.arange(first, first + 6.0))),
+        ).select(corner=(3, 5))
+        assert view.get_gaps("distance").empty
+        _assert_as_loaded(view, verb, 1, distance=None)
 
 
 class TestSeveralDimensions:

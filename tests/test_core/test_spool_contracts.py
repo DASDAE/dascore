@@ -467,12 +467,9 @@ class TestChunkPlanContract:
         assert time.max() == max(maxs)
 
     @pytest.mark.parametrize("on_disk", [True, False])
-    def test_replan_keeps_other_selection(self, numbered, tmp_path, on_disk):
+    def test_replan_keeps_other_selection(self, numbered, numbered_files, on_disk):
         """Re-planning after a selection on another dimension keeps it (#1637)."""
-        source = numbered
-        if on_disk:
-            directory = dc.examples.spool_to_directory(numbered, path=tmp_path)
-            source = dc.spool(directory).update(progress=None)
+        source = numbered_files if on_disk else numbered
         distance = {"distance": (1, 2)}
         expected = dc.spool(numbered).chunk(time=None)[0].select(**distance)
         step = expected.get_coord("time").step
@@ -493,14 +490,20 @@ class TestChunkPlanContract:
         second = first.new(data=first.data + 100)
         return [first, second.update_coords(time_min=time.max() + time.step)]
 
+    @pytest.fixture()
+    def numbered_files(self, numbered, tmp_path):
+        """The numbered patches in files; of one second, they share a name."""
+        for num, patch in enumerate(numbered):
+            patch.io.write(tmp_path / f"{num}.h5", "dasdae")
+        return dc.spool(tmp_path).update(progress=None)
+
     @pytest.mark.parametrize("on_disk", [True, False])
     @pytest.mark.parametrize("kwargs", [{"distance": (1, None)}, {"time": (1, -1)}])
-    def test_replan_keeps_sample_selection(self, numbered, tmp_path, on_disk, kwargs):
+    def test_replan_keeps_sample_selection(
+        self, numbered, numbered_files, on_disk, kwargs
+    ):
         """Re-chunking after a samples selection loads the selected samples."""
-        source = numbered
-        if on_disk:
-            directory = dc.examples.spool_to_directory(numbered, path=tmp_path)
-            source = dc.spool(directory).update(progress=None)
+        source = numbered_files if on_disk else numbered
         selected = dc.spool(source).select(**kwargs, samples=True)
         expected = [p.select(**kwargs, samples=True).data for p in numbered]
         once = selected.chunk(time=None)
@@ -513,13 +516,10 @@ class TestChunkPlanContract:
 
     @pytest.mark.parametrize("on_disk", [True, False])
     def test_replan_after_other_selection_keeps_samples(
-        self, numbered, tmp_path, on_disk
+        self, numbered, numbered_files, on_disk
     ):
         """Re-chunking after a selection on another dimension keeps every sample."""
-        source = numbered
-        if on_disk:
-            directory = dc.examples.spool_to_directory(numbered, path=tmp_path)
-            source = dc.spool(directory).update(progress=None)
+        source = numbered_files if on_disk else numbered
         spool, distance = dc.spool(source), {"distance": (1, 2)}
         expected = dc.spool(numbered).chunk(time=None)[0].select(**distance)
         step = expected.get_coord("time").step

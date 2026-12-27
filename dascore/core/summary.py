@@ -286,20 +286,21 @@ class PatchSummary(DascoreBaseModel):
         The lineage ids are carried, not dropped: the index stores them,
         so a summary which left them behind would be the one thing which
         made scanning a patch and reading it disagree about which data it
-        is.
+        is. A patch a plan made is no file's, so it states no path.
         """
+        source = patch._source
         return cls(
             attrs=patch.attrs,
             coords=patch.coords.to_summary_dict(),
             dims=patch.dims,
             shape=patch.shape,
             dtype=str(_as_numpy_dtype(patch.dtype)),
-            source_path=patch._source.path if patch._source else "",
-            source_format=patch._source.format if patch._source else "",
-            source_version=patch._source.version if patch._source else "",
-            source_patch_key=patch._source.key if patch._source else "",
-            data_offsets=patch._source.offsets if patch._source else (),
-            data_chunk_rows=patch._source.chunk_rows if patch._source else 0,
+            source_path=source.path if source and not source.planned else "",
+            source_format=source.format if source else "",
+            source_version=source.version if source else "",
+            source_patch_key=source.key if source else "",
+            data_offsets=source.offsets if source else (),
+            data_chunk_rows=source.chunk_rows if source else 0,
         )
 
     def dump_structured(self) -> dict[str, Any]:

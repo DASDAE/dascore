@@ -793,7 +793,8 @@ def _text_dim_names(df, prefix, attrs, coords, sep) -> dict[int, str]:
             continue
         stated = [str(row[x]) for x in attrs if not _is_missing(row.get(x))]
         times = [_end_field(row.get(x)) for x in ends]
-        out[num] = _shorten(sep.join([prefix, *stated, ",".join(labels), *times]))
+        name = sep.join([prefix, *stated, ",".join(labels), *times])
+        out[num] = _shorten(name.replace("/", "%2F"))
     return out
 
 
@@ -842,7 +843,8 @@ def get_patch_names(
     ``DAS__UU.AR.01.HHE~UU.AR.01.HHZ__<start>__<end>``. Attributes left blank
     are then skipped. Characters a file name can't hold are written as in a
     URL, ``%2F`` for a slash, and a name of more than 200 bytes is cut in the
-    middle, around a digest of all of it.
+    middle, around a digest of all of it. Times are given to the whole second,
+    so patches which start and end within the same seconds share a name.
 
     There are two special cases where the default logic is overwritten.
     The first one, is when a column called "name" already exists. This
@@ -850,7 +852,10 @@ def get_patch_names(
 
     The second is when a column called "source_path" exists. In this case, the
     output will be the file name with the extension removed (if
-    strip_extension). The path must use '/' as a delimiter.
+    strip_extension). A number at the end is no extension, as the day of
+    ``UU.AR.01.HHZ.D.2026.060`` in an SDS archive. The path must use '/' as a
+    delimiter. The patches which `chunk`, `concatenate` or a cut plans are in
+    no file yet, so they are named by their content.
 
     See Also
     --------
@@ -873,21 +878,12 @@ def get_patch_names(
     >>> patch_name = patch.get_patch_name() # a str w/ name.
     """
 
-    def _format_time_column(ser):
-        """Format the time column."""
-        ser = ser.astype(str).str.split(".", expand=True)[0]
-        chars_to_replace = (":", "-")
-        for char in chars_to_replace:
-            ser = ser.str.replace(char, "_")
-        ser = ser.str.replace(" ", "T")
-        return ser
-
     def _format_time_columns(df):
         """Format the datetime string in a sensible way."""
         sub = df.select_dtypes(include=["datetime64", "timedelta64"])
         out = {}
         for col in sub.columns:
-            out[col] = _format_time_column(df[col])
+            out[col] = df[col].map(_end_field)
         return df.assign(**out)
 
     def _get_filename(path_ser, strip_extension):
@@ -897,8 +893,10 @@ def get_patch_names(
         if strip_extension:
             # Only the extension: an acquisition_key puts dots in the name
             # itself, and splitting on the first one would collide every
-            # patch of one source onto a single truncated name.
-            file_names = [x.rsplit(".", 1)[0] for x in file_names]
+            # patch of one source onto a single truncated name. A number is
+            # no extension: the names of an SDS archive end with their day.
+            splits = [x.rsplit(".", 1) for x in file_names]
+            file_names = [".".join(x) if x[-1].isdigit() else x[0] for x in splits]
         return pd.Series(file_names)
 
     # Validate inputs. Note we cannot use the validation decorator or
@@ -919,24 +917,28 @@ def get_patch_names(
     # Handle special cases.
     if "name" in col_set:
         return df["name"].astype(str)
+    path_ser = df.reindex(columns=["source_path"], fill_value="")["source_path"]
+    path_ser = path_ser.astype(str)
+    # synthetic in-memory and planned identities are not real file names,
+    # nor is ".", the path of a store in itself
+    planned = path_ser.str.startswith(PLAN_SCHEME)
+    file_names = _get_filename(path_ser, strip_extension)
+    usable = file_names.ne("").to_numpy() & ~path_ser.map(is_memory_uri) & ~planned
+    if usable.all():
+        return file_names
     text_names = _text_dim_names(df, prefix, attrs, coords, sep)
-    path_ser = df["source_path"].astype(str) if "source_path" in col_set else None
-    if path_ser is not None:
-        # synthetic in-memory identities are not real file names
-        usable = path_ser.str.len().gt(0) & ~path_ser.map(is_memory_uri)
-        if text_names or usable.all():
-            file_names = _get_filename(df["source_path"], strip_extension)
-            for num in text_names:
-                if usable.iloc[num] and not path_ser.iloc[num].startswith(PLAN_SCHEME):
-                    text_names[num] = file_names.iloc[num]
-            if usable.all():
-                return _with_names(file_names, text_names)
+    # beside patches in memory, files are named by their content too
+    by_file = (usable | planned).all()
+    for num in np.flatnonzero(usable).tolist():
+        if by_file or num in text_names:
+            text_names[num] = file_names[num]
     # Determine the requested fields; absent columns render as empty so
     # names don't depend on which metadata engine produced the dataframe.
     coord_fields = zip([f"{x}_min" for x in coords], [f"{x}_max" for x in coords])
     fields = list(attrs) + [field for pair in coord_fields for field in pair]
     sub = df.reindex(columns=fields).pipe(_format_time_columns).astype(str).fillna("")
     out = f"{prefix}_{sep}" + sub[fields[0]].str.cat(sub[fields[1:]], sep=sep)
+    out = out.str.replace("/", "%2F")
     return _with_names(out, text_names)
 
 
@@ -1585,7 +1587,8 @@ def _merge_aligned_coords(cm1, cm2):
     """Merge aligned coordinates removing non coords."""
     assert cm1.dims == cm2.dims, "dimensions are not aligned"
     out = {}
-    for name in set(cm1.coord_map) & set(cm2.coord_map):
+    shared = set(cm1.coord_map) & set(cm2.coord_map)
+    for name in shared:
         coord1 = cm1.coord_map[name]
         coord2 = cm2.coord_map[name]
         dim1, dim2 = cm1.dim_map.get(name), cm2.dim_map.get(name)
@@ -1598,13 +1601,18 @@ def _merge_aligned_coords(cm1, cm2):
             out[name] = (dim1, coord1 if coord2._partial else coord2)
         elif non_count == 2:
             out[name] = (dim1, coord1 if coord1.size > coord2.size else coord2)
-        assert name in out
+    if differ := sorted(shared - set(out)):
+        msg = (
+            f"The patches hold the coordinates {differ} differently. Drop them "
+            "from the second, with drop_coords, to keep the first patch's."
+        )
+        raise PatchCoordinateError(msg)
     return cm1.update(**out)
 
 
 def _same_but_for_ids(attrs1, attrs2) -> bool:
-    """Whether two attrs agree on everything but which data they name."""
-    blank = dict.fromkeys(_ID_FIELDS, "")
+    """Whether two attrs agree on everything but their ids and history."""
+    blank = {**dict.fromkeys(_ID_FIELDS, ""), "history": ()}
     return attrs1.model_copy(update=blank) == attrs2.model_copy(update=blank)
 
 

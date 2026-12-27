@@ -412,6 +412,17 @@ class TestReads:
             assert len(record) == 1
             assert sorted(scanned) == ["0.h5", "1.h5", "2.h5"]
 
+    def test_window_of_a_plan_over_a_range(self, scanned, tmp_path):
+        """A window of a plan reads no file for even labels a range cut (#1940)."""
+        spool = _spool(
+            [_patch(_seconds(*range(x, x + 10))) for x in (0, 10)], "folder", tmp_path
+        )
+        view = spool.select(x=(_seconds(2.5)[0], None)).chunk(x=None)
+        cut = view.cut(x=[(_seconds(0)[0], _seconds(12)[0])])
+        assert len(cut) == 1
+        assert not scanned
+        assert _labels(cut) == [_seconds(*range(3, 13)).tolist()]
+
     @pytest.mark.parametrize(
         "selection, depths, reads",
         [

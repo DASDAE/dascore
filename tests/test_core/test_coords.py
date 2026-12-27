@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import pickle
 import re
+import tracemalloc
 from collections.abc import Mapping
 from fractions import Fraction
 from functools import partial
@@ -1307,6 +1308,69 @@ class TestSelectLongFloatGrid:
         )
         assert coord.get_next_index(coord.min()) == 0
         assert self._selected(coord, 0, 0, coord.min(), coord.min())
+
+
+class TestLabelSearch:
+    """Labels are found by a sorted search where the coordinate is sorted."""
+
+    t0 = np.datetime64("2020-01-01", "ns")
+
+    @pytest.mark.parametrize("step", [1, -1])
+    @pytest.mark.parametrize("dtype", ["int64", "uint8", "float64", "M8[ns]"])
+    def test_same_as_compared_one_by_one(self, step, dtype):
+        """Repeats, order, NaN and labels not held make no difference."""
+        values = np.arange(10, 30)[::step].astype(dtype)
+        wanted = np.array([25, 12, 12, 99, 0, 29]).astype(dtype)
+        if dtype == "float64":
+            wanted[-2] = np.nan
+        coord = get_coord(data=values)
+        assert coord.sorted or coord.reverse_sorted
+        out, index = coord.select(wanted)
+        assert np.array_equal(index, [x in wanted.tolist() for x in values.tolist()])
+        assert np.array_equal(out.values, values[index])
+        with pytest.raises(CoordError, match="got 2 value"):
+            coord.order(wanted)
+        assert np.array_equal(coord.order(wanted[:3])[0].values, wanted[:3])
+
+    @pytest.mark.parametrize("step", [0.01, -0.01])
+    def test_labels_rounded_together(self, step):
+        """A grid too fine for its dtype repeats labels, and all are found."""
+        kwargs = {"start": np.float32(500_000), "step": np.float32(step)}
+        coord = get_coord(**kwargs, shape=(10,))
+        held = np.flatnonzero(coord.values == coord.values[0])
+        assert len(held) > 1
+        for method in (coord.select, coord.order):
+            _, index = method(coord.values[:1])
+            assert np.array_equal(np.arange(10)[index], held)
+
+    def test_scalar_coordinate(self):
+        """A coordinate without a dimension is selected by its label."""
+        coord = get_coord(data=np.array(-5.0))
+        assert coord.select(np.array([-5.0]))[0].values == -5.0
+        assert not coord.select(np.array([5.0]))[1].any()
+
+    def test_neighbouring_large_integers_differ(self):
+        """Falling labels past what a float64 tells apart are not mixed up."""
+        values = np.array([2**53 + 1, 2**53], dtype="uint64")
+        assert np.array_equal(get_coord(data=values).order(values[1:])[1], [1])
+
+    @pytest.mark.parametrize("method", ["select", "order"])
+    def test_memory_follows_the_labels(self, method):
+        """
+        A performance promise: a sorted coordinate is searched, not hashed
+        or sorted again, whichever labels are asked for.
+        """
+        coord = get_coord(data=self.t0 + np.arange(200_000) * np.timedelta64(1, "ms"))
+        labels = coord.values[::2]
+        getattr(coord, method)(labels[:5])  # first-use caches
+        tracemalloc.start()
+        try:
+            out, _ = getattr(coord, method)(labels)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert np.array_equal(out.values, labels)
+        assert peak < 6 * coord.values.nbytes
 
 
 class TestOrder:
@@ -3433,13 +3497,46 @@ class TestStringCoords:
         [
             *(1, 1.5, np.datetime64(1, "s"), np.array([0, 1])),
             *(np.array([1], object), np.array(["alpha", 2.0], object)),
+            *({1}, {"alpha", 1}, frozenset([2.0, "beta"])),
         ],
-        ids=repr,
+        ids=lambda x: type(x).__name__,  # a set has no order to name it by
     )
     def test_number_raises(self, string_coord, value):
         """A number equals no label, so it raises rather than select nothing."""
         with pytest.raises(CoordError, match=r"selection by number\. Pass a label"):
             string_coord.select(value)
+
+    @pytest.mark.parametrize("kind", [set, frozenset])
+    def test_set_select(self, string_coord, kind):
+        """A set of labels selects as a list of them does."""
+        for labels in (["alpha", "delta", "none"], ["none"], []):
+            out, indexer = string_coord.select(kind(labels))
+            expected, wanted = string_coord.select(labels)
+            assert out == expected and np.array_equal(indexer, wanted)
+
+    @pytest.mark.parametrize("kind", [list, set, np.array])
+    def test_select_any_pattern(self, kind):
+        """Items select the labels they match, and the one they equal."""
+        coord = get_coord(data=np.array(["AB1", "AB2", "CD1", "[x"]))
+        for items, expected in (
+            (["AB*"], ["AB1", "AB2"]),
+            (["CD?", "AB2"], ["AB2", "CD1"]),
+            (["[x", "Z*"], ["[x"]),
+            (["AB", "Z*"], []),
+        ):
+            assert coord.select(kind(items))[0].values.tolist() == expected
+
+    def test_variable_width_array(self, string_coord):
+        """An array of variable-width text may hold patterns, matched or not."""
+        for items, expected in ((["beta", "Z*"], ["beta"]), (["g*"], ["gamma"])):
+            array = np.array(items, dtype="T")
+            assert string_coord.select(array)[0].values.tolist() == expected
+
+    def test_pattern_matches_once(self):
+        """The labels a pattern finds are not patterns themselves."""
+        coord = get_coord(data=np.array(["A*", "AB"]))
+        for selector in ("A[*]", re.compile(r"\*"), ["A[*]"]):
+            assert coord.select(selector)[0].values.tolist() == ["A*"]
 
     @pytest.mark.parametrize("dtype", [float, object])
     def test_empty_array_selects_nothing(self, string_coord, dtype):
@@ -4168,6 +4265,33 @@ class TestFractionalSnap:
         coord = get_coord(start=0, step=(10_000, 3), shape=(100,))
         out = get_coord(data=coord.values)
         assert out == coord and np.array_equal(out.values, coord.values)
+
+    @pytest.mark.parametrize("ticks", [1, 2, 3, 500])
+    @pytest.mark.parametrize("index", [1, 50, 1500, 1998])
+    def test_moved_label_is_kept(self, ticks, index):
+        """Labels one of which left the grid come back as given."""
+        values = get_coord(start=self.t0, step=(1, 1024), shape=(2000,)).values.copy()
+        values[index] += np.timedelta64(ticks, "ns")
+        assert np.array_equal(get_coord(data=values).values, values)
+
+    @pytest.mark.parametrize("jitter", [0, 500])
+    def test_uneven_clock_is_told_by_its_first_labels(self, jitter):
+        """
+        A performance promise: an uneven clock ends the search for a grid
+        at once, so no other grid's labels are made beside it.
+        """
+        ticks = np.cumsum(np.arange(200_000) % 3 + 1) * 1_000
+        ticks += np.random.default_rng(0).integers(0, jitter + 1, len(ticks))
+        values = self.t0 + ticks.astype("m8[ns]")
+        get_coord(data=values[:10])  # imports and first-use caches
+        tracemalloc.start()
+        try:
+            out = get_coord(data=values)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert not out.evenly_sampled and np.array_equal(out.values, values)
+        assert peak < 2 * values.nbytes
 
     def test_uneven_integers_not_a_grid(self):
         """
