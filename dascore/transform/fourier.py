@@ -502,8 +502,13 @@ def _get_idft_dims_steps_axis(patch, dim):
     dims = [x if x in current_dims else ft.rename_dims(x)[0] for x in iterate(dim)]
     patch.check_coords(dims=dims)
     coords = [patch.get_coord(x, require_evenly_sampled=True) for x in dims]
-    # One-sided frequencies start at zero; a lone one is a whole spectrum.
-    half = [x for x, y in zip(dims, coords) if len(y) > 1 and to_float(y[0]) == 0]
+    # One-sided frequencies start at zero; so does the whole spectrum of one sample.
+    stored = patch.coords.coord_map
+    half = [
+        x
+        for x, y in zip(dims, coords)
+        if to_float(y[0]) == 0 and len(stored.get(x.removeprefix("ft_"), y)) > 1
+    ]
     assert len(half) <= 1, "only one real axis allowed."
     left = _complex_over(patch, dims, "_dft_real_after")
     never_real = patch.attrs.get("_dft_real_after", "") is None
@@ -601,9 +606,9 @@ class Idft(PatchProcessor):
     Notes
     -----
     - A dimension whose frequencies start at zero is inverted as a real
-      transform, which gives back real samples, unless zero is the only one. It
-      is inverted after, or in one call with, every dimension which was
-      transformed with it or later.
+      transform, which gives back real samples, unless it had only one. It is
+      inverted after, or in one call with, every dimension which was transformed
+      with it or later.
 
     - A complex64 spectrum inverts in single precision; others in double.
 

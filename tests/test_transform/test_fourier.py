@@ -589,6 +589,10 @@ class TestInverseDiscreteFourierTransform:
             half.idft()
         half = patch.dft("time", pad=False).select(ft_time=(0, None))
         self._patches_about_equal(half.idft(), patch)
+        # The zero frequency alone gives back the mean.
+        zero = half.select(ft_time=0, samples=True)
+        mean = patch.data.mean(axis=1, keepdims=True)
+        assert np.allclose(zero.idft().data, np.broadcast_to(mean, patch.shape))
 
     def test_data_type_restored(self, fft_sin_patch_time, sin_patch):
         """Ensure data_type attr is restored."""
