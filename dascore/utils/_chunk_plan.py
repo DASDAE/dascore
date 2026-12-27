@@ -4937,7 +4937,8 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
                 keep[trim[at]] &= held
         changed = (lo != mins[pos]) | (hi != maxs[pos])
         modified |= changed
-        holes = own.get(f"{dim}_min", df[f"{dim}_min"]) != df[f"{dim}_min"]
+        ends = [f"{dim}_min", f"{dim}_max"]  # the first piece differs in its last
+        holes = (own.get(ends, df[ends]) != df[ends]).any(axis=1)
         if ((changed | holes.to_numpy()[pos]) & keep & has[pos]).any():
             narrowed.add(dim)  # a trim; a dim left whole keeps its identity
         clipped[dim] = tuple(pd.Series(x).where(has[pos]).to_numpy() for x in (lo, hi))

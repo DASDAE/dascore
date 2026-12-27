@@ -734,6 +734,25 @@ class TestCutWindows:
         assert [_span(x) for x in boxed] == [[50, 59], [100, 110]]
         assert boxed.get_contents()["window"].tolist() == [0, 0]
 
+    @pytest.mark.parametrize("window", [(0, 4), (-1, 6), (-1, 20)])
+    @pytest.mark.parametrize("beside", [{}, {"time": [(0, 19)]}], ids=["one", "box"])
+    def test_stretch_before_a_hole(self, window, beside):
+        """Channels before a hole load alone from each of several files (#1941)."""
+        fiber = np.arange(13.0)
+        live = (fiber < 5) | (fiber > 7)  # a mask leaves dead channels out
+        spool = dc.spool(
+            [
+                _line(np.arange(x, x + 10.0), fiber).select(distance=live)
+                for x in (0, 10)
+            ]
+        )
+        cut = spool.cut(distance=[window], **beside)
+        frame = cut.get_contents()
+        stated = frame[["distance_min", "distance_max"]].to_numpy().tolist()
+        spans = [[0, 4], [8, 12]] if window[1] > 7 else [[0, 4]]
+        assert stated == [_span(x, "distance") for x in cut] == spans
+        assert {x.shape for x in cut} == {(5, 20)}
+
     def test_other_kind_of_cut_relabels(self, spool, start):
         """A cut of a cut blanks the other kind's labels, in either order."""
         overlapping = _windows(start, (0, 20), (3, 5))
