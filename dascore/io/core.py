@@ -1182,7 +1182,7 @@ class FiberIO:
 
     def write(self, spool: dc.Patch | dc.Spool, resource, **kwargs):
         """Write the spool to a resource (eg path, stream, etc.)."""
-        msg = f"FiberIO: {self.name} has no write method"
+        msg = f"DASCore can't write format {self.name} version {self.version}."
         raise NotImplementedError(msg)
 
     def get_format(self, resource, **kwargs) -> tuple[str, str] | Literal[False]:
@@ -2780,6 +2780,8 @@ def write(
     ------
     [`UnknownFiberFormatError`](`dascore.exceptions.UnknownFiberFormatError`)
         - Could not determine the fiber format.
+    NotImplementedError
+        - DASCore can't write the format.
     [`ParameterError`](`dascore.exceptions.ParameterError`)
         - The path is an ``examples://`` name, which is read-only.
         - An option the format's writer does not accept.
@@ -2817,6 +2819,9 @@ def write(
         )
         raise ParameterError(msg)
     fiber_io = FiberIO.manager.get_fiberio(format=file_format, version=file_version)
+    if not fiber_io.implements_write:
+        # Raises, before anything asks for other options or fewer patches.
+        fiber_io.write(patch_or_spool, path)
     _check_write_kwargs(fiber_io, kwargs)
     if not isinstance(patch_or_spool, BaseSpool):
         # a spool holds a patch with gaps whole; its writer keeps or refuses them
