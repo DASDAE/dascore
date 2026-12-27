@@ -21,6 +21,7 @@ from dascore.exceptions import (
     ParameterError,
     PatchAttributeError,
     PatchCoordinateError,
+    UnitError,
 )
 from dascore.models import ArrayLike
 from dascore.utils.misc import suppress_warnings
@@ -493,6 +494,20 @@ class TestAlignPatches:
         assert (first - second.convert_units(time="s")).shape == (15,)
         with pytest.raises(PatchCoordinateError, match="share no values"):
             first + patch.select(time=(20, 40), samples=True)
+
+    def test_labels_in_two_units(self):
+        """Labels are matched in the units of the first patch. See #1962."""
+        patch = dc.Patch(np.arange(5.0), {"distance": np.arange(5.0)}, ("distance",))
+        patch = patch.set_units(distance="m")
+        feet = patch.convert_units(distance="ft")
+        for out in (patch - feet, patch.where(patch >= 0, feet) - patch):
+            assert out.get_coord("distance") == patch.get_coord("distance")
+            assert np.all(out.data == 0)
+        # Zero is the one place which the same numbers mean in both units.
+        assert (patch + patch.set_units(distance="ft")).shape == (1,)
+        with pytest.raises(UnitError, match="Cannot convert"):
+            patch + patch.set_units(distance="s")
+        assert (patch + patch.set_units(distance=None)).shape == (5,)
 
 
 class TestCheckKind:

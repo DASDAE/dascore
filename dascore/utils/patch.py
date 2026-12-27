@@ -1231,7 +1231,8 @@ def align_patch_coords(
     The patches must be the same kind (see
     [`check_kind`](`dascore.utils.patch.check_kind`)). Dimensions only one
     patch has are appended to the other as length one; dimensions both have
-    are aligned on the intersection of their coordinate values, and an
+    are aligned on the intersection of their coordinate values, the second
+    patch's converted to the units of the first where both state them. An
     empty intersection raises: sharing a dimension but none of its values
     is a conflict, not an empty answer.
 
@@ -1242,6 +1243,7 @@ def align_patch_coords(
     patch2
         The second patch.
     """
+    patch2 = _in_units_of(patch1, patch2)
     meta1, meta2, step1, step2 = _align_metadata(patch1.drop_data(), patch2.drop_data())
     if step1 is None:
         return patch1, patch2
@@ -1258,6 +1260,15 @@ def align_patch_coords(
     return out1, out2
 
 
+def _in_units_of(patch1, patch2):
+    """Return the second patch, its labels in the units the first has them in."""
+    coords1, coords2 = patch1.coords.coord_map, patch2.coords.coord_map
+    shared = [x for x in coords1 if x in coords2 and coords2[x].units is not None]
+    units = {x: coords1[x].units for x in shared if coords1[x].units is not None}
+    coords = patch2.coords.convert_units(**units)
+    return patch2 if coords is patch2.coords else patch2.new(coords=coords)
+
+
 def _align_metadata(meta1: dc.PatchMeta, meta2: dc.PatchMeta):
     """
     Return two patches' metadata aligned so their data broadcast together.
@@ -1267,6 +1278,7 @@ def _align_metadata(meta1: dc.PatchMeta, meta2: dc.PatchMeta):
     last (None for none); the step itself is None when nothing changes.
     """
     check_kind(meta1, meta2)
+    meta2 = _in_units_of(meta1, meta2)
     # Equal coords in another dim order still need transposing.
     if meta1.coords == meta2.coords and meta1.dims == meta2.dims:
         return meta1, meta2, None, None
