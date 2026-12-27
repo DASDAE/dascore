@@ -1446,8 +1446,8 @@ class TestStftIdentity:
         """The default and an explicit half overlap keep their own ids."""
         default = chirp.stft(time=10 * second).attrs.data_id
         explicit = chirp.stft(time=10 * second, overlap=50 * percent).attrs.data_id
-        assert default == "b0be90b79592c81ab7b44e2942e91966"
-        assert explicit == "4191743427d6a11b95a16e943cb9baaf"
+        assert default == "2c16c121de396df40420edeb0ddf9b34"
+        assert explicit == "b45e971550ead0f4d9cea32fe3fd64cf"
 
     @pytest.mark.concurrency
     def test_process_pool_stamps_the_serial_id(self, chirp):

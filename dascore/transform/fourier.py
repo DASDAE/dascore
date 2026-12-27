@@ -38,7 +38,6 @@ from dascore.utils.array_api import (
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import iterate
 from dascore.utils.patch import (
-    _exact_step,
     _get_data_units_from_dims,
     _get_dx_or_spacing_and_axes,
 )
@@ -399,7 +398,7 @@ class Dft(PatchProcessor):
     output: Any = "FFT"
     db: Any = False
 
-    __version__ = "1.3"
+    __version__ = "1.2"
 
     _positional_fields = ("dim",)
 
@@ -638,7 +637,7 @@ class Idft(PatchProcessor):
 
     dim: Any = None
 
-    __version__ = "1.3"
+    __version__ = "1.2"
 
     def get_metadata(self, meta):
         """Return the restored metadata, and the axes, sizes and trim."""
@@ -649,7 +648,7 @@ class Idft(PatchProcessor):
         coords, sizes, padding = _get_idft_coords_and_sizes(
             meta, dims, new_dims, axes, real
         )
-        step = np.prod([_exact_step(coords.coord_map[x]) for x in new_dims])
+        step = np.prod([to_float(coords.coord_map[x].step) for x in new_dims])
         step = _operand(abs(step), meta.dtype)
         out = meta.new(attrs=_get_idft_attrs(meta, dims, coords), coords=coords)
         indexer = None
@@ -883,7 +882,7 @@ class Stft(PatchProcessor):
     [Patch.dft](`dascore.Patch.dft`), [Patch.istft](`dascore.Patch.istft`)
     """
 
-    __version__ = "2.4"
+    __version__ = "2.3"
 
     taper_window: Any = "hann"
     overlap: Any = Field(default_factory=lambda: _HALF_OVERLAP)
@@ -933,7 +932,7 @@ class Stft(PatchProcessor):
         overlap = {d: z - h for d, z, h in zip(dims, sizes, hops)}
         tiler = self._tiler(overlap=overlap, samples=True, **dict(zip(dims, sizes)))
         stack, plan = tiler.get_metadata(meta)
-        steps = [_exact_step(coord) for coord in coords]
+        steps = [to_float(coord.step) for coord in coords]
         # Real data is transformed one-sided along the last windowed dimension
         # and centred along the others, as dft does; complex data centred along
         # every one.
@@ -1020,7 +1019,7 @@ class Istft(PatchProcessor):
     [Patch.stft](`dascore.Patch.stft`), [Patch.idft](`dascore.Patch.idft`)
     """
 
-    __version__ = "2.3"
+    __version__ = "2.2"
 
     def check(self, patch):
         """Refuse a patch stft did not make, or made past inverting."""
@@ -1039,7 +1038,7 @@ class Istft(PatchProcessor):
         ft_dims = FourierTransformatter().rename_dims(dims)
         sizes = [len(coord_map[name][1]) for name in windows]
         nffts = [int(meta.attrs[f"_stft_mfft_{dim}"]) for dim in dims]
-        steps = [_exact_step(coord_map[f"_tile_source_{dim}"][1]) for dim in dims]
+        steps = [to_float(coord_map[f"_tile_source_{dim}"][1].step) for dim in dims]
         cycles = [
             meta.get_coord(ft_dim).values * step for ft_dim, step in zip(ft_dims, steps)
         ]
