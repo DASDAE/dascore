@@ -1391,6 +1391,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             independently in input order, each row's pieces in the spool's
             order, so overlaps and duplicates return separate pieces;
             [`Spool.cut`](`dascore.Spool.cut`) joins each row's pieces.
+            For many windows of a merged spool, `cut` is the fast way (it says
+            how windows are given): `select` puts the merge together anew for
+            each window it loads.
             Array ranges do not support ``samples=True`` or
             ``relative=True``. Attribute selectors retain their usual meaning.
             A text coordinate takes a label, a list or array of labels, a
