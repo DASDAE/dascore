@@ -1445,6 +1445,31 @@ class TestDurationBounds:
             expected.get_coord("time").max(),
         )
 
+    @pytest.mark.parametrize(
+        "bounds",
+        [
+            ("20 seconds", "30 seconds"),
+            ("20 seconds", None),
+            (None, "-1 seconds"),
+            (20 * s, ...),
+            (20 * ONE_SECOND, 30 * ONE_SECOND),
+            (20, 30),
+            ("5 hours", None),
+        ],
+    )
+    def test_outside(self, durations, patch, bounds):
+        """A range past the samples leaves an empty spool, as an empty patch."""
+        assert patch.select(time=bounds).shape == (0,)
+        out = durations.select(time=bounds)
+        assert len(out) == len(out.get_contents()) == len(list(out)) == 0
+        assert len(out.select(time=(1, 2)).chunk(time=None)) == 0
+
+    def test_outside_one(self, patch):
+        """The patch a range reaches stays, and is cut by it."""
+        late = patch.update_coords(time_min=20 * ONE_SECOND)
+        (out,) = dc.spool([patch, late]).select(time=("21 seconds", None))
+        assert out.equals(late.select(time=("21 seconds", None)))
+
     def test_between_samples(self, durations):
         """Seconds between two samples hold none, so leave the patch out."""
         out = durations.select(time=(1.2, 1.4))
