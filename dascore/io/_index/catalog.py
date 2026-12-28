@@ -1564,6 +1564,15 @@ class PatchCatalog:
                 msg = "Explicit ranges require samples=False and relative=False."
                 raise ParameterError(msg)
             return self.window(slice(0))
+        unknown = names - attrs - coords - SOURCE_ATTRS
+        if flags := unknown and unknown & self.backend.coord_dims_map().keys():
+            msg = (
+                f"A spool can't select by {sorted(flags)}, whose labels are "
+                "booleans. Select on each patch, e.g. "
+                "spool.map(lambda p: p.select(...)), or store whole numbers, 0 "
+                "and 1, and select a range of those, as (1, 1)."
+            )
+            raise InvalidSpoolQueryError(msg)
         query = resolve_query(
             attrs | SOURCE_ATTRS,
             coords,
