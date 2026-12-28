@@ -63,6 +63,7 @@ from dascore.units import (
 from dascore.utils._explicit_ranges import (
     ExplicitRanges,
     explicit_ranges,
+    filled_outputs,
     known_coordinates,
 )
 from dascore.utils.attrs import known_only, validate_conflict
@@ -5023,6 +5024,13 @@ def _owned(df, same, name, req, pos, join, spans):
     return lo, hi, keep
 
 
+def _lacks_labels(coord) -> bool:
+    """Whether a coordinate holds a sample without a label (NaN or NaT)."""
+    if coord.evenly_sampled or coord.dtype.kind not in "fmM":
+        return False
+    return bool(pd.isna(coord.values).any())
+
+
 def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> ChunkPlan:
     """
     Plan each window's piece of each row it reaches, clipped to its samples.
@@ -5087,9 +5095,14 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
             lo, hi = owned_lo.astype(lo.dtype), owned_hi.astype(hi.dtype)
         trim = np.flatnonzero(has[pos] & ~spans[req])
         low, high = bounds(req[trim], pos[trim])
-        low, high = np.maximum(low, lo[trim]), np.minimum(high, hi[trim])
+        inside = np.maximum(low, lo[trim]), np.minimum(high, hi[trim])
+        owned = lo[trim] != mins[pos][trim], hi[trim] != maxs[pos][trim]
+        gapped = np.zeros(len(req), dtype=bool)
         held = sources["_patch_row"].isin(df["_patch_row"].iloc[np.unique(pos[trim])])
         coords = known_coordinates(catalog, sources[held], dim)
+        # whole outputs of a fill, no part of one at a hole or by an earlier plan
+        filled = filled_outputs(catalog, sources[held], dim)
+        filled -= set(df.loc[df["_patch_row"].duplicated(), "_patch_row"])
         units = df.get(f"_{dim}_units", pd.Series(None, index=df.index))
         order = np.argsort(pos[trim], kind="stable")
         for at in np.split(order, np.flatnonzero(np.diff(pos[trim][order])) + 1):
@@ -5099,10 +5112,18 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
                 raise MissingPatchError(msg + "coordinate metadata is unavailable.")
             if row is not None:
                 unit = stated_units(units.iloc[pos[trim][at[0]]])
-                out = _sample_bounds(coord, low[at], high[at], unit)
+                least, most = (x[at] for x in inside)
+                if row["_patch_row"] in filled:
+                    # its ends may be only near its labels, which say what is
+                    # left of it, but what an earlier row owns is exact
+                    least = np.where(owned[0][at], least, low[at])
+                    most = np.where(owned[1][at], most, high[at])
+                out = _sample_bounds(coord, least, most, unit)
+                # a range over every label still leaves out samples without one
+                gapped[trim[at]] = _lacks_labels(coord)
                 lo[trim[at]], hi[trim[at]], held = out
                 keep[trim[at]] &= held
-        changed = (lo != mins[pos]) | (hi != maxs[pos])
+        changed = (lo != mins[pos]) | (hi != maxs[pos]) | gapped
         modified |= changed
         ends = [f"{dim}_min", f"{dim}_max"]  # the first piece differs in its last
         holes = (own.get(ends, df[ends]) != df[ends]).any(axis=1)

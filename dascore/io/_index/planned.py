@@ -85,7 +85,7 @@ from dascore.utils._chunk_plan import (
     stretch_coordinate,
     unknown_riders,
 )
-from dascore.utils._explicit_ranges import snap_names
+from dascore.utils._explicit_ranges import fill_grid, snap_names
 from dascore.utils._text_labels import label_names
 from dascore.utils.attrs import _is_missing
 from dascore.utils.gaps import RunRecord
@@ -1379,11 +1379,7 @@ class PlanResolver(PatchResolver):
             # stretch's grid, or the part a trim asks for, loading only
             # the members reaching it
             if fill := (merge.get("fill_value") is not None):
-                spec = members[f"_{dim}_stretch"].iloc[0]
-                units = _stated_units(members[f"_{dim}_units"].iloc[0])
-                # a whole stretch keeps the grid its members fill onto themselves
-                whole = not isinstance(spec, tuple) or spec[5:7] == (0, spec[3])
-                grid = None if whole and not trim else stretch_coordinate(spec, units)
+                grid = fill_grid(self, members.iloc[0], bool(trim))
                 if (window := trim.get(dim)) is not None:
                     # other policies settle attrs over every member
                     if merge.get("conflict", "raise") == "raise":

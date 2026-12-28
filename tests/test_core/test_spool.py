@@ -1924,13 +1924,13 @@ class TestContentsStateWhatLoads:
         spool = spool_of(self.line([1, 2, 3, 4, 5.5], depth=[0.0, 2, 4, 6, 8]))
         read, asked = spool_module._source_manager, []
 
-        def spy(resolver, row, files, projection=None):
-            asked.append(projection)
-            return read(resolver, row, files, projection)
+        def spy(resolver, row, files, projection=None, riders=()):
+            asked.append((projection, *riders))
+            return read(resolver, row, files, projection, riders=riders)
 
         monkeypatch.setattr(spool_module, "_source_manager", spy)
         self.assert_stated(spool.snap_coords("x"), "x", "depth")
-        assert asked == ["x"]
+        assert asked == [("x",)]
 
     @pytest.mark.parametrize(
         "derive",

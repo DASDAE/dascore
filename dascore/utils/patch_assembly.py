@@ -31,7 +31,7 @@ from dascore._lazy.array import LazyArray, cast_on_library, join
 from dascore._lazy.recipe import Recipe
 from dascore.backends import _refuse_mixed, read_backend, spool_backend
 from dascore.core.coordmanager import CoordManager, get_coord_manager
-from dascore.core.coords import Grid, _grid_coord, get_coord
+from dascore.core.coords import Grid, _fill_layout, _grid_coord, get_coord
 from dascore.core.source import ArraySource
 from dascore.exceptions import (
     CoordMergeError,
@@ -765,6 +765,51 @@ def _on_stretch_grid(patch: dc.Patch, dim: str, row: Mapping) -> dc.Patch:
     return out
 
 
+def _widest_gap(merge) -> dict:
+    """The widest gap `Spool.fill_gaps` fills: samples and one, all, or a width."""
+    tol = merge["tolerance"]
+    samples = tol.count is not None and bool(np.isfinite(tol.count))
+    limit = int(tol.count) - 1 if samples else None if tol.count else tol
+    return {"limit": limit, "samples": samples}
+
+
+def _grid_blocks(coord, grid) -> tuple[int, tuple]:
+    """The position ``coord`` starts at on ``grid``, and the block lying on it."""
+    sign = -1 if to_float(grid.step) < 0 else 1  # one sample has a step too
+    first = round(grid._samples_in((coord[0] - grid[0]) * sign)) if len(grid) else 0
+    start, stop = max(-first, 0), min(len(coord), len(grid) - first)
+    return first, ((start, stop, first + start),) if stop > start else ()
+
+
+def filled_coords(coords: CoordManager, dim: str, grid, merge, riders=()):
+    """
+    The coordinates `fill_on_grid` gives a patch of these.
+
+    Of those riding filled samples only ``riders`` are placed, since each is
+    as long as the gap; the others are left out.
+    """
+    # proc imports from utils
+    from dascore.proc.coords import _fill_riders  # noqa: PLC0415
+
+    def place(coords, onto, blocks):
+        """The coordinates with ``dim`` on a grid, and what rides it."""
+        if sum(stop - start for start, stop, _ in blocks) != len(onto):
+            riding = {x for x, y in coords.dim_map.items() if x != dim and dim in y}
+            # those that can't hold a missing label are dropped as it loads
+            kept = {x for x in riding if coords.coord_map[x].dtype.kind in "fcMm"}
+            coords = coords.drop_coords(*(riding - (kept & {*riders})))[0]
+        coords, placed = _fill_riders(coords, dim, len(onto), blocks, "Filling")
+        return coords._update_grid(dim, **{dim: onto}).update(**placed)
+
+    layout = _fill_layout(coords.coord_map[dim], **_widest_gap(merge))
+    if layout is not None:
+        coords = place(coords, *layout[:2])
+    coord: Any = coords.coord_map[dim]
+    if grid is None or coord == grid or not len(coord):
+        return coords
+    return place(coords, grid, _grid_blocks(coord, grid)[1])
+
+
 def fill_on_grid(patch, dim: str, grid, merge, dtype=None):
     """
     Fill a fill plan's assembled members, as `Patch.fill_gaps` does, onto the
@@ -792,18 +837,13 @@ def fill_on_grid(patch, dim: str, grid, merge, dtype=None):
     if dtype and patch.data.dtype != np.dtype(dtype):  # as its row states it
         with operation_context():
             patch = patch.new(data=cast_on_library(patch.data, np.dtype(dtype)))
-    # the size `Spool.fill_gaps` gave: samples and one, every gap, or a width
-    tol = merge["tolerance"]
-    samples = tol.count is not None and bool(np.isfinite(tol.count))
-    limit = int(tol.count) - 1 if samples else None if tol.count else tol
-    patch = patch.fill_gaps(**{dim: limit}, fill_value=fill_value, samples=samples)
+    how = _widest_gap(merge)
+    size = {dim: how["limit"], "samples": how["samples"]}
+    patch = patch.fill_gaps(**size, fill_value=fill_value)
     coord: Any = patch.get_coord(dim)  # numeric, as only those fill
     if grid is None or coord == grid:
         return patch
-    sign = -1 if to_float(grid.step) < 0 else 1  # one sample has a step too
-    first = round(grid._samples_in((coord[0] - grid[0]) * sign)) if len(grid) else 0
-    start, stop = max(-first, 0), min(len(coord), len(grid) - first)
-    blocks = ((start, stop, first + start),) if stop > start else ()
+    first, blocks = _grid_blocks(coord, grid)
     if not is_numpy(patch.data):
         # Placed on the grid by writing into a NumPy array.
         decide_fallback(

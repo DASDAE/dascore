@@ -156,7 +156,9 @@ from dascore.utils._explicit_ranges import (
     _select_manager,
     _source_manager,
     explicit_windows,
+    filled_rows,
     looks_explicit,
+    uncut_records,
 )
 from dascore.utils._shared_snap import grids_of, shared_ranges, shared_snap
 from dascore.utils._text_labels import as_labels, label_cuts, label_names
@@ -914,17 +916,25 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert not spool.unresolved_coords
         >>> assert spool.get_contents()["lat_min"].iloc[0] == lat[10]
         """
+        if missing := set(names) - self._catalog.coord_names():
+            msg = f"Coordinates {sorted(missing)} are not in this spool."
+            raise CoordError(msg)
+        return self._stating(names)
+
+    def _stating(self, names, filled=False) -> Self:
+        """
+        The view `load_coords` returns; with ``filled``, those of a fill too.
+
+        Riders of an output holding filled samples stay unknown without it.
+        """
         from dascore.io._index.catalog import (  # noqa: PLC0415
             _residual_cuts_unmarked_rows,
         )
 
-        if missing := set(names) - self._catalog.coord_names():
-            msg = f"Coordinates {sorted(missing)} are not in this spool."
-            raise CoordError(msg)
         if held := self._selections_beside(names or self.unresolved_coords):
             # what they cut can wait until the labels are stated
             first, later = held
-            out = first.load_coords(*names)._catalog
+            out = first._stating(names, filled)._catalog
             return self._new_from_catalog(out._view(out._queries, later))
         df = self._df.reset_index(drop=True)
         files, read, named = {}, {}, set()
@@ -963,7 +973,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             for index in np.flatnonzero(rows):
                 if name in (held := read.setdefault(int(index), {})):
                     continue
-                coords = self._read_coords(df.iloc[index], name, None, files)
+                args = (df.iloc[index], name, None, files)
+                coords = self._read_coords(*args, filled=filled)
                 if coords is None or name not in coords.coord_map:
                     cuts.pop(name, None)
                     continue
@@ -1549,7 +1560,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         if not (names and (catalog.residuals or plans)):
             return self
         unknown = names & set(self.unresolved_coords)
-        return self.load_coords(*unknown) if unknown else self
+        return self._stating(sorted(unknown), filled=True) if unknown else self
 
     def _select_counted(
         self,
@@ -2988,7 +2999,12 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         key = "_index_row" if "_index_row" in df.columns else "_patch_row"
         indexed = catalog.backend.coord_runs(dim, df[key].dropna().unique())
         planned = cut_before_plans(catalog, dim)
-        unseen = unseen_cuts(df, dim, catalog.residuals, indexed, key, planned)
+        # a range of all the labels a filled output's riders hold still cuts it
+        marked = df.get("_modified", pd.Series(False, index=df.index)).fillna(False)
+        filled = self._df[filled_rows(catalog.resolver, self._df)]
+        marked = marked.astype(bool) | df[key].isin(filled["_patch_row"])
+        args = (dim, catalog.residuals, indexed, key, planned)
+        unseen = unseen_cuts(df.assign(_modified=marked), *args)
         if whole:  # an uncut patch states its ends already
             cut = df.get("_modified", pd.Series(False, index=df.index)).fillna(False)
             cut = set(df.loc[cut.astype(bool), key])
@@ -3040,7 +3056,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         coords = self._read_coords(row, name, key, files)
         return None if coords is None else coords.coord_map.get(name)
 
-    def _read_coords(self, row, name: str, key: str | None, files: dict):
+    def _read_coords(self, row, name: str, key: str | None, files: dict, filled=True):
         """
         The row's coordinates, read from its source and selected as it loads.
 
@@ -3048,7 +3064,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         them where one names another.
 
         ``key`` names the column holding the row's place in this spool's
-        relation, None where the row is one of its own.
+        relation, None where the row is one of its own. Unless ``filled``,
+        one that rides the samples a fill wrote is left out.
         """
         catalog = self._catalog
         residuals, source = catalog.residuals, row
@@ -3056,10 +3073,13 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             rows = catalog.to_df()
             (place,) = np.flatnonzero(rows["_patch_row"].to_numpy() == row[key])
             source = rows.iloc[place].to_dict()
+        (source,) = uncut_records(catalog, [source])
         # a selection on another coordinate needs that one to replay
         whole = any(set(x) - {name} for x, _, _ in residuals)
         projection = None if whole else name
-        coords = _source_manager(catalog.resolver, source, files, projection)
+        riders = {x for coords, _, _ in residuals for x in coords}
+        how = dict(projection=projection, riders=riders | ({name} if filled else set()))
+        coords = _source_manager(catalog.resolver, source, files, **how)
         if coords is None:
             return None
         return _select_manager(coords, residuals)
@@ -3588,7 +3608,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         merge = {x: plan.params[x] for x in names if x in plan.params}
         # windows over a fill's outputs load from its files, in one layer
         base, fill = self, self._catalog
-        if isinstance(fill, _PendingFill) and merge.get("fill_value") is not None:
+        if isinstance(fill, _PendingFill) and source_rows is fill.frames[0]:
             base = fill.spool
         catalog = derived_catalog(
             source_rows=source_rows,
@@ -3708,13 +3728,15 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             ways = ways.fillna(rows.get(f"_{dim}_direction", np.nan))
             turns = ways != (-1 if reverse else 1)
             for index in steps.index[moves]:
-                row = rows.iloc[index].to_dict()
+                (row,) = uncut_records(self._catalog, [rows.iloc[index].to_dict()])
                 # a selection on another coordinate needs that one to replay
                 whole = any(set(x) - {dim} for x, _, _ in residuals)
                 # what lies along the dimension alone turns round with it
                 on = [x for x, y in riders.items() if turns[index] and y[index] == dim]
                 whole |= bool(set(on) - {dim})
-                manager = _source_manager(resolver, row, files, None if whole else dim)
+                riding = {*on, *(x for y, _, _ in residuals for x in y)}
+                args = (resolver, row, files, None if whole else dim)
+                manager = _source_manager(*args, riders=riding)
                 manager = _select_manager(manager, residuals)
                 with suppress_warnings(UserWarning):  # warned as patches load
                     manager = manager.snap(dim, **kwargs)[0]
@@ -3749,6 +3771,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # only its source tells what a coordinate riding a dimension cuts
         every = {x for row in dims.unique() for x in row.split(",")}
         rides = any(set(x) - every for x, _, _ in residuals)
+        riding = {x for coords, _, _ in residuals for x in coords}
 
         def coord_of(index, dim):
             row = sources[rows["_patch_row"][index]]
@@ -3758,7 +3781,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
                 manager = _one_coordinate(dim, coord)
             else:
                 read = None if rides else dim
-                manager = _source_manager(catalog.resolver, row, files, read)
+                args = (catalog.resolver, row, files, read)
+                manager = _source_manager(*args, riders=riding)
             if manager is None or dim not in manager.coord_map:
                 raise CoordError(f"spool[{index}] has no known {dim!r} labels.")
             return _select_manager(manager, residuals).coord_map[dim]

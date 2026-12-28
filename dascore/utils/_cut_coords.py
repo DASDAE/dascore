@@ -30,7 +30,11 @@ from dascore.utils._chunk_plan import (
     _identified_coords,
     _names_dim,
 )
-from dascore.utils._explicit_ranges import _select_manager, _source_manager
+from dascore.utils._explicit_ranges import (
+    _select_manager,
+    _source_manager,
+    filled_rows,
+)
 from dascore.utils.patch_assembly import coord_at_stored_unit
 
 
@@ -79,6 +83,8 @@ def with_cut_coords(
     read = {} if read is None else read  # an empty one takes what is read
     files = {} if files is None else files
     cuts = _Cuts(working, dim, catalog, ids, read, files, reader)
+    # a range of all the labels a filled output's riders hold marks no row
+    cuts.cut = cuts.cut | filled_rows(catalog.resolver, base)
     axes = sorted(cuts.axes() - {dim})
     for axis in axes:
         cuts.restate(axis)
@@ -255,7 +261,8 @@ class _Cuts:
             coords = {x: _indexed_coord(stored, x, self.keys[x][row]) for x in names}
             coords = {x: y for x, y in coords.items() if y is not None}
         if not needed <= set(coords):
-            manager = _source_manager(resolver, stored, self.files, scan=scan)
+            args = (resolver, stored, self.files)
+            manager = _source_manager(*args, scan=scan, riders=needed)
             held = {} if manager is None else manager.coord_map
             coords = {x: held[x] for x in names if x in held}
         return coords if needed <= set(coords) else {}

@@ -7,8 +7,10 @@ every gap is a boundary chunk refuses to close, and nothing else is.
 
 from __future__ import annotations
 
+import pickle
 import warnings
 from itertools import pairwise
+from typing import ClassVar
 from unittest import mock
 
 import numpy as np
@@ -60,6 +62,15 @@ def distance_tiled_spool():
         distance_min=patch.get_coord("distance").max() + step * 20
     )
     return dc.spool([patch, shifted])
+
+
+def _stored(patches, path=None):
+    """A spool of the patches, in memory or each in a file below ``path``."""
+    if path is None:
+        return dc.spool(patches)
+    for num, patch in enumerate(patches):
+        patch.io.write(path / f"{num}.h5", "DASDAE")
+    return dc.spool(path).update(progress=None)
 
 
 class TestGetGaps:
@@ -1300,6 +1311,29 @@ class TestSpoolFillGaps:
         wanted = [numbers[:3], numbers[3:5], numbers[5:]]
         assert [x.data.tolist() for x in out] == wanted
 
+    @pytest.mark.parametrize("stored", [False, True])
+    @pytest.mark.parametrize(
+        "then",
+        [
+            lambda x: x,
+            lambda x: x.chunk(x=6),
+            lambda x: x.cut(x=[[3, 8], [11, 21]]),
+            lambda x: x.fill_gaps(x=2),
+        ],
+    )
+    def test_fill_a_filled_spool(self, stored, then, tmp_path):
+        """Longer gaps are filled after short ones, as in one go (#2057)."""
+        patches = [
+            dc.Patch(np.arange(*ends) * 1.0, {"x": np.arange(*ends)}, ("x",))
+            for ends in ((0, 5), (7, 12), (20, 25))
+        ]
+        spool = _stored(patches, tmp_path) if stored else dc.spool(patches)
+        once, twice = spool.fill_gaps(x=10), spool.fill_gaps(x=4).fill_gaps(x=10)
+        assert len(spool.fill_gaps(x=4)) == 2 and len(twice) == 1
+        for one, two in zip(then(once), then(twice), strict=True):
+            assert one.coords == two.coords
+            assert np.array_equal(one.data, two.data, equal_nan=True)
+
 
 class TestCellsOfOutputs:
     """The contents state the bounds of cells where the loaded patch has them."""
@@ -1412,6 +1446,93 @@ class TestSelectBesideFilled:
         assert got == want
         return got
 
+    @staticmethod
+    def _assert_found(spool, **select):
+        """The spool keeps the samples its loaded patches would."""
+        loaded = dc.spool(list(spool))
+        got, want = (
+            [y.data.tolist() for y in x.select(**select)] for x in (spool, loaded)
+        )
+        assert got == want
+        return got
+
+    @pytest.fixture(params=["memory", "directory"])
+    def windows(self, request, tmp_path):
+        """Windows of two samples over a filled gap; two are partly filled."""
+        flags = ([0, 1, 2], [1.0, 0, 1]), ([5, 6, 7], [1.0, 0, 1])
+        patches = [self._patch(*x).drop_coords("depth") for x in flags]
+        spool = _stored(patches, tmp_path if request.param == "directory" else None)
+        return spool.fill_gaps(time=None).chunk(time=2)
+
+    def test_partly_filled_windows(self, windows):
+        """A window holding filled samples is kept for the recorded ones."""
+        assert self._assert_found(windows, good=(1, 1)) == [[0], [2], [5], [7]]
+        assert self._assert_found(windows, good=(0, 0)) == [[1], [6]]
+
+    def test_plans_after_partly_filled_windows(self, windows):
+        """Plans go on from the samples such a selection leaves."""
+        view = windows.select(good=(1, 1))
+        assert [x.data.tolist() for x in view.chunk(time=None)] == [[0], [2], [5], [7]]
+        assert [x.data.tolist() for x in view.cut(time=[[0, 6]])] == [[0], [2], [5]]
+        # one flag states no step and two do, so by default they don't merge
+        (out,) = view.fill_gaps(time=None, conflict="keep_first")
+        wanted = [0, np.nan, 2, np.nan, np.nan, 5, np.nan, 7]
+        assert np.array_equal(out.data, wanted, equal_nan=True)
+
+    def test_plans_after_windows_planned_twice(self):
+        """A plan over a fill's outputs knows of the filled samples too."""
+        patches = [self._patch(x, [1.0, 0, 1]) for x in ([0, 1, 2], [5, 6, 7])]
+        spool = dc.spool([x.drop_coords("depth") for x in patches])
+        spool = spool.fill_gaps(time=None).chunk(time=4, max_shift=0.1)
+        out = spool.select(good=(0, 1)).chunk(time=None)
+        assert [x.data.tolist() for x in out] == [[0, 1, 2], [5, 6, 7]]
+
+    def test_falling_windows(self):
+        """Windows of falling times keep the samples on both sides of a gap."""
+        time = np.arange(12.0)[::-1]
+        patches = [
+            dc.Patch(time[x], {"time": time[x], "good": ("time", time[x])}, ("time",))
+            for x in (slice(5), slice(-5, None))
+        ]
+        view = dc.spool(patches).fill_gaps(time=None).chunk(time=4)
+        out = view.select(good=(0, 11)).select(time=[[0, 11]])
+        assert [x.data.tolist() for x in out] == [[11, 10, 9, 8], [7, 4], [3, 2, 1, 0]]
+
+    def test_step_between_nanoseconds(self):
+        """The last of a second's samples is found, though the step is rounded."""
+        size = 44_100
+        time = get_coord(start=T0, step=(1, size), shape=(size,)).values
+        num = np.arange(size) * 1.0
+        patches = [
+            dc.Patch(num[x], {"time": time[x], "good": ("time", num[x])}, ("time",))
+            for x in (slice(3), slice(-3, None))
+        ]
+        with suppress_warnings(UserWarning):  # labels move onto the rounded step
+            view = dc.spool(patches).fill_gaps(time=None).select(good=(size - 1,) * 2)
+            chunked = view.chunk(time=None)
+            (out,) = chunked
+        assert out.data.tolist() == [size - 1]
+        assert chunked.get_contents()["time_min"].iloc[0] == out.get_array("time")[0]
+
+    def test_other_coordinate_places_no_fill(self):
+        """A coordinate off the filled dimension is found however wide the gap."""
+        patches = [
+            dc.Patch(
+                np.zeros((3, 3)),
+                {
+                    "time": np.arange(3.0) + start,
+                    "distance": np.arange(3.0),
+                    "lat": ("distance", [5.0, 8.0, 6.0]),
+                    "flag": ("time", [1.0, 0.0, 1.0]),
+                },
+                ("time", "distance"),
+            )
+            for start in (0, 1e12)
+        ]
+        view = dc.spool(patches).fill_gaps(time=None).select(distance=(1, 2))
+        row = view.load_coords("lat").get_contents().iloc[0]
+        assert (row["lat_min"], row["lat_max"]) == (6, 8)
+
     @pytest.mark.parametrize("size", [1.5, None])
     @pytest.mark.parametrize(
         ("time", "kept"),
@@ -1477,9 +1598,8 @@ class TestSelectBesideFilled:
         windows = dc.spool(patches).fill_gaps(time=None).chunk(time=1)
         assert np.isnan(windows[1].data).all()
         assert np.isnan(windows.get_contents()["good_min"].iloc[1])
-        # what a window of fill holds is known only once it loads: it comes empty
-        found = [x.data.tolist() for x in windows.select(good=(1, 1))]
-        assert found == [[0], [], [2]]
+        # no flag is known where nothing was recorded, so the window is left out
+        assert self._assert_found(windows, good=(1, 1)) == [[0], [2]]
 
     def test_moved_sample(self):
         """A sample joined a little off the grid still counts."""
@@ -1509,6 +1629,141 @@ class TestSelectBesideFilled:
         assert len(windows) == 3
         found = windows.select(good=(1, 1))
         assert [x.data.tolist() for x in found] == [[0, 1, 2], [6, 7, 8]]
+
+
+class TestCountInFilled:
+    """What follows a selection that counts samples of a filled spool."""
+
+    size = 20
+    labels: ClassVar = {
+        "float": np.arange(size) * 1.0,
+        "falling": np.arange(size)[::-1] * 0.1,
+        "small": (100 - np.arange(size) * 0.03).astype("float32"),
+        "integer": np.arange(size) * 3,
+        "time": T0 + np.arange(size) * np.timedelta64(10, "ms"),
+        "falling_time": T0 - np.arange(size) * np.timedelta64(10, "ms"),
+    }
+
+    @pytest.fixture(params=list(labels))
+    def time(self, request):
+        """The labels of every position, recorded or filled."""
+        return self.labels[request.param]
+
+    @pytest.fixture(params=["memory", "directory"])
+    def filled(self, request, time, tmp_path):
+        """A spool holding each sample's position, with 8 to 12 filled by -1."""
+        parts = (slice(0, 8), slice(13, self.size))
+        data = np.arange(self.size) * 1.0
+        patches = [dc.Patch(data[x], {"x": time[x]}, ("x",)) for x in parts]
+        spool = _stored(patches, tmp_path if request.param == "directory" else None)
+        return spool.fill_gaps(x=None, fill_value=-1)
+
+    def _wanted(self, first, last):
+        """The samples from one position to another."""
+        out = np.arange(first, last + 1)
+        return np.where((out >= 8) & (out < 13), -1, out).tolist()
+
+    def _views(self, filled, time):
+        """The spool without two samples at either end, chosen in each way."""
+        offset = abs(time[2] - time[0])
+        offset = offset if isinstance(offset, np.timedelta64) else float(offset)
+        yield filled.select(x=(2, -2), samples=True)
+        yield filled.select(x=(2, None), samples=True).select(x=(0, -2), samples=True)
+        yield filled.select(x=(offset, -offset), relative=True)
+
+    def test_windows(self, filled, time):
+        """Windows cut the samples left, whether planned or loaded."""
+        ends = [np.sort(time[x])[None] for x in ([0, -1], [5, 15])]
+        for view in self._views(filled, time):
+            wanted = self._wanted(2, 17)
+            assert [x.data.tolist() for x in view] == [wanted]
+            for spool in (view, pickle.loads(pickle.dumps(view))):
+                for made in (spool.cut(x=ends[0]), spool.select(x=ends[0])):
+                    assert [x.data.tolist() for x in made] == [wanted]
+                for made in (spool.cut(x=ends[1]), spool.select(x=ends[1])):
+                    assert [x.data.tolist() for x in made] == [self._wanted(5, 15)]
+
+    def test_window_of_one_chunk(self, filled, time):
+        """A window reaches no sample beside the chunks picked, filled or not."""
+        plain = dc.spool(dc.Patch(np.arange(self.size) * 1.0, {"x": time}, ("x",)))
+        length = abs(time[5] - time[0])
+        ends = np.sort(time[[0, -1]])[None]
+        for spool in (plain, filled):
+            (view, patch) = (x := spool.chunk(x=length)[1:2]), x[0]
+            for made in (view.cut(x=ends), view.select(x=ends)):
+                assert [x.data.tolist() for x in made] == [patch.data.tolist()]
+
+    def test_snap_reverse(self, filled, time):
+        """A snapped view states the ends its patches load with."""
+        for view in self._views(filled, time):
+            out = view.snap_coords(reverse=True)
+            row, (patch,) = out.get_contents().iloc[0], out
+            coord = patch.get_coord("x")
+            assert (row["x_min"], row["x_max"]) == (coord.min(), coord.max())
+
+
+class TestCutsOfFilled:
+    """What a selection left of a filled spool, `cut` and windows leave as well."""
+
+    @staticmethod
+    def _filled(numbers, sign, path=None, flag=None):
+        """Patches of these numbers, filled with 99, a flag or the numbers beside."""
+        patches = []
+        for num in numbers:
+            num = np.asarray(num, dtype=float)
+            coords = {"x": sign * num, "good": ("x", num if flag is None else flag)}
+            patches.append(dc.Patch(num, coords, ("x",)))
+        return _stored(patches, path).fill_gaps(x=None, fill_value=99)
+
+    @staticmethod
+    def _numbers(spool):
+        return sorted(x.data.tolist() for x in spool)
+
+    @pytest.fixture(params=[None, "directory"])
+    def path(self, request, tmp_path):
+        """Where the patches are stored, None for memory."""
+        return request.param and tmp_path
+
+    @pytest.mark.parametrize("sign", [1, -1])
+    @pytest.mark.parametrize("verb", ["cut", "select"])
+    def test_chunk_of_its_own(self, path, sign, verb):
+        """A chunk by its own `max_shift` stays one of the chunks picked."""
+        view = self._filled([range(8)], sign, path).chunk(x=2, max_shift=0.1)[1:2]
+        wanted = self._numbers(view)
+        ends = sorted((0, 7 * sign))
+        assert self._numbers(getattr(view, verb)(x=[ends])) == wanted
+
+    @pytest.mark.parametrize("sign", [1, -1])
+    @pytest.mark.parametrize(
+        "then", [lambda x: x.snap_coords(reverse=True), lambda x: x.chunk(x=None)]
+    )
+    def test_counted_once_below_a_plan(self, path, sign, then):
+        """A plan of a counted selection isn't counted again by the next."""
+        filled = self._filled([range(3), range(5, 8)], sign, path)
+        view = filled.select(x=sorted((sign, 6 * sign)))
+        view = then(view.select(x=(1, -1), samples=True))
+        (patch,) = view.select(x=[sorted((0, 7 * sign))])
+        assert sorted(patch.data) == [2, 5, 99, 99]
+
+    @pytest.mark.parametrize("sign", [1, -1])
+    def test_flag_keeps_pieces_apart(self, path, sign):
+        """`cut` doesn't join what a flag separated."""
+        flag = [1.0, 1, 1, 0, 0, 1, 1, 1]
+        view = self._filled([range(8)], sign, path, flag).select(good=(1, 1))
+        out = self._numbers(view.cut(x=[sorted((0, 7 * sign))]))
+        assert out == [[0, 1, 2], [5, 6, 7]]
+
+    def test_counted_after_a_flag(self, path):
+        """Positions after a flag leave a window its sample, wherever it lies."""
+        windows = self._filled([range(3), range(5, 8)], 1, path).chunk(x=4)
+        view = windows.select(good=(0, 7)).select(x=(0, 1), samples=True)
+        for out in (view, view.select(x=[[0, 7]]), view.cut(x=[[0, 7]])):
+            assert self._numbers(out) == [[0], [5]]
+
+    def test_windows_beside_leave_out_the_fill(self, path):
+        """A window over every value of a coordinate matches no filled sample."""
+        filled = self._filled([range(3), range(5, 8)], 1, path)
+        assert self._numbers(filled.select(good=[[0, 7]])) == [[0, 1, 2, 5, 6, 7]]
 
 
 class TestConcatenateOrder:

@@ -177,11 +177,12 @@ def _row_coordinate(row, name):
     return source.select(pa._row_bounds(row, name))[0]
 
 
-def _source_manager(resolver, row, files=None, projection=None, scan=True):
+def _source_manager(resolver, row, files=None, projection=None, scan=True, riders=()):
     """
     Recover source metadata, projecting a regular grid when sufficient.
 
-    None where that takes a source ``files`` lacks and not ``scan``.
+    None where that takes a source ``files`` lacks and not ``scan``. An output
+    of a fill holding filled samples has only those of its ``riders``.
     """
     path = str(row.get("source_path") or "")
     live = resolver.live_entries().get(path)
@@ -193,7 +194,8 @@ def _source_manager(resolver, row, files=None, projection=None, scan=True):
             (item for prefix, item in plans.items() if path.startswith(prefix)), None
         )
         assert plan is not None, "plan source has no resolver"
-        return _planned_manager(plan, row, files, projection=projection, scan=scan)
+        how = dict(projection=projection, scan=scan, riders=riders)
+        return _planned_manager(plan, row, files, **how)
     else:
         if not path or path.startswith("memorypatch://"):
             return None
@@ -213,15 +215,82 @@ def _source_manager(resolver, row, files=None, projection=None, scan=True):
     return None if coords is None else _project_manager(coords, projection)
 
 
-def _uncut_row(row, dim):
+def _fill_dims(resolver) -> dict[str, str]:
+    """The dimension each fill's outputs are filled along, by their path's start."""
+    plans = getattr(resolver, "plan_entries", dict)()
+    fills = {}
+    for path, plan in plans.items():
+        if plan.merge_kwargs.get("fill_value") is not None:
+            fills[path] = plan.dim
+    return fills
+
+
+def filled_rows(resolver, rows: pd.DataFrame) -> np.ndarray:
+    """Whether each of ``rows`` loads an output of a fill, planned on or not."""
+    out = np.zeros(len(rows), dtype=bool)
+    plans = getattr(resolver, "plan_entries", dict)()
+    if "source_path" not in rows or not plans:
+        return out
+    paths, fills = rows["source_path"].astype(str), _fill_dims(resolver)
+    for prefix, plan in plans.items():
+        mine = np.array(paths.str.startswith(prefix), dtype=bool)
+        if prefix not in fills and mine.any():  # planned over a fill's outputs
+            members = plan.member_rows
+            held = members.loc[filled_rows(plan.loader, members), "output_id"]
+            mine &= paths.isin([f"{prefix}{x}" for x in held.unique()]).to_numpy()
+        out |= mine
+    return out
+
+
+def _filled_dim(resolver, row) -> str | None:
+    """The dimension a fill gave the output a row states, if one did."""
+    path = str(row.get("source_path") or "")
+    fills = _fill_dims(resolver) if "://" in path else {}
+    return next((y for x, y in fills.items() if path.startswith(x)), None)
+
+
+def filled_outputs(catalog, rows: pd.DataFrame, dim: str) -> set[int]:
+    """The patch rows of ``rows`` that are the catalog's, given by a fill of ``dim``."""
+    fills = tuple(x for x, y in _fill_dims(catalog.resolver).items() if y == dim)
+    if not fills:
+        return set()
+    paths = rows["source_path"].astype(str)
+    own = paths.str.startswith(fills) & paths.isin(catalog.to_df()["source_path"])
+    return set(rows.loc[own.astype(bool), "_patch_row"])
+
+
+def _uncut_row(row, dim, resolver=None):
     """
     A member's row stating its whole source along ``dim``.
 
-    One that doesn't hold that states no step, so that the source is read.
+    One that doesn't hold that states no step, so that the source is read. An
+    output of a fill is made of its members, whatever its row states.
     """
+    if _filled_dim(resolver, row) is not None:
+        return row | {"_cut": "count"}
     source = row.get(f"_{dim}_source_envelope")
     held = isinstance(source, dict) and f"{dim}_max" in source
     return row | (source if held else {f"{dim}_step": None})
+
+
+def uncut_records(catalog, records: list[dict]) -> list[dict]:
+    """
+    A view's rows, those of filled outputs saying how its selections cut them.
+
+    Such a row may state what is left, which a selection that counts from the
+    ends would cut again.
+    """
+    if not catalog.residuals or not _fill_dims(catalog.resolver):
+        return records
+    out = []
+    for row in records:
+        if (dim := _filled_dim(catalog.resolver, row)) is not None:
+            # a part cut by value loads from the plan's grid
+            values = [x for x, *how in catalog.residuals if not any(how)]
+            by_value = any(dim in x for x in values)
+            row = {**row, "_cut": "value" if by_value else "count"}
+        out.append(row)
+    return out
 
 
 def snap_names(given, dims) -> tuple | None:
@@ -230,7 +299,22 @@ def snap_names(given, dims) -> tuple | None:
     return names if names or not given else None  # no names mean every dimension
 
 
-def _planned_manager(plan, row, files=None, projection=None, scan=True):
+def fill_grid(plan, member, cut: bool):
+    """The grid loading places a fill's output on, None for its members' own."""
+    from dascore.utils._chunk_plan import (  # noqa: PLC0415
+        stated_units,
+        stretch_coordinate,
+    )
+
+    spec, units = member.get(f"_{plan.dim}_stretch"), member.get(f"_{plan.dim}_units")
+    if plan.merge_kwargs.get("fill_value") is None or not isinstance(spec, tuple):
+        return None
+    if spec[5:7] == (0, spec[3]) and not cut:  # a whole stretch
+        return None
+    return stretch_coordinate(spec, stated_units(units))
+
+
+def _planned_manager(plan, row, files=None, projection=None, scan=True, riders=()):
     """Recover a plan's coordinates with optional single-grid projection."""
     requested_projection = projection
     projected = projection == plan.dim and all(
@@ -238,18 +322,31 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
     )
     projection = projection if projected else None
     if projected and plan.merge_kwargs.get("fill_value") is not None:
-        filled = _row_coordinate(row, projection)
-        if filled is not None:
-            return _one_coordinate(projection, filled)
+        grid = None if row.get("_cut") else _row_coordinate(row, projection)
+        if grid is not None:
+            return _one_coordinate(projection, grid)
     key = str(row.get("source_patch_key") or "")
     assert key.isdigit(), "plan source key is not an output ordinal"
     members = plan.member_rows[plan.member_rows["output_id"] == int(key)]
+    # Patch utilities import spool/chunk planning; defer until plans are read.
+    from dascore.utils import patch_assembly as pa  # noqa: PLC0415
+
+    if plan.mode == "chunk" and len(members) > 1:  # in the order loading joins them
+        spec = members.iloc[0].get(f"_{plan.dim}_stretch")
+        down = pa._runs_down(members[f"{plan.dim}_step"].values, spec)
+        name = f"{plan.dim}_min"
+        members = members.sort_values(name, ascending=not down, kind="stable")
     rows, recovered = members.to_dict("records"), []
+    grid = fill_grid(plan, rows[0], row.get("_cut") == "value")
+    if projected and grid is not None:
+        return _one_coordinate(projection, grid)
+    # the selections made before the plan replay on what they name
+    needed = {*riders, *(x for coords, _, _ in plan.parent_residuals for x in coords)}
     # these count from a source's ends, so they can't cut it a second time
     local = any(s or r for _, s, r in plan.parent_residuals)
     for member in rows:
-        source = _uncut_row(member, plan.dim) if local else member
-        coords = _source_manager(plan.loader, source, files, projection, scan)
+        source = _uncut_row(member, plan.dim, plan.loader) if local else member
+        coords = _source_manager(plan.loader, source, files, projection, scan, needed)
         if coords is None:
             return None
         coords = _select_manager(coords, plan.parent_residuals)
@@ -271,9 +368,6 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
                 if str(native) != str(unit):
                     coords = coords.convert_units(**{dim: unit})
         recovered.append(coords)
-    # Patch utilities import spool/chunk planning; defer until plans are read.
-    from dascore.utils import patch_assembly as pa  # noqa: PLC0415
-
     if len(recovered) == 1:
         coords = recovered[0]
     else:
@@ -292,7 +386,8 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
             _, kwargs = _split_coord_merge_kwargs(plan.merge_kwargs)
             coords = _get_merged_coord(merge_dim, recovered, warn=False, **kwargs)
     dim = plan.merge_kwargs.get("shared", plan.dim)  # the one a shared snap moved
-    coords = pa.on_stretch_grid(coords, dim, rows[0])
+    if grid is None or len(grid) != 1:  # that one's sample may lie beside it
+        coords = pa.on_stretch_grid(coords, dim, rows[0])
     if (snap := plan.merge_kwargs.get("snap")) is not None:  # as the patch loads
         if (names := snap_names(snap[0], coords.dims)) is not None:
             with suppress_warnings(UserWarning):  # warned as it loads
@@ -301,23 +396,8 @@ def _planned_manager(plan, row, files=None, projection=None, scan=True):
         if isinstance(spec := rows[0].get(f"_{dim}_stretch"), tuple):
             grid = pa.stretch_coordinate(spec, coords.coord_map[dim].units)
             coords = coords._update_grid(dim, **{dim: grid})
-    if plan.merge_kwargs.get("fill_value") is None or plan.dim not in coords.dims:
-        return _project_manager(coords, requested_projection)
-    current, spec = coords.coord_map[plan.dim], rows[0].get(f"_{plan.dim}_stretch")
-    if isinstance(spec, tuple) and spec[6] == len(current):
-        # nothing filled, though the row may state the part a later plan cuts
-        return _project_manager(coords, requested_projection)
-    # A filled output takes its grid from the output, not its anchor.
-    filled = _row_coordinate(row, plan.dim)
-    if filled is None or filled == current:  # nothing filled, riders keep
-        return _project_manager(coords, requested_projection)
-    riding = [
-        name
-        for name, dims in coords.dim_map.items()
-        if name != plan.dim and plan.dim in dims
-    ]
-    coords, _ = coords.drop_coords(*riding)
-    coords = coords._update_grid(plan.dim, **{plan.dim: filled})
+    if plan.merge_kwargs.get("fill_value") is not None and plan.dim in coords.dims:
+        coords = pa.filled_coords(coords, plan.dim, grid, plan.merge_kwargs, riders)
     return _project_manager(coords, requested_projection)
 
 
@@ -352,11 +432,12 @@ def known_coordinates(catalog, rows, name: str) -> dict:
         ranged = _value_residuals_on([({name: coords.get(name)}, *how)], name)
         selectors |= {x for x in coords if x != name or not ranged}
     dims_map = catalog.backend.coord_dims_map() if selectors else {}
-    for row in rows.to_dict("records"):
+    for row in uncut_records(catalog, rows.to_dict("records")):
         target = _row_dims(row, name, dims_map)
         shared = any(target & _row_dims(row, x, dims_map) for x in selectors)
         projection = None if shared else name
-        coords = _source_manager(catalog.resolver, row, files, projection=projection)
+        how = dict(projection=projection, riders={name, *selectors})
+        coords = _source_manager(catalog.resolver, row, files, **how)
         if coords is None:
             if shared:
                 # A regular index cannot prove a shared-dimension residual

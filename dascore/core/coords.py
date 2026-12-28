@@ -2299,7 +2299,7 @@ def _label_ends(values) -> np.ndarray | None:
     """The least and greatest labels, missing objects skipped; None for none."""
     if values.dtype == object:  # nanmin skips no None, nor NaN by text
         values = values[~pd.isna(values)]
-    if not values.size:
+    if not values.size or (pd.isna(values.flat[0]) and pd.isna(values).all()):
         return None
     return np.asarray([np.nanmin(values), np.nanmax(values)], dtype=values.dtype)
 
