@@ -1250,6 +1250,7 @@ def _drop_emptied(df: pd.DataFrame, names, read) -> pd.DataFrame:
 
 def _holds_no_sample(rows: pd.DataFrame, name: str) -> np.ndarray:
     """Whether no label of each row's lattice lies inside its envelope."""
+    rows = _integer_ticks(rows, name)
     lattice = _sample_lattices(rows, name)
     base, stride, den, phase, *_ = lattice
     lows, highs = (rows[f"{name}_{x}"].to_numpy() for x in ("min", "max"))

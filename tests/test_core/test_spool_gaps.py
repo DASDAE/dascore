@@ -1289,6 +1289,17 @@ class TestSpoolFillGaps:
         (filled,) = windows.fill_gaps(x=None)
         assert filled.data.tolist() == numbers.tolist()
 
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_one_whole_number(self, reverse):
+        """One sample selected along whole numbers is kept by a fill (#2045)."""
+        numbers = np.arange(13)[:: -1 if reverse else 1]
+        labels = numbers * 10**9 // 44_100
+        spool = dc.spool(dc.Patch(numbers * 1.0, {"x": labels}, ("x",)))
+        for label, number in zip(labels, numbers, strict=True):
+            one = spool.select(x=(label, label))
+            for out in (one.fill_gaps(x=None), one.chunk(x=None)):
+                assert [x.data.tolist() for x in out] == [[number]]
+
     @pytest.mark.parametrize("window", [(3, 3), (1, 4), (2, None)])
     def test_range_of_a_fill_with_no_step(self, window):
         """Labels no exact step fits are selected from a fill as without one (#2047)."""
