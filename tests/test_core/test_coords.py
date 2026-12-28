@@ -742,19 +742,19 @@ class TestCoordDataId:
         assert first.data_id != get_coord(start=1.0, stop=11.0, step=1.0).data_id
         assert first.data_id != get_coord(start=0.0, stop=10.0, step=0.5).data_id
 
-    @pytest.mark.parametrize("dtype", ["float64", "float32"])
     @pytest.mark.parametrize("window", [slice(None), slice(3, 900, 7)])
-    def test_an_id_names_one_set_of_labels(self, dtype, window):
+    def test_an_id_names_one_set_of_labels(self, window):
         """Equal terms of other dtypes share an id only where the labels agree."""
         kinds = (float, np.float64, np.float32)
         held, shared = {}, 0
         for start, step in itertools.product((0, 0.3, 1e6), (0.1, 0.25, -1 / 3)):
             start, step = float(np.float32(start)), float(np.float32(step))
             for first, second in itertools.product(kinds, kinds):
-                run = Grid(first(start), second(step), 0, 1_000)
-                coord = NumericCoord(runs=(run,), dtype=np.dtype(dtype))[window]
+                coord = get_coord(start=first(start), step=second(step), shape=1_000)
+                coord = coord[window]
                 known = held.setdefault(coord.data_id, coord.values)
                 shared += known is not coord.values
+                assert known.dtype == coord.dtype
                 assert np.array_equal(known, coord.values)
         assert shared  # a spelling that moves no label is still no identity
 
@@ -770,10 +770,8 @@ class TestCoordDataId:
         assert first.data_id != second.data_id
 
     def test_an_id_of_many_labels_is_cheap(self):
-        """The labels an id compares aren't all held at once."""
-        # neighboring labels round to one float32, so their last one says little
-        grid = Grid(np.float64(2**24), np.float64(0.25), 0, 4_000_000)
-        coord = NumericCoord(runs=(grid,), dtype=np.dtype("float32"))
+        """An id doesn't hold all the labels it tells apart."""
+        coord = get_coord(start=np.float64(0), step=np.float32(0.1), shape=10_000_000)
         tracemalloc.start()
         try:
             assert coord.data_id
@@ -782,25 +780,34 @@ class TestCoordDataId:
             tracemalloc.stop()
 
     def test_an_id_of_rare_terms(self):
-        """Undefined bytes, arrays around terms and print options aren't in the id."""
+        """
+        Undefined bytes, arrays around terms and print options aren't in the id.
 
-        def data_id(origin, step, dtype="float64"):
-            grid = Grid(origin, step, 0, 1_000)
+        Of an internal, since `get_coord` gives such terms labels of their dtype.
+        """
+
+        def data_id(origin, step, dtype="float64", count=1_000):
+            grid = Grid(origin, step, 0, count)
             return NumericCoord(runs=(grid,), dtype=np.dtype(dtype)).data_id
 
         assert len({data_id(np.longdouble(1), 0.3) for _ in range(100)}) == 1
-        ids = {
-            data_id(np.float32(0), x(0.1), "float32") for x in (np.array, np.float64)
-        }
+        single = np.float32(0)
+        ids = {data_id(single, x(0.1), "float32") for x in (np.array, np.float64)}
         assert len(ids) == 1
-        mixed = np.float64(0), np.float32(0.1)
-        expected = data_id(*mixed)
-        with np.printoptions(legacy="1.13"):
-            assert data_id(*mixed) == expected
+        # wider terms that place the same labels, in more than one block
+        wide = data_id(np.float64(0), np.float64(0.25), "float32", 300_000)
+        assert wide == data_id(single, np.float32(0.25), "float32", 300_000)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert data_id(np.inf, 1.0, "float32") != data_id(1.0, 1.0, "float32")
             assert data_id(0, 2**62, "float32") != data_id(0, 2**61, "float32")
+
+    def test_print_options_are_not_in_the_id(self):
+        """Another print option of NumPy gives no other id."""
+        kwargs = {"start": np.float64(0), "step": np.float32(0.1), "shape": 1_000}
+        expected = get_coord(**kwargs).data_id
+        with np.printoptions(legacy="1.13"):
+            assert get_coord(**kwargs).data_id == expected
 
     @pytest.mark.parametrize(
         ("start", "step", "expected"),

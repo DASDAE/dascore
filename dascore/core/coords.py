@@ -4736,8 +4736,8 @@ def _rounding_identity(grid: Grid, dtype) -> tuple:
     own = [x[()] if x.dtype == dtype else x.item() for x in own]
     # terms too large for the labels' dtype have no usual labels to compare
     with np.errstate(all="ignore"), suppress(OverflowError):
-        last, wide = _linspace_end(*terms, num)
-        usual, usual_wide = _linspace_end(*own, num)
+        last, wide = _linspace_end(terms[0], terms[1], num)
+        usual, usual_wide = _linspace_end(own[0], own[1], num)
         same = last == usual or (last != last and usual != usual)  # both NaN
         if same and wide == usual_wide:
             return ()
