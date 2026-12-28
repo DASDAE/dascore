@@ -747,7 +747,7 @@ class TestCoordDataId:
         """Equal terms of other dtypes share an id only where the labels agree."""
         kinds = (float, np.float64, np.float32)
         held, shared = {}, 0
-        for start, step in itertools.product((0, 0.3, 1e6), (0.1, 0.25, -1 / 3)):
+        for start, step in itertools.product((0, 0.3, 1e6, 1e9), (0.1, 0.25, -1 / 3)):
             start, step = float(np.float32(start)), float(np.float32(step))
             for first, second in itertools.product(kinds, kinds):
                 coord = get_coord(start=first(start), step=second(step), shape=1_000)
@@ -794,13 +794,29 @@ class TestCoordDataId:
         single = np.float32(0)
         ids = {data_id(single, x(0.1), "float32") for x in (np.array, np.float64)}
         assert len(ids) == 1
-        # wider terms that place the same labels, in more than one block
-        wide = data_id(np.float64(0), np.float64(0.25), "float32", 300_000)
-        assert wide == data_id(single, np.float32(0.25), "float32", 300_000)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert data_id(np.inf, 1.0, "float32") != data_id(1.0, 1.0, "float32")
             assert data_id(0, 2**62, "float32") != data_id(0, 2**61, "float32")
+
+    def test_many_equal_labels_are_compared_in_blocks(self):
+        """
+        Wider terms that place the same labels give the same id, and cheaply.
+
+        Of an internal, since `get_coord` gives such terms wider labels.
+        """
+        wide, own = (
+            NumericCoord(
+                runs=(Grid(x(0), x(0.25), 0, 4_000_000),), dtype=np.dtype("f4")
+            )
+            for x in (np.float64, np.float32)
+        )
+        tracemalloc.start()
+        try:
+            assert wide.data_id == own.data_id
+            assert tracemalloc.get_traced_memory()[1] < 20_000_000
+        finally:
+            tracemalloc.stop()
 
     def test_print_options_are_not_in_the_id(self):
         """Another print option of NumPy gives no other id."""
