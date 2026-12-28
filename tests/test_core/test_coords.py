@@ -1260,6 +1260,16 @@ class TestSelect:
             assert len(coord.select(bounds, relative=True)[0]) == 0
         assert len(coord.select((None, None))[0]) == 1
 
+    def test_uint64_past_int64(self):
+        """Labels starting past int64 are kept as stored, with no step."""
+        for first, even in ((2**63 - 3, True), (2**63, False), (2**64 - 3, False)):
+            values = np.array([first, first + 1, first + 2], dtype="uint64")
+            coord = get_coord(data=values)
+            assert coord.evenly_sampled == even
+            assert np.array_equal(coord.values, values)
+            out = coord.select((np.uint64(first + 1), None))[0]
+            assert np.array_equal(out.values, values[1:])
+
 
 class TestSelectLongFloatGrid:
     """Label lookups on float grids where index arithmetic drifts."""

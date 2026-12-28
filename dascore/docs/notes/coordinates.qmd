@@ -22,7 +22,7 @@ The sampling rules apply to one-dimensional, monotonic, numeric or time-like (da
 
 ## Terms
 
-- **Step**: the spacing the labels follow. Integer and datetime steps are exact fractions of a tick, so rates like 1024 Hz are exact (labels are grid values rounded down to whole ticks). Float grids reproduce `linspace` bit for bit.
+- **Step**: the spacing the labels follow. Integer and datetime steps are exact fractions of a tick, so rates like 1024 Hz are exact (labels are grid values rounded down to whole ticks). Float grids reproduce `linspace` bit for bit. A grid's first label must fit in int64, so `uint64` labels starting past it are kept as stored, with no step.
 - **Grid**: a start, a step and a count; evenly sampled labels held as numbers.
 - **Labels**: a stored array of values, with no step.
 - **Segment**: one grid or one list of labels; a coordinate is one segment, or several in order.
