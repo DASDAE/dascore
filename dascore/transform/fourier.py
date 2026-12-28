@@ -1104,13 +1104,12 @@ class Istft(PatchProcessor):
             unit = invert_quantity(coord_map[f"_tile_source_{dim}"][1].units)
             if unit is not None:  # they may be in kHz by now
                 freqs = freqs.convert_units(unit)
-            bins = nft.fftshift(nft.fftfreq(nfft))
+            # as stft makes them, to the last bit
+            bins = nft.fftshift(nft.fftfreq(nfft, d=step)) * step
             if dim == real:  # the highest may be missing: they count as zero
-                bins = nft.rfftfreq(nfft)[: len(freqs)]
-            # half a bin off is another frequency
-            found = len(freqs) and len(bins) == len(freqs)
-            off = np.abs(bins - freqs.values * step) if found else 1
-            if not np.all(off * nfft < 0.5):  # a NaN fits none
+                bins = nft.rfftfreq(nfft, d=step)[: len(freqs)] * step
+            found = len(freqs) and freqs.evenly_sampled and len(bins) == len(freqs)
+            if not found or not np.allclose(bins, freqs.values * step):
                 msg = (
                     f"istft needs all of stft's frequencies, but ft_{dim} lacks some, "
                     "or states another unit than its labels are in."
