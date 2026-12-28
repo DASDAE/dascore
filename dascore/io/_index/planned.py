@@ -80,6 +80,7 @@ from dascore.utils._chunk_plan import (
     _Windows,
     grid_between,
     grid_fits,
+    only_labels,
     patch_local_adjusted_envelopes,
     stretch_coordinate,
     unknown_riders,
@@ -1706,6 +1707,7 @@ def derived_catalog(
     stamped: tuple[str, ...] | Mapping[str, str] = (),
     lossy: bool = False,
     snapped: Mapping[int, Mapping[str, Any]] | None = None,
+    restated: tuple[str, ...] | None = None,
 ) -> PatchCatalog:
     """
     Materialize a plan into a fresh in-memory catalog.
@@ -1716,6 +1718,8 @@ def derived_catalog(
     file root, nested plans) and the residual selections its view
     carried, which member loading re-applies; ``stamped`` may map to dtypes.
     ``snapped`` maps outputs to the coordinates a snap gives them at load.
+    ``restated`` names the dimensions the rows identify as selections leave
+    them, None where `with_cut_coords` restated all.
     """
     token = secrets.token_hex(8)
     name = plan.dim
@@ -1826,9 +1830,15 @@ def derived_catalog(
     # coordinates on the trimmed dims would describe the untrimmed values
     trimmed_dims = _trimmed_dims(residuals, coord_dims_map, sources)
     outputs = plan.outputs
-    stale_keys = stale_def_keys(residuals, coord_dims_map, outputs.columns)
-    if stale_keys:
-        outputs = outputs.drop(columns=stale_keys)
+    if stale_keys := stale_def_keys(residuals, coord_dims_map, outputs.columns):
+        cut = {name, *plan.trim_dims}
+        # the ends of labels don't tell them apart, so what does is kept
+        held = {
+            x: outputs[x].where(only_labels(outputs, x[1:-8]) | (restated is not None))
+            for x in stale_keys
+            if x[1:-8] not in cut and (restated is None or x[1:-8] in restated)
+        }
+        outputs = outputs.drop(columns=stale_keys).assign(**held)
     fills = merge_kwargs.get("fill_value") is not None
     aux_info = _aux_coord_info(
         sources,
@@ -1926,7 +1936,9 @@ def _with_parent_runs(
                 if concat and coord.coord_name == name:
                     group = rows.get_group(int(patch.source_patch_key))
                     coord = _segment_runs(coord, group, runs, index_rows, name)
-                if parent is None or planned or several:
+                # without ends a record states no values, whose kind it doesn't know
+                unstated = coord.min_float is None and coord.min_int is None
+                if parent is None or planned or several or unstated:
                     coords.append(coord)
                     continue
                 same = (parent.value_kind, parent.is_relative, parent.units)

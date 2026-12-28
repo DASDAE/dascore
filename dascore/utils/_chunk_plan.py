@@ -2653,6 +2653,26 @@ def _state_unknown_riders(
     return df.assign(**filled), marked
 
 
+def _with_single_steps(df: pd.DataFrame, codes: np.ndarray, name: str) -> pd.DataFrame:
+    """
+    Drop the step of single values beside the dimensions which differ in it alone.
+
+    A step says nothing of one value, which has one only if cut from several.
+    Coordinates riding ``name`` are compared by `_mark_riders`.
+    """
+    for coord in _identified_coords(df) - {name}:
+        low, high, step = (f"{coord}_{x}" for x in ("min", "max", "step"))
+        dims = df.get(f"_{coord}_dims")
+        if dims is None or not {low, high, step} <= set(df) or df[step].isna().all():
+            continue
+        single = (df[low] == df[high]) & ~_structural(df, coord)
+        single &= ~_names_dim(dims, name)
+        if df.loc[single, step].nunique(dropna=False) > 1:
+            several = df[step].groupby(codes).transform("nunique", dropna=False) > 1
+            df = df.assign(**{step: df[step].mask(single & several)})
+    return df
+
+
 def _member_codes(values: pd.Series, rows: int, members: np.ndarray) -> np.ndarray:
     """
     Code each member by its value, alike where the values are; -1 where missing.
@@ -2703,6 +2723,7 @@ def _carried_columns(
         every = np.arange(len(sorted_df))
         outputs = np.arange(len(seg_starts)), seg_starts, every, codes
     parts, heads, member_rows, owner = outputs
+    sorted_df = _with_single_steps(sorted_df, codes, name)
     sorted_df, riders = _mark_riders(sorted_df, name)
     sorted_df, unknown = _state_unknown_riders(sorted_df, codes)
     n_parts = len(seg_starts)
@@ -4171,6 +4192,13 @@ def _structural(df: pd.DataFrame, coord: str) -> np.ndarray:
     if "dims" not in df.columns:
         return np.zeros(len(df), dtype=bool)
     return _names_dim(df["dims"], coord)
+
+
+def only_labels(rows: pd.DataFrame, name: str) -> np.ndarray:
+    """Whether each row's coordinate is of text, or of several labels and no step."""
+    low, high, step = (rows[f"{name}_{x}"] for x in ("min", "max", "step"))
+    text = low.map(lambda x: isinstance(x, str)).astype(bool)
+    return (text | (low.notna() & step.isna() & (low != high))).to_numpy()
 
 
 def _member_key_digests(sorted_df: pd.DataFrame, codes: np.ndarray, name: str):

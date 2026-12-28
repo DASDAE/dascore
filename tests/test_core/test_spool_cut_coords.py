@@ -16,6 +16,7 @@ import pytest
 import dascore as dc
 from dascore.exceptions import CoordMergeError
 from dascore.units import get_quantity
+from dascore.utils._cut_coords import _Cuts
 from dascore.warnings import DASCoreWarning
 
 # planning over uneven labels in files reads them, and says so
@@ -603,6 +604,12 @@ class TestEqualSources:
         view = store(*patches).select(depth=(1, 3), samples=True)
         with pytest.raises(CoordMergeError, match="depth"):
             list(getattr(view, verb)(time=None))
+
+    def test_unknown_sources(self):
+        """Of cuts whose sources state no identity, one unknown leaves all so."""
+        cuts = [{"distance": 1}, {}, {"distance": 2}]
+        _Cuts._share(cuts, [None, None, "cut:a"], "distance")
+        assert cuts == [{}, {}, {"distance": 2}]
 
 
 class TestKindsOfTime:
