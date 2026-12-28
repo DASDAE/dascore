@@ -35,6 +35,7 @@ import pandas as pd
 import dascore as dc
 from dascore.constants import CONFLICT, attr_conflict_description
 from dascore.core.coords import (
+    _EXACT_GRID_FIELDS,
     _GRID_RTOL,
     _GRID_ULPS,
     _MIN_FRACTION_TICKS,
@@ -4466,11 +4467,12 @@ def _with_inferred_steps(outputs, name, ids, labels, lows, highs):
     for num, (out, spec) in enumerate(specs):
         if spec == "labels" and all(x is not None for x in held[out]):
             # as the index states the step of the patch that loads
-            coord: Any = get_coord(data=np.concatenate(held[out]))
-            steps[num] = coord.to_summary().step
+            loads = get_coord(data=np.concatenate(held[out])).to_summary()
+            steps[num] = loads.step
             # a rounded step alone would place the samples off their labels
-            if coord.evenly_sampled and lows.dtype.kind in "mM":
-                exact[num] = _grid_terms(coord.runs[0])
+            if loads.step_numerator is not None:
+                terms = (getattr(loads, x) for x in _EXACT_GRID_FIELDS)
+                exact[num] = (*terms, loads.len)
     steps = pd.Series(steps, index=outputs.index)
     if lows.dtype.kind in "mM":
         steps = pd.to_timedelta(steps)
