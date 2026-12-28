@@ -807,6 +807,39 @@ class TestCombinedSpectra:
         assert not [x for x in back.attrs.model_dump() if "dft" in x]
 
 
+class TestJoinedSpectra:
+    """A join keeps how dft made its spectra, where all agree."""
+
+    @pytest.mark.parametrize("method", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("dim", ["ft_time", "distance"])
+    @pytest.mark.parametrize(
+        ("output", "error", "match"),
+        [
+            ("FFT", ParameterError, "transformed were complex"),
+            ("PSD", ValueError, "Only dft"),
+        ],
+    )
+    def test_no_wrong_inverse(self, random_patch, method, dim, output, error, match):
+        """Half a complex spectrum, or a density, is refused after a join too."""
+        patch = random_patch.select(distance=(0, 4), time=(0, 20), samples=True)
+        spectrum = patch.new(data=patch.data * (1 + 1j)).dft("time", output=output)
+        half = spectrum.select(ft_time=(0, None))
+        parts = [half.select(**{dim: x}, samples=True) for x in ((0, 2), (2, None))]
+        # What the samples were called before plays no part in it.
+        parts[1] = parts[1].update_attrs(_pre_dft_data_type="velocity")
+        joined = getattr(dc.spool(parts), method)(**{dim: None})[0]
+        assert joined.shape == half.shape
+        with pytest.raises(error, match=match):
+            joined.idft()
+
+    def test_whole_spectrum_inverts(self, random_patch):
+        """The parts of a whole spectrum still give the samples back."""
+        spectrum = random_patch.dft("time", pad=False)
+        parts = [spectrum.select(ft_time=x) for x in ((None, -0.1), (0, None))]
+        out = dc.spool(parts).concatenate(ft_time=None)[0].idft()
+        assert np.allclose(out.data, random_patch.data)
+
+
 class TestSTFT:
     """Tests for the short-time Fourier transform."""
 
@@ -1537,8 +1570,8 @@ class TestStftIdentity:
         """The default and an explicit half overlap keep their own ids."""
         default = chirp.stft(time=10 * second).attrs.data_id
         explicit = chirp.stft(time=10 * second, overlap=50 * percent).attrs.data_id
-        assert default == "2c16c121de396df40420edeb0ddf9b34"
-        assert explicit == "b45e971550ead0f4d9cea32fe3fd64cf"
+        assert default == "b0be90b79592c81ab7b44e2942e91966"
+        assert explicit == "4191743427d6a11b95a16e943cb9baaf"
 
     @pytest.mark.concurrency
     def test_process_pool_stamps_the_serial_id(self, chirp):
@@ -1549,3 +1582,109 @@ class TestStftIdentity:
         with ProcessPoolExecutor(1) as client:
             pooled = spool.map(processor, client=client)[0].attrs.data_id
         assert pooled == serial == chirp.stft(time=1 * second).attrs.data_id
+
+
+class TestExactStep:
+    """Spectra are scaled by the exact sampling interval (#1845)."""
+
+    @pytest.fixture(params=[1024, 44_100, 48_000])
+    def patch(self, request):
+        """Samples at a rate whose step is no whole number of nanoseconds."""
+        start = np.datetime64("2026-01-01", "ns")
+        time = dc.get_coord(start=start, step=(1, request.param), shape=(499,))
+        data = np.random.default_rng(1).normal(size=499) + 1
+        return dc.Patch(data, {"time": time}, ("time",)).set_units(time="s")
+
+    @staticmethod
+    def _saved(patch, transform):
+        """The transform as 1.0.0b1 made it, which took the rounded step."""
+        time = patch.get_coord("time")
+        rounded = dc.get_coord(start=time.min(), step=time.step, shape=time.shape)
+        old = transform(patch.update_coords(time=rounded))
+        freqs = old.get_coord("ft_time")
+        return transform(patch).new(data=old.data).update_coords(ft_time=freqs)
+
+    def test_scale_and_labels(self, patch):
+        """The zero frequency is the integral, and the labels follow the rate."""
+        rate = 1 / float(patch.get_coord("time").step_exact)
+        spectrum = patch.dft("time", real=True, pad=False)
+        assert np.isclose(spectrum.data[0] * rate, patch.data.sum(), rtol=1e-12)
+        freqs = np.arange(250) * rate / 499
+        assert np.allclose(spectrum.get_array("ft_time"), freqs, rtol=1e-12)
+        windows = patch.stft(time=100, taper_window="boxcar", samples=True)
+        assert np.isclose(windows.get_array("ft_time")[-1], rate / 2, rtol=1e-12)
+        total = patch.data[:100].sum()
+        zero = windows.data[0, windows.get_array("time") == patch.get_array("time")[50]]
+        assert np.isclose(zero.item() * rate, total, rtol=1e-12)
+
+    @pytest.mark.parametrize("saved", [False, True])
+    @pytest.mark.parametrize("units", ["Hz", "kHz"])
+    @pytest.mark.parametrize("kwargs", [{}, {"real": True}, {"pad": False}])
+    def test_idft(self, patch, saved, units, kwargs):
+        """New spectra invert, and ones saved with the rounded step."""
+
+        def transform(patch):
+            return patch.dft("time", **kwargs)
+
+        spectrum = self._saved(patch, transform) if saved else transform(patch)
+        out = spectrum.convert_units(ft_time=units).idft()
+        assert np.allclose(out.data, patch.data, rtol=0, atol=1e-10)
+
+    @pytest.mark.parametrize("saved", [False, True])
+    def test_istft(self, patch, saved):
+        """So do the windows of stft."""
+
+        def transform(patch):
+            return patch.stft(time=100, overlap=50, nfft=128, samples=True)
+
+        windows = self._saved(patch, transform) if saved else transform(patch)
+        assert np.allclose(windows.istft().data, patch.data, rtol=0, atol=1e-10)
+
+    @pytest.mark.parametrize("saved", [False, True])
+    @pytest.mark.parametrize("lone", [slice(0, 1), slice(None, None, 8)])
+    def test_istft_of_one_frequency(self, patch, saved, lone):
+        """A single frequency tells its step, also where a stride left it."""
+        ones = patch.new(data=np.ones(patch.shape))
+
+        def transform(patch):
+            window = dict(time=8, overlap=0, taper_window="boxcar")
+            return patch.stft(samples=True, **window)
+
+        windows = self._saved(ones, transform) if saved else transform(ones)
+        out = windows.select(ft_time=lone, samples=True).istft()
+        assert np.allclose(out.data[:400], 1, rtol=1e-12)
+
+    def test_saved_single_sample(self, patch):
+        """The one frequency of one sample tells its step too."""
+        one = patch.select(time=(0, 1), samples=True)
+        saved = self._saved(one, lambda x: x.dft("time", real=True, pad=False))
+        assert np.allclose(saved.idft().data, one.data, rtol=1e-10)
+
+    @pytest.mark.parametrize("stride", [1, 3, 100_001])
+    @pytest.mark.parametrize("step", [(8, 5), (1, 48_000)])
+    def test_saved_and_strided(self, step, stride):
+        """A stride which leaves one frequency doesn't hide its step."""
+        start = 0 if step == (8, 5) else np.datetime64("2026-01-01", "ns")
+        time = dc.get_coord(start=start, step=step, shape=(4,))
+        patch = dc.Patch(np.ones(4), {"time": time}, ("time",))
+
+        def transform(patch):
+            return patch.dft("time", real=True, pad=False)
+
+        for spectrum in (transform(patch), self._saved(patch, transform)):
+            some = spectrum.select(ft_time=slice(None, None, stride), samples=True)
+            assert np.allclose(some.idft().data, 1, rtol=1e-12)
+
+    def test_istft_missing_frequencies(self, patch):
+        """Frequencies picked unevenly, or none, are refused with the reason."""
+        windows = patch.stft(time=8, samples=True)
+        for kept in (np.array([0, 2, 3]), (0, 0)):
+            some = windows.select(ft_time=kept, samples=True)
+            with pytest.raises(CoordError, match="lacks some"):
+                some.istft()
+
+    def test_correlate_shift(self, patch):
+        """Undoing the weight of a product leaves the sum of squares."""
+        spectrum = patch.dft("time", pad=False)
+        out = (spectrum * spectrum.conj()).idft().correlate_shift("time")
+        assert np.isclose(out.data.max(), (patch.data**2).sum(), rtol=1e-12)

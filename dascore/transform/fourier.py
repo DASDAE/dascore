@@ -38,6 +38,7 @@ from dascore.utils.array_api import (
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import iterate
 from dascore.utils.patch import (
+    _exact_step,
     _get_data_units_from_dims,
     _get_dx_or_spacing_and_axes,
 )
@@ -381,6 +382,11 @@ class Dft(PatchProcessor):
     evenly sampled with a step of ``1 / (n * step)``, where ``n`` is the
     transformed (padded) length and ``step`` the dimension's step.
 
+    The step is the exact one, 1/48000 s at 48 kHz. Up to version 1.0.0b1 it
+    was rounded to a whole nanosecond. `idft` still inverts spectra saved
+    then, but don't combine them with new ones: at rates such as 44.1 and
+    48 kHz their frequencies differ.
+
     A non-dimensional coordinate measured on one transformed dimension is
     removed from the output coordinates but retained for
     [idft](`dascore.Patch.idft`) to restore. One spanning multiple
@@ -417,7 +423,7 @@ class Dft(PatchProcessor):
     output: Any = "FFT"
     db: Any = False
 
-    __version__ = "1.2"
+    __version__ = "1.3"
 
     _positional_fields = ("dim",)
 
@@ -507,6 +513,28 @@ def _dft_kernel(
     return _spectral_amplitude(data, xp, divisor=divisor, **scaling)
 
 
+def _scaled_step(coord, freqs, count):
+    """
+    Return the step of `coord` a spectrum of `count` samples was scaled by.
+
+    Up to 1.0.0b1 that was the step rounded to a whole tick, a nanosecond or
+    one. The spacing of the frequencies tells which.
+    """
+    exact, rounded = _exact_step(coord), to_float(coord.step)
+    if exact == rounded or not freqs.step:
+        return exact
+    units = _get_dft_coord_units(coord.units)
+    if freqs.units is not None and units is not None:
+        freqs = freqs.convert_units(units)
+
+    def off(step):
+        """How far the spacing is off a whole number of steps, as strides take."""
+        ratio = abs(step * count * freqs.step)
+        return abs(ratio / max(round(ratio), 1) - 1)
+
+    return min(exact, rounded, key=off)
+
+
 def _get_idft_dims_steps_axis(patch, dim):
     """
     Get the dimensions, step sizes as a float, axis numbers and if an
@@ -591,13 +619,12 @@ def _get_idft_attrs(patch, dims, new_coords):
     # unless something else, such as a correlation, has set one.
     before = new.get("_pre_dft_dims", "").split(",")
     left = set(_transformed_dims(new_coords)).difference(before)
-    if "_pre_dft_data_type" in new and not left:
-        old = new.pop("_pre_dft_data_type")
-        new.pop("_pre_dft_dims", None)
+    if not left:
+        old = new.pop("_pre_dft_data_type", new["data_type"])
         if new["data_type"] == "fourier_transform":
             new["data_type"] = old
-        new.pop("_dft_output", None)
-        new.pop("_dft_padded", None)
+        for name in ("_pre_dft_dims", "_dft_output", "_dft_padded"):
+            new.pop(name, None)
     if not _transformed_dims(new_coords):
         new.pop("_dft_real_after", None)
     return PatchAttrs(**new)
@@ -661,7 +688,7 @@ class Idft(PatchProcessor):
 
     dim: Any = None
 
-    __version__ = "1.2"
+    __version__ = "1.3"
 
     def get_metadata(self, meta):
         """Return the restored metadata, and the axes, sizes and trim."""
@@ -672,7 +699,10 @@ class Idft(PatchProcessor):
         coords, sizes, padding = _get_idft_coords_and_sizes(
             meta, dims, new_dims, axes, real
         )
-        step = np.prod([to_float(coords.coord_map[x].step) for x in new_dims])
+        olds = [coords.coord_map[x] for x in new_dims]
+        step = np.prod(
+            [_scaled_step(x, meta.get_coord(y), len(x)) for x, y in zip(olds, dims)]
+        )
         step = _operand(abs(step), meta.dtype)
         out = meta.new(attrs=_get_idft_attrs(meta, dims, coords), coords=coords)
         indexer = None
@@ -878,7 +908,9 @@ class Stft(PatchProcessor):
       multiple of ``hop``, as at 50% overlap with an even ``n``.
     - Spectra are scaled by the product of the windowed dimensions' sample
       spacings (``dt`` along time alone), as dft's are, rather than by
-      ``1 / sum(window)`` as `scipy.signal.stft` scales them.
+      ``1 / sum(window)`` as `scipy.signal.stft` scales them. What
+      [Patch.dft](`dascore.Patch.dft`) says of spectra saved up to version
+      1.0.0b1 holds here too.
 
     Along time, with the default taper, no detrend and no ``nfft``, one
     channel's stft of real data equals this `scipy.signal.stft` call, with
@@ -906,7 +938,7 @@ class Stft(PatchProcessor):
     [Patch.dft](`dascore.Patch.dft`), [Patch.istft](`dascore.Patch.istft`)
     """
 
-    __version__ = "2.3"
+    __version__ = "2.4"
 
     taper_window: Any = "hann"
     overlap: Any = Field(default_factory=lambda: _HALF_OVERLAP)
@@ -956,7 +988,7 @@ class Stft(PatchProcessor):
         overlap = {d: z - h for d, z, h in zip(dims, sizes, hops)}
         tiler = self._tiler(overlap=overlap, samples=True, **dict(zip(dims, sizes)))
         stack, plan = tiler.get_metadata(meta)
-        steps = [to_float(coord.step) for coord in coords]
+        steps = [_exact_step(coord) for coord in coords]
         # Real data is transformed one-sided along the last windowed dimension
         # and centred along the others, as dft does; complex data centred along
         # every one.
@@ -1043,7 +1075,7 @@ class Istft(PatchProcessor):
     [Patch.stft](`dascore.Patch.stft`), [Patch.idft](`dascore.Patch.idft`)
     """
 
-    __version__ = "2.2"
+    __version__ = "2.3"
 
     def check(self, patch):
         """Refuse a patch stft did not make, or made past inverting."""
@@ -1062,7 +1094,10 @@ class Istft(PatchProcessor):
         ft_dims = FourierTransformatter().rename_dims(dims)
         sizes = [len(coord_map[name][1]) for name in windows]
         nffts = [int(meta.attrs[f"_stft_mfft_{dim}"]) for dim in dims]
-        steps = [to_float(coord_map[f"_tile_source_{dim}"][1].step) for dim in dims]
+        steps = [
+            _scaled_step(coord_map[f"_tile_source_{d}"][1], meta.get_coord(f), n)
+            for d, f, n in zip(dims, ft_dims, nffts)
+        ]
         cycles = [
             meta.get_coord(ft_dim).values * step for ft_dim, step in zip(ft_dims, steps)
         ]
@@ -1070,7 +1105,8 @@ class Istft(PatchProcessor):
             bins = nft.fftshift(nft.fftfreq(nfft))
             if dim == real:  # the highest may be missing: they count as zero
                 bins = nft.rfftfreq(nfft)[: len(values)]
-            if len(bins) != len(values) or not np.allclose(bins, values):
+            found = len(values) and len(bins) == len(values)
+            if not found or not np.allclose(bins, values):
                 msg = f"istft needs all of stft's frequencies, but ft_{dim} lacks some."
                 raise CoordError(msg)
         # The window centres go last, then the frequencies swap with them, so

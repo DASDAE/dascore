@@ -28,6 +28,7 @@ from dascore.utils.array_api import _result_dtype, array_namespace, to_numpy
 from dascore.utils.patch import (
     _align_metadata,
     _apply_alignment,
+    _exact_step,
     _merge_aligned_coords,
     get_dim_axis_value,
 )
@@ -73,7 +74,7 @@ class CorrelateShift(PatchProcessor):
     >>> auto_patch = idft.correlate_shift(dim="time")
     """
 
-    __version__ = "1.4"
+    __version__ = "1.5"
     dim: Any
     undo_weighting: Any = True
 
@@ -97,7 +98,7 @@ class CorrelateShift(PatchProcessor):
         if units is not None and coord.units is not None:
             # dividing by the step divides the units by the coordinate's too
             out = out.update_attrs(data_units=units / get_quantity(coord.units))
-        weight = _operand(abs(to_float(coord.step)), meta.dtype)
+        weight = _operand(abs(_exact_step(coord)), meta.dtype)
         dtype = _result_dtype(meta.dtype, weight)
         return out.new(dtype=dtype), {"axis": axis, "step": weight}
 
@@ -253,7 +254,7 @@ class Correlate(PatchProcessor):
     correlate many sources in less memory, and window after window.
     """
 
-    __version__ = "1.5"
+    __version__ = "1.6"
     samples: Any = False
     lag_dim: Any = None
     normalize: bool = False
