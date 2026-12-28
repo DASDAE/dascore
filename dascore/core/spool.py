@@ -3442,6 +3442,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         or any chunk once a selection cuts it, reads its labels from each
         source, with a warning.
 
+        Patches with one label along another dimension stay apart where one
+        states a step there and the other none, as after selecting one channel
+        of several.
+
         The index holds no `history`, so a patch joined from several files of
         a directory usually has none. `dc.spool(list(spool)).chunk(time=None)`
         loads the patches first and keeps it.
