@@ -456,9 +456,9 @@ class SQLiteIndexBackend:
             self._execute(f"CREATE TRIGGER IF NOT EXISTS {name} {body}")
 
     @contextmanager
-    def _counted_inserts(self, first: int, end: int):
+    def _counted_inserts(self, first: int, end: int, count: int):
         """
-        Insert patch rows first..end-1 with triggers muted, then count them.
+        Insert count patches in rows first..end-1, triggers muted, then count them.
 
         The insert triggers would count each row; this counts the block's
         rows with one statement per table instead. Muting is a connection
@@ -471,7 +471,7 @@ class SQLiteIndexBackend:
             self._con.setconfig(option, False)
             yield
             self._execute(
-                "UPDATE meta_data SET patch_count = patch_count + ?", (end - first,)
+                "UPDATE meta_data SET patch_count = patch_count + ?", (count,)
             )
             self._execute(COUNT_VARIANTS_ADDED, (first, end))
             self._execute(WIDEN_TIME_SPAN, (first, end))
@@ -794,7 +794,10 @@ class SQLiteIndexBackend:
             )
 
     def write_sources(
-        self, records: list[SourceRecord], next_ordinal: int | None = None
+        self,
+        records: list[SourceRecord],
+        next_ordinal: int | None = None,
+        keep_rows: bool = False,
     ) -> int:
         """
         Insert or replace sources and all dependent rows, atomically.
@@ -802,7 +805,8 @@ class SQLiteIndexBackend:
         Rows are batched per table (attrs grouped by column signature)
         rather than inserted one at a time. New sources take ordinals from
         next_ordinal, or after the largest stored one when it is None;
-        returns the ordinal a next write would start from.
+        returns the ordinal a next write would start from. With
+        keep_rows an empty index gives patches the rows they were exported from.
         """
         with self._transaction():
             paths = [record.source_path for record in records]
@@ -817,7 +821,7 @@ class SQLiteIndexBackend:
                 max_df = self._fetch_df("SELECT max(ordinal) AS m FROM sources")
                 max_ordinal = max_df["m"].iloc[0]
                 next_ordinal = 0 if pd.isnull(max_ordinal) else int(max_ordinal) + 1
-            patch_row = first_row = self._patch_row_floor()
+            floor = self._patch_row_floor()
             self._delete_by_paths(paths)
             column_map, skip_units = self._ensure_attr_columns(records)
             source_row = self._next_id("sources", "source_row")
@@ -842,6 +846,9 @@ class SQLiteIndexBackend:
                     )
                 )
                 for patch in record.patches:
+                    patch_row = floor + len(patch_rows)
+                    if keep_rows:
+                        patch_row = patch.patch_row
                     time_min, time_max = time_ends(patch.coords)
                     patch_rows.append(
                         (
@@ -885,10 +892,11 @@ class SQLiteIndexBackend:
                                 c.dtype,
                             )
                         )
-                    patch_row += 1
                 source_row += 1
-            self._execute("UPDATE meta_data SET next_patch_row = ?", (patch_row,))
-            with self._counted_inserts(first_row, patch_row):
+            rows = [x[0] for x in patch_rows]
+            end = max(rows, default=floor - 1) + 1
+            self._execute("UPDATE meta_data SET next_patch_row = ?", (end,))
+            with self._counted_inserts(min(rows, default=end), end, len(rows)):
                 self._bulk_insert("sources", SourceRow._fields, source_rows)
                 self._bulk_insert("patches", PatchRow._fields, patch_rows)
                 for columns, rows in attr_groups.items():

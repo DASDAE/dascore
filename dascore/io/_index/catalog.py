@@ -592,29 +592,20 @@ def _absolutize_record(record, root, upaths: dict):
     return replace(record, source_path=resolved)
 
 
-def _membership_resolver(
-    resolver: PatchResolver, keep: dict, paths=()
-) -> PatchResolver:
+def _membership_resolver(resolver: PatchResolver, paths: set) -> PatchResolver:
     """
-    Return a copy of resolver whose live registry holds only `keep`.
+    Return a copy of a live or composite resolver which serves only `paths`.
 
-    ``paths`` are the synthetic paths the view's rows reference: plan
-    routes serving any of them must survive the restriction or mixed
-    planned/live views lose their plan-backed rows on serialization.
+    Those are synthetic paths a view's rows reference: plan routes serving
+    any of them survive, or mixed planned/live views would lose their
+    plan-backed rows on serialization.
     """
     if isinstance(resolver, LiveResolver):
         out = LiveResolver()
-        out._registry = dict(keep)
+        out._registry = {k: v for k, v in resolver._registry.items() if k in paths}
         return out
     out = CompositeResolver()
-    out.live._registry = dict(keep)
-    out.absorb_upaths(resolver)
-    plans = getattr(resolver, "plan_entries", dict)()
-    out.plans = {
-        prefix: plan
-        for prefix, plan in plans.items()
-        if any(str(p).startswith(prefix) for p in paths)
-    }
+    out.absorb(resolver, paths=paths)
     return out
 
 
@@ -1219,7 +1210,8 @@ class PatchCatalog:
                 else:
                     self._backend = get_backend(":memory:")
                     if self._rebuild_records:
-                        self._backend.write_sources(list(self._rebuild_records))
+                        records = list(self._rebuild_records)
+                        self._backend.write_sources(records, keep_rows=True)
                         self._rebuild_records = ()
                     elif registry := getattr(self.resolver, "_registry", None):
                         self._backend.write_sources(_live_records(registry))
@@ -1238,43 +1230,26 @@ class PatchCatalog:
         read-only catalog's backend reopens its file.
         """
         state = dict(self.__dict__)
-        reopens = self.grows
         state["_backend"] = self._backend if self.read_only else None
-        # In-memory backends are rebuilt on the other side with FRESH
-        # patch ids, so a stored id membership would bind to the wrong
-        # rows. Restrict the rebuilt content to the current membership
-        # instead (records/registry in presentation order, so re-ingest
-        # ordinals preserve it) and drop the id spec; a catalog which
-        # reopens the same database file keeps valid ids.
-        rebuilt_membership = not reopens and self._ids is not None
-        if rebuilt_membership:
-            state["_ids"] = None
-        # Live catalogs rebuild from their registry without touching the
-        # connection (which may belong to another thread during pickling);
-        # other in-memory catalogs (e.g. unions) capture their rows.
-        needs_records = (
-            self._backend is not None
-            and not reopens
-            and not isinstance(self.resolver, LiveResolver)
-        )
-        if needs_records:
-            patch_rows = self._ids if rebuilt_membership else None
-            state["_rebuild_records"] = tuple(
-                self._backend.export_records(patch_rows=patch_rows)
-            )
+        # nothing to capture: no index yet, or one which reopens from its file
+        if self._backend is None or self.grows:
+            return state
         # A view shares the root's resolver, but must not drag the whole
         # live registry across the wire: keep only the entries its rows
         # reference (a one-patch view of an N-patch spool serializes one
         # patch, not N — the payload Spool.map ships per task) — in
-        # presentation order, so a rebuilt registry keeps the view's
-        # ordering.
-        resolver = self.resolver
-        if self.is_view and resolver.live_entries():
+        # their own order, which breaks the ties of a later sort. A plan
+        # needs all its members, and planning over it again needs the plan.
+        rows, resolver = self._ids, self.resolver
+        restricts = isinstance(resolver, LiveResolver | CompositeResolver)
+        if self.is_view and restricts and resolver.live_entries():
             df = self.to_df()
-            paths = list(dict.fromkeys(df["source_path"].astype(str)))
-            entries = resolver.live_entries()
-            keep = {k: entries[k] for k in paths if k in entries}
-            state["resolver"] = _membership_resolver(resolver, keep, paths)
+            rows, paths = df["_patch_row"].tolist(), set(df["source_path"].astype(str))
+            state["resolver"] = _membership_resolver(resolver, paths)
+        # The index is rebuilt with each patch in the row it has here: the
+        # ids, the cached relations and any plan name patches by their rows.
+        records = self._backend.export_records(patch_rows=rows)
+        state["_rebuild_records"] = tuple(records)
         return state
 
     def _view(
