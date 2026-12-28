@@ -807,6 +807,37 @@ class TestCombinedSpectra:
         assert not [x for x in back.attrs.model_dump() if "dft" in x]
 
 
+class TestJoinedSpectra:
+    """A join keeps how dft made its spectra, where all agree."""
+
+    @pytest.mark.parametrize("method", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("dim", ["ft_time", "distance"])
+    @pytest.mark.parametrize(
+        ("output", "error", "match"),
+        [
+            ("FFT", ParameterError, "transformed were complex"),
+            ("PSD", ValueError, "Only dft"),
+        ],
+    )
+    def test_no_wrong_inverse(self, random_patch, method, dim, output, error, match):
+        """Half a complex spectrum, or a density, is refused after a join too."""
+        patch = random_patch.select(distance=(0, 4), time=(0, 20), samples=True)
+        spectrum = patch.new(data=patch.data * (1 + 1j)).dft("time", output=output)
+        half = spectrum.select(ft_time=(0, None))
+        parts = [half.select(**{dim: x}, samples=True) for x in ((0, 2), (2, None))]
+        joined = getattr(dc.spool(parts), method)(**{dim: None})[0]
+        assert joined.shape == half.shape
+        with pytest.raises(error, match=match):
+            joined.idft()
+
+    def test_whole_spectrum_inverts(self, random_patch):
+        """The parts of a whole spectrum still give the samples back."""
+        spectrum = random_patch.dft("time", pad=False)
+        parts = [spectrum.select(ft_time=x) for x in ((None, -0.1), (0, None))]
+        out = dc.spool(parts).concatenate(ft_time=None)[0].idft()
+        assert np.allclose(out.data, random_patch.data)
+
+
 class TestSTFT:
     """Tests for the short-time Fourier transform."""
 

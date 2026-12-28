@@ -156,7 +156,14 @@ def combine_patch_attrs(
         _to_patch_attrs(first).__class__ if not isinstance(first, dict) else dict
     )
     cls = first_class if first_class is not dict else dc.PatchAttrs
-    out = {**mod_dict_list[0], **exempt, **ids}
+    # How dft made spectra stays where all of it agrees: idft would misread a
+    # part of it.
+    notes = [
+        {k: v for k, v in dict(x).items() if k.startswith(("_dft_", "_pre_dft_"))}
+        for x in members
+    ]
+    kept_notes = notes[0] if all(x == notes[0] for x in notes) else {}
+    out = {**mod_dict_list[0], **exempt, **ids, **kept_notes}
     # A field the subclass requires can be dropped as a conflict, and the
     # subclass cannot then hold the result; the base class carries the rest
     # of its fields as extras, including the defaults the dump left out

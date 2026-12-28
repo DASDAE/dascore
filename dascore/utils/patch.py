@@ -1665,14 +1665,6 @@ def _merge_models(attrs1, attrs2):
         and not _is_missing(value)
         and _is_missing(dump1.get(key))
     }
-    # How dft made two spectra, which the fold drops, stays where all of it
-    # agrees: idft would misread a part of it.
-    first, second = (
-        {k: v for k, v in x.items() if k.startswith(("_dft_", "_pre_dft_"))}
-        for x in (dump1, attrs2.model_dump(exclude_defaults=True))
-    )
-    if first == second:
-        fill |= first
     return merged.update(**fill) if fill else merged
 
 
