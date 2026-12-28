@@ -196,6 +196,9 @@ def _get_shift_indices(coord_vals, dim, reverse, samples, mode):
     # Relative means something slightly different here. It only means
     # move backwards, rather than implying a reference from the end of the trace.
     # Therefore, we need to insure positive values go into get_next_index.
+    if dim.reverse_sorted:  # which get_next_index refuses
+        dim = dim[::-1]
+        reverse = reverse if samples else not reverse  # higher labels lie left
     abs_vals = np.abs(coord_vals)
     sign_vals = np.sign(coord_vals)
     try:

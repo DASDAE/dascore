@@ -173,6 +173,17 @@ class TestDispersion:
         with pytest.raises(CoordError, match="not evenly sampled"):
             gapped.dispersion_phase_shift(np.arange(400.0, 600.0, 5.0))
 
+    def test_falling_times(self):
+        """Falling times give the same image, also of complex samples."""
+        real = get_example_patch("random_das", shape=(5, 200), time_step=0.002)
+        vels = np.arange(400.0, 600.0, 5.0)
+        for patch in (real, real * (1 + 1j * real.data[::-1])):
+            falling = patch.sort_coords("time", reverse=True)
+            for kwargs in ({}, {"approx_resolution": 5.0, "approx_freq": (20, 80)}):
+                out = falling.dispersion_phase_shift(vels, **kwargs)
+                expected = patch.dispersion_phase_shift(vels, **kwargs)
+                assert out.equals(expected, close=True)
+
     def test_left_going_wave(self):
         """The far end as source images a wave travelling toward lower distance."""
         patch = _plane_wave_patch(freq=50.0, velocity=500.0)

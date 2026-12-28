@@ -1244,6 +1244,20 @@ class TestToXarrayExactGrid:
             array = leaf.dataset["data"]
             assert np.asarray(array.values).shape == array.shape
 
+    @pytest.mark.parametrize("windows", [{}, dict(keep_partial=True)])
+    def test_segments_of_one_patch(self, windows):
+        """Each segment of a patch keeps its samples and labels, cut or not."""
+        start = np.datetime64("2020-01-01")
+        time = dc.core.get_coord(start=start, step=(1, 1024), shape=(60,))
+        patch = dc.Patch(np.arange(60), coords={"time": time}, dims=("time",))
+        spool = dc.spool(patch.unselect(time=(20, 33), samples=True))
+        length = 7 / 1024 if windows else None
+        arrays = _segments(spool.chunk(time=length, **windows).io.to_xarray())
+        assert [x.values.tolist() for x in arrays] == [[*range(20)], [*range(33, 60)]]
+        for array in arrays:
+            labels = time.values[array.values]
+            assert (array["time"].values == labels).all()
+
 
 def _segments(tree):
     """The data variables of a tree, in node order."""

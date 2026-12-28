@@ -233,6 +233,24 @@ class TestCorrelateInternal:
         assert by_label.get_array("source_distance").tolist() == [0, 2, 4, 6][::order]
         assert by_position.get_array("source_distance").tolist() == [0, 1, 2, 3]
 
+    @pytest.mark.parametrize("source", [2.0, 2.5, [4.0, 2.0]])
+    def test_source_along_falling_labels(self, source):
+        """A label is the same trace whichever way the labels run (#2016)."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        patch = patch.update_coords(distance=[0.0, 2.0, 4.0, 6.0])
+        falling = patch.sort_coords("distance", reverse=True)
+        out = falling.correlate(distance=source)
+        expected = patch.correlate(distance=source)
+        assert out.sort_coords("distance").equals(expected, close=True)
+
+    def test_position_along_falling_labels(self):
+        """A position counts from the first trace, also along falling labels."""
+        patch = dc.get_example_patch("random_das", shape=(4, 50))
+        falling = patch.update_coords(distance=[6.0, 4.0, 2.0, 0.0])
+        out = falling.correlate(distance=[1, -1], samples=True)
+        expected = falling.correlate(distance=[4.0, 0.0])
+        assert np.array_equal(out.data, expected.data)
+
     def test_one_sample_along_lags(self):
         """Along a dimension of one sample the only lag, zero, has the products."""
         patch = dc.get_example_patch("random_das", shape=(1, 50))
@@ -327,7 +345,7 @@ class TestCorrelateErrors:
 
     @pytest.fixture()
     def text_patch(self):
-        """A patch of two traces, whose ids are not sorted."""
+        """A patch of two traces, whose ids fall."""
         coords = {"seed_id": ["XX.B.00.HHZ", "XX.A.00.HHZ"], "time": np.arange(8.0)}
         data = np.random.default_rng(0).random((2, 8))
         return dc.Patch(data=data, coords=coords, dims=("seed_id", "time"))
@@ -341,12 +359,17 @@ class TestCorrelateErrors:
 
     def test_text_positions(self, text_patch):
         """Positions along sorted labels do, and unsorted ones say to sort."""
+        unsorted = dc.Patch(
+            data=np.ones((3, 8)),
+            coords={"seed_id": ["B", "A", "C"], "time": np.arange(8.0)},
+            dims=("seed_id", "time"),
+        )
         with pytest.raises(CoordError, match="must be sorted"):
-            text_patch.correlate(seed_id=[0, 1], samples=True)
-        patch = text_patch.sort_coords("seed_id")
-        out = patch.correlate(seed_id=[0, 1], samples=True)
-        expected = patch.update_coords(seed_id=[0, 1]).correlate(seed_id=[0, 1])
-        assert np.array_equal(out.data, expected.data)
+            unsorted.correlate(seed_id=[0, 1], samples=True)
+        for patch in (text_patch, text_patch.sort_coords("seed_id")):
+            out = patch.correlate(seed_id=[0, 1], samples=True)
+            expected = patch.update_coords(seed_id=[0, 1]).correlate(seed_id=[0, 1])
+            assert np.array_equal(out.data, expected.data)
 
 
 class TestCorrelateND:

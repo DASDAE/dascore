@@ -98,7 +98,7 @@ def _check_freq_range(fft_coord, freq_range):
     # Note: the freq_range can be a len 2 or 4 sequence
     frange = np.asarray(freq_range)
     diffs = frange[1:] - frange[:-1]
-    min_size = fft_coord.step * 2
+    min_size = abs(fft_coord.step) * 2
 
     if np.any(diffs < min_size):
         msg = "Frequency range is too narrow"
