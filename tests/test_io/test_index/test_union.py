@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import pickle
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +13,23 @@ import pytest
 import dascore as dc
 from dascore.io._index.catalog import PatchCatalog, _absolutize_record
 from dascore.io._index.ingest import SourceRecord
+
+
+def _tag(patch):
+    """The tag of a patch."""
+    return patch.attrs.tag
+
+
+def _tags(spool):
+    """The tags of a spool's patches, in order."""
+    return [_tag(x) for x in spool]
+
+
+def _pickled(spool, times=1):
+    """The spool after so many trips through pickle."""
+    for _ in range(times):
+        spool = pickle.loads(pickle.dumps(spool))
+    return spool
 
 
 @pytest.fixture(scope="module")
@@ -238,6 +255,109 @@ class TestPatchIdentity:
         loaded.attr_names()  # bootstrap the backend
         loaded._invalidate()
         assert len(loaded.to_df()) == 0
+
+
+class TestPickledRows:
+    """A pickled spool holds each patch in the row it had."""
+
+    @pytest.fixture(params=["memory", "union", "folder", "file"])
+    def lettered(self, request, tmp_path):
+        """
+        Patches a to d of five samples, each starting two after the one before.
+
+        Those of the union are in the order d, c, b, a.
+        """
+        patches = [
+            dc.Patch(np.full(5, x), {"x": np.arange(5.0) + 2 * x}, ("x",), {"tag": y})
+            for x, y in enumerate("abcd")
+        ]
+        if request.param == "file":
+            dc.write(dc.spool(patches), tmp_path / "all.h5", "dasdae")
+            return dc.spool(tmp_path / "all.h5")
+        if request.param == "folder":
+            for name, patch in zip("abcd", patches, strict=True):
+                patch.io.write(tmp_path / f"{name}.h5", "dasdae")
+            return dc.spool(tmp_path).update()
+        if request.param == "union":
+            return dc.spool(patches[2:][::-1]) + dc.spool(patches[:2][::-1])
+        return dc.spool(patches)
+
+    @pytest.mark.parametrize("times", [1, 2])
+    def test_order(self, lettered, times):
+        """Slices, arrays and `map` find the patches iteration gives."""
+        spool = lettered[:0:-1]
+        loaded, tags = _pickled(spool, times), _tags(spool)
+        assert _tags(loaded) == tags
+        assert _tags(loaded[:2]) == tags[:2]
+        assert _tags(loaded[[2, 0]]) == [tags[2], tags[0]]
+        assert _tags(_pickled(loaded[1:])) == tags[1:]
+        with ThreadPoolExecutor(1) as client:
+            out = loaded.map(_tag, client=client, size=1, progress=None)
+        assert list(out) == tags
+
+    def test_cached(self, lettered):
+        """A table of the patches computed before pickling names their rows."""
+        spool = lettered.select(x=(1, -1), relative=True)[1:]
+        tags = _tags(spool)
+        loaded = _pickled(spool, 2)
+        assert _tags(loaded) == _tags(loaded[:]) == tags
+        assert _tags(loaded[1:]) == tags[1:]
+
+    def test_chunk_after_labels(self, lettered):
+        """A slice whose patches text labels cut is chunked."""
+        coords = {"flag": ("x", list("nyynn"))}
+        spool = dc.spool([x.update_coords(**coords) for x in lettered])
+        spool = spool.select(flag="y")[1:]
+        expected, out = spool.chunk(x=2), _pickled(spool).chunk(x=2)
+        assert len(out) == len(expected) == 3
+        assert all(np.array_equal(x.data, y.data) for x, y in zip(out, expected))
+
+    def test_windows(self, lettered):
+        """Windows chosen before pickling stay with their patches."""
+        spool = lettered[::-1].select(x=[[1, 3], [5, 7]])
+        expected = [(_tag(x), x.get_array("x").tolist()) for x in spool]
+        loaded = _pickled(spool, 2)
+        assert [(_tag(x), x.get_array("x").tolist()) for x in loaded] == expected
+        assert _tags(loaded[1:3]) == [x for x, _ in expected[1:3]]
+
+    @pytest.mark.parametrize("order", [1, -1])
+    def test_overlap(self, order):
+        """The patch which gives the samples two hold is the same."""
+        patches = [
+            dc.Patch(np.full(5, x), {"x": np.arange(5.0)}, ("x",)) for x in (1, 2)
+        ]
+        spool = dc.spool(patches)[::order]
+        (expected,), (out,) = spool.chunk(x=None), _pickled(spool).chunk(x=None)
+        assert np.array_equal(out.data, expected.data)
+
+    @pytest.mark.parametrize("stop", [None, 1])
+    def test_plan_over_plan(self, stop):
+        """A chunk after a join gives samples two patches hold once."""
+        patches = [
+            dc.Patch(np.arange(3) + 10 * x, {"x": np.arange(3.0) + x}, ("x",))
+            for x in (0, 2)
+        ]
+        spool = dc.spool(patches).concatenate(x=None)
+        spool = spool if stop is None else spool[:stop]
+        (out,) = _pickled(spool).chunk(x=None)
+        assert out.data.tolist() == [0, 1, 2, 21, 22]
+
+    def test_ties(self, random_patch):
+        """Patches a sort finds equal keep their order."""
+        patches = [random_patch.update_attrs(tag=x, station="s") for x in "abc"]
+        spool = dc.spool(patches)[::-1]
+        assert _tags(_pickled(spool).sort("station")) == _tags(spool.sort("station"))
+
+    def test_added_after(self, random_patch):
+        """Patches added to an unpickled catalog take rows of their own."""
+        catalog = PatchCatalog.from_patches(
+            [random_patch.update_attrs(tag=x) for x in "abc"]
+        )
+        catalog.remove(catalog.to_df()["source_path"][:1])
+        loaded = _pickled(catalog)
+        loaded.add(random_patch.update_attrs(tag="d"))
+        assert _tags(loaded) == ["b", "c", "d"]
+        assert len(loaded) == 3
 
 
 class TestExportPushdown:

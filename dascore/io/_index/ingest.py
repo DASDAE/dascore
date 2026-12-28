@@ -214,6 +214,8 @@ class PatchRecord:
     attr_defaults: str | None = None
     data_offsets: str | None = None
     data_chunk_rows: int | None = None
+    # the row it was exported from
+    patch_row: int | None = None
 
 
 @dataclass(frozen=True)
@@ -898,8 +900,8 @@ def assemble_source_records(
 
     This is the transfer format for merging catalogs: feeding the result
     to another backend's `write_sources` re-ingests the metadata with
-    fresh ids, coord-def deduplication (def keys are preserved), and
-    replace-semantics on source_path identity. The caller
+    fresh ids (or the same patch rows), coord-def deduplication (def keys
+    are preserved), and replace-semantics on source_path identity. The caller
     (an index backend's export_records) is responsible for narrowing the
     frames — filtering by patch id belongs in SQL, not here.
     """
