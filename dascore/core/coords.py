@@ -3108,6 +3108,10 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             if value_2 is None
             else int(np.searchsorted(values, value_2, "right"))
         )
+        # A lone NaN or NaT is searched as the greatest value; no range holds it.
+        asked = value_1 is not None or value_2 is not None
+        if len(values) == 1 and asked and pd.isnull(values[0]):
+            high = 0
         return slice(low or None, high if high < len(values) else None)
 
     def _run_window(self, value_1, value_2) -> slice:

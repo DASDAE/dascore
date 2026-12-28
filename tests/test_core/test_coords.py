@@ -1247,6 +1247,19 @@ class TestSelect:
         if coord.evenly_sampled:
             assert abs((len(out) / len(coord)) - 0.70) < len(coord) / 100.0
 
+    @pytest.mark.parametrize(
+        "null, bound",
+        [(np.nan, 1.0), (np.datetime64("NaT", "ns"), np.datetime64("2020-01-01"))],
+    )
+    def test_lone_null(self, null, bound):
+        """No range holds a lone NaN or NaT, whichever end is open."""
+        coord = get_coord(data=np.array([null]))
+        for bounds in ((bound, None), (None, bound), (bound, bound)):
+            assert len(coord.select(bounds)[0]) == 0
+        for bounds in ((None, 3), (3, None)):
+            assert len(coord.select(bounds, relative=True)[0]) == 0
+        assert len(coord.select((None, None))[0]) == 1
+
 
 class TestSelectLongFloatGrid:
     """Label lookups on float grids where index arithmetic drifts."""
