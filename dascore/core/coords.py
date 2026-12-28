@@ -4728,7 +4728,9 @@ def _rounding_identity(grid: Grid, dtype) -> tuple:
     """
     dtype = np.dtype(dtype)
     num = grid.count if grid.parent_count is None else grid.parent_count
-    terms = [x[()] if is_array(x) else x for x in (grid.origin, grid.step_num)]
+    terms = [
+        x.reshape(())[()] if is_array(x) else x for x in (grid.origin, grid.step_num)
+    ]
     usual_types = {dtype.type, float} if dtype == np.float64 else {dtype.type}
     if num < 2 or dtype.kind in "mMO" or {*map(type, terms)} <= usual_types:
         return ()

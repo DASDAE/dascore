@@ -799,6 +799,17 @@ class TestCoordDataId:
             assert data_id(np.inf, 1.0, "float32") != data_id(1.0, 1.0, "float32")
             assert data_id(0, 2**62, "float32") != data_id(0, 2**61, "float32")
 
+    @pytest.mark.parametrize("dtype", ("float64", "float32"))
+    def test_an_id_of_terms_in_arrays(self, dtype):
+        """A grid whose terms are arrays of one element has an id."""
+        zero, step = np.array([0.0]), np.float32(0.1)
+        for terms in ((zero, step), (np.float32(0), zero + 0.1), (zero, step + zero)):
+            coord = get_coord(runs=(Grid(*terms, 0, 1_000),), dtype=dtype)
+            other = get_coord(
+                runs=(Grid(terms[0], terms[1] * 2, 0, 1_000),), dtype=dtype
+            )
+            assert coord.data_id != other.data_id
+
     def test_many_equal_labels_are_compared_in_blocks(self):
         """
         Wider terms that place the same labels give the same id, and cheaply.
