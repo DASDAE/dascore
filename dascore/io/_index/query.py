@@ -586,6 +586,8 @@ def _add_exists_clause(
     if not all(pd.isnull(x) for x in ends):
         # nor is a duration an offset along numbers
         conditions.append("cd.value_kind != 'num'")
+        kept = [i for i, x in enumerate(rows["value_kind"]) if x != "num"]
+        rows = _Rows({k: [v[i] for i in kept] for k, v in rows.columns.items()})
     compatible = None
     bounds = _dimensional_bounds(value.units_from)
     if bounds and len(rows):

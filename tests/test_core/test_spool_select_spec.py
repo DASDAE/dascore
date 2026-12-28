@@ -1783,6 +1783,20 @@ class TestDurationsBesideOtherLabels:
         nat = np.timedelta64("NaT", "s")
         assert len(mixed.select(time=(nat, None), relative=True)) == len(mixed)
 
+    def test_offset_beside_a_wrong_unit(self, mixed):
+        """Numbers without units don't hide that no patch can take a range."""
+        bounds = (self.seconds[2], 5 * m)
+        for spool in (mixed, mixed[:1]):
+            with pytest.raises(UnitError, match="no units compatible"):
+                spool.select(time=bounds, relative=True).get_contents()
+
+    def test_the_error_names_the_bound_given(self, mixed):
+        """It shows a `datetime.timedelta` as such."""
+        bound = datetime.timedelta(seconds=2)
+        for patch in mixed[1:]:
+            with pytest.raises(ParameterError, match=r"datetime\.timedelta"):
+                dc.spool([patch]).select(time=(bound, None))
+
     def test_offsets_along_numbers_alone(self, mixed):
         """Where no patch could take a duration, the selection raises (#2077)."""
         for patch in mixed[2:]:

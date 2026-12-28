@@ -160,10 +160,6 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
     for name, value in coords.items():
         kinds = [*zip(*(meta.named(name)[x] for x in ("value_kind", "is_relative")))]
         durations = {None if x == "str" else x == "time" and bool(y) for x, y in kinds}
-        if is_range(value):
-            value = tuple(
-                to_timedelta64(x) if isinstance(x, timedelta) else x for x in value
-            )
         if is_range(value) and durations == {True}:
             value = _as_durations(value)
         elif is_range(value) and durations == {False}:  # dates or numbers
@@ -171,6 +167,10 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
                 to_datetime64(text)  # raises where `Patch.select` does
             if len({x for x, _ in kinds}) == 1:
                 _refuse_durations(value, dates=kinds[0][0] == "time")
+        if is_range(value):
+            value = tuple(
+                to_timedelta64(x) if isinstance(x, timedelta) else x for x in value
+            )
         canonical = _canonical_range(value) if name in numeric else None
         query_coords[name] = value
         residual_coords[name] = value if canonical is None else canonical
