@@ -394,6 +394,8 @@ def equals(self: PatchType, other: Any, only_required_attrs=True, close=False) -
     """
     Determine if the current patch equals another.
 
+    The order of the dimensions counts: a patch doesn't equal its transpose.
+
     Parameters
     ----------
     other

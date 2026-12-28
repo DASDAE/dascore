@@ -1043,7 +1043,7 @@ class Istft(PatchProcessor):
     [Patch.stft](`dascore.Patch.stft`), [Patch.idft](`dascore.Patch.idft`)
     """
 
-    __version__ = "2.2"
+    __version__ = "2.3"
 
     def check(self, patch):
         """Refuse a patch stft did not make, or made past inverting."""
@@ -1060,24 +1060,27 @@ class Istft(PatchProcessor):
         dims = [d for d in dims if d != real] + ([real] if real else [])
         windows = [f"_tile_analysis_{dim}" for dim in dims]
         ft_dims = FourierTransformatter().rename_dims(dims)
-        # The frequencies may be in other units, as kHz, than stft gave them.
-        for dim, ft_dim in zip(dims, ft_dims):
-            unit = invert_quantity(coord_map[f"_tile_source_{dim}"][1].units)
-            if unit is not None and meta.get_coord(ft_dim).units is not None:
-                meta = meta.new(coords=meta.coords.convert_units(**{ft_dim: unit}))
         sizes = [len(coord_map[name][1]) for name in windows]
         nffts = [int(meta.attrs[f"_stft_mfft_{dim}"]) for dim in dims]
         steps = [to_float(coord_map[f"_tile_source_{dim}"][1].step) for dim in dims]
-        cycles = [
-            meta.get_coord(ft_dim).values * step for ft_dim, step in zip(ft_dims, steps)
-        ]
-        for dim, nfft, values in zip(dims, nffts, cycles):
+        cycles = []
+        for dim, ft_dim, nfft, step in zip(dims, ft_dims, nffts, steps):
+            freqs = meta.get_coord(ft_dim)
+            unit = invert_quantity(coord_map[f"_tile_source_{dim}"][1].units)
+            if unit is not None:  # they may be in kHz by now
+                freqs = freqs.convert_units(unit)
             bins = nft.fftshift(nft.fftfreq(nfft))
             if dim == real:  # the highest may be missing: they count as zero
-                bins = nft.rfftfreq(nfft)[: len(values)]
-            if len(bins) != len(values) or not np.allclose(bins, values):
-                msg = f"istft needs all of stft's frequencies, but ft_{dim} lacks some."
+                bins = nft.rfftfreq(nfft)[: len(freqs)]
+            # half a bin off is another frequency
+            off = np.abs(bins - freqs.values * step) if len(bins) == len(freqs) else 1
+            if np.any(off * nfft >= 0.5):
+                msg = (
+                    f"istft needs all of stft's frequencies, but ft_{dim} lacks some, "
+                    "or states another unit than its labels are in."
+                )
                 raise CoordError(msg)
+            cycles.append(bins)
         # The window centres go last, then the frequencies swap with them, so
         # the windows' samples are the last axes whatever order the patch is in.
         base_dims = [d for d in meta.dims if d not in dims]

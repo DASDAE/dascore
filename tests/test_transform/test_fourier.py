@@ -1238,6 +1238,29 @@ class TestInverseSTFT:
         assert np.allclose(out.data, patch.data)
         assert out.coords == patch.coords
 
+    def test_missing_frequency_of_a_long_window(self):
+        """One frequency too few is seen however many there are."""
+        n = 2**18
+        patch = dc.Patch((-1.0) ** np.arange(n), {"t": np.arange(n)}, ("t",))
+        spectra = patch.stft(t=n, overlap=0, taper_window="boxcar", samples=True)
+        some = np.delete(np.arange(n // 2 + 1), -2)
+        with pytest.raises(CoordError, match="lacks some"):
+            spectra.select(ft_t=some, samples=True).istft()
+
+    def test_rounded_frequencies(self):
+        """Labels rounded in single precision don't reach the samples."""
+        patch = dc.get_example_patch(shape=(1, 6000))
+        spectra = patch.stft(time=3000, samples=True).convert_units(ft_time="kHz")
+        labels = spectra.get_array("ft_time").astype("float32")
+        spectra = spectra.update_coords(ft_time=labels).set_units(ft_time="kHz")
+        assert np.allclose(spectra.istft().data, patch.data, rtol=0, atol=1e-12)
+
+    def test_wrong_unit(self, random_patch):
+        """A unit set without converting the labels is refused."""
+        spectra = random_patch.stft(time=64, samples=True)
+        with pytest.raises(CoordError, match="states another unit"):
+            spectra.set_units(ft_time="kHz").istft()
+
 
 class TestInverseSTFTAssociatedCoords:
     """Tests that istft round-trips patches with associated coordinates."""

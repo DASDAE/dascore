@@ -288,7 +288,7 @@ class PatchMeta(NodeRepr):
         Whether another object describes the same data.
 
         A patch is not equal to metadata describing it: the one holds the
-        data the other only names.
+        data the other only names. The order of the dimensions counts.
 
         Parameters
         ----------
@@ -312,7 +312,6 @@ class PatchMeta(NodeRepr):
         drift: `Patch.equals` adds the data to this, and `PatchMeta.equals`
         adds the dtype, which is all a description has of them.
         """
-        # coordinate managers are equal whatever the order of their dims
         if self.dims != other.dims or self.coords != other.coords:
             return False
         keep = set(PatchAttrs.model_fields) - {"history"} - _LINEAGE
