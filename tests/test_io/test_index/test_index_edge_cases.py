@@ -2019,6 +2019,50 @@ class TestRangesOnTheEnds:
             for bounds in ((None, 0.3), (0.6, None), (10.6, None), (0.3, 0.3)):
                 assert self._check(spool, patches, bounds)
 
+    @pytest.mark.parametrize("verb", ["select", "cut"])
+    @pytest.mark.parametrize("dtype", ["float64", "float32"])
+    @pytest.mark.parametrize("order", [1, -1])
+    def test_windows(self, verb, dtype, order):
+        """Windows and lists of ranges allow the same rounding, and no more."""
+        labels = (np.arange(3, 10) * 0.1).astype(dtype)[::order]
+        patch = self._patch(labels)
+        spool = getattr(dc.spool(patch), verb)
+        for window in ([0.0, 0.3], [0.9, 2.0], [0.9000001, 2.0], [0.6, 0.6]):
+            (label,) = patch.select(x=tuple(window)).get_array("x")
+            (out,) = spool(x=np.array([window]))
+            assert out.get_array("x").tolist() == [label]
+        assert not len(spool(x=np.array([[0.0, 0.29999], [0.90001, 2.0]])))
+
+    @pytest.mark.parametrize("verb", ["select", "cut"])
+    def test_whole_windows(self, verb):
+        """A whole number stands for no label beside it, as in `Patch.select`."""
+        meter = get_quantity("m")
+        for first in (1.0000001, 1.0000000001, 1):
+            patch = self._patch(np.arange(6) + first, "m")
+            for low, high in ((1, 3), (1.0, 3.0), (3, 1.0), (0, 1), (-2, 0)):
+                for window in ((low, high), (low * meter, high * meter)):
+                    want = patch.select(x=window).get_array("x").tolist()
+                    out = getattr(dc.spool(patch), verb)(x=[window])
+                    assert [y for x in out for y in x.get_array("x")] == want
+
+    @pytest.mark.parametrize("verb", ["select", "cut"])
+    def test_whole_labels(self, verb):
+        """Nor does a whole label stand for a number beside it."""
+        patch = self._patch(1 + 10**9 * np.arange(6))
+        assert not len(getattr(dc.spool(patch), verb)(x=[(0, 0)]))
+
+    @pytest.mark.parametrize("verb", ["select", "cut"])
+    def test_windows_beside_a_gap(self, verb):
+        """Nor do they lose a label of a coordinate of several segments."""
+        patch = self._patch(np.arange(30) * 0.1).unselect(x=(5, 8), samples=True)
+        labels = patch.get_array("x")
+        for first, last in ((1, 9), (12, 20), (3, 7)):
+            window = [np.nextafter(labels[first], 9), np.nextafter(labels[last], -9)]
+            want = patch.select(x=tuple(window)).get_array("x").tolist()
+            assert len(want) == last - first + 1
+            out = getattr(dc.spool(patch), verb)(x=np.array([window]))
+            assert [y for x in out for y in x.get_array("x")] == want
+
     def test_past_rounding(self):
         """A bound further off than rounding, or on labels no grid holds, is strict."""
         even, uneven = 3 + np.arange(4) * 0.1, np.array([3, 3.1, 3.7])
