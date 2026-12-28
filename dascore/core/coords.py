@@ -2465,8 +2465,8 @@ def _abuts(prev: Labels, run: Labels) -> bool:
 def _continues(prev: Grid, run: Grid) -> bool:
     """Whether a grid holds exactly the samples after its predecessor."""
     # A float run has a denominator of zero, so this also tells the two
-    # kinds of grid apart.
-    if (prev.step_num, prev.step_den) != (run.step_num, run.step_den):
+    # kinds of grid apart, before it compares a timedelta with an integer.
+    if (prev.step_den, prev.step_num) != (run.step_den, run.step_num):
         return False
     if not prev.exact:
         if prev.parent_count is not None or run.parent_count is not None:
