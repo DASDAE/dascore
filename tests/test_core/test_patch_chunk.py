@@ -4453,6 +4453,7 @@ class TestChunkFillValue:
         spool = dc.spool(patches)
         return spool.fill_gaps(time=9, samples=True, fill_value=np.nan)[0], t0
 
+    @pytest.mark.filterwarnings("error:The 'generic' unit:DeprecationWarning")
     def test_hole_between_offset_lattices_keeps_the_step(self):
         """Members sharing a step on offset lattices fill at that step."""
         ms = np.timedelta64(1, "ms")
