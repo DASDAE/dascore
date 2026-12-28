@@ -39,7 +39,7 @@ from dascore.core.coords import (
     get_coord,
 )
 from dascore.exceptions import CoordError, ParameterError, TimeOverflowError
-from dascore.units import get_quantity, percent
+from dascore.units import get_quantity, m, percent
 from dascore.utils.array import _coerce_text_array, _is_text_coercible_array
 from dascore.utils.misc import all_close, register_func, suppress_warnings
 from dascore.utils.time import dtype_time_like, is_datetime64, is_timedelta64, to_float
@@ -809,6 +809,16 @@ class TestCoordDataId:
                 runs=(Grid(terms[0], terms[1] * 2, 0, 1_000),), dtype=dtype
             )
             assert coord.data_id != other.data_id
+
+    @pytest.mark.parametrize("units", (None, "m"))
+    def test_an_id_of_terms_with_units(self, units):
+        """A start or step given as a quantity has an id."""
+        ids = {
+            get_coord(start=start, step=step * m, shape=100, units=units).data_id
+            for start in (0.0, 0.0 * m)
+            for step in (0.1, 0.2, np.float32(0.1))
+        }
+        assert len(ids) > 1
 
     def test_many_equal_labels_are_compared_in_blocks(self):
         """

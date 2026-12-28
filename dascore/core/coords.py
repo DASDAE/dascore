@@ -4718,6 +4718,13 @@ def _linspace_end(start, step, num) -> tuple:
     return last, np.result_type(start, last, 0.0)
 
 
+def _is_plain_number(value) -> bool:
+    """True for a python or NumPy real number, not a quantity or an array."""
+    if isinstance(value, np.generic):
+        return value.dtype.kind in "biuf"
+    return isinstance(value, int | float)
+
+
 def _rounding_identity(grid: Grid, dtype) -> tuple:
     """
     What the id of a float grid adds where its terms' own dtypes move labels.
@@ -4728,11 +4735,12 @@ def _rounding_identity(grid: Grid, dtype) -> tuple:
     """
     dtype = np.dtype(dtype)
     num = grid.count if grid.parent_count is None else grid.parent_count
-    terms = [
-        x.reshape(())[()] if is_array(x) else x for x in (grid.origin, grid.step_num)
-    ]
+    terms = [grid.origin, grid.step_num]
+    terms = [x.reshape(())[()] if is_array(x) and x.size == 1 else x for x in terms]
     usual_types = {dtype.type, float} if dtype == np.float64 else {dtype.type}
     if num < 2 or dtype.kind in "mMO" or {*map(type, terms)} <= usual_types:
+        return ()
+    if not all(map(_is_plain_number, terms)):  # such as quantities
         return ()
     own = [np.asarray(_conformed(x, dtype)) for x in terms]
     own = [x[()] if x.dtype == dtype else x.item() for x in own]
