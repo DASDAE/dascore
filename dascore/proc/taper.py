@@ -234,6 +234,8 @@ def _get_taper_curve(coord, ind_1, ind_2, window_type, reverse=False):
         old_coord = coord.select((ind_1, ind_2), samples=True)[0]
         new_coord = old_coord.snap().change_length(len(old_coord))
         old_x, new_x = to_float(old_coord.values), to_float(new_coord.values)
+        if coord.reverse_sorted:  # np.interp takes rising ones only
+            old_x, new_x = -old_x, -new_x
         assert len(old_x) == len(new_x) == len(taper)
         taper = np.interp(new_x, old_x, taper)
     return taper
@@ -348,8 +350,12 @@ class TaperRange(_Envelope):
         """Return the envelope, shaped to broadcast along its axis."""
         dim, ax, values = get_dim_axis_value(meta, kwargs=self.model_extra or {})[0]
         coord = meta.get_coord(dim, require_sorted=True)
-        inds = _get_taper_coord_inds(coord, values, self.relative, self.samples)
-        env = _get_range_envelope(coord, inds, self.window_type, self.invert)
+        # get_next_index refuses falling labels; positions are the same either way.
+        rising = coord[::-1] if coord.reverse_sorted else coord
+        inds = _get_taper_coord_inds(rising, values, self.relative, self.samples)
+        along = coord if self.samples else rising
+        env = _get_range_envelope(along, inds, self.window_type, self.invert)
+        env = env if along is coord else env[::-1]
         # Ensure envelope broadcasts to index
         indexer = broadcast_for_index(meta.ndim, ax, value=slice(None), fill=None)
         return meta, {"env": env[indexer]}
