@@ -162,7 +162,9 @@ def combine_patch_attrs(
         for x in members
     ]
     kept_notes = {
-        k: v for k, v in notes[0].items() if all(k in x and x[k] == v for x in notes)
+        k: v
+        for k, v in notes[0].items()
+        if k not in removed and all(k in x and x[k] == v for x in notes)
     }
     out = {**mod_dict_list[0], **exempt, **ids, **kept_notes}
     # A field the subclass requires can be dropped as a conflict, and the

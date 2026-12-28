@@ -1660,6 +1660,21 @@ class TestExactStep:
         saved = self._saved(one, lambda x: x.dft("time", real=True, pad=False))
         assert np.allclose(saved.idft().data, one.data, rtol=1e-10)
 
+    @pytest.mark.parametrize("stride", [1, 3, 100_001])
+    @pytest.mark.parametrize("step", [(8, 5), (1, 48_000)])
+    def test_saved_and_strided(self, step, stride):
+        """A stride which leaves one frequency doesn't hide its step."""
+        start = 0 if step == (8, 5) else np.datetime64("2026-01-01", "ns")
+        time = dc.get_coord(start=start, step=step, shape=(4,))
+        patch = dc.Patch(np.ones(4), {"time": time}, ("time",))
+
+        def transform(patch):
+            return patch.dft("time", real=True, pad=False)
+
+        for spectrum in (transform(patch), self._saved(patch, transform)):
+            some = spectrum.select(ft_time=slice(None, None, stride), samples=True)
+            assert np.allclose(some.idft().data, 1, rtol=1e-12)
+
     def test_istft_missing_frequencies(self, patch):
         """Frequencies picked unevenly, or none, are refused with the reason."""
         windows = patch.stft(time=8, samples=True)

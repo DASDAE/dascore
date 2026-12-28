@@ -526,9 +526,13 @@ def _scaled_step(coord, freqs, count):
     units = _get_dft_coord_units(coord.units)
     if freqs.units is not None and units is not None:
         freqs = freqs.convert_units(units)
-    step = abs(1 / (count * freqs.step))
-    step *= max(round(abs(exact) / step), 1)  # where a stride took every nth
-    return min(exact, rounded, key=lambda x: abs(abs(x) - step))
+
+    def off(step):
+        """How far the spacing is off a whole number of steps, as strides take."""
+        ratio = abs(step * count * freqs.step)
+        return abs(ratio / max(round(ratio), 1) - 1)
+
+    return min(exact, rounded, key=off)
 
 
 def _get_idft_dims_steps_axis(patch, dim):
