@@ -700,6 +700,8 @@ def build_coord_clause(
         conditions.append("cd.is_relative = ?")
         params.append(kind == "dur")
         kind_match = "time"
+        if kind == "dur" and lo is not None and hi is not None:
+            lo, hi = sorted((lo, hi))  # as loading orders them
     else:
         kind_match = kind
     conditions.append("cd.value_kind = ?")

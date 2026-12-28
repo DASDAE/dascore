@@ -1520,6 +1520,14 @@ class TestDurationBounds:
         assert len(out) == len(out.get_contents()) == len(list(out)) == 0
         assert len(out.select(time=(0, 2), samples=True).chunk(time=None)) == 0
 
+    @pytest.mark.parametrize("last", [8, 20])
+    def test_reversed(self, last):
+        """Reversed bounds are ordered, also where one lies past the end."""
+        times = np.arange(12) * ONE_SECOND
+        patch = dc.Patch(np.arange(12), {"time": times}, ("time",))
+        (out,) = dc.spool(patch).select(time=(last * s, 6 * s))
+        assert out.data.tolist() == list(range(6, min(last, 11) + 1))
+
     def test_between_samples(self, durations):
         """Seconds between two samples hold none, so leave the patch out."""
         out = durations.select(time=(1.2, 1.4))
