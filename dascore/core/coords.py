@@ -4728,24 +4728,28 @@ def _rounding_identity(grid: Grid, dtype) -> tuple:
     """
     dtype = np.dtype(dtype)
     num = grid.count if grid.parent_count is None else grid.parent_count
-    terms, own = (grid.origin, grid.step_num), []
+    terms = [x[()] if is_array(x) else x for x in (grid.origin, grid.step_num)]
     usual_types = {dtype.type, float} if dtype == np.float64 else {dtype.type}
     if num < 2 or dtype.kind in "mMO" or {*map(type, terms)} <= usual_types:
         return ()
-    for term in terms:
-        value = _conformed(term, dtype)
-        fits = isinstance(value, np.ndarray)
-        own.append(value[()] if fits else np.asarray(value).item())
-    last, wide = _linspace_end(*terms, num)
-    usual, usual_wide = _linspace_end(*own, num)
-    if wide == usual_wide and np.array_equal(last, usual, equal_nan=True):
-        return ()
-    indices = np.arange(grid.count)
-    plain = replace(grid, origin=own[0], step_num=own[1])
-    labels = (x.labels(indices, dtype) for x in (grid, plain))
-    if np.array_equal(*labels, equal_nan=dtype.kind == "f"):
-        return ()
-    return (("last", str(wide), hash_array(np.asarray([last], dtype=wide))),)
+    own = [np.asarray(_conformed(x, dtype)) for x in terms]
+    own = [x[()] if x.dtype == dtype else x.item() for x in own]
+    # terms too large for the labels' dtype have no usual labels to compare
+    with np.errstate(all="ignore"), suppress(OverflowError):
+        last, wide = _linspace_end(*terms, num)
+        usual, usual_wide = _linspace_end(*own, num)
+        same = last == usual or (last != last and usual != usual)  # both NaN
+        if same and wide == usual_wide:
+            return ()
+        plain = replace(grid, origin=own[0], step_num=own[1])
+        # the last label first, which mostly differs, then a few megabytes each
+        starts = [max(grid.count - 1, 0)], range(0, grid.count, 2**18)
+        for start in itertools.chain(*starts):
+            indices = np.arange(start, min(start + 2**18, grid.count))
+            labels = (x.labels(indices, dtype) for x in (grid, plain))
+            if not np.array_equal(*labels, equal_nan=dtype.kind == "f"):
+                return (("last", str(wide), str(last)),)
+    return ()
 
 
 def _linspace_labels(start, step, num, indices, dtype) -> np.ndarray:

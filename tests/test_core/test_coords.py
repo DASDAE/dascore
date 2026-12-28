@@ -7,6 +7,7 @@ import itertools
 import pickle
 import re
 import tracemalloc
+import warnings
 from collections.abc import Mapping
 from fractions import Fraction
 from functools import partial
@@ -768,23 +769,46 @@ class TestCoordDataId:
         assert first.values[900] != second.values[900]
         assert first.data_id != second.data_id
 
+    def test_an_id_of_many_labels_is_cheap(self):
+        """The labels an id compares aren't all held at once."""
+        # neighboring labels round to one float32, so their last one says little
+        grid = Grid(np.float64(2**24), np.float64(0.25), 0, 4_000_000)
+        coord = NumericCoord(runs=(grid,), dtype=np.dtype("float32"))
+        tracemalloc.start()
+        try:
+            assert coord.data_id
+            assert tracemalloc.get_traced_memory()[1] < 20_000_000
+        finally:
+            tracemalloc.stop()
+
+    def test_an_id_of_rare_terms(self):
+        """Neither undefined bytes nor an array around a term is in the id."""
+
+        def data_id(origin, step, dtype="float64"):
+            grid = Grid(origin, step, 0, 1_000)
+            return NumericCoord(runs=(grid,), dtype=np.dtype(dtype)).data_id
+
+        assert len({data_id(np.longdouble(1), 0.3) for _ in range(100)}) == 1
+        ids = {
+            data_id(np.float32(0), x(0.1), "float32") for x in (np.array, np.float64)
+        }
+        assert len(ids) == 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert data_id(np.inf, 1.0, "float32") != data_id(1.0, 1.0, "float32")
+            assert data_id(0, 2**62, "float32") != data_id(0, 2**61, "float32")
+
     @pytest.mark.parametrize(
-        ("kwargs", "expected"),
+        ("start", "step", "expected"),
         [
-            ({"start": 0.0, "step": 0.1}, "e0adc7c58cae949eeac63824eddbab9f"),
-            (
-                {"start": np.float32(0), "step": np.float32(0.1)},
-                "fc14b876ce29459e1f0eda2ef9a4fc46",
-            ),
-            (
-                {"start": np.float64(0), "step": np.float32(0.25)},
-                "c27d6fc4a37ff0b76a4be6dc747daa96",
-            ),
+            (0.0, 0.1, "e0adc7c58cae949eeac63824eddbab9f"),
+            (np.float32(0), np.float32(0.1), "fc14b876ce29459e1f0eda2ef9a4fc46"),
+            (np.float64(0), np.float32(0.25), "c27d6fc4a37ff0b76a4be6dc747daa96"),
         ],
     )
-    def test_ids_already_written_still_name_their_labels(self, kwargs, expected):
+    def test_ids_already_written_still_name_their_labels(self, start, step, expected):
         """An index holds these ids, so they must not change."""
-        assert get_coord(**kwargs, shape=1_000).data_id == expected
+        assert get_coord(start=start, step=step, shape=1_000).data_id == expected
 
     def test_range_unit_spelling_is_part_of_the_id(self):
         """One length spelled two ways is two ids: they select differently."""
