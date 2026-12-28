@@ -1510,6 +1510,24 @@ class TestDurationBounds:
         (out,) = dc.spool([patch, late]).select(time=("21 seconds", None))
         assert out.equals(late.select(time=("21 seconds", None)))
 
+    @pytest.mark.parametrize(
+        "bounds",
+        [("20 seconds", "30 seconds"), (20 * s, None), (20 * ONE_SECOND, None)],
+    )
+    def test_outside_all(self, durations, bounds):
+        """A range past every patch leaves an empty spool (#1951)."""
+        out = durations.select(time=bounds)
+        assert len(out) == len(out.get_contents()) == len(list(out)) == 0
+        assert len(out.select(time=(0, 2), samples=True).chunk(time=None)) == 0
+
+    @pytest.mark.parametrize("last", [8, 20])
+    def test_reversed(self, last):
+        """Reversed bounds are ordered, also where one lies past the end."""
+        times = np.arange(12) * ONE_SECOND
+        patch = dc.Patch(np.arange(12), {"time": times}, ("time",))
+        (out,) = dc.spool(patch).select(time=(last * s, 6 * s))
+        assert out.data.tolist() == list(range(6, min(last, 11) + 1))
+
     def test_between_samples(self, durations):
         """Seconds between two samples hold none, so leave the patch out."""
         out = durations.select(time=(1.2, 1.4))
@@ -1915,6 +1933,24 @@ class TestUnitCanonicalSelection:
             coord = patch.get_coord("distance").convert_units("m")
             assert float(coord.min()) >= 19.9
             assert float(coord.max()) <= 60.1
+
+    @pytest.mark.parametrize("in_file", [False, True])
+    def test_boolean_coordinate_refused(self, in_file, tmp_path):
+        """A coordinate of booleans is named as one, and whole numbers select."""
+        kept = np.array([True, True, False, True])
+        coords = {"time": np.arange(4), "kept": ("time", kept)}
+        patch = dc.Patch(np.arange(4), coords, ("time",))
+        spool = dc.spool(patch)
+        if in_file:
+            patch.io.write(tmp_path / "patch.h5", "dasdae")
+            spool = dc.spool(tmp_path).update(progress=None)
+        for query in ({"kept": (True, True)}, {"_coords": {"kept": (1, 1)}}):
+            with pytest.raises(InvalidSpoolQueryError, match="labels are booleans"):
+                spool.select(**query)
+        with pytest.raises(InvalidSpoolQueryError, match="neither an attribute"):
+            spool.select(keep=(True, True))
+        numbers = dc.spool(patch.update_coords(kept=("time", kept.astype(int))))
+        assert numbers.select(kept=(1, 1))[0].data.tolist() == [0, 1, 3]
 
     def test_boolean_mask_selectors_rejected(self, ft_patch):
         """Sample masks are patch-level only; the spool points at map()."""

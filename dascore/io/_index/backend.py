@@ -1458,6 +1458,12 @@ class SQLiteIndexBackend:
         compatibility comparisons).
         """
         if out.empty or "patch_row" not in out.columns:
+            meta = self._coord_rows(("time",)).named("time")
+            kinds = zip(meta["value_kind"], meta["is_relative"])
+            # dates would refuse bounds that are durations
+            if {x == "time" and bool(y) for x, y in kinds} == {True}:
+                blank = pd.Series(dtype=object)
+                out = out.assign(time_min=blank, time_max=blank)
             return out
         ids = out["patch_row"].tolist()
         link_sql = (
