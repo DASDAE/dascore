@@ -342,6 +342,15 @@ class TestPickledRows:
         (out,) = _pickled(spool).chunk(x=None)
         assert out.data.tolist() == [0, 1, 2, 21, 22]
 
+    @pytest.mark.concurrency
+    def test_processes(self, lettered):
+        """The processes of `map` get the patches which a selection kept."""
+        cut = lettered[::-1].select(x=(1, None), samples=True).select(x=(4, 6))
+        with ProcessPoolExecutor(1) as client:
+            out = list(cut.map(_tag, client=client, size=1, progress=None))
+        assert out == _tags(cut)
+        assert len(out) == 3
+
     def test_ties(self, random_patch):
         """Patches a sort finds equal keep their order."""
         patches = [random_patch.update_attrs(tag=x, station="s") for x in "abc"]

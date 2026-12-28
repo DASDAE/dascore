@@ -1373,7 +1373,7 @@ class PatchCatalog:
         SQL order the result would undo the arrangement.
         """
         if self._drops_sql_rows():
-            return tuple(self.to_df()["_patch_row"])
+            return tuple(self._load_df()["_patch_row"])
         if self._ids is not None and self._order is None:
             if not self._queries:
                 return self._ids
@@ -1698,7 +1698,7 @@ class PatchCatalog:
 
     def _runs_may_trim(self) -> bool:
         """Whether a value range may land in a hole, which SQL cannot see."""
-        return bool(self._trimmed_names()) and self.backend.holds_runs()
+        return any(self.backend.name_holds_runs(x) for x in self._trimmed_names())
 
     def _clipped_to_runs(self, df: pd.DataFrame) -> pd.DataFrame:
         """Narrow trimmed envelopes to the runs they reach (see `clip_to_runs`)."""
@@ -1766,9 +1766,19 @@ class PatchCatalog:
         return False
 
     def _drops_sql_rows(self) -> bool:
-        """Whether the relation can drop rows SQL kept, so positions need it."""
-        relative = any(rel and not samples for _, samples, rel in self._residuals)
-        return relative or self._ranges_may_empty()
+        """
+        Whether the relation can drop rows SQL kept, so positions need it.
+
+        A relative range can, as can an absolute one after a sample selection
+        (SQL sees the row's ends before it), one landing in a hole, or one
+        holding no sample.
+        """
+        sampled = False
+        for _, samples, relative in self._residuals:
+            if not samples and (relative or sampled):
+                return True
+            sampled |= samples
+        return self._runs_may_trim() or self._ranges_may_empty()
 
     def _requires_full_relation(self) -> bool:
         """Keep exact positional filtering for regex and complex coordinate trims."""
@@ -1798,20 +1808,7 @@ class PatchCatalog:
             for cache in (self._df_cache, self._load_cache):
                 if (df := cache.get(self._revision.value)) is not None:
                     return len(df)
-            # Relative windows and absolute windows after a sample trim can
-            # remove rows SQL kept. Count their projected relation so length
-            # agrees with positional access, contents, and iteration.
-            patch_local = False
-            for _, samples, relative in self._residuals:
-                if relative and not samples:
-                    return len(self._load_df())
-                if samples or relative:
-                    patch_local = True
-                elif patch_local:
-                    return len(self._load_df())
-            # A range landing in a hole, or holding no sample, drops a row SQL
-            # kept.
-            if self._runs_may_trim() or self._ranges_may_empty():
+            if self._drops_sql_rows():
                 return len(self._load_df())
             # Otherwise SQL candidacy already accounts for every drop, so the
             # count matches len(to_df()) without projecting or pivoting.

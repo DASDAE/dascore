@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import pickle
 import re
 import shutil
 import warnings
@@ -590,6 +591,75 @@ class TestSlicing:
         new_spool = random_spool[::2]
         assert new_spool[0].equals(random_spool[0])
         assert new_spool[1].equals(random_spool[2])
+
+
+class TestPositionsAfterSelect:
+    """Positions count the patches a selection kept, not those it dropped."""
+
+    @pytest.fixture()
+    def after_samples(self):
+        """The second patch's samples in the range went with the first five."""
+        patches = [
+            dc.Patch(np.zeros(10), {"x": np.arange(10.0) + x}, ("x",)) for x in (0, 5)
+        ]
+        return dc.spool(patches).select(x=(5, None), samples=True).select(x=(0, 9))
+
+    @pytest.fixture()
+    def in_hole(self):
+        """The first patch has x of 0-2 and 10-12, so none in the range."""
+        runs = [dc.get_coord(data=np.arange(3.0) + x) for x in (0, 10)]
+        xs = [dc.core.concat_coords(*runs), np.arange(4.0, 7)]
+        patches = [dc.Patch(np.zeros(len(x)), {"x": x}, ("x",)) for x in xs]
+        return dc.spool(patches).select(x=(4, 6))
+
+    @pytest.fixture(params=["after_samples", "in_hole"])
+    def dropped_spool(self, request):
+        """A spool whose value range drops one of its two patches."""
+        return request.getfixturevalue(request.param)
+
+    @pytest.mark.parametrize(
+        "name, sliz",
+        [
+            ("after_samples", slice(-1, None)),
+            ("in_hole", slice(1)),
+            ("in_hole", slice(1, None)),
+        ],
+    )
+    def test_slice(self, request, name, sliz):
+        """A slice holds what the same slice of a list does."""
+        spool = request.getfixturevalue(name)
+        out, expected = spool[sliz], list(spool)[sliz]
+        assert len(out) == len(expected)
+        assert list(out) == expected
+
+    def test_mask(self, dropped_spool):
+        """A mask fits the spool's length."""
+        assert list(dropped_spool[np.array([True])]) == list(dropped_spool)
+
+    def test_positions(self, in_hole):
+        """An integer array picks the patch which the integer does."""
+        assert list(in_hole[np.array([0])]) == [in_hole[0]]
+
+    @pytest.mark.parametrize("kwargs", [{"size": 1}, {"count": 2}])
+    def test_split(self, dropped_spool, kwargs):
+        """No part of a split is empty."""
+        (out,) = dropped_spool.split(**kwargs)
+        assert list(out) == list(dropped_spool)
+
+    @pytest.mark.parametrize("option", ["samples", "relative"])
+    def test_pickled(self, option):
+        """A pickled spool, as `map` sends it, slices as the spool does."""
+        patches = [
+            dc.Patch(np.zeros(5), {"x": np.arange(5.0) + x}, ("x",), {"tag": f"t{x}"})
+            for x in range(4)
+        ]
+        cut = dc.spool(patches).select(x=(3, None), **{option: True})
+        spool = cut.select(x=(6, 9))
+        out = pickle.loads(pickle.dumps(spool))
+        assert list(out[:2]) == list(out) == list(spool)
+        assert len(out) == 2
+        emptied = cut.select(x=(0, 2)).sort("tag")
+        assert not len(pickle.loads(pickle.dumps(emptied)))
 
 
 class TestSpoolBoolArraySelect:
