@@ -200,7 +200,7 @@ class TestKeptApart:
     def test_refused_arguments(self):
         """A fill the data can't hold, another join and a number of patches raise."""
         spool = dc.spool(CASES["integers"])
-        with pytest.raises(ParameterError, match=r"fill_value=0.*cast"):
+        with pytest.raises(ParameterError, match=r"such as 0.*cast"):
             spool.concatenate(seed_id=None, join="outer")
         with pytest.raises(ParameterError, match="join must be"):
             spool.concatenate(seed_id=None, join="inner")

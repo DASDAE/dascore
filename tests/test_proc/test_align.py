@@ -448,7 +448,7 @@ class TestAlignToCoordProcessor:
             ("int16", False, "int16"),
             # Nothing was lost in these, which keep the fill value's own dtype.
             ("float32", np.nan, "float64"),
-            ("int16", 0, "int64"),
+            ("int16", 0, "int"),  # as wide as the platform has it
         ],
     )
     def test_samples_survive_fill(self, data_dtype, fill, expected):
