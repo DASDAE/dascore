@@ -535,13 +535,13 @@ class CompositeResolver(PatchResolver):
         return self.file.resolve(row, **trim)
 
 
-def _live_records(registry: Mapping[str, dc.Patch]):
-    """Build source records for live patches keyed by their identity."""
+def _live_records(registry: Mapping[str, dc.Patch], rows: Mapping[str, int] = {}):
+    """Build source records for live patches keyed by identity, as ``rows`` are."""
     records = []
     for path, patch in registry.items():
         # patch.summary is a cached_property: reuse ids and
         # summaries the patch already computed instead of rebuilding.
-        record = patch_record(patch.summary)
+        record = replace(patch_record(patch.summary), patch_row=rows.get(path))
         records.append(
             SourceRecord(
                 source_path=path,
@@ -1247,8 +1247,12 @@ class PatchCatalog:
             state["resolver"] = _membership_resolver(resolver, paths)
         # The index is rebuilt with each patch in the row it has here: the
         # ids, the cached relations and any plan name patches by their rows.
-        # Those a query leaves out stay, as their names can still be asked for.
-        records = self._backend.export_records(patch_rows=self._ids)
+        if isinstance(resolver, LiveResolver):
+            df = self.to_df()
+            rows = dict(zip(df["source_path"], df["_patch_row"].tolist()))
+            records = _live_records(state["resolver"].live_entries(), rows)
+        else:
+            records = self._backend.export_records(patch_rows=self._ids)
         state["_rebuild_records"] = tuple(records)
         return state
 
