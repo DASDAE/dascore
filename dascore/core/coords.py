@@ -3745,6 +3745,7 @@ get_coord(start=0.0, stop=20.0, step=1.0)
                 self._hash_scalar(num, "step"),
                 int(extra),
                 *window,
+                *_rounding_identity(run, self.dtype),
             )
         return ("grid", origin, num, den, extra, int(run.count))
 
@@ -4711,6 +4712,42 @@ def _grid_terms(grid: Grid, dtype) -> tuple[int, int, int]:
     return grid.step_num, grid.step_den, offset
 
 
+def _linspace_end(start, step, num) -> tuple:
+    """A float grid's last label, and the dtype its labels are computed in."""
+    last = (start + step * num) - step
+    return last, np.result_type(start, last, 0.0)
+
+
+def _rounding_identity(grid: Grid, dtype) -> tuple:
+    """
+    What the id of a float grid adds where its terms' own dtypes move labels.
+
+    A float32 step can place other labels than the equal float64 one, and the
+    id hashes the terms as numbers of the labels' dtype, or else as python's.
+    Where those place the same labels, as nearly always, nothing is added.
+    """
+    dtype = np.dtype(dtype)
+    num = grid.count if grid.parent_count is None else grid.parent_count
+    terms, own = (grid.origin, grid.step_num), []
+    usual_types = {dtype.type, float} if dtype == np.float64 else {dtype.type}
+    if num < 2 or dtype.kind in "mMO" or {*map(type, terms)} <= usual_types:
+        return ()
+    for term in terms:
+        value = _conformed(term, dtype)
+        fits = isinstance(value, np.ndarray)
+        own.append(value[()] if fits else np.asarray(value).item())
+    last, wide = _linspace_end(*terms, num)
+    usual, usual_wide = _linspace_end(*own, num)
+    if wide == usual_wide and np.array_equal(last, usual, equal_nan=True):
+        return ()
+    indices = np.arange(grid.count)
+    plain = replace(grid, origin=own[0], step_num=own[1])
+    labels = (x.labels(indices, dtype) for x in (grid, plain))
+    if np.array_equal(*labels, equal_nan=dtype.kind == "f"):
+        return ()
+    return (("last", str(wide), hash_array(np.asarray([last], dtype=wide))),)
+
+
 def _linspace_labels(start, step, num, indices, dtype) -> np.ndarray:
     """
     A float grid's labels at ``indices``, as `Grid.labels` makes them.
@@ -4719,8 +4756,7 @@ def _linspace_labels(start, step, num, indices, dtype) -> np.ndarray:
     label. The terms may be arrays, each element a grid of more than one
     label; ``num`` is then in the grids' dtype, as a python int would be.
     """
-    last = (start + step * num) - step
-    wide = np.result_type(start, last, 0.0)
+    last, wide = _linspace_end(start, step, num)
     delta = np.subtract(last, start, dtype=wide)
     spacing = delta / (num - 1)
     scaled = np.asarray(indices).astype(wide)

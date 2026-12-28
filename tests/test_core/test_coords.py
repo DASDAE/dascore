@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import itertools
 import pickle
 import re
 import tracemalloc
@@ -739,6 +740,51 @@ class TestCoordDataId:
         assert first.data_id != get_coord(start=0.0, stop=20.0, step=1.0).data_id
         assert first.data_id != get_coord(start=1.0, stop=11.0, step=1.0).data_id
         assert first.data_id != get_coord(start=0.0, stop=10.0, step=0.5).data_id
+
+    @pytest.mark.parametrize("dtype", ["float64", "float32"])
+    @pytest.mark.parametrize("window", [slice(None), slice(3, 900, 7)])
+    def test_an_id_names_one_set_of_labels(self, dtype, window):
+        """Equal terms of other dtypes share an id only where the labels agree."""
+        kinds = (float, np.float64, np.float32)
+        held, shared = {}, 0
+        for start, step in itertools.product((0, 0.3, 1e6), (0.1, 0.25, -1 / 3)):
+            start, step = float(np.float32(start)), float(np.float32(step))
+            for first, second in itertools.product(kinds, kinds):
+                run = Grid(first(start), second(step), 0, 1_000)
+                coord = NumericCoord(runs=(run,), dtype=np.dtype(dtype))[window]
+                known = held.setdefault(coord.data_id, coord.values)
+                shared += known is not coord.values
+                assert np.array_equal(known, coord.values)
+        assert shared  # a spelling that moves no label is still no identity
+
+    def test_a_step_that_moves_the_labels_is_another_id(self):
+        """A float32 step places other labels than the equal float64 one."""
+        step = np.float32(0.1)
+        first, second = (
+            get_coord(start=np.float64(0), step=x, shape=1_000)
+            for x in (step, np.float64(step))
+        )
+        assert first.dtype == second.dtype == np.float64
+        assert first.values[900] != second.values[900]
+        assert first.data_id != second.data_id
+
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            ({"start": 0.0, "step": 0.1}, "e0adc7c58cae949eeac63824eddbab9f"),
+            (
+                {"start": np.float32(0), "step": np.float32(0.1)},
+                "fc14b876ce29459e1f0eda2ef9a4fc46",
+            ),
+            (
+                {"start": np.float64(0), "step": np.float32(0.25)},
+                "c27d6fc4a37ff0b76a4be6dc747daa96",
+            ),
+        ],
+    )
+    def test_ids_already_written_still_name_their_labels(self, kwargs, expected):
+        """An index holds these ids, so they must not change."""
+        assert get_coord(**kwargs, shape=1_000).data_id == expected
 
     def test_range_unit_spelling_is_part_of_the_id(self):
         """One length spelled two ways is two ids: they select differently."""
