@@ -40,16 +40,20 @@ def _get_taper_slices(patch, kwargs):
     start = start if isinstance(start, clses) or start is None else start * dur
     stop = stop if isinstance(stop, clses) or stop is None else stop * dur
     stop = -stop if stop is not None else stop
-    _, inds_1 = coord.select((None, start), relative=True)
-    _, inds_2 = coord.select((stop, None), relative=True)
-    if coord.reverse_sorted:  # the lowest labels come last
-        start, stop, inds_1, inds_2 = stop, start, inds_2, inds_1
-    return axis, (start, stop), inds_1, inds_2
+    falls, size = coord.reverse_sorted, len(coord)
+    rising = coord[::-1] if falls else coord
+    _, inds_1 = rising.select((None, start), relative=True)
+    _, inds_2 = rising.select((stop, None), relative=True)
+    _validate_windows((start, stop), inds_1, inds_2, size)
+    first = None if start is None else inds_1.stop
+    last = None if stop is None else inds_2.start
+    if falls:  # the lowest labels come last
+        first, last = (None if x is None else size - x for x in (last, first))
+    return axis, first, last
 
 
-def _validate_windows(samps, start_slice, end_slice, shape, axis):
+def _validate_windows(samps, start_slice, end_slice, max_len):
     """Validate the windows don't overlap or exceed dim len."""
-    max_len = shape[axis]
     start_ind = start_slice.stop
     end_ind = end_slice.start
 
@@ -151,19 +155,14 @@ class Taper(PatchProcessor):
     def get_metadata(self, meta):
         """Return the axis, the ramps, and where each meets the untouched middle."""
         shape = meta.shape
-        axis, samps, start_slice, end_slice = _get_taper_slices(
-            meta, self.model_extra or {}
-        )
-        _validate_windows(samps, start_slice, end_slice, shape, axis)
+        axis, start, stop = _get_taper_slices(meta, self.model_extra or {})
         # Shaped to broadcast against the data along the axis.
         indexer = broadcast_for_index(len(shape), axis, slice(None), fill=None)
-        plan = {"axis": axis, "start": None, "stop": None, "head": None, "tail": None}
-        if samps[0] is not None:
-            plan["start"] = start_slice.stop
-            plan["head"] = get_ramp(self.window_type, plan["start"])[indexer]
-        if samps[1] is not None:
-            plan["stop"] = end_slice.start
-            ramp = get_ramp(self.window_type, shape[axis] - plan["stop"])[::-1]
+        plan = {"axis": axis, "start": start, "stop": stop, "head": None, "tail": None}
+        if start is not None:
+            plan["head"] = get_ramp(self.window_type, start)[indexer]
+        if stop is not None:
+            ramp = get_ramp(self.window_type, shape[axis] - stop)[::-1]
             plan["tail"] = ramp[indexer]
         return meta, plan
 

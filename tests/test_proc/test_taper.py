@@ -108,6 +108,10 @@ class TestTaperBasics:
         falling = patch.sort_coords("distance", reverse=True)
         out = falling.taper(distance=value)
         assert np.array_equal(out.data[::-1], patch.taper(distance=value).data)
+        # An upper end of no length is refused either way.
+        for bad in (patch, falling):
+            with pytest.raises(ParameterError, match="exceed total dim length"):
+                bad.taper(distance=(None, 0))
 
     def test_taper_start_only(self, patch_ones):
         """Ensure tapering only start works."""
