@@ -1124,6 +1124,17 @@ class TestSelect:
             assert np.array_equal(time, time_expected)
             assert np.array_equal(lag, lag_expected)
 
+    @pytest.mark.filterwarnings("error:The 'generic' unit:DeprecationWarning")
+    @pytest.mark.parametrize("first", [0, 2**60 + 1])
+    def test_durations(self, random_patch, first):
+        """A range of durations loads without NumPy's warning on their unit."""
+        time = random_patch.get_array("time")
+        time = time - time[0] + np.timedelta64(first, "ns")
+        patch = random_patch.update_coords(time=time)
+        window = (time[10], time[20])
+        out = dc.spool([patch]).select(time=window)[0]
+        assert out.equals(patch.select(time=window))
+
 
 class TestSelectFromEmptySpool:
     """A spool without patches knows no names, so any may select from it."""

@@ -33,6 +33,7 @@ from dascore.core.source import ArraySource
 from dascore.exceptions import ParameterError
 from dascore.models import ArrayLike
 from dascore.models.base import values_equal
+from dascore.proc.coords import _fill_scalar
 from dascore.units import _quantities_equal, get_quantity
 from dascore.utils.array import _apply_binary_ufunc
 from dascore.utils.array_api import (
@@ -1336,7 +1337,8 @@ class Pad(PatchProcessor):
         The mode of padding; only 'constant' is supported.
     constant_values : scalar , optional
         A single scalar value used as the padding value across all dimensions.
-        Defaults to 0.
+        Defaults to 0. A value the data's dtype can't hold raises a
+        `ParameterError`.
     expand_coords : bool, optional
         Determines how coordinates are adjusted when padding is applied.
         If set to True, the coordinates will be expanded to maintain their
@@ -1412,6 +1414,10 @@ class Pad(PatchProcessor):
         coords = meta.coords._update_grid(
             *(dim for dim, widths in pad_tuples.items() if any(widths)), **new_coords
         )
+        # Zero is a value of any dtype, a date's too; another has to fit.
+        if coords.size > meta.coords.size and np.any(self.constant_values != 0):
+            with suppress(TypeError):  # a dtype NumPy has no name for is not checked
+                _fill_scalar(self.constant_values, _as_numpy_dtype(meta.dtype))
         return meta.new(coords=coords), {"pad_width": tuple(pad_width)}
 
     def numpy_kernel(self, data, *, pad_width):

@@ -847,6 +847,16 @@ class TestSegmentsBetweenNanoseconds:
                 assert np.array_equal(part.get_array("time"), labels[part.data])
 
     @pytest.mark.parametrize("rate", [300, 44_100, 48_000])
+    def test_fill_of_merged_samples(self, rate):
+        """A fill keeps every sample a flag kept, where none is missing."""
+        patch = _numbered_patch(rate, 13, half=np.arange(13) % 2)
+        patch = patch.select(time=(1, 13), samples=True)
+        merged = dc.spool(patch).select(half=(0, 0)).chunk(time=None)
+        (out,) = merged.fill_gaps(time=None, fill_value=-1)
+        assert out.data.tolist() == [*range(2, 13, 2)]
+        assert np.array_equal(out.get_array("time"), patch.get_array("time")[1::2])
+
+    @pytest.mark.parametrize("rate", [300, 44_100, 48_000])
     def test_windows_of_windows(self, rate):
         """Windows of windows keep every sample of a range over two patches."""
         patch = _numbered_patch(rate, 24)
@@ -1341,6 +1351,132 @@ class TestCellsOfOutputs:
         assert found.data.tolist() == [1, 2]
 
 
+class TestSelectBesideFilled:
+    """A filled spool finds patches by the coordinates beside what it filled."""
+
+    @staticmethod
+    def _patch(time, good):
+        """A patch of its times, with a flag and an even coordinate beside them."""
+        time = np.asarray(time, dtype=float)
+        coords = {
+            "time": time,
+            "good": ("time", np.asarray(good)),
+            "depth": ("time", 10 * time[0] + 2.0 * np.arange(len(time))),
+        }
+        return dc.Patch(time, coords, ("time",))
+
+    @staticmethod
+    def _assert_as_loaded(spool, **select):
+        """The spool states and selects as one of its loaded patches does."""
+        loaded = dc.spool(list(spool))
+        ends = [f"{x}_{y}" for x in ("good", "depth") for y in ("min", "max", "step")]
+        got, want = (x.get_contents()[ends].astype(float) for x in (spool, loaded))
+        np.testing.assert_array_equal(got, want)
+        got, want = (
+            [x.data.tolist() for x in y.select(**select)] for y in (spool, loaded)
+        )
+        assert got == want
+        return got
+
+    @pytest.mark.parametrize("size", [1.5, None])
+    @pytest.mark.parametrize(
+        ("time", "kept"),
+        [([0, 1, 2.1, 3], [0, 1, 3]), ([0, 1, 2, 3], [0, 1, 3]), ([5], [5])],
+    )
+    def test_nothing_to_fill(self, time, kept, size):
+        """Uneven labels, even ones and a single one keep what is beside them."""
+        patch = self._patch(time, [1, 1, 0, 1][: len(time)])
+        filled = dc.spool(patch).fill_gaps(time=size)
+        assert self._assert_as_loaded(filled, good=(1, 1)) == [kept]
+
+    def test_uneven_among_even(self):
+        """An uneven patch isn't lost among even ones."""
+        times = [0, 1, 2], [3, 4, 5.1, 6], [20, 21, 22]
+        patches = [self._patch(x, [1, 0, 1, 1][: len(x)]) for x in times]
+        filled = dc.spool(patches).fill_gaps(time=3)
+        got = self._assert_as_loaded(filled, good=(1, 1))
+        assert got == [[0, 2], [3, 5.1, 6], [20, 22]]
+
+    @pytest.mark.parametrize(
+        ("depth", "kept"), [((2, 52), [1, 2, 5, 6]), ((0, 2), [0, 1])]
+    )
+    def test_over_a_gap(self, depth, kept):
+        """A range over a filled gap, or beside it, keeps recorded samples."""
+        patches = [self._patch(x, [1.0, 1, 1]) for x in ([0, 1, 2], [5, 6, 7])]
+        filled = dc.spool(patches).fill_gaps(time=3)
+        assert self._assert_as_loaded(filled, depth=depth) == [kept]
+
+    @pytest.mark.parametrize("time", [[0, 1, 2, 3], [0, 1, 2.1, 3]])
+    def test_gap_outside_the_selection(self, time):
+        """A selection which leaves the gap out also keeps its patch."""
+        patches = [self._patch(x, [1, 1, 0, 1]) for x in (time, [9, 10, 11, 12])]
+        filled = dc.spool(patches).select(time=(1, 5)).fill_gaps(time=None)
+        assert filled.unresolved_coords  # what is left of them isn't known
+        assert [x.data.tolist() for x in filled.select(good=(1, 1))] == [[1, 3]]
+
+    @pytest.mark.parametrize("after", [[], [5.0]])
+    def test_gap_inside_a_patch(self, after):
+        """A flag of whole numbers is gone where a patch's own gap is filled."""
+        time = get_coord(data=np.array([0.0, 1, 3, 4]), step=1.0)
+        coords = {"time": time, "good": ("time", np.array([1, 0, 0, 1]))}
+        patches = [dc.Patch(np.arange(4.0), coords, ("time",))]
+        patches += [self._patch([x], [1]).drop_coords("depth") for x in after]
+        with suppress_warnings(DASCoreWarning):
+            filled = dc.spool(patches).fill_gaps(time=None)
+            assert "good" not in filled[0].coords.coord_map
+        with pytest.raises(InvalidSpoolQueryError, match="good"):
+            filled.select(good=(0, 0))
+
+    @pytest.mark.parametrize("dtypes", [("i8", "f8"), ("f4", "i8"), ("i8", "u8")])
+    def test_flags_of_two_types(self, dtypes):
+        """Whole numbers which join to floats are kept by the fill."""
+        times, flag = ([0, 1, 2], [5, 6, 7]), np.array([1, 0, 1])
+        flags = [flag.astype(x) for x in dtypes]
+        patches = [self._patch(x, y) for x, y in zip(times, flags, strict=True)]
+        filled = dc.spool(patches).fill_gaps(time=None)
+        assert self._assert_as_loaded(filled, good=(1, 1)) == [[0, 2, 5, 7]]
+
+    def test_window_beside_a_sample(self):
+        """A window that holds only fill doesn't state the sample beside it."""
+        patches = [self._patch([0], [1.0]), self._patch([2, 3, 4], [1.0, 0.0, 0.0])]
+        patches = [x.drop_coords("depth") for x in patches]
+        windows = dc.spool(patches).fill_gaps(time=None).chunk(time=1)
+        assert np.isnan(windows[1].data).all()
+        assert np.isnan(windows.get_contents()["good_min"].iloc[1])
+        # what a window of fill holds is known only once it loads: it comes empty
+        found = [x.data.tolist() for x in windows.select(good=(1, 1))]
+        assert found == [[0], [], [2]]
+
+    def test_moved_sample(self):
+        """A sample joined a little off the grid still counts."""
+        patches = [self._patch([0, 1, 2], [1, 0, 1]), self._patch([3.1], [1])]
+        patches = [x.drop_coords("depth") for x in patches]
+        filled = dc.spool(patches).fill_gaps(time=None)
+        for spool, kept in (
+            (filled, [[0, 2, 3.1]]),
+            (filled.chunk(time=2), [[0], [2, 3.1]]),
+        ):
+            found = spool.select(good=(1, 1))
+            assert [x.data.tolist() for x in found] == kept
+
+    def test_fractional_rate(self):
+        """A second at 44,100 Hz has all its samples, though its step is rounded."""
+        size = 44_100
+        time = get_coord(start=T0, step=(1, size), shape=(size,))
+        coords = {"time": time, "good": ("time", np.ones(size, dtype=int))}
+        filled = dc.spool(dc.Patch(np.zeros(size), coords, ("time",))).fill_gaps("time")
+        (found,) = filled.select(good=(1, 1))
+        assert found.shape == (size,)
+
+    def test_window_in_a_gap(self):
+        """A window that holds only fill has no labels beside it to find."""
+        patches = [self._patch(x, [1.0, 1, 1]) for x in ([0, 1, 2], [6, 7, 8])]
+        windows = dc.spool(patches).fill_gaps(time=None).chunk(time=3)
+        assert len(windows) == 3
+        found = windows.select(good=(1, 1))
+        assert [x.data.tolist() for x in found] == [[0, 1, 2], [6, 7, 8]]
+
+
 class TestConcatenateOrder:
     """Concatenate joins in order, and says when the labels it joins are not."""
 
@@ -1725,6 +1861,51 @@ class TestConcatenatedRuns:
         assert spool.get_contents()["time_step"].isna().all()
         (out,) = spool.select(time=(45, 95), samples=True)
         assert out.data.tolist() == [*range(45, 50), *range(40, 60), *range(70, 95)]
+
+    @pytest.mark.parametrize("rate", [60, 300, 1024])
+    def test_overlap_merged_after_windows(self, rate):
+        """Joined patches which overlap merge again on their exact labels."""
+        patch = _numbered_patch(rate, 121)
+        starts = range(0, 120, 8)  # each shares a sample with the next
+        parts = [patch.select(time=(x, x + 9), samples=True) for x in starts]
+        joined = dc.spool(parts).concatenate(time=None)
+        for spool in (joined, joined.chunk(time=25 / rate, keep_partial=True)):
+            (out,) = spool.chunk(time=None)
+            assert out.data.tolist() == patch.data.tolist()
+            assert out.get_coord("time") == patch.get_coord("time")
+
+    @pytest.mark.parametrize("rate", [60, 300, 1024])
+    def test_joined_patches_with_gaps(self, rate):
+        """Joined patches with gaps of their own keep every sample."""
+        patch = _numbered_patch(rate, 20)
+        first = patch.select(time=(0, 12), samples=True)
+        last = patch.select(time=(12, 20), samples=True)
+        parts = [
+            first.unselect(time=(6, 7), samples=True),
+            last.unselect(time=(1, 2), samples=True),
+        ]
+        spool = dc.spool(parts).concatenate(time=None)
+        merged = [x.data.tolist() for x in spool.chunk(time=None)]
+        assert merged == [[*range(6)], [*range(7, 13)], [*range(14, 20)]]
+        (filled,) = spool.fill_gaps(time=None, fill_value=-1)
+        assert np.flatnonzero(filled.data == -1).tolist() == [6, 13]
+        assert filled.get_coord("time") == patch.get_coord("time")
+
+    @pytest.mark.parametrize("rate", [60, 300, 1024])
+    def test_cut_of_segments_on_two_grids(self, rate):
+        """A cut tells the segments of one patch apart, each on its own grid."""
+        first = _numbered_patch(2 * rate, 10)
+        start = first.get_coord("time").max() + 7_123_457 * ONE_NS
+        last = _numbered_patch(rate, 5).update_coords(time_min=start)
+        last = last.new(data=np.arange(10, 15))
+        (patch,) = dc.spool([first, last]).concatenate(time=None)
+        patch = patch.update_coords(bad=("time", (np.arange(15) == 5).astype(int)))
+        ends = patch.get_array("time")[[0, -1]]
+        spool = dc.spool([patch]).select(bad=(0, 0)).cut(time=ends[None])
+        want = [[*range(5)], [*range(6, 10)], [*range(10, 15)]]
+        assert [x.data.tolist() for x in spool] == want
+        steps = [x.get_coord("time").step for x in spool]
+        assert spool.get_contents()["time_step"].tolist() == steps
 
     def test_concatenating_chunks_keeps_each_sample_once(self):
         """Members a plan trimmed load trimmed, so no sample repeats."""

@@ -2869,7 +2869,7 @@ class TestUnstack:
         full = _nodal_patch(_COMPLETE, "int32").unstack(**_TO_CUBE)
         assert full.dtype == np.int32
         patch = _nodal_patch(_INCOMPLETE, "int32")
-        with pytest.raises(ParameterError, match=r"fill_value=0.*float"):
+        with pytest.raises(ParameterError, match=r"such as 0.*float"):
             patch.unstack(**_TO_CUBE)
         cube = patch.unstack(**_TO_CUBE, fill_value=0)
         assert cube.dtype == np.int32

@@ -1302,6 +1302,44 @@ class TestPadProcessor:
         with pytest.raises(ParameterError, match="reflect"):
             random_patch.pad(time=1, samples=True, mode="reflect")
 
+    @pytest.mark.parametrize(
+        ("dtype", "value"),
+        [("int32", 0.5), ("int32", np.nan), ("uint8", -1), ("float32", 1j)],
+    )
+    def test_value_the_data_cannot_hold(self, random_patch, dtype, value):
+        """A value the padding would change is refused."""
+        patch = random_patch.new(data=np.ones(random_patch.shape, dtype=dtype))
+        with pytest.raises(ParameterError, match="Cannot fill data of dtype"):
+            patch.pad(time=1, samples=True, constant_values=value)
+
+    @pytest.mark.parametrize(
+        ("dtype", "value"),
+        [("int32", 7.0), ("float32", 0.1), ("float32", np.nan), ("datetime64[ns]", 0)],
+    )
+    def test_value_the_data_hold(self, random_patch, dtype, value):
+        """A value of another type which the data hold goes in as it is."""
+        data = np.ones(random_patch.shape, dtype=dtype)
+        patch = random_patch.new(data=data)
+        out = patch.pad(time=1, samples=True, constant_values=value)
+        expected = np.asarray(value).astype(dtype)
+        assert out.data.dtype == dtype
+        assert np.array_equal(out.data[0, 0], expected, equal_nan=True)
+
+    def test_dtype_without_a_numpy_name(self, random_patch):
+        """A dtype NumPy cannot name, as torch's bfloat16, isn't checked."""
+        unnamed = object()
+        meta = random_patch.drop_data().new(dtype=unnamed)
+        pipe = dc.Pipeline().pad(time=1, samples=True, constant_values=1)
+        assert pipe(meta).dtype is unnamed
+
+    def test_unused_value(self, random_patch):
+        """Where no sample is added, the value isn't checked."""
+        patch = random_patch.new(data=np.ones(random_patch.shape, dtype="int32"))
+        out = patch.pad(time=0, samples=True, constant_values=0.5)
+        assert np.array_equal(out.data, patch.data)
+        empty = patch.select(distance=(0, 0), samples=True)
+        assert empty.pad(time=1, samples=True, constant_values=0.5).size == 0
+
     def test_integer_data_stay_integer(self, random_patch):
         """Padding int data with an int keeps the dtype."""
         ints = random_patch.new(data=np.ones(random_patch.shape, dtype=np.int32))

@@ -380,7 +380,7 @@ def _row_values(row: Mapping, dim: str) -> tuple[Any, Any, Any] | None:
     # SQLite float envelopes cannot retain extended coordinate precision.
     if dtype.kind == "f" and dtype.itemsize > 8:
         return None
-    if np.issubdtype(kind, np.integer) and max(abs(lo), abs(hi)) > 2**53:
+    if dtype.kind in "iu" and max(abs(lo), abs(hi)) > 2**53:
         return None
     step = int(step) if dtype.kind in "iu" else kind(step)
     return kind(lo), kind(hi), step

@@ -414,22 +414,26 @@ def _trim_to_member_windows(
     return _cut_to_samples(whole, cut, cuts)[0]
 
 
-def _fill_held(outputs: pd.DataFrame, members: pd.DataFrame, dim: str):
-    """Each fill output's samples its members hold (none in a gap), and size."""
-    spec = members[f"_{dim}_stretch"]
-    ids = members["output_id"]
-    bounds = outputs.set_index("output_id").reindex(ids.to_numpy())
-    lows, highs = (members[f"{dim}_{x}"].to_numpy() for x in ("min", "max"))
-    low = np.maximum(lows, bounds[f"{dim}_min"].to_numpy())
-    high = np.minimum(highs, bounds[f"{dim}_max"].to_numpy())
-    steps = members[f"{dim}_step"]
-    if low.dtype.kind in "Mm":
-        steps = pd.to_timedelta(steps)
-    spans = pd.Series(high - low, index=members.index) / steps.abs()
-    held = np.where(high >= low, np.rint(spans.to_numpy(np.float64)) + 1, 0)
-    size = spec.map(lambda x: x[6] if isinstance(x, tuple) else np.nan)
-    held = pd.Series(held, index=members.index).groupby(ids, sort=True).sum()
+def _fill_held(members: pd.DataFrame, dim: str):
+    """
+    Each fill output's samples its members hold (none in a gap), and size.
+
+    One with no grid keeps its labels as recorded, so nothing is filled there.
+    """
+    specs, ids = members[f"_{dim}_stretch"], members["output_id"]
+    sliced = np.array([isinstance(x, tuple) for x in specs], dtype=bool)
+    held = members["_held"].where(sliced, 1).groupby(ids, sort=True).sum()
+    size = specs.map(lambda x: x[6] if isinstance(x, tuple) else 1)
     return held.to_numpy(), size.groupby(ids, sort=True).first().to_numpy()
+
+
+def _drops_filled(dtypes: pd.Series) -> bool:
+    """Whether members of these dtypes join to a coordinate which can't hold NaN."""
+    found = [np.dtype(x) for x in dtypes.dropna().unique()]
+    # whole numbers can join to floats
+    if found and all(x.kind in "iuf" for x in found):
+        found = [np.result_type(*found)]
+    return any(x.kind not in "fcMm" for x in found)
 
 
 def _aux_coord_info(
@@ -610,12 +614,12 @@ def _aux_coord_info(
         if rides and filled is not None:
             held, size = filled
             kind = joined.get(f"_{name}_coord_dtype", pd.Series(None, joined.index))
-            fills = kind.map(lambda x: pd.isnull(x) or np.dtype(x).kind in "fcMm")
-            lacks = (~fills.astype(bool)).groupby(joined["output_id"], sort=True).any()
-            absent |= (held < size) & lacks.to_numpy()  # per output
+            drops = kind.groupby(joined["output_id"], sort=True).agg(_drops_filled)
+            absent |= (held < size) & drops.to_numpy(dtype=bool)  # per output
             none = np.full(len(held), None, dtype=object)
             lows, highs = (np.where(held > 0, x, none) for x in (lows, highs))
-            step_ok = step_ok & (held >= size)  # a filled sample has no label
+            # a filled sample has no label, so neither step nor identity
+            step_ok, keep = step_ok & (held >= size), keep & (held >= size)
         for index in np.flatnonzero(~absent & stated):
             step = step_first[index] if step_first is not None else None
             key = key_first[index] if key_first is not None else None
@@ -1835,7 +1839,7 @@ def derived_catalog(
         concat=mode == "concat",
         conflict=merge_kwargs.get("conflict"),
         source_trimmed=_trimmed_dims(parent_residuals, coord_dims_map),
-        filled=_fill_held(outputs, trims, name) if fills and len(trims) else None,
+        filled=_fill_held(plan.members, name) if fills and len(trims) else None,
     )
     outputs = _with_windowed_dims(outputs, aux_info, name)
     outputs, settled = _with_exact_grids(outputs, trims, sources, name)
