@@ -353,6 +353,64 @@ class TestLabelsInTheMiddle:
         assert joined.shape == (2, 8)
 
 
+class TestLoadCoords:
+    """Reading labels changes nothing that a view gives (#2004)."""
+
+    views = (
+        [dict(good=(1, 1))],
+        [dict(time=(1, 14)), dict(good=(1, 1))],
+    )
+
+    @pytest.fixture(params=["memory", "directory"])
+    def spool(self, request, tmp_path):
+        """Files of stations A and B or of A alone, with flags and a rider in time."""
+        patches = []
+        for num, names in enumerate((["A.Z", "B.Z"], ["A.Z"], ["A.E", "A.Z", "B.Z"])):
+            patch = _traces(*names, t0=4 * num).set_dims(x="name")
+            flags = {0: [1, 1, 0, 1], 1: [1, 0, 0, 1], 2: [0, 1, 0, 1]}[num]
+            temp = np.array([1, 2, 4, 8]) + num
+            patches.append(
+                patch.update_coords(good=("time", flags), temp=("time", temp))
+            )
+        memory = request.param == "memory"
+        return dc.spool(patches) if memory else _write(patches, tmp_path / "files")
+
+    @pytest.mark.parametrize("view", views)
+    def test_plans_and_reports(self, spool, view):
+        """Gaps stay."""
+        with suppress_warnings(DASCoreWarning):
+            for query in view:
+                spool = spool.select(**query)
+            known = spool.load_coords()
+            assert known.unresolved_coords == ()
+            assert _held(known) == _held(spool) != []
+            for func in (
+                lambda x: x.chunk(time=None),
+                lambda x: x.chunk(time=2),
+                lambda x: x.concatenate(time=None, conflict="keep_first"),
+            ):
+                assert _held(func(known)) == _held(func(spool)) != []
+            names = ["time_min", "time_max", "missing"]
+            gaps = [x.get_gaps()[names].values.tolist() for x in (known, spool)]
+            assert gaps[0] == gaps[1]
+
+    def test_named(self, spool):
+        """Naming one coordinate leaves gaps too; with none unknown it is a no-op."""
+        flagged = spool.select(good=(1, 1))
+        with suppress_warnings(DASCoreWarning):
+            known = flagged.load_coords("temp")
+            assert len(known.get_gaps()) == len(flagged.get_gaps()) > 0
+        assert spool.load_coords() is spool
+
+    def test_segments(self):
+        """The gap of a joined patch stays too."""
+        patches = [_traces("A.Z", "B.Z", t0=x).set_dims(x="name") for x in (0, 4, 12)]
+        view = dc.spool(patches).concatenate(time=None).select(station="A")
+        known = view.load_coords()
+        assert len(known) == len(known.get_gaps()) == 1
+        assert [x.shape for x in known.chunk(time=None)] == [(1, 8), (1, 4)]
+
+
 class TestCutPatches:
     """What a view states, and plans, of patches holding several labels."""
 

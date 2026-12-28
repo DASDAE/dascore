@@ -915,18 +915,28 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         if missing := set(names) - self._catalog.coord_names():
             msg = f"Coordinates {sorted(missing)} are not in this spool."
             raise CoordError(msg)
+        if held := self._selections_beside(names or self.unresolved_coords):
+            # what they cut can wait until the labels are stated
+            first, later = held
+            out = first.load_coords(*names)
+            if out is first:
+                return self
+            out = out._catalog
+            return self._new_from_catalog(out._view(out._queries, later))
         df = self._df.reset_index(drop=True)
         files, read = {}, {}
         lost = [(x, unknown_riders(df, x)) for x in names or self.unresolved_coords]
-        # what such a coordinate rides is read too where a plan's row no longer
-        # identifies it
+        residuals = self._catalog.residuals
+        # what such a coordinate rides is read too where a selection by a rider
+        # may leave gaps in it, or where a plan's row no longer identifies it
+        flags = {x for coords, *_ in residuals for x in coords}
         for name, rows in list(lost):
             for dims in set(df.loc[rows, f"_{name}_dims"]):
                 if (key := f"_{dims}_def_key") in df:
-                    told = df[key].notna().to_numpy()
+                    told = df[key].notna().to_numpy() & (not flags - {dims})
                     lost.append((dims, rows & _structural(df, dims) & ~told))
         # a dimension labels cut states what it held before
-        for dims, rows in label_cuts(df, self._catalog.residuals).items():
+        for dims, rows in label_cuts(df, residuals).items():
             lost += [(x, rows) for x in dims.split(",")]
         for name, rows in lost:
             for index in np.flatnonzero(rows):
@@ -939,6 +949,34 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         out = self._new_from_catalog(self._materialize_lossy(snapped=read))
         kept = [all(map(len, read.get(x, {}).values())) for x in range(len(df))]
         return out if all(kept) else out[np.array(kept)]  # ty: ignore[invalid-return-type]
+
+    def _selections_beside(self, names) -> tuple[Self, tuple] | None:
+        """
+        The view without its selections beside what `load_coords` reads, and those.
+
+        A derived catalog states only the ends of what a selection keeps, not
+        its gaps, so one on dimensions of which ``names`` read no label is
+        applied to the catalog instead. None if there is no such selection.
+        """
+        from dascore.io._index.planned import _trimmed_dims  # noqa: PLC0415
+
+        catalog, df = self._catalog, self._df
+        dims_map = catalog.backend.coord_dims_map()
+        rows = {x: unknown_riders(df, x) for x in names}
+        cells = [df.loc[y, f"_{x}_dims"] for x, y in rows.items() if y.any()]
+        lost = {z for x in cells for y in x.unique() for z in y.split(",")}
+        lost |= {y for x in label_cuts(df, catalog.residuals) for y in x.split(",")}
+        own, later = [], []
+        for coords, *flags in catalog.residuals if lost else ():
+            for name, value in coords.items():
+                part = ({name: value}, *flags)
+                on = _trimmed_dims([part], dims_map, df)
+                (own if on & lost else later).append(part)
+        if not later:
+            return None
+        ids = catalog.ordered_rows()
+        first = catalog._view(catalog._queries, tuple(own), ids=ids)
+        return self._new_from_catalog(first), tuple(later)
 
     def get_unread_sources(self) -> list[Path | UPath]:
         """
@@ -2771,6 +2809,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
 
         rows = self._df.reset_index(drop=True)
         working = rows.reset_index(drop=True)
+        if "_patch_row" in working:  # by which outputs keep their segments
+            working["_index_row"] = working["_patch_row"]
         ids = np.arange(len(working), dtype=np.int64)
         # outputs are not file rows: source bookkeeping stays on the
         # members (where loading needs it), never on the derived rows
