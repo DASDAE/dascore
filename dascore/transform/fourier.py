@@ -1075,7 +1075,7 @@ class Istft(PatchProcessor):
     [Patch.stft](`dascore.Patch.stft`), [Patch.idft](`dascore.Patch.idft`)
     """
 
-    __version__ = "2.3"
+    __version__ = "2.4"
 
     def check(self, patch):
         """Refuse a patch stft did not make, or made past inverting."""
@@ -1098,17 +1098,24 @@ class Istft(PatchProcessor):
             _scaled_step(coord_map[f"_tile_source_{d}"][1], meta.get_coord(f), n)
             for d, f, n in zip(dims, ft_dims, nffts)
         ]
-        cycles = [
-            meta.get_coord(ft_dim).values * step for ft_dim, step in zip(ft_dims, steps)
-        ]
-        for dim, nfft, values in zip(dims, nffts, cycles):
-            bins = nft.fftshift(nft.fftfreq(nfft))
+        cycles = []
+        for dim, ft_dim, nfft, step in zip(dims, ft_dims, nffts, steps):
+            freqs = meta.get_coord(ft_dim)
+            unit = invert_quantity(coord_map[f"_tile_source_{dim}"][1].units)
+            if unit is not None:  # they may be in kHz by now
+                freqs = freqs.convert_units(unit)
+            # as stft makes them, to the last bit
+            bins = nft.fftshift(nft.fftfreq(nfft, d=step)) * step
             if dim == real:  # the highest may be missing: they count as zero
-                bins = nft.rfftfreq(nfft)[: len(values)]
-            found = len(values) and len(bins) == len(values)
-            if not found or not np.allclose(bins, values):
-                msg = f"istft needs all of stft's frequencies, but ft_{dim} lacks some."
+                bins = nft.rfftfreq(nfft, d=step)[: len(freqs)] * step
+            found = len(freqs) and freqs.evenly_sampled and len(bins) == len(freqs)
+            if not found or not np.allclose(bins, freqs.values * step):
+                msg = (
+                    f"istft needs all of stft's frequencies, but ft_{dim} lacks some, "
+                    "or states another unit than its labels are in."
+                )
                 raise CoordError(msg)
+            cycles.append(bins)
         # The window centres go last, then the frequencies swap with them, so
         # the windows' samples are the last axes whatever order the patch is in.
         base_dims = [d for d in meta.dims if d not in dims]

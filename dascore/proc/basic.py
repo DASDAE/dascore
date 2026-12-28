@@ -394,6 +394,8 @@ def equals(self: PatchType, other: Any, only_required_attrs=True, close=False) -
     """
     Determine if the current patch equals another.
 
+    The order of the dimensions counts.
+
     Patches whose labels have different units are not equal, nor are ones
     where only one side has units. Nothing is converted: the same places in
     metres and in feet are not equal either.
@@ -433,9 +435,7 @@ def equals(self: PatchType, other: Any, only_required_attrs=True, close=False) -
     # so a patch and the metadata describing it cannot answer differently.
     if not self._metadata_equals(other, only_required_attrs):
         return False
-    # Test data equality or proximity.
-    if self.data.shape != other.data.shape:
-        return False
+    # Test data equality or proximity; equal coords have equal shapes.
     if close and not np.allclose(self.data, other.data):
         return False
     if not close and not np.equal(self.data, other.data).all():

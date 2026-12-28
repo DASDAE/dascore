@@ -1259,6 +1259,67 @@ class TestInverseSTFT:
         held = magnitudes.new(data=magnitudes.data.astype(np.complex128))
         assert np.allclose(magnitudes.istft().data, held.istft().data)
 
+    @pytest.mark.parametrize("unit", ["kHz", "1/minute", None])
+    def test_frequencies_in_other_units(self, random_patch, unit):
+        """Frequencies converted to another unit, or without one, still invert."""
+        patch = random_patch.select(distance=(0, 3), samples=True)
+        spectra = patch.stft(
+            time=64, distance=2, overlap=0, taper_window="boxcar", samples=True
+        )
+        change = spectra.convert_units if unit else spectra.set_units
+        out = change(ft_time=unit).istft()
+        assert np.allclose(out.data, patch.data)
+        assert out.coords == patch.coords
+
+    def test_missing_frequency_of_a_long_window(self):
+        """One frequency too few is seen however many there are."""
+        n = 2**18
+        patch = dc.Patch((-1.0) ** np.arange(n), {"t": np.arange(n)}, ("t",))
+        spectra = patch.stft(t=n, overlap=0, taper_window="boxcar", samples=True)
+        some = np.delete(np.arange(n // 2 + 1), -2)
+        with pytest.raises(CoordError, match="lacks some"):
+            spectra.select(ft_t=some, samples=True).istft()
+
+    def test_rounded_frequencies(self):
+        """Labels rounded in single precision don't reach the samples."""
+        patch = dc.get_example_patch(shape=(1, 6000))
+        spectra = patch.stft(time=3000, samples=True).convert_units(ft_time="kHz")
+        labels = spectra.get_array("ft_time").astype("float32")
+        spectra = spectra.update_coords(ft_time=labels).set_units(ft_time="kHz")
+        assert np.allclose(spectra.istft().data, patch.data, rtol=0, atol=1e-12)
+
+    def test_missing_label(self):
+        """A frequency without a label is refused."""
+        patch = dc.Patch(np.arange(16.0), {"t": np.arange(16)}, ("t",))
+        spectra = patch.stft(t=8, samples=True)
+        spectra = spectra.update_coords(ft_t=np.array([0, 0.125, np.nan, 0.375, 0.5]))
+        with pytest.raises(CoordError, match="lacks some"):
+            spectra.istft()
+
+    def test_long_window_with_little_overlap(self):
+        """The phase is taken off as it was put on, or the edges show it."""
+        data = np.random.default_rng(0).normal(size=10_000)
+        patch = dc.Patch(data, {"t": np.arange(10_000) * 0.004}, ("t",))
+        out = patch.stft(t=10_000, overlap=2, samples=True).istft()
+        assert np.allclose(out.data, data, rtol=0, atol=1e-7)
+
+    @pytest.mark.parametrize("labels", ["shifted", "uneven"])
+    def test_other_frequencies(self, labels):
+        """Labels which aren't the transform's are refused."""
+        patch = dc.Patch(np.ones(8), {"t": np.arange(8)}, ("t",))
+        spectra = patch.stft(t=8, samples=True)
+        freqs = spectra.get_array("ft_t") + 0.05
+        if labels == "uneven":
+            freqs = np.array([0, 0.125, 0.265, 0.375, 0.5])
+        with pytest.raises(CoordError, match="lacks some"):
+            spectra.update_coords(ft_t=freqs).istft()
+
+    def test_wrong_unit(self, random_patch):
+        """A unit set without converting the labels is refused."""
+        spectra = random_patch.stft(time=64, samples=True)
+        with pytest.raises(CoordError, match="states another unit"):
+            spectra.set_units(ft_time="kHz").istft()
+
 
 class TestInverseSTFTAssociatedCoords:
     """Tests that istft round-trips patches with associated coordinates."""
@@ -1682,6 +1743,21 @@ class TestExactStep:
             some = windows.select(ft_time=kept, samples=True)
             with pytest.raises(CoordError, match="lacks some"):
                 some.istft()
+
+    def test_saved_spectrum_lacks_one(self):
+        """The rounded step doesn't make up for a missing frequency."""
+        time = dc.get_coord(start=0, step=(8, 5), shape=(8,), units="s")
+        patch = dc.Patch(np.ones(8), {"time": time}, ("time",))
+
+        def transform(patch):
+            window = dict(time=8, overlap=0, taper_window="boxcar")
+            return patch.stft(samples=True, **window)
+
+        saved = self._saved(patch, transform)
+        assert np.allclose(saved.istft().data, 1)
+        some = saved.select(ft_time=np.array([0, 1, 3]), samples=True)
+        with pytest.raises(CoordError, match="lacks some"):
+            some.istft()
 
     def test_correlate_shift(self, patch):
         """Undoing the weight of a product leaves the sum of squares."""

@@ -1064,6 +1064,17 @@ class TestEquals:
         patch_2 = random_patch.new(coords=new_coords)
         assert not patch_2.equals(random_patch)
 
+    def test_dimensions_in_another_order(self):
+        """A patch doesn't equal its transpose, even where the data do."""
+        labels = np.arange(3.0)
+        data = labels[:, None] + labels[None]
+        patch = dc.Patch(data, {"a": labels, "b": labels}, ("a", "b"))
+        turned = patch.transpose("b", "a")
+        assert patch != turned and not patch.equals(turned, close=True)
+        assert patch.drop_data() != turned.drop_data()
+        assert patch == turned.transpose("a", "b")
+        assert patch.drop_data() == turned.transpose("a", "b").drop_data()
+
     def test_attrs_not_equal(self, random_patch):
         """Ensure if the attributes are not equal the arrays are not equal."""
         new_attr_dict = {"tag": "not_equal"}
