@@ -1710,6 +1710,17 @@ class SQLiteIndexBackend:
         """Whether any coordinate the index holds is several runs."""
         return not self._fetch_df(_SEVERAL_RUNS + " LIMIT 1").empty
 
+    def name_holds_runs(self, name: str) -> bool:
+        """Whether coordinate ``name`` is several runs in any patch."""
+        sql = _SEVERAL_RUNS + (
+            " AND coord_row IN "
+            "(SELECT coord_row FROM patch_coords WHERE coord_name = ?) LIMIT 1"
+        )
+        return self._cached(
+            ("name_holds_runs", name),
+            lambda: self._con.execute(sql, (name,)).fetchone() is not None,
+        )
+
     def widest_steps(self, name: str) -> dict:
         """The largest step a coordinate states per unit: a number, and ns (or None)."""
         sql = (
