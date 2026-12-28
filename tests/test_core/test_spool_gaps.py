@@ -1300,6 +1300,33 @@ class TestSpoolFillGaps:
         wanted = [numbers[:3], numbers[3:5], numbers[5:]]
         assert [x.data.tolist() for x in out] == wanted
 
+    @pytest.mark.parametrize("stored", [False, True])
+    @pytest.mark.parametrize(
+        "then",
+        [
+            lambda x: x,
+            lambda x: x.chunk(x=6),
+            lambda x: x.cut(x=[[3, 8], [11, 21]]),
+            lambda x: x.fill_gaps(x=2),
+        ],
+    )
+    def test_fill_a_filled_spool(self, stored, then, tmp_path):
+        """Longer gaps are filled after short ones, as in one go (#2057)."""
+        patches = [
+            dc.Patch(np.arange(*ends) * 1.0, {"x": np.arange(*ends)}, ("x",))
+            for ends in ((0, 5), (7, 12), (20, 25))
+        ]
+        spool = dc.spool(patches)
+        if stored:
+            for num, patch in enumerate(patches):
+                patch.io.write(tmp_path / f"{num}.h5", "DASDAE")
+            spool = dc.spool(tmp_path).update(progress=None)
+        once, twice = spool.fill_gaps(x=10), spool.fill_gaps(x=4).fill_gaps(x=10)
+        assert len(spool.fill_gaps(x=4)) == 2 and len(twice) == 1
+        for one, two in zip(then(once), then(twice), strict=True):
+            assert one.coords == two.coords
+            assert np.array_equal(one.data, two.data, equal_nan=True)
+
 
 class TestCellsOfOutputs:
     """The contents state the bounds of cells where the loaded patch has them."""

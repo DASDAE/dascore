@@ -3558,7 +3558,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         merge = {x: plan.params[x] for x in names if x in plan.params}
         # windows over a fill's outputs load from its files, in one layer
         base, fill = self, self._catalog
-        if isinstance(fill, _PendingFill) and merge.get("fill_value") is not None:
+        if isinstance(fill, _PendingFill) and source_rows is fill.frames[0]:
             base = fill.spool
         catalog = derived_catalog(
             source_rows=source_rows,
