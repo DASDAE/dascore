@@ -1537,8 +1537,8 @@ class TestStftIdentity:
         """The default and an explicit half overlap keep their own ids."""
         default = chirp.stft(time=10 * second).attrs.data_id
         explicit = chirp.stft(time=10 * second, overlap=50 * percent).attrs.data_id
-        assert default == "2c16c121de396df40420edeb0ddf9b34"
-        assert explicit == "b45e971550ead0f4d9cea32fe3fd64cf"
+        assert default == "b0be90b79592c81ab7b44e2942e91966"
+        assert explicit == "4191743427d6a11b95a16e943cb9baaf"
 
     @pytest.mark.concurrency
     def test_process_pool_stamps_the_serial_id(self, chirp):
@@ -1549,3 +1549,59 @@ class TestStftIdentity:
         with ProcessPoolExecutor(1) as client:
             pooled = spool.map(processor, client=client)[0].attrs.data_id
         assert pooled == serial == chirp.stft(time=1 * second).attrs.data_id
+
+
+class TestExactStep:
+    """Spectra are scaled by the exact sampling interval (#1845)."""
+
+    @pytest.fixture(params=[1024, 44_100, 48_000])
+    def patch(self, request):
+        """Samples at a rate whose step is no whole number of nanoseconds."""
+        start = np.datetime64("2026-01-01", "ns")
+        time = dc.get_coord(start=start, step=(1, request.param), shape=(500,))
+        data = np.random.default_rng(1).normal(size=500) + 1
+        return dc.Patch(data, {"time": time}, ("time",)).set_units(time="s")
+
+    @staticmethod
+    def _saved(spectrum, patch):
+        """The spectrum as version 1.0.0b1 made it, with the rounded step."""
+        coord = patch.get_coord("time")
+        ratio = dc.to_float(coord.step) / float(coord.step_exact)
+        freqs = spectrum.get_coord("ft_time")
+        freqs = dc.get_coord(data=freqs.values / ratio, units=freqs.units)
+        return spectrum.new(data=spectrum.data * ratio).update_coords(ft_time=freqs)
+
+    def test_scale_and_labels(self, patch):
+        """The zero frequency is the integral, the last one half the rate."""
+        rate = 1 / float(patch.get_coord("time").step_exact)
+        spectrum = patch.dft("time", real=True, pad=False)
+        assert np.isclose(spectrum.data[0] * rate, patch.data.sum(), rtol=1e-12)
+        assert np.isclose(spectrum.get_array("ft_time")[-1], rate / 2, rtol=1e-12)
+        windows = patch.stft(time=100, taper_window="boxcar", samples=True)
+        assert np.isclose(windows.get_array("ft_time")[-1], rate / 2, rtol=1e-12)
+        total = patch.data[:100].sum()
+        zero = windows.data[0, windows.get_array("time") == patch.get_array("time")[50]]
+        assert np.allclose(zero * rate, total, rtol=1e-12)
+
+    @pytest.mark.parametrize("saved", [False, True])
+    @pytest.mark.parametrize("units", ["Hz", "kHz"])
+    @pytest.mark.parametrize("kwargs", [{}, {"real": True}, {"pad": False}])
+    def test_idft(self, patch, saved, units, kwargs):
+        """New spectra invert, and ones saved with the rounded step."""
+        spectrum = patch.dft("time", **kwargs)
+        spectrum = self._saved(spectrum, patch) if saved else spectrum
+        out = spectrum.convert_units(ft_time=units).idft()
+        assert np.allclose(out.data, patch.data, rtol=0, atol=1e-10)
+
+    @pytest.mark.parametrize("saved", [False, True])
+    def test_istft(self, patch, saved):
+        """So do the windows of stft."""
+        windows = patch.stft(time=100, overlap=50, nfft=128, samples=True)
+        windows = self._saved(windows, patch) if saved else windows
+        assert np.allclose(windows.istft().data, patch.data, rtol=0, atol=1e-10)
+
+    def test_correlate_shift(self, patch):
+        """Undoing the weight of a product leaves the sum of squares."""
+        spectrum = patch.dft("time", pad=False)
+        out = (spectrum * spectrum.conj()).idft().correlate_shift("time")
+        assert np.isclose(out.data.max(), (patch.data**2).sum(), rtol=1e-12)

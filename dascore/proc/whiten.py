@@ -160,7 +160,7 @@ class Whiten(PatchProcessor):
     >>> white_patch = patch.whiten(smooth_size=0.1, distance=None)
     """
 
-    __version__ = "1.3"
+    __version__ = "1.4"
     smooth_size: Any = None
     water_level: Any = None
 

@@ -1163,7 +1163,6 @@ def _get_dx_or_spacing_and_axes(
     dim,
     require_sorted: bool = ...,
     require_evenly_spaced: bool = ...,
-    exact: bool = ...,
 ) -> tuple[tuple[float | np.ndarray, ...], tuple[int, ...]]: ...
 
 
@@ -1172,7 +1171,6 @@ def _get_dx_or_spacing_and_axes(
     dim,
     require_sorted=True,
     require_evenly_spaced=False,
-    exact=False,
 ) -> tuple[tuple[float | np.ndarray, ...], tuple[int, ...]]:
     """
     Return dx (spacing) or values for a list of dims and corresponding axes.
@@ -1189,9 +1187,6 @@ def _get_dx_or_spacing_and_axes(
         If True, raise an error if all requested dimensions are not evenly sampled.
         Every returned value is then a scalar spacing rather than an array of
         values, which the overloads above make visible to callers.
-    exact
-        If True, a spacing is the exact step, not `coord.step`. The Fourier
-        transforms take the latter, as saved spectra are scaled by it.
     """
     dims = iterate(dim if dim is not None else patch.dims)
     out = []
@@ -1203,7 +1198,7 @@ def _get_dx_or_spacing_and_axes(
             require_evenly_sampled=require_evenly_spaced,
         )
         if coord.evenly_sampled:
-            val = _exact_step(coord) if exact else to_float(coord.step)
+            val = _exact_step(coord)
         else:
             val = coord.values
             # Offsets from the first label keep a fine datetime spacing,

@@ -38,6 +38,7 @@ from dascore.utils.array_api import (
 from dascore.utils.imports import lazy_import
 from dascore.utils.misc import iterate
 from dascore.utils.patch import (
+    _exact_step,
     _get_data_units_from_dims,
     _get_dx_or_spacing_and_axes,
 )
@@ -381,6 +382,11 @@ class Dft(PatchProcessor):
     evenly sampled with a step of ``1 / (n * step)``, where ``n`` is the
     transformed (padded) length and ``step`` the dimension's step.
 
+    The step is the exact one, 1/48000 s at 48 kHz. Up to version 1.0.0b1 it
+    was rounded to a whole nanosecond. `idft` still inverts spectra saved
+    then, but don't combine them with new ones: at rates such as 44.1 and
+    48 kHz their frequencies differ.
+
     A non-dimensional coordinate measured on one transformed dimension is
     removed from the output coordinates but retained for
     [idft](`dascore.Patch.idft`) to restore. One spanning multiple
@@ -417,7 +423,7 @@ class Dft(PatchProcessor):
     output: Any = "FFT"
     db: Any = False
 
-    __version__ = "1.2"
+    __version__ = "1.3"
 
     _positional_fields = ("dim",)
 
@@ -505,6 +511,23 @@ def _dft_kernel(
     if divisor is None:
         return data
     return _spectral_amplitude(data, xp, divisor=divisor, **scaling)
+
+
+def _scaled_step(coord, freqs, count):
+    """
+    Return the step of `coord` a spectrum of `count` samples was scaled by.
+
+    Up to 1.0.0b1 that was the step rounded to a whole tick, a nanosecond or
+    one. The spacing of the frequencies tells which.
+    """
+    exact, rounded = _exact_step(coord), to_float(coord.step)
+    if exact == rounded or len(freqs) < 2:
+        return exact
+    units = _get_dft_coord_units(coord.units)
+    if freqs.units is not None and units is not None:
+        freqs = freqs.convert_units(units)
+    step = 1 / (count * freqs.step)
+    return min(exact, rounded, key=lambda x: abs(abs(x) - abs(step)))
 
 
 def _get_idft_dims_steps_axis(patch, dim):
@@ -672,7 +695,10 @@ class Idft(PatchProcessor):
         coords, sizes, padding = _get_idft_coords_and_sizes(
             meta, dims, new_dims, axes, real
         )
-        step = np.prod([to_float(coords.coord_map[x].step) for x in new_dims])
+        olds = [coords.coord_map[x] for x in new_dims]
+        step = np.prod(
+            [_scaled_step(x, meta.get_coord(y), len(x)) for x, y in zip(olds, dims)]
+        )
         step = _operand(abs(step), meta.dtype)
         out = meta.new(attrs=_get_idft_attrs(meta, dims, coords), coords=coords)
         indexer = None
@@ -878,7 +904,9 @@ class Stft(PatchProcessor):
       multiple of ``hop``, as at 50% overlap with an even ``n``.
     - Spectra are scaled by the product of the windowed dimensions' sample
       spacings (``dt`` along time alone), as dft's are, rather than by
-      ``1 / sum(window)`` as `scipy.signal.stft` scales them.
+      ``1 / sum(window)`` as `scipy.signal.stft` scales them. What
+      [Patch.dft](`dascore.Patch.dft`) says of spectra saved up to version
+      1.0.0b1 holds here too.
 
     Along time, with the default taper, no detrend and no ``nfft``, one
     channel's stft of real data equals this `scipy.signal.stft` call, with
@@ -906,7 +934,7 @@ class Stft(PatchProcessor):
     [Patch.dft](`dascore.Patch.dft`), [Patch.istft](`dascore.Patch.istft`)
     """
 
-    __version__ = "2.3"
+    __version__ = "2.4"
 
     taper_window: Any = "hann"
     overlap: Any = Field(default_factory=lambda: _HALF_OVERLAP)
@@ -956,7 +984,7 @@ class Stft(PatchProcessor):
         overlap = {d: z - h for d, z, h in zip(dims, sizes, hops)}
         tiler = self._tiler(overlap=overlap, samples=True, **dict(zip(dims, sizes)))
         stack, plan = tiler.get_metadata(meta)
-        steps = [to_float(coord.step) for coord in coords]
+        steps = [_exact_step(coord) for coord in coords]
         # Real data is transformed one-sided along the last windowed dimension
         # and centred along the others, as dft does; complex data centred along
         # every one.
@@ -1062,7 +1090,10 @@ class Istft(PatchProcessor):
         ft_dims = FourierTransformatter().rename_dims(dims)
         sizes = [len(coord_map[name][1]) for name in windows]
         nffts = [int(meta.attrs[f"_stft_mfft_{dim}"]) for dim in dims]
-        steps = [to_float(coord_map[f"_tile_source_{dim}"][1].step) for dim in dims]
+        steps = [
+            _scaled_step(coord_map[f"_tile_source_{d}"][1], meta.get_coord(f), n)
+            for d, f, n in zip(dims, ft_dims, nffts)
+        ]
         cycles = [
             meta.get_coord(ft_dim).values * step for ft_dim, step in zip(ft_dims, steps)
         ]
