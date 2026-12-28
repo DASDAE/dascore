@@ -25,6 +25,8 @@ M, FT = get_quantity("m"), get_quantity("ft")
 START = np.datetime64("2024-01-01", "ns")
 MS = np.timedelta64(1, "ms")
 UNEVEN = np.cumsum(np.random.default_rng(0).integers(1, 20, 300))
+# for the tests with the most cases, of which WebAssembly runs one verb
+VERBS = ["chunk", pytest.param("concatenate", marks=pytest.mark.wasm_skip)]
 
 
 def _at(ms):
@@ -83,7 +85,9 @@ def _assert_as_loaded(view, verb, number, **kwargs):
     assert sum(x.data.size for x in out) == sum(x.data.size for x in loaded)
 
 
-@pytest.fixture(params=["memory", "directory", "union"])
+@pytest.fixture(
+    params=["memory", "directory", pytest.param("union", marks=pytest.mark.wasm_skip)]
+)
 def store(request, tmp_path):
     """Serve patches from memory, from a file each, or the first beside files."""
 
@@ -182,7 +186,7 @@ ALONG_DISTANCE = {
 class TestPlansAsLoaded:
     """A view groups its patches as it would group them loaded (#1840)."""
 
-    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("verb", VERBS)
     @pytest.mark.parametrize("case", ALONG_DISTANCE)
     def test_join_along_distance(self, store, case, verb):
         """Stretches of fiber join where their cut times are equal, and only there."""
@@ -548,7 +552,7 @@ class TestOtherPlans:
 class TestEqualSources:
     """Equal sources cut alike join, wherever each of them is held."""
 
-    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    @pytest.mark.parametrize("verb", VERBS)
     @pytest.mark.parametrize("rider", [[4, 5, 7, 9], [4.0, 5.0, 6.0, 7.0]])
     @pytest.mark.parametrize(
         "selection",
@@ -569,7 +573,7 @@ class TestEqualSources:
         ]
         _assert_as_loaded(store(*patches).select(**selection), verb, 1, time=None)
 
-    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    @pytest.mark.parametrize("verb", VERBS)
     @pytest.mark.parametrize(
         "selection",
         [
