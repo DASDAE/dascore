@@ -1240,15 +1240,15 @@ class PatchCatalog:
         # patch, not N — the payload Spool.map ships per task) — in
         # their own order, which breaks the ties of a later sort. A plan
         # needs all its members, and planning over it again needs the plan.
-        rows, resolver = self._ids, self.resolver
+        resolver = self.resolver
         restricts = isinstance(resolver, LiveResolver | CompositeResolver)
         if self.is_view and restricts and resolver.live_entries():
-            df = self.to_df()
-            rows, paths = df["_patch_row"].tolist(), set(df["source_path"].astype(str))
+            paths = set(self.to_df()["source_path"].astype(str))
             state["resolver"] = _membership_resolver(resolver, paths)
         # The index is rebuilt with each patch in the row it has here: the
         # ids, the cached relations and any plan name patches by their rows.
-        records = self._backend.export_records(patch_rows=rows)
+        # Those a query leaves out stay, as their names can still be asked for.
+        records = self._backend.export_records(patch_rows=self._ids)
         state["_rebuild_records"] = tuple(records)
         return state
 
