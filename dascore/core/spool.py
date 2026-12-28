@@ -3046,7 +3046,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             conflict=conflict,
             group=group,
             on_missing_dim=on_missing_dim,
-            samples=samples,
+            in_samples=samples,
         )
         return plan
 
@@ -3428,7 +3428,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             conflict=conflict,
             group=group,
             on_missing_dim=on_missing_dim,
-            samples=samples,
+            in_samples=samples,
         )
         return self._chunked(source_rows, plan)
 

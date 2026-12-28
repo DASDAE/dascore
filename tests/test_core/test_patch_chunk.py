@@ -6590,8 +6590,23 @@ class TestChunkSamples:
         out, expected = spool.chunk(time=None, samples=True), spool.chunk(time=None)
         assert list(out) == list(expected)
 
+    def test_dimension_of_that_name(self):
+        """Windows along a dimension called samples still join."""
+        patches = [
+            dc.Patch(np.arange(2) + x, {"samples": np.arange(2) + x}, ("samples",))
+            for x in (0, 2)
+        ]
+        (out,) = dc.spool(patches).cut(samples=np.array([[0, 3]]))
+        assert out.data.tolist() == [0, 1, 2, 3]
+
     @pytest.mark.parametrize(
-        "kwargs", [{"time": 5.0}, {"time": "5"}, {"time": 5, "overlap": 0.5}]
+        "kwargs",
+        [
+            {"time": 5.0},
+            {"time": "5"},
+            {"time": np.timedelta64(5, "s")},
+            {"time": 5, "overlap": 0.5},
+        ],
     )
     def test_no_whole_number(self, kwargs):
         """A length or overlap which isn't a whole number raises."""
