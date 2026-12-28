@@ -1226,6 +1226,18 @@ class TestInverseSTFT:
         held = magnitudes.new(data=magnitudes.data.astype(np.complex128))
         assert np.allclose(magnitudes.istft().data, held.istft().data)
 
+    @pytest.mark.parametrize("unit", ["kHz", "1/minute", None])
+    def test_frequencies_in_other_units(self, random_patch, unit):
+        """Frequencies converted to another unit, or without one, still invert."""
+        patch = random_patch.select(distance=(0, 3), samples=True)
+        spectra = patch.stft(
+            time=64, distance=2, overlap=0, taper_window="boxcar", samples=True
+        )
+        change = spectra.convert_units if unit else spectra.set_units
+        out = change(ft_time=unit).istft()
+        assert np.allclose(out.data, patch.data)
+        assert out.coords == patch.coords
+
 
 class TestInverseSTFTAssociatedCoords:
     """Tests that istft round-trips patches with associated coordinates."""

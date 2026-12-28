@@ -1060,6 +1060,11 @@ class Istft(PatchProcessor):
         dims = [d for d in dims if d != real] + ([real] if real else [])
         windows = [f"_tile_analysis_{dim}" for dim in dims]
         ft_dims = FourierTransformatter().rename_dims(dims)
+        # The frequencies may be in other units, as kHz, than stft gave them.
+        for dim, ft_dim in zip(dims, ft_dims):
+            unit = invert_quantity(coord_map[f"_tile_source_{dim}"][1].units)
+            if unit is not None and meta.get_coord(ft_dim).units is not None:
+                meta = meta.new(coords=meta.coords.convert_units(**{ft_dim: unit}))
         sizes = [len(coord_map[name][1]) for name in windows]
         nffts = [int(meta.attrs[f"_stft_mfft_{dim}"]) for dim in dims]
         steps = [to_float(coord_map[f"_tile_source_{dim}"][1].step) for dim in dims]
