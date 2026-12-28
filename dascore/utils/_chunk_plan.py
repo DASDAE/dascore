@@ -41,6 +41,7 @@ from dascore.core.coords import (
     Grid,
     _grid_coord,
     _linspace_labels,
+    _onto_grid,
     _reaches_end,
     get_coord,
 )
@@ -4914,7 +4915,11 @@ _OPEN = {  # the ends of an open window, by value family
 
 
 def _window_edges(df: pd.DataFrame, dim: str, ranges: ExplicitRanges):
-    """Rows holding `dim`, their envelopes, spanning windows, and window bounds."""
+    """
+    Rows holding `dim`, their envelopes, spanning windows, and window bounds.
+
+    Before the bounds come which of them are whole numbers, in a row's units.
+    """
     low, high = f"{dim}_min", f"{dim}_max"
     blank = pd.Series(None, index=df.index, dtype=object)
     has = df.get(low, blank).notna().to_numpy()
@@ -4937,11 +4942,53 @@ def _window_edges(df: pd.DataFrame, dim: str, ranges: ExplicitRanges):
     ends = np.array(rows or [[edge] * len(ranges.rows)])
     ends = ends.reshape(len(rows or [0]), len(ranges.rows), 2)
     spans = np.array([x == (None, None) for x in ranges.rows], dtype=bool)
-    return has, mins, maxs, spans, lambda r, i: ends[codes[i], r].T
+    whole = [[[isinstance(z, int | np.integer) for z in y] for y in x] for x in rows]
+    whole = np.array(whole or np.zeros(ends.shape), bool).reshape(ends.shape)
+    return (
+        has,
+        mins,
+        maxs,
+        spans,
+        *(lambda r, i, x=x: x[codes[i], r].T for x in (whole, ends)),
+    )
 
 
-def _sample_bounds(coord, lows, highs, unit):
-    """The first and last of `coord`'s labels inside each [low, high], and if any."""
+def _bound_slack(df, dim: str, mins, maxs) -> np.ndarray | None:
+    """How far off each row's float labels `_onto_grid` takes a bound for one."""
+    stored = df.get(f"_{dim}_coord_dtype", pd.Series(dtype=object)).astype(str)
+    if mins.dtype.kind != "f" or not (floats := stored.str.startswith("float")).any():
+        return None
+    step = np.abs(pd.to_numeric(df[f"{dim}_step"]).to_numpy(np.float64, na_value=0))
+    slack = 2 * _precision(False, step, _narrow(df, dim), mins, maxs)
+    return np.where(floats & (2 * slack < step), slack, 0)
+
+
+def _onto_labels(coord, bounds, whole, segments):
+    """
+    Float bounds as the labels of a coordinate's grids they round to, if any.
+
+    As in `Patch.select`, ``whole`` numbers are left, and each of several
+    ``segments`` places the bounds inside it.
+    """
+    if bounds.dtype.kind != "f" or whole.all():
+        return bounds
+    parts, out = [(coord, ~whole)], bounds
+    if segments:
+        lows, highs = np.array([(x.min, x.max) for x in segments]).T
+        inside = (bounds >= lows[:, None]) & (bounds <= highs[:, None]) & ~whole
+        found = np.flatnonzero(inside.any(axis=1))
+        parts = [(coord._with_runs((coord.runs[x],)), inside[x]) for x in found]
+    for part, here in parts:
+        out = np.where(here, _onto_grid(part, bounds), out)
+    return out
+
+
+def _sample_bounds(coord, lows, highs, unit, whole, segments):
+    """
+    The first and last of `coord`'s labels inside each [low, high], and if any.
+
+    The rest is as `_onto_labels` takes it, ``whole`` for lows and highs.
+    """
     if not len(coord):  # a residual selection left none
         return lows, highs, np.zeros(len(lows), dtype=bool)
     native = stated_units(getattr(coord, "units", None))
@@ -4949,9 +4996,12 @@ def _sample_bounds(coord, lows, highs, unit):
         lows, highs = (
             np.asarray(convert_units(x, native, unit)) for x in (lows, highs)
         )
+    lows, highs = (
+        _onto_labels(coord, x, y, segments) for x, y in zip((lows, highs), whole)
+    )
     step, runs = getattr(coord, "step", None), getattr(coord, "runs", ())
     if lows.dtype.kind == "f" and step is not None and not pd.isnull(step) and step:
-        margin = abs(step) * _GRID_SNAP_RTOL  # labels known to rounding
+        margin = abs(step) * 5e-11  # as a coordinate rounds positions
         lows, highs = lows - margin, highs + margin
     if (
         len(runs) == 1
@@ -5041,6 +5091,7 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
     own = sources.drop_duplicates("_patch_row").set_index("_patch_row")
     own = own.reindex(df["_patch_row"]).reset_index(drop=True)
     edges = {dim: _window_edges(df, dim, x) for dim, x in windows.items()}
+    slacks = {dim: _bound_slack(df, dim, *x[1:3]) for dim, x in edges.items()}
     name, count = next(iter(windows)), len(next(iter(windows.values())).rows)
     block = max(1, 400_000 // max(len(df), 1))  # pairs held at once
     found = [(np.empty(0, np.int64),) * 2]
@@ -5048,8 +5099,11 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
         req = np.repeat(np.arange(begin, min(begin + block, count)), len(df))
         pos = np.tile(np.arange(len(df)), len(req) // max(len(df), 1))
         keep = np.ones(len(req), dtype=bool)
-        for has, mins, maxs, spans, bounds in edges.values():
+        for dim, (has, mins, maxs, spans, whole, bounds) in edges.items():
             low, high = bounds(req, pos)  # windows meet rows on every dim
+            if (slack := slacks[dim]) is not None:
+                near = np.where(whole(req, pos), 0, slack[pos])
+                low, high = low - near[0], high + near[1]
             keep &= np.where(
                 has[pos], (low <= maxs[pos]) & (high >= mins[pos]), spans[req]
             )
@@ -5070,27 +5124,32 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
         keep &= owned
     modified = df.get("_modified", pd.Series(False, index=df.index))
     modified = modified.fillna(False).to_numpy(dtype=bool)[pos]
-    for dim, (has, mins, maxs, spans, bounds) in edges.items():
+    for dim, (has, mins, maxs, spans, whole, bounds) in edges.items():
         lo, hi = mins[pos], maxs[pos]
         if dim == name and join is not None:
             lo, hi = owned_lo.astype(lo.dtype), owned_hi.astype(hi.dtype)
         trim = np.flatnonzero(has[pos] & ~spans[req])
+        ints = whole(req[trim], pos[trim])
         low, high = bounds(req[trim], pos[trim])
         low, high = np.maximum(low, lo[trim]), np.minimum(high, hi[trim])
         held = sources["_patch_row"].isin(df["_patch_row"].iloc[np.unique(pos[trim])])
         coords = known_coordinates(catalog, sources[held], dim)
         units = df.get(f"_{dim}_units", pd.Series(None, index=df.index))
-        order = np.argsort(pos[trim], kind="stable")
+        order, segments = np.argsort(pos[trim], kind="stable"), {}
         for at in np.split(order, np.flatnonzero(np.diff(pos[trim][order])) + 1):
-            row = df.iloc[pos[trim][at[0]]] if len(at) else None
-            if row is not None and (coord := coords.get(row["_patch_row"])) is None:
+            if not len(at):
+                continue
+            row, patch = df.iloc[num := pos[trim][at[0]]], df["_patch_row"].iloc[num]
+            if (coord := coords.get(patch)) is None:
                 msg = f"No {dim!r} labels in {row.get('source_path')!r}: "
                 raise MissingPatchError(msg + "coordinate metadata is unavailable.")
-            if row is not None:
-                unit = stated_units(units.iloc[pos[trim][at[0]]])
-                out = _sample_bounds(coord, low[at], high[at], unit)
-                lo[trim[at]], hi[trim[at]], held = out
-                keep[trim[at]] &= held
+            if patch not in segments:
+                several = len(getattr(coord, "runs", ())) > 1
+                segments[patch] = coord._run_records() if several else ()
+            unit = stated_units(units.iloc[num])
+            args = (low[at], high[at], unit, ints[:, at], segments[patch])
+            lo[trim[at]], hi[trim[at]], held = _sample_bounds(coord, *args)
+            keep[trim[at]] &= held
         changed = (lo != mins[pos]) | (hi != maxs[pos])
         modified |= changed
         ends = [f"{dim}_min", f"{dim}_max"]  # the first piece differs in its last
