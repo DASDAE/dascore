@@ -26,6 +26,7 @@ import warnings
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any
@@ -95,6 +96,7 @@ from dascore.utils.pd import (
     resolve_selector_namespaces,
 )
 from dascore.utils.time import (
+    _refuse_dates,
     _refuse_durations,
     to_datetime64,
     to_float,
@@ -121,6 +123,7 @@ def _as_durations(value: tuple) -> tuple:
     """
     if all(x is None or _is_number(x) for x in value):
         return value
+    _refuse_dates(value)
     out = []
     for bound in value:
         if hasattr(bound, "units"):
@@ -159,6 +162,10 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
     for name, value in coords.items():
         kinds = [*zip(*(meta.named(name)[x] for x in ("value_kind", "is_relative")))]
         durations = {None if x == "str" else x == "time" and bool(y) for x, y in kinds}
+        if is_range(value) and True in durations:
+            value = tuple(
+                to_timedelta64(x) if isinstance(x, timedelta) else x for x in value
+            )
         if is_range(value) and durations == {True}:
             value = _as_durations(value)
         elif is_range(value) and durations == {False}:  # dates or numbers
@@ -170,6 +177,21 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
         query_coords[name] = value
         residual_coords[name] = value if canonical is None else canonical
     return query_coords, residual_coords
+
+
+def _refuse_offsets(backend, coords: dict) -> None:
+    """Raise for relative ranges that no patch can take, as `Patch.select` does."""
+    meta = backend._coord_rows(coords)
+    for name, value in coords.items():
+        rows = meta.named(name)
+        durations = [
+            x == "time" and bool(y)
+            for x, y in zip(rows["value_kind"], rows["is_relative"])
+        ]
+        if is_range(value) and {*rows["value_kind"]} == {"num"}:
+            _refuse_durations(value, dates=False)
+        elif is_range(value) and durations and all(durations):
+            _refuse_dates(value)
 
 
 def _reject_string_coords(backend, coords: dict, operation: str) -> None:
@@ -1583,6 +1605,7 @@ class PatchCatalog:
             return self._view(self._queries, (*self._residuals, residual))
         if relative and query.coords:
             _reject_string_coords(self.backend, query.coords, "relative")
+            _refuse_offsets(self.backend, query.coords)
             residual = (dict(query.coords), False, True)
             exists = {
                 name: CoordExists(value if is_range(value) else None)

@@ -370,6 +370,14 @@ def _refuse_durations(bounds, dates: bool) -> None:
             raise ParameterError(msg + (hint if dates else "numbers."))
 
 
+def _refuse_dates(bounds) -> None:
+    """Raise if a bound of a range along durations is a date."""
+    for bound in bounds:
+        if isinstance(bound, np.datetime64 | date) and not pd.isnull(bound):
+            msg = f"The range bound {bound!r} is a date, but the labels are durations."
+            raise ParameterError(msg)
+
+
 def numpy_time(value: datetime | date | timedelta) -> np.datetime64 | np.timedelta64:
     """Return a python or pandas time as a numpy one at its own precision."""
     for name in ("to_datetime64", "to_timedelta64"):  # pandas, to keep its unit

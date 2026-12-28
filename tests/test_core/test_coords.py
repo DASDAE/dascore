@@ -928,6 +928,26 @@ class TestSelectByDuration:
         assert len(durations.select((stop * 4, stop * 5))[0]) == 0
         assert len(dates.select((np.timedelta64("NaT", "ns"), self.dates[3]))[0]) == 4
 
+    @pytest.mark.parametrize("labels", (np.arange(10), np.arange(10.0)))
+    def test_offset_along_numbers(self, labels):
+        """Nor is a duration an offset along numbers (#2077)."""
+        coord = get_coord(data=labels)
+        for bound in (np.timedelta64(5, "s"), datetime.timedelta(seconds=-5)):
+            for bounds in ((None, bound), (bound, None), (1, bound)):
+                with pytest.raises(ParameterError, match="are numbers"):
+                    coord.select(bounds, relative=True)
+        assert len(coord.select((2, 5), relative=True)[0]) == 4
+
+    @pytest.mark.parametrize("relative", (False, True))
+    def test_dates_along_durations(self, relative):
+        """A date is no label along durations, and the error says so (#2077)."""
+        coord = get_coord(data=self.seconds)
+        date = self.dates[0]
+        for bound in (date, pd.Timestamp(date), datetime.date(2024, 1, 1)):
+            with pytest.raises(ParameterError, match="a date, but the labels are dur"):
+                coord.select((None, bound), relative=relative)
+        assert coord.select((np.datetime64("NaT"), None), relative=relative)[0] == coord
+
     def test_no_labels(self):
         """Without labels the error is about those, not about `relative`."""
         empty = get_coord(data=self.dates).empty()

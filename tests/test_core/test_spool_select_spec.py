@@ -9,6 +9,7 @@ explicitly.
 
 from __future__ import annotations
 
+import datetime
 import pickle
 from unittest import mock
 
@@ -1756,6 +1757,26 @@ class TestDurationsBesideOtherLabels:
         assert np.array_equal(out.get_array("time"), self.dates[2:5])
         durations = mixed.select(time=(self.seconds[2], self.seconds[4]))
         assert len(durations.select(time=(self.dates[2], self.dates[4]))) == 0
+
+    @pytest.mark.parametrize("alone", (False, True))
+    def test_python_durations(self, mixed, alone):
+        """A `datetime.timedelta` selects what a NumPy one does (#2077)."""
+        spool = dc.spool([mixed[0]]) if alone else mixed
+        start, stop = (datetime.timedelta(seconds=x) for x in (2, 4))
+        (out,) = spool.select(time=(start, stop))
+        assert np.array_equal(out.get_array("time"), self.seconds[2:5])
+        (out,) = spool.select(time=(None, stop))
+        assert np.array_equal(out.get_array("time"), self.seconds[:5])
+
+    def test_refused_as_on_a_patch(self, mixed):
+        """Where every patch would refuse a range, the selection does (#2077)."""
+        durations, _, *numbers = (dc.spool([x]) for x in mixed)
+        for relative in (False, True):
+            with pytest.raises(ParameterError, match="a date, but the labels are dur"):
+                durations.select(time=(self.dates[0], None), relative=relative)
+            for spool in numbers:
+                with pytest.raises(ParameterError, match="are numbers"):
+                    spool.select(time=(None, self.seconds[3]), relative=relative)
 
 
 class TestUnitCanonicalSelection:
