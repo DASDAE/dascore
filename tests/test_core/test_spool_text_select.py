@@ -618,3 +618,45 @@ class TestRefused:
         """Removing labels would cut the patches."""
         with pytest.raises(InvalidSpoolQueryError, match="or labels"):
             spool.unselect(channel="HHZ")
+
+
+class TestRangeOfText:
+    """A range can't select text labels, which `select` says at once."""
+
+    @pytest.mark.parametrize("files", [False, True])
+    @pytest.mark.parametrize("value", [("a", "b"), ("x", "z"), (None, "b")])
+    def test_refused(self, tmp_path, files, value):
+        """The error is the one `Patch.select` gives, whatever the range holds."""
+        coords = {"station": ["a", "b"], "net": ("station", ["a", "b"])}
+        patch = dc.Patch(np.zeros(2), coords, ("station",))
+        spool = _write([patch], tmp_path / "files") if files else dc.spool(patch)
+        for name in ("station", "net"):
+            with pytest.raises(CoordError) as expected:
+                patch.select(**{name: value})
+            with pytest.raises(CoordError, match=re.escape(str(expected.value))):
+                spool.select(**{name: value})
+
+    def test_mixed_kinds(self):
+        """Where some patches hold numbers, only loading refuses it."""
+        patches = [
+            dc.Patch(np.zeros(2), {"x": x}, ("x",)) for x in ([1, 2], ["a", "b"])
+        ]
+        view = dc.spool(patches).select(x=("a", "b"))
+        assert len(view) == 1
+        with pytest.raises(CoordError, match="range selection"):
+            view[0]
+        assert len(dc.spool(patches).select(x=(1, 2))[0].data) == 2
+
+    @pytest.mark.parametrize("labels", [None, ["a", "b"]])
+    def test_files_change(self, tmp_path, labels):
+        """A range chosen of numbers stays empty once the files hold none."""
+        spool = _write([dc.Patch(np.zeros(2), {"x": [1, 2]}, ("x",))], tmp_path / "a")
+        view = spool.select(x=(1, 2))
+        for path in (tmp_path / "a").glob("*.h5"):
+            path.unlink()
+        if labels is not None:
+            patch = dc.Patch(np.zeros(2), {"x": labels}, ("x",))
+            patch.io.write(tmp_path / "a" / "text.h5", "dasdae")
+        spool.update()
+        assert len(view) == 0
+        assert view.get_contents().empty

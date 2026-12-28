@@ -12,9 +12,28 @@ import numpy as np
 
 import dascore as dc
 from dascore.constants import CONFLICT
+from dascore.core.interfaces import BaseCoordManager
 from dascore.exceptions import CoordMergeError
 from dascore.utils._display import get_nice_text
 from dascore.warnings import DASCoreWarning
+
+
+def labels_equal(cm1, cm2) -> bool:
+    """Return True if two coord managers hold approx equal labels, in any units."""
+    if not isinstance(cm2, BaseCoordManager):
+        return False
+    if not set(cm1.dims) == set(cm2.dims):
+        return False
+    if cm1.scalar != cm2.scalar:
+        return False
+    # Account for private coords (which don't have to be equal).
+    names1, names2 = (
+        {x for x in cm.coord_map if x in cm.dims or not x.startswith("_")}
+        for cm in (cm1, cm2)
+    )
+    if names1 != names2:
+        return False
+    return all(cm1.coord_map[x].approx_equal(cm2.coord_map[x]) for x in names1)
 
 
 def merge_coord_managers(

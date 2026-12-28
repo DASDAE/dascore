@@ -445,6 +445,16 @@ class TestMixedKinds:
         assert len(got) == len(expected)
         assert all(x.equals(y) for x, y in zip(got, expected, strict=True))
 
+    def test_concatenate_uneven_after_range(self):
+        """Uneven times of two kinds stay apart after a range too (#2050)."""
+        numbers = np.array([1.0, 1.5, 2.5])
+        durations = (numbers * 1000).astype("timedelta64[ms]")
+        spool = dc.spool([self._patch(numbers), self._patch(durations)])
+        out = spool.select(time=(None, 3.8)).concatenate(time=None)
+        got = [x.get_array("time") for x in out]
+        assert len(got) == 2
+        assert np.array_equal(got[0], numbers) and np.array_equal(got[1], durations)
+
     @pytest.mark.parametrize("on_disk", [False, True])
     def test_segments_beside_absolute(self, tmp_path, on_disk):
         """Numbers in segments beside absolute times keep their step (#1699)."""
@@ -1279,6 +1289,63 @@ class TestSpoolFillGaps:
         again = windows.chunk(time=3 / rate, keep_partial=True)
         assert np.concatenate([x.data for x in again]).tolist() == numbers.tolist()
 
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_windows_of_whole_numbers(self, reverse):
+        """Whole numbers rounded from a fractional step keep theirs (#2045)."""
+        numbers = np.arange(9)[:: -1 if reverse else 1]
+        labels = np.round(numbers * 1e9 / 1024).astype(np.int64)
+        spool = dc.spool(dc.Patch(numbers * 1.0, {"x": labels}, ("x",)))
+        windows = spool.chunk(x=3_906_250, keep_partial=True)
+        (filled,) = windows.fill_gaps(x=None)
+        assert filled.data.tolist() == numbers.tolist()
+
+    def test_whole_numbers_beside_a_hole(self):
+        """Whole numbers planned beside a patch with a hole are kept (#2045)."""
+
+        def spool(rate, *parts):
+            labels = [(np.array(x) * 10**9 + rate // 2) // rate for x in parts]
+            pairs = zip(parts, labels, strict=True)
+            return dc.spool(
+                [dc.Patch(np.array(x) * 1.0, {"x": y}, ("x",)) for x, y in pairs]
+            )
+
+        def filled(windows):
+            (out,) = windows.fill_gaps(x=None)
+            return np.nan_to_num(out.data, nan=-1).tolist()
+
+        # windows of an even patch
+        hole = [0, 1, 2, *range(5, 15)]
+        windows = spool(300, hole, range(15, 19)).chunk(x=1e7, keep_partial=True)
+        assert filled(windows) == [0, 1, 2, -1, -1, *range(5, 19)]
+        # a range of windows, merged
+        parts = range(38), range(42, 55), [55, 56, 57, 60, 61, 62, 63]
+        windows = spool(1024, *parts).chunk(x=5e9 / 1024, overlap=2e9 / 1024)
+        part = windows.select(x=(41_000_000, 48_900_000))
+        assert filled(part.chunk(x=None)) == list(range(42, 51))
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_one_whole_number(self, reverse):
+        """One sample selected along whole numbers is kept by a fill (#2045)."""
+        numbers = np.arange(13)[:: -1 if reverse else 1]
+        labels = numbers * 10**9 // 44_100
+        spool = dc.spool(dc.Patch(numbers * 1.0, {"x": labels}, ("x",)))
+        for label, number in zip(labels, numbers, strict=True):
+            one = spool.select(x=(label, label))
+            for out in (one.fill_gaps(x=None), one.chunk(x=None)):
+                assert [x.data.tolist() for x in out] == [[number]]
+
+    @pytest.mark.parametrize("window", [(3, 3), (1, 4), (2, None)])
+    def test_range_of_a_fill_with_no_step(self, window):
+        """Labels no exact step fits are selected from a fill as without one (#2047)."""
+        time = T0 + np.round(np.arange(6) * 1e9 / 1024).astype("m8[ns]")
+        spool = dc.spool(dc.Patch(np.arange(6), {"time": time}, ("time",)))
+        window = tuple(None if x is None else time[x] for x in window)
+        (wanted,), (out,) = (
+            x.select(time=window) for x in (spool, spool.fill_gaps(time=None))
+        )
+        assert out.data.tolist() == wanted.data.tolist()
+        assert out.get_coord("time") == wanted.get_coord("time")
+
     @pytest.mark.parametrize("rate", [100, 300, 44_100])
     @pytest.mark.parametrize("reverse", [False, True])
     def test_one_sample_of_a_fill(self, reverse, rate):
@@ -1299,6 +1366,33 @@ class TestSpoolFillGaps:
         numbers = [5, 4, 3, 2, 1, 0] if reverse else [0, 1, 2, 3, 4, 5]
         wanted = [numbers[:3], numbers[3:5], numbers[5:]]
         assert [x.data.tolist() for x in out] == wanted
+
+    @pytest.mark.parametrize("stored", [False, True])
+    @pytest.mark.parametrize(
+        "then",
+        [
+            lambda x: x,
+            lambda x: x.chunk(x=6),
+            lambda x: x.cut(x=[[3, 8], [11, 21]]),
+            lambda x: x.fill_gaps(x=2),
+        ],
+    )
+    def test_fill_a_filled_spool(self, stored, then, tmp_path):
+        """Longer gaps are filled after short ones, as in one go (#2057)."""
+        patches = [
+            dc.Patch(np.arange(*ends) * 1.0, {"x": np.arange(*ends)}, ("x",))
+            for ends in ((0, 5), (7, 12), (20, 25))
+        ]
+        spool = dc.spool(patches)
+        if stored:
+            for num, patch in enumerate(patches):
+                patch.io.write(tmp_path / f"{num}.h5", "DASDAE")
+            spool = dc.spool(tmp_path).update(progress=None)
+        once, twice = spool.fill_gaps(x=10), spool.fill_gaps(x=4).fill_gaps(x=10)
+        assert len(spool.fill_gaps(x=4)) == 2 and len(twice) == 1
+        for one, two in zip(then(once), then(twice), strict=True):
+            assert one.coords == two.coords
+            assert np.array_equal(one.data, two.data, equal_nan=True)
 
 
 class TestCellsOfOutputs:

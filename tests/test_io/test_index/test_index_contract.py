@@ -324,6 +324,9 @@ class TestAttrPredicates:
         """Glob."""
         df = backend.query(Query(attrs={"station": "STA*"}))
         assert len(df) == 2
+        for value in ("STA[!1]", "STA[^1]", ["STA[!1]"]):
+            df = backend.query(Query(attrs={"station": value}))
+            assert df["station"].tolist() == ["STA2"]
 
     def test_regex(self, backend):
         """Regex."""

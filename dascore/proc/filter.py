@@ -743,7 +743,7 @@ class SlopeFilter(PatchProcessor):
     directional: Any = False
     invert: Any = False
 
-    __version__ = "1.3"
+    __version__ = "1.4"
 
     @staticmethod
     def _check_inputs(patch, filt, dims):

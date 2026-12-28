@@ -1414,7 +1414,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Sub-select parts of the spool.
 
         Can be used to specify dimension ranges, or glob matches on
-        string attributes, read as SQLite's GLOB reads them. Bare keyword
+        string attributes, where `[!...]` and `[^...]` negate. Bare keyword
         names resolve against attributes first, then coordinates; unknown
         names raise, unless the spool was made without patches; a folder's
         raises still, as it may get some.
@@ -2792,13 +2792,13 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         """
         Return the catalog which represents this spool in a union.
 
-        A view whose state a table transfer would lose first bakes it
-        into a derived catalog (tables only — no patch data is loaded);
-        `PatchCatalog.transfer_is_lossy` is what knows which those are.
+        A transfer of tables keeps which patches a view holds and their
+        order, but not what a selection trims, which is first baked into a
+        derived catalog (tables only — no patch data is loaded).
         """
         self = self._with_labels_cut()
         catalog = self._catalog
-        return self._materialize_lossy() if catalog.transfer_is_lossy() else catalog
+        return self._materialize_lossy() if catalog.residuals else catalog
 
     def _with_labels_cut(self) -> Self:
         """The spool, with what labels cut read, for a derived catalog to state."""
@@ -3067,6 +3067,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         group: str | Sequence[str] | None = None,
         on_missing_dim: Literal["raise", "drop"] = "raise",
         max_shift: float | None = None,
+        samples: bool = False,
         **kwargs,
     ):
         """
@@ -3111,6 +3112,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             conflict=conflict,
             group=group,
             on_missing_dim=on_missing_dim,
+            in_samples=samples,
         )
         return plan
 
@@ -3330,6 +3332,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         group: str | Sequence[str] | None = None,
         on_missing_dim: Literal["raise", "drop"] = "raise",
         max_shift: float | None = None,
+        samples: bool = False,
         **kwargs,
     ) -> Self:
         """
@@ -3381,6 +3384,11 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             this and the precision labels are stored in. A plain number,
             0 <= max_shift < 0.5; None means `dascore.config.max_shift`
             (0.2). It bounds each seam, not how far labels move in total.
+        samples
+            If True, the length and `overlap` are whole numbers of samples,
+            counted on each stretch's grid, so every full window holds the
+            same number of them; by length, counts may differ by one. A
+            stretch which isn't evenly sampled raises.
         kwargs
             kwargs are used to specify the dimension along which to chunk, eg:
             `time=10` chunks along the time axis in 10 second increments.
@@ -3413,6 +3421,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> unit_chunked = spool.chunk(time=10 * s)
         >>> # get patches whose data arrays are at most ~1 MB
         >>> size_chunked = spool.chunk(time=1 * megabytes)
+        >>> # get patches of 500 samples, each sharing 100 with the one before
+        >>> samples_chunked = spool.chunk(time=500, overlap=100, samples=True)
         >>> # merge along time axis
         >>> time_merged = spool.chunk(time=...)
         >>> # also join seams up to 1.5 steps wide, as v0.1.24 did by default
@@ -3441,6 +3451,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         the ends of a coordinate with no step, so planning windows over it,
         or any chunk once a selection cuts it, reads its labels from each
         source, with a warning.
+
+        Patches with one label along another dimension stay apart where one
+        states a step there and the other none, as after selecting one channel
+        of several.
 
         The index holds no `history`, so a patch joined from several files of
         a directory usually has none. `dc.spool(list(spool)).chunk(time=None)`
@@ -3484,6 +3498,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             conflict=conflict,
             group=group,
             on_missing_dim=on_missing_dim,
+            in_samples=samples,
         )
         return self._chunked(source_rows, plan)
 
@@ -3558,7 +3573,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         merge = {x: plan.params[x] for x in names if x in plan.params}
         # windows over a fill's outputs load from its files, in one layer
         base, fill = self, self._catalog
-        if isinstance(fill, _PendingFill) and merge.get("fill_value") is not None:
+        if isinstance(fill, _PendingFill) and source_rows is fill.frames[0]:
             base = fill.spool
         catalog = derived_catalog(
             source_rows=source_rows,

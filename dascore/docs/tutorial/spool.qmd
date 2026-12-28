@@ -91,7 +91,7 @@ sources = diverse.select(acquisition_key={"DAS2.R2D1..RAW", "DAS3.R2D1..RAW"})
 glob_tags = diverse.select(tag="some*")
 ```
 
-Coordinate selections both discard patches outside the range and trim intersecting patches. A text coordinate is selected by its labels: one, a list of them, a glob, or a compiled regular expression (see [Selecting by label](../notes/spool_selection.qmd#selecting-by-label)). Attribute selections only filter rows. Collections, globs, and compiled regular expressions are accepted for string metadata. A glob means what SQLite's `GLOB` means, since that is what the index applies: `*` and `?` are wildcards, `[abc]` is a character class, and `[^abc]` negates one.
+Coordinate selections both discard patches outside the range and trim intersecting patches. A text coordinate is selected by its labels: one, a list of them, a glob, or a compiled regular expression (see [Selecting by label](../notes/spool_selection.qmd#selecting-by-label)). Attribute selections only filter rows. Collections, globs, and compiled regular expressions are accepted for string metadata. A glob means what SQLite's `GLOB` means, since that is what the index applies: `*` and `?` are wildcards, `[abc]` is a character class, and `[^abc]` negates one. So does `[!abc]`, which SQLite alone would read as a class holding `!`.
 
 ```{python}
 import re
@@ -121,7 +121,7 @@ merged = spool.chunk(time=None)
 bounded = spool.chunk(time=1 * megabytes)
 ```
 
-`overlap` accepts the same coordinate-unit, quantity, or data-size forms as the chunk length. `keep_partial=True` retains a shorter final window. Passing `time=None` asks DASCore to merge every contiguous compatible segment.
+`overlap` accepts the same coordinate-unit, quantity, or data-size forms as the chunk length. With `samples=True` both count samples, so every full window holds the same number of them: `spool.chunk(time=500, overlap=100, samples=True)`. `keep_partial=True` retains a shorter final window. Passing `time=None` asks DASCore to merge every contiguous compatible segment.
 
 `chunk` takes lengths only. To request particular absolute windows, pass an `(n, 2)` array to `select` or `cut`. `select` returns each matching source piece separately; `cut` joins the pieces of each window as `chunk` joins patches, so a window crossing files gives one patch, and a gap leaves fragments labelled by the window's row. Rows stay in input order, including overlaps and duplicates, and a window running past the data keeps the samples it holds. Neither loads measurement arrays until a patch is asked for.
 

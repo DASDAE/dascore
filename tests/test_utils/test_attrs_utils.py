@@ -17,6 +17,13 @@ from dascore.utils.attrs import combine_patch_attrs
 class TestMergeAttrs:
     """Tests for merging patch attrs."""
 
+    def test_drop_a_note_of_dft(self):
+        """The notes of dft are kept where all agree, unless dropped by name."""
+        members = [PatchAttrs(_dft_output="PSD")] * 2
+        assert combine_patch_attrs(members)["_dft_output"] == "PSD"
+        out = combine_patch_attrs(members, drop_attrs="_dft_output")
+        assert "_dft_output" not in dict(out)
+
     def test_empty(self):
         """Empty PatchAttrs should work in all cases."""
         pa1, pa2 = PatchAttrs(), PatchAttrs()

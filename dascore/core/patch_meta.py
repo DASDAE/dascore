@@ -288,7 +288,9 @@ class PatchMeta(NodeRepr):
         Whether another object describes the same data.
 
         A patch is not equal to metadata describing it: the one holds the
-        data the other only names. The order of the dimensions counts.
+        data the other only names. The order of the dimensions counts. Labels
+        in other units, or with units on one side only, are not equal; see
+        `Patch.equals`.
 
         Parameters
         ----------

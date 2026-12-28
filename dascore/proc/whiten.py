@@ -100,7 +100,8 @@ def _check_freq_range(fft_coord, freq_range):
     diffs = frange[1:] - frange[:-1]
     min_size = abs(fft_coord.step) * 2
 
-    if np.any(diffs < min_size):
+    # A range of just two steps may fall short by the rounding of floats.
+    if np.any((diffs < min_size) & ~np.isclose(diffs, min_size, atol=0)):
         msg = "Frequency range is too narrow"
         raise ParameterError(msg)
 
@@ -160,7 +161,7 @@ class Whiten(PatchProcessor):
     >>> white_patch = patch.whiten(smooth_size=0.1, distance=None)
     """
 
-    __version__ = "1.3"
+    __version__ = "1.4"
     smooth_size: Any = None
     water_level: Any = None
 

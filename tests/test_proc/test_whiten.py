@@ -381,3 +381,33 @@ class TestWhitenOnDask:
             out = lazy.whiten(smooth_size=5)
         assert isinstance(out.data, da.Array)
         assert np.allclose(out.data.compute(), patch.whiten(smooth_size=5).data)
+
+
+class TestRangeWidth:
+    """A range spans at least two frequency steps."""
+
+    @pytest.mark.parametrize("rate", [100, 1024, 44_100, 48_000])
+    def test_range_of_two_steps(self, rate):
+        """A range just two frequency steps wide is accepted at any rate (#1845)."""
+        size = 1750
+        time = dc.get_coord(
+            start=np.datetime64("2026-01-01", "ns"), step=(1, rate), shape=(size,)
+        )
+        data = np.random.default_rng(1).normal(size=size)
+        patch = dc.Patch(data, {"time": time}, ("time",))
+        for low in range(2, 40):
+            edges = (low * rate / size, (low + 2) * rate / size)
+            for kind in (np.float64, np.float32):
+                assert patch.whiten(time=[kind(x) for x in edges]).shape == patch.shape
+        with pytest.raises(ParameterError, match="too narrow"):
+            patch.whiten(time=(rate / size, 2.9 * rate / size))
+
+    @pytest.mark.parametrize("unit", ["m", "nm"])
+    def test_one_step_is_refused(self, unit):
+        """Whatever the size of the numbers."""
+        coords = {"distance": np.arange(100) * 0.01}
+        patch = dc.Patch(np.arange(100.0), coords, ("distance",))
+        patch = patch.set_units(distance="m").convert_units(distance=unit)
+        step = patch.dft("distance", real=True, pad=False).get_coord("ft_distance").step
+        with pytest.raises(ParameterError, match="too narrow"):
+            patch.whiten(distance=(2 * step, 3 * step))

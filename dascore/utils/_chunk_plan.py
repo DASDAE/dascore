@@ -35,12 +35,14 @@ import pandas as pd
 import dascore as dc
 from dascore.constants import CONFLICT, attr_conflict_description
 from dascore.core.coords import (
+    _EXACT_GRID_FIELDS,
     _GRID_RTOL,
     _GRID_ULPS,
     _MIN_FRACTION_TICKS,
     Grid,
     _grid_coord,
     _linspace_labels,
+    _reaches_end,
     get_coord,
 )
 from dascore.exceptions import (
@@ -461,22 +463,43 @@ def _resolve_group_attrs(group, columns) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
+def _adjust_to_range(df, name, bounds):
+    """
+    Trim envelopes by one range, keeping whole a row only rounding parts from it.
+
+    `_cut_to_samples` leaves such a row the label at that end.
+    """
+    out = adjust_segments(df, ignore_bad_kwargs=True, **{name: bounds})
+    columns = [f"{name}_min", f"{name}_max", f"{name}_step", f"_{name}_coord_dtype"]
+    if len(out) == len(df) or not set(columns) <= set(df):
+        return out
+    lost, bounds = df[~df.index.isin(out.index)], order_range_tuple(bounds)
+    near = [
+        any(
+            bound is not None and _reaches_end(end, bound, *row)
+            for end, bound in zip(row[1::-1], bounds, strict=True)
+        )
+        for row in zip(*(lost[x] for x in columns), strict=True)
+    ]
+    if not any(near):
+        return out
+    return pd.concat([out, lost[near].assign(_modified=True)]).sort_index()
+
+
 def _adjust_unit_segments(df, name, canonical):
     """Trim envelopes by a canonical range expressed in each row's units."""
     unit_col = f"_{name}_units"
     if df.empty:
         return df
     if unit_col not in df.columns:
-        return adjust_segments(
-            df, ignore_bad_kwargs=True, **{name: canonical.magnitudes}
-        )
+        return _adjust_to_range(df, name, canonical.magnitudes)
     pieces = []
     for unit, sub in df.groupby(df[unit_col], dropna=False, sort=False):
         if unit is None or pd.isnull(unit) or unit == "":
             rng = canonical.magnitudes
         else:
             rng = canonical.magnitudes_in(str(unit))
-        pieces.append(adjust_segments(sub, ignore_bad_kwargs=True, **{name: rng}))
+        pieces.append(_adjust_to_range(sub, name, rng))
     return pd.concat(pieces).sort_index()
 
 
@@ -494,7 +517,7 @@ def _adjust_absolute_envelopes(df, coords):
         if isinstance(value, _CanonicalRange):
             held = _adjust_unit_segments(held, name, value)
         elif is_range(value):
-            held = adjust_segments(held, ignore_bad_kwargs=True, **{name: value})
+            held = _adjust_to_range(held, name, value)
         df = held
         if lacking is not None:
             lacking = lacking.assign(_modified=lacking.get("_modified", False))
@@ -1249,6 +1272,7 @@ def _drop_emptied(df: pd.DataFrame, names, read) -> pd.DataFrame:
 
 def _holds_no_sample(rows: pd.DataFrame, name: str) -> np.ndarray:
     """Whether no label of each row's lattice lies inside its envelope."""
+    rows = _integer_ticks(rows, name)
     lattice = _sample_lattices(rows, name)
     base, stride, den, phase, *_ = lattice
     lows, highs = (rows[f"{name}_{x}"].to_numpy() for x in ("min", "max"))
@@ -3235,6 +3259,7 @@ def build_chunk_plan(
     group=None,
     on_missing_dim: Literal["raise", "drop"] = "raise",
     fill_value=None,
+    in_samples: bool = False,
     **kwargs,
 ) -> ChunkPlan:
     """
@@ -3244,6 +3269,7 @@ def build_chunk_plan(
     one keyword names the dimension to chunk and its length (`None`/`...`
     merges). Patches join under the seam test (`_cell_seams`) and each
     stretch gets one grid (`_fit_grids`), which windows are cut from;
+    with ``in_samples`` its length and overlap count positions on that grid.
     ``fill_value``, which only `Spool.fill_gaps` passes, instead fills the
     seams `tolerance` joins, keeping each source's labels.
 
@@ -3285,6 +3311,12 @@ def build_chunk_plan(
             "keep_partial and overlap are not supported."
         )
         raise ParameterError(msg)
+    lengths = [x for x in (value, overlap) if x is not None]
+    # numpy counts a timedelta64 among its integers
+    whole = [isinstance(x, int | np.integer) and not is_timedelta64(x) for x in lengths]
+    if in_samples and not all(whole):
+        msg = "When samples==True values must be integers."
+        raise ParameterError(msg)
     if not merge_mode:
         assert value is not None  # pd.isnull(None) is True, so merge_mode covers it
         zero = to_timedelta64(0) if is_timedelta64(value) else 0
@@ -3308,6 +3340,7 @@ def build_chunk_plan(
         fill_value=fill_value,
         conflict=conflict,
         on_missing_dim=on_missing_dim,
+        samples=in_samples,
         group=group_attrs,
         sampling_group_tolerance=dc.get_config().sampling_group_tolerance,
     )
@@ -3334,6 +3367,7 @@ def build_chunk_plan(
                         group=group,
                         on_missing_dim=on_missing_dim,
                         fill_value=fill_value,
+                        in_samples=in_samples,
                         **{name: value},
                     )
                 )
@@ -3347,7 +3381,9 @@ def build_chunk_plan(
     # a fill spreads no labels
     warned = fill_value is None and _warn_tolerance_joins(seams, name, tolerance)
     per_partition = _needs_partition_resolution(value, overlap)
-    if not per_partition:
+    if in_samples:
+        value_c, overlap_c = value, overlap
+    elif not per_partition:
         value_c, overlap_c = _coerce_length_overlap(value, overlap, df[min_name].dtype)
     size_diagnostics: list[dict] = []
     sorted_df, codes, seg_starts, g_starts, g_stops = _partition_frames(
@@ -3495,15 +3531,24 @@ def build_chunk_plan(
                 break
             if diag is not None:
                 size_diagnostics.append({"first_output_id": next_id, **diag})
+        if in_samples and not merge_mode and not gridded[part]:
+            msg = f"{name!r} is not evenly sampled, so chunk can't count its samples. "
+            msg += "Use Spool.snap_coords to put the labels on a grid."
+            deferred = CoordError(msg)
+            break
         if gridded[part]:
             if merge_mode:
                 firsts = np.array([0], dtype=np.int64)
                 lasts = np.array([grids[part].count - 1], dtype=np.int64)
             else:
-                sub_sample[part] = value_c < abs(part_step)
+                grid = grids[part]
+                if in_samples:  # counted along its positions, 0, 1, 2, ...
+                    grid = Grid(0, 1, 1, grid.count)
+                else:
+                    sub_sample[part] = value_c < abs(part_step)
                 try:
                     firsts, lasts = _grid_windows(
-                        grids[part], value_c, overlap_c, keep_partial
+                        grid, value_c, overlap_c, keep_partial
                     )
                 except ChunkError:  # partition too short; skip (D8)
                     continue
@@ -3726,7 +3771,10 @@ def build_chunk_plan(
             spans = (g_stops - g_starts) + np.abs(part_steps)
             best = int(np.argmax(spans))
             longest, requested = spans[best], value
-            if is_timedelta64(longest):
+            if in_samples:
+                longest = f"{max(x.count for x in grids)} samples"
+                requested = f"{value} samples"
+            elif is_timedelta64(longest):
                 # seconds, which is what a time value is given in
                 longest = f"{to_float(longest)} s"
                 requested = f"{to_float(requested)} s"
@@ -4330,7 +4378,12 @@ def _sample_lattices(rows: pd.DataFrame, name: str):
         kept = known | source.isna()
         first, grids = first.where(kept, source), grids.where(kept, counted)
         known = known | source.notna()
+    if low.dtype.kind in "iu":  # a column with a start missing holds floats
+        first = first.astype(low.dtype)
     steps = rows[f"{name}_step"]
+    # no step at all leaves a column of any kind, dates too, which have no zero
+    if steps.isna().all():
+        steps = pd.Series(0.0, index=steps.index)
     base, steps = first.to_numpy(), steps.fillna(steps.iloc[:0].sum() * 0)
     if base.dtype.kind in "Mm":  # nanosecond ticks, whatever the frame's unit
         base, steps = to_int(base), to_int(pd.to_timedelta(steps).to_numpy())
@@ -4466,11 +4519,12 @@ def _with_inferred_steps(outputs, name, ids, labels, lows, highs):
     for num, (out, spec) in enumerate(specs):
         if spec == "labels" and all(x is not None for x in held[out]):
             # as the index states the step of the patch that loads
-            coord: Any = get_coord(data=np.concatenate(held[out]))
-            steps[num] = coord.to_summary().step
+            loads = get_coord(data=np.concatenate(held[out])).to_summary()
+            steps[num] = loads.step
             # a rounded step alone would place the samples off their labels
-            if coord.evenly_sampled and lows.dtype.kind in "mM":
-                exact[num] = _grid_terms(coord.runs[0])
+            if loads.step_numerator is not None:
+                terms = (getattr(loads, x) for x in _EXACT_GRID_FIELDS)
+                exact[num] = (*terms, loads.len)
     steps = pd.Series(steps, index=outputs.index)
     if lows.dtype.kind in "mM":
         steps = pd.to_timedelta(steps)
@@ -4618,6 +4672,8 @@ def grid_fits(grid, low, high, dtype=None) -> bool:
     if isinstance(grid, Grid):
         return sorted(grid.labels([0, grid.count - 1], dtype)) == [low, high]
     whole = isinstance(low, int) or _value_family(low) not in ("number", "text")
+    # a frame may hold integer labels as floats
+    whole |= dtype is not None and np.dtype(dtype).kind in "iu"
     if not isinstance(grid, tuple) or not whole or pd.isnull(low):
         return False
     num, den, phase, count = grid
@@ -4807,7 +4863,7 @@ def _carry_grids(outputs, members, sources, name):
         return zip(rows["_patch_row"], starts)
 
     lattice = {}  # place -> (num, den, ideal % |num|, ideal)
-    ticks = sources[low].dtype.kind in "mM"
+    ticks = sources[low].dtype.kind in "mMiu"
     starts = zip(*(x.tolist() for x in _sample_lattices(sources, name)[:4]))
     # the segment's grid, else the source's, as `_sample_lattices` takes them
     grids = (own or x for x, (_, own) in zip(sources[col], places(sources, col)))

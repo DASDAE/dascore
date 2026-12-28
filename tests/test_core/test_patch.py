@@ -1040,6 +1040,22 @@ class TestEquals:
         patch_2 = random_patch.new(coords=new_coords, dims=new_dims)
         assert not patch_2.equals(random_patch)
 
+    @pytest.mark.parametrize("name", ["distance", "depth"])
+    def test_label_units(self, name):
+        """Labels in other units, or with units on one side, differ (#1979)."""
+        coords = {"distance": np.arange(5.0), "depth": ("distance", np.arange(5.0))}
+        plain = dc.Patch(np.arange(5.0), coords, ("distance",))
+        metres = plain.set_units(**{name: "m"})
+        feet = plain.set_units(**{name: "ft"})
+        converted = metres.convert_units(**{name: "ft"})
+        scaled = plain.set_units(**{name: "100 cm"})
+        for other in (plain, feet, converted, scaled):
+            for one, two in ((metres, other), (other, metres)):
+                assert one != two and not one.equals(two, close=True)
+                assert one.drop_data() != two.drop_data()
+                assert one.coords != two.coords
+        assert metres == plain.set_units(**{name: "meter"})
+
     def test_coords_not_equal(self, random_patch):
         """Ensure if the coords are not equal neither are the arrays."""
         with suppress_warnings():
