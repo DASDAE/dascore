@@ -394,6 +394,7 @@ def test_range_of_two_steps(rate):
     patch = dc.Patch(data, {"time": time}, ("time",))
     for low in range(2, 40):
         edges = (low * rate / size, (low + 2) * rate / size)
-        assert patch.whiten(time=edges).shape == patch.shape
+        for kind in (np.float64, np.float32):
+            assert patch.whiten(time=[kind(x) for x in edges]).shape == patch.shape
     with pytest.raises(ParameterError, match="too narrow"):
         patch.whiten(time=(rate / size, 2.9 * rate / size))

@@ -526,8 +526,9 @@ def _scaled_step(coord, freqs, count):
     units = _get_dft_coord_units(coord.units)
     if freqs.units is not None and units is not None:
         freqs = freqs.convert_units(units)
-    step = 1 / (count * freqs.step)
-    return min(exact, rounded, key=lambda x: abs(abs(x) - abs(step)))
+    step = abs(1 / (count * freqs.step))
+    step *= max(round(abs(exact) / step), 1)  # where a stride took every nth
+    return min(exact, rounded, key=lambda x: abs(abs(x) - step))
 
 
 def _get_idft_dims_steps_axis(patch, dim):
@@ -1101,7 +1102,8 @@ class Istft(PatchProcessor):
             bins = nft.fftshift(nft.fftfreq(nfft))
             if dim == real:  # the highest may be missing: they count as zero
                 bins = nft.rfftfreq(nfft)[: len(values)]
-            if len(bins) != len(values) or not np.allclose(bins, values):
+            found = len(values) and len(bins) == len(values)
+            if not found or not np.allclose(bins, values):
                 msg = f"istft needs all of stft's frequencies, but ft_{dim} lacks some."
                 raise CoordError(msg)
         # The window centres go last, then the frequencies swap with them, so

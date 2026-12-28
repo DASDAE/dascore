@@ -101,7 +101,7 @@ def _check_freq_range(fft_coord, freq_range):
     min_size = abs(fft_coord.step) * 2
 
     # A range of just two steps may fall short by the rounding of floats.
-    if np.any(diffs < min_size * (1 - 1e-9)):
+    if np.any((diffs < min_size) & ~np.isclose(diffs, min_size)):
         msg = "Frequency range is too narrow"
         raise ParameterError(msg)
 

@@ -825,6 +825,8 @@ class TestJoinedSpectra:
         spectrum = patch.new(data=patch.data * (1 + 1j)).dft("time", output=output)
         half = spectrum.select(ft_time=(0, None))
         parts = [half.select(**{dim: x}, samples=True) for x in ((0, 2), (2, None))]
+        # What the samples were called before plays no part in it.
+        parts[1] = parts[1].update_attrs(_pre_dft_data_type="velocity")
         joined = getattr(dc.spool(parts), method)(**{dim: None})[0]
         assert joined.shape == half.shape
         with pytest.raises(error, match=match):
@@ -1637,11 +1639,20 @@ class TestExactStep:
 
         windows = self._saved(patch, transform) if saved else transform(patch)
         assert np.allclose(windows.istft().data, patch.data, rtol=0, atol=1e-10)
-        # A single frequency still tells its step.
-        lone, new = (
-            x.select(ft_time=(0, 1), samples=True) for x in (windows, transform(patch))
-        )
-        assert np.allclose(lone.istft().data, new.istft().data, rtol=0, atol=1e-10)
+
+    @pytest.mark.parametrize("saved", [False, True])
+    @pytest.mark.parametrize("lone", [slice(0, 1), slice(None, None, 8)])
+    def test_istft_of_one_frequency(self, patch, saved, lone):
+        """A single frequency tells its step, also where a stride left it."""
+        ones = patch.new(data=np.ones(patch.shape))
+
+        def transform(patch):
+            window = dict(time=8, overlap=0, taper_window="boxcar")
+            return patch.stft(samples=True, **window)
+
+        windows = self._saved(ones, transform) if saved else transform(ones)
+        out = windows.select(ft_time=lone, samples=True).istft()
+        assert np.allclose(out.data[:400], 1, rtol=1e-12)
 
     def test_saved_single_sample(self, patch):
         """The one frequency of one sample tells its step too."""
@@ -1650,11 +1661,12 @@ class TestExactStep:
         assert np.allclose(saved.idft().data, one.data, rtol=1e-10)
 
     def test_istft_missing_frequencies(self, patch):
-        """Frequencies picked unevenly are refused with the reason."""
+        """Frequencies picked unevenly, or none, are refused with the reason."""
         windows = patch.stft(time=8, samples=True)
-        some = windows.select(ft_time=np.array([0, 2, 3]), samples=True)
-        with pytest.raises(CoordError, match="lacks some"):
-            some.istft()
+        for kept in (np.array([0, 2, 3]), (0, 0)):
+            some = windows.select(ft_time=kept, samples=True)
+            with pytest.raises(CoordError, match="lacks some"):
+                some.istft()
 
     def test_correlate_shift(self, patch):
         """Undoing the weight of a product leaves the sum of squares."""
