@@ -33,7 +33,7 @@ def indexed_spool():
 
 @pytest.fixture()
 def unitless_selection():
-    """A quantity range whose first SQL candidate is removed by exact filtering."""
+    """A range in metres on coordinates without a unit, which leaves out the first."""
     patches = [
         dc.Patch(
             data=np.arange(4),
@@ -230,8 +230,8 @@ class TestBoundedMetadata:
         assert spool[1].attrs.tag == "patch-03"
 
     def test_unitless_quantity_filter(self, unitless_selection):
-        """Exact positional filtering can refine the existing SQL candidate count."""
-        assert len(unitless_selection) == 3
+        """The count leaves out a patch outside the range before any is read."""
+        assert len(unitless_selection) == 2
         assert unitless_selection[0].attrs.tag == "10"
         assert unitless_selection[1].attrs.tag == "11"
         assert len(unitless_selection) == 2
@@ -283,9 +283,47 @@ class TestBoundedMetadata:
         spool._catalog.close()
 
     def test_unitless_mask(self, unitless_selection):
-        """A mask sized from a fresh view uses the same candidate membership."""
+        """A mask sized from a fresh view picks from the patches it counts."""
         selected = unitless_selection[np.ones(len(unitless_selection), dtype=bool)]
         assert [patch.attrs.tag for patch in selected] == ["10", "11"]
+
+    @pytest.mark.parametrize("in_files", [False, True])
+    @pytest.mark.parametrize(
+        "bounds, tags",
+        [
+            ((-3 * m, 0 * m), []),
+            ((-3 * m, 5 * m), ["cm"]),
+            ((11 * m, None), ["bare"]),
+            ((None, 14 * m), ["bare", "cm"]),
+            ((2000, 1 * m), ["bare", "cm"]),  # as `Patch.select` orders them
+        ],
+    )
+    def test_mixed_units(self, bounds, tags, in_files, tmp_path):
+        """Length, positions and iteration agree where one patch has no unit."""
+        patches = [
+            dc.Patch(np.zeros(4), {"x": x}, ("x",), {"tag": tag}).set_units(x=unit)
+            for tag, x, unit in (
+                ("bare", 10 + 0.5 * np.arange(4), None),
+                ("cm", np.arange(20.0, 1400, 345), "cm"),
+            )
+        ]
+        spool = dc.spool(patches)
+        if in_files:
+            dc.examples.spool_to_directory(spool, tmp_path)
+            spool = dc.spool(tmp_path).update(progress=None).sort("tag")
+        out = spool.select(x=bounds)
+        assert len(out) == len(tags)
+        assert [x.attrs.tag for x in out] == tags
+        assert list(out[:]) == list(out[np.ones(len(tags), bool)]) == list(out)
+
+    @pytest.mark.parametrize("labels", [[1, 2, 1, 2], [1, 2, 4, 8]])
+    def test_ranges_apart(self, labels):
+        """Two ranges which don't meet leave out a patch whose labels have no step."""
+        coords = {"x": np.arange(4), "flag": ("x", labels)}
+        spool = dc.spool(dc.Patch(np.arange(4), coords, ("x",)))
+        out = spool.select(flag=(1, 1)).select(flag=(2, 2))
+        assert len(out) == len(list(out)) == len(out[:]) == 0
+        assert len(spool.select(flag=(1, 2)).select(flag=(2, 2))) == 1
 
     def test_positive_index_needs_no_count(self, indexed_spool):
         """

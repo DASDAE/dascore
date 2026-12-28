@@ -722,24 +722,24 @@ def build_coord_clause(
             params.append(bound)
         if kind == "num" and "time" in kinds:
             conditions, params = _numbers_on_times(conditions, params, lo, hi)
-    elif not compatible_units:
-        conditions.append("cd.units IS NULL")
     else:
         # A unit-bearing range converts itself once per distinct
         # compatible stored unit into an OR branch; a bare bound in a
         # mixed range stays native per branch, exactly how the
-        # residual's per-bound _CanonicalRange reads it at load.
-        # NULL-unit defs stay unconstrained candidates: unitless
-        # values cannot be proven dimensionally incompatible.
-        branches = ["cd.units IS NULL"]
-        for unit in sorted(compatible_units):
-            sub_clauses = ["cd.units = ?"]
+        # residual's per-bound _CanonicalRange reads it at load. It reads
+        # each bound's bare SI magnitude on a unitless coordinate, which
+        # can't be proven dimensionally incompatible, and orders the two.
+        branches = []
+        for unit in (None, *sorted(compatible_units)):
+            vals = [
+                bound
+                if unit is None or typed.units is None
+                else convert_units(bound, to_units=unit, from_units=typed.units)
+                for bound, typed, *_ in sides
+            ]
+            sub_clauses = ["cd.units IS ?"]
             sub_params: list = [unit]
-            for bound, typed, bound_col, op in sides:
-                if typed.units is None:
-                    val = bound
-                else:
-                    val = convert_units(bound, to_units=unit, from_units=typed.units)
+            for val, (*_, bound_col, op) in zip(sorted(vals), sides, strict=True):
                 sub_clauses.append(f"cd.{bound_col} {op} ?")
                 sub_params.append(val)
             branches.append("(" + " AND ".join(sub_clauses) + ")")

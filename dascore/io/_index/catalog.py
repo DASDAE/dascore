@@ -1775,8 +1775,8 @@ class PatchCatalog:
                 return True
             kind = kinds.pop()
             for unit, (number, ticks) in self.backend.widest_steps(name).items():
-                if (step := number if kind == "num" else ticks) is None:
-                    continue
+                # with no step, only ranges which don't meet leave nothing
+                step = (number if kind == "num" else ticks) or 0
                 try:
                     bounds = [_bound_numbers(x, unit, kind) for x in values]
                 except (TypeError, ValueError, NotImplementedError):
