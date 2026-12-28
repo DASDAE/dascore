@@ -167,8 +167,6 @@ class DispersionPhaseShift(PatchProcessor):
         if self.source_distance is not None:
             units = meta.get_coord(dist_dim).units
             dist = np.abs(dist - convert_units(self.source_distance, "m", units))
-        if time.reverse_sorted:  # turned round, each channel's phase changes sign
-            dist = -dist
         approx_min_freq, approx_max_freq = _frequency_range(
             phase_velocities, approx_resolution, approx_freq, dt
         )
@@ -209,13 +207,15 @@ class DispersionPhaseShift(PatchProcessor):
             "live": slice(int(first_live_f), int(last_live_f)),
             "dist": dist,
             "w": w,
+            "falls": time.reverse_sorted,
         }
 
     get_dtype = _makes_real_floats
 
-    def numpy_kernel(self, data, *, axes, nf, step, live, dist, w):
+    def numpy_kernel(self, data, *, axes, nf, step, live, dist, w, falls):
         """Return the normalized phase-shift stack of each velocity and frequency."""
         data = data if axes is None else np.permute_dims(data, axes)
+        data = data[..., ::-1] if falls else data
         nchan = dist.size
         # Each channel's kept bins, channels first: (channel, *extras, frequency).
         # astype copies, so no channel's full spectrum outlives its turn.
