@@ -1938,7 +1938,9 @@ def _with_parent_runs(
                     coord = _segment_runs(coord, group, runs, index_rows, name)
                 # without ends a record states no values, whose kind it doesn't know
                 unstated = coord.min_float is None and coord.min_int is None
-                if parent is None or planned or several or unstated:
+                # one segment of the member's, which its own step and grid place
+                single = coord.step_int is not None or coord.step_float is not None
+                if parent is None or planned or several or unstated or single:
                     coords.append(coord)
                     continue
                 same = (parent.value_kind, parent.is_relative, parent.units)

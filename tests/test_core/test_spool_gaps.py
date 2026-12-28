@@ -878,6 +878,42 @@ class TestSegmentsBetweenNanoseconds:
             view = plan.select(time=(label, label))
             assert _numbers(view.chunk(time=None)) == ([number],)
 
+    @pytest.mark.parametrize("rate", [100, 300, 1024])
+    def test_after_a_cut(self, rate):
+        """What a cut's window kept of each segment is counted on its step (#2000)."""
+        patch = _numbered_patch(rate, 384)
+        labels = patch.get_array("time")
+        kept = np.repeat([True, False, True], [128, 64, 192])
+        cut = dc.spool(patch.select(time=kept)).cut(time=labels[None, [2, 381]])
+        assert [x.data.tolist() for x in cut] == [[*range(2, 128)], [*range(192, 382)]]
+        for number in (2, 3, 127, 192, 300, 381):
+            (out,) = cut.select(time=(labels[number], labels[number]))
+            assert out.data.tolist() == [number]
+        for plan in (cut, cut.chunk(time=20 / rate, keep_partial=True)):
+            assert sum(x.data.size for x in plan) == 316
+        picked = [x.data.tolist() for x in cut.select(time=(3, 9), samples=True)]
+        assert picked == [[*range(5, 11)], [*range(195, 201)]]
+        # a window within one segment is on its step as well
+        view = dc.spool(patch.select(time=kept)).select(time=labels[None, [200, 260]])
+        pieces = view.cut(time=[[None, None]]).chunk(time=9 / rate, keep_partial=True)
+        assert [y for x in pieces for y in x.data] == [*range(200, 261)]
+
+    @pytest.mark.parametrize("window", [{"x": [[0, 1]]}, {"time": [[None, None]]}])
+    @pytest.mark.parametrize("rate", [300, 1024])
+    def test_after_a_cut_beside_the_gap(self, rate, window):
+        """So is each segment of a cut which doesn't bound the dimension."""
+        time = _numbered_patch(rate, 40).get_coord("time")
+        coords = {"x": [0, 1, 2], "time": time}
+        patch = dc.Patch(np.zeros((3, 40)), coords=coords, dims=("x", "time"))
+        patch = patch.select(time=np.arange(40) // 10 != 1)
+        cut, labels = dc.spool(patch).cut(**window), patch.get_array("time")
+        for label in labels:
+            (out,) = cut.select(time=(label, label))
+            assert out.get_array("time") == label
+        chunks = cut.chunk(time=3 / rate, keep_partial=True)
+        got = [y for x in chunks for y in x.get_array("time").tolist()]
+        assert got == labels.tolist()
+
     def test_files_read(self, tmp_path):
         """Chunk opens a file with gaps once, and cut none its windows don't meet."""
         first = _numbered_patch(1024, 60)
