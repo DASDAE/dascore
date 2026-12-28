@@ -14,7 +14,8 @@ from dascore.compat import ndarray
 from dascore.core.coords import get_compatible_values
 from dascore.core.processor import PatchProcessor
 from dascore.exceptions import ParameterError
-from dascore.proc.basic import Full, _padded_coord
+from dascore.proc.basic import _padded_coord
+from dascore.utils.array_api import _result_dtype
 from dascore.utils.misc import iterate
 from dascore.utils.time import dtype_time_like
 
@@ -122,11 +123,10 @@ def _create_slice_indexer(start, stop, ndim, idx, coord_axes, dim_axis):
     return tuple(out)
 
 
-def _apply_shifts_to_data(data, shape, source, dest, dim_axis, coord_axes, fill_value):
+def _apply_shifts_to_data(data, out, source, dest, dim_axis, coord_axes):
     """
-    Apply different shifts to data along specified axis.
+    Apply different shifts to data along specified axis, writing into `out`.
     """
-    out = np.full(shape, fill_value)
     coord_axes = tuple(iterate(coord_axes))
     in_start, in_stop = source
     out_start, out_stop = dest
@@ -275,7 +275,8 @@ class AlignToCoord(PatchProcessor):
         If True, multiply the alignment coordinate values by -1 to reverse
         a previous alignment operation.
     fill_value
-        The value to insert in areas lacking data.
+        The value to insert in areas lacking data. The output has the
+        dtype numpy promotes the data and this value to.
 
     **kwargs
         Used to specify the dimension which should shift and the coordinate
@@ -325,7 +326,7 @@ class AlignToCoord(PatchProcessor):
     Letters represent data and dashes represent fill values.
     """
 
-    __version__ = "1.1"
+    __version__ = "1.2"
     mode: Any = "same"
     samples: Any = False
     reverse: Any = False
@@ -362,9 +363,11 @@ class AlignToCoord(PatchProcessor):
         }
         return meta.new(coords=_get_aligned_coords(meta, dim_name, info)), plan
 
-    get_dtype = Full.get_dtype
+    def get_dtype(self, dtype):
+        """Return the dtype the data and the fill value promote to."""
+        return _result_dtype(dtype, np.asarray(self.fill_value).dtype)
 
     def numpy_kernel(self, data, *, shape, source, dest, dim_axis, coord_axes):
         """Return the traces shifted into a new array of the fill value."""
-        args = (shape, source, dest, dim_axis, coord_axes, self.fill_value)
-        return _apply_shifts_to_data(data, *args)
+        out = np.full(shape, self.fill_value, dtype=self.get_dtype(data.dtype))
+        return _apply_shifts_to_data(data, out, source, dest, dim_axis, coord_axes)

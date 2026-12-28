@@ -457,3 +457,31 @@ class TestAlignToCoordProcessor:
             time="shift_time_known", samples=True, mode="full", fill_value=-1.5
         )
         assert (out.data == -1.5).sum() == 20
+
+    @pytest.mark.parametrize(
+        ("data_dtype", "fill", "expected"),
+        [
+            ("float64", 0, "float64"),
+            ("float32", 0, "float64"),
+            ("float64", np.float32(0), "float64"),
+            ("complex64", np.nan, "complex128"),
+            ("int16", False, "int16"),
+            # Nothing was lost in these, which keep the fill value's own dtype.
+            ("float32", np.nan, "float64"),
+            ("int16", 0, "int"),  # as wide as the platform has it
+        ],
+    )
+    def test_samples_survive_fill(self, data_dtype, fill, expected):
+        """The samples are not cut to the fill value's dtype."""
+        data = np.array([[0.75, 1.1, 2.6], [3.3, 4.7, 5.5]]) * 10.1
+        if data_dtype.startswith("complex"):
+            data = data * (1 + 1j)
+        data = data.astype(data_dtype)
+        coords = {"x": [0, 1], "time": [0, 1, 2], "shift": ("x", [0, 1])}
+        patch = dc.Patch(data, coords, ("x", "time"))
+        out = patch.align_to_coord(
+            time="shift", samples=True, mode="full", fill_value=fill
+        )
+        assert out.data.dtype == expected
+        assert np.array_equal([out.data[0, :3], out.data[1, 1:]], data)
+        assert np.array_equal(out.data[1, 0], fill, equal_nan=True)

@@ -772,7 +772,7 @@ def _shape_calls(patch, int_patch, f32, dft_patch, wacky, with_nondim, m, s) -> 
         "pad_timedelta": lambda: patch.pad(time=(step * 3, step)),
         "pad_positional": lambda: patch.pad("constant", 2, False, True, time=3),
         "pad_int": lambda: int_patch.pad(time=2, samples=True, constant_values=3),
-        "pad_int_float": lambda: int_patch.pad(
+        "pad_bad_int_float": lambda: int_patch.pad(
             time=2, samples=True, constant_values=1.5
         ),
         "pad_f32": lambda: f32.pad(distance=(1, 0), samples=True),
