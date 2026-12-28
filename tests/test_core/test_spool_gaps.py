@@ -1255,6 +1255,40 @@ class TestSpoolFillGaps:
         with pytest.raises(ParameterError, match=r"Spool\.fill_gaps"):
             getattr(gappy_spool, method)(time=None, tolerance=10, fill_value=np.nan)
 
+    @pytest.mark.parametrize("size", [3, 4])
+    @pytest.mark.parametrize("rate", [1024, 2048, 4096])
+    def test_windows_of_rounded_labels(self, rate, size):
+        """Windows of labels rounded to nanoseconds keep every sample (#2037)."""
+        numbers = np.arange(26)
+        time = T0 + np.round(numbers * 1e9 / rate).astype("m8[ns]")
+        spool = dc.spool(dc.Patch(numbers * 1.0, {"time": time}, ("time",)))
+        windows = spool.chunk(time=size / rate, keep_partial=True)
+        (filled,) = windows.fill_gaps(time=None)
+        assert filled.data.tolist() == numbers.tolist()
+        again = windows.chunk(time=3 / rate, keep_partial=True)
+        assert np.concatenate([x.data for x in again]).tolist() == numbers.tolist()
+
+    @pytest.mark.parametrize("rate", [100, 300, 44_100])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_one_sample_of_a_fill(self, reverse, rate):
+        """One sample selected from a fill is that sample, not the fill (#2038)."""
+        patch = _numbered_patch(rate, 6) * 1.0
+        patch = patch.flip("time") if reverse else patch
+        filled = dc.spool(patch).fill_gaps(time=None)
+        for label, number in zip(patch.get_array("time"), patch.data, strict=True):
+            (out,) = filled.select(time=(label, label))
+            assert out.data.tolist() == [number]
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_windows_either_way_along_time(self, reverse):
+        """Windows hold the samples whose labels fall inside, falling or rising."""
+        patch = _numbered_patch(300, 6)
+        patch = patch.flip("time") if reverse else patch
+        out = dc.spool(patch).chunk(time=2 / 300, keep_partial=True)
+        numbers = [5, 4, 3, 2, 1, 0] if reverse else [0, 1, 2, 3, 4, 5]
+        wanted = [numbers[:3], numbers[3:5], numbers[5:]]
+        assert [x.data.tolist() for x in out] == wanted
+
 
 class TestConcatenateOrder:
     """Concatenate joins in order, and says when the labels it joins are not."""
