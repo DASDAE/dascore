@@ -63,13 +63,14 @@ class ExplicitSelectCatalog:
             assert source["_patch_row"].is_unique, "catalog rows must be unique"
             name = next(iter(self.ranges))  # the plan's
             source = with_untrimmed_origins(source, name, self.parent)
+            source = source.assign(_index_row=source["_patch_row"])
             plan = window_plan(source, self.ranges, self.parent)
             catalog = derived_catalog(
                 source_rows=source,
                 plan=plan,
                 parent=self.parent,
                 merge_kwargs={},
-                mode="chunk",
+                mode="select",
                 lossy=True,
                 restated=(),
             )

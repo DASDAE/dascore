@@ -948,6 +948,103 @@ class TestSegmentsBetweenNanoseconds:
 
 
 @pytest.mark.wasm_skip
+class TestGapsOfSelectedWindows:
+    """Windows of `Spool.select` keep their patch's gaps, as a range does (#2001)."""
+
+    @pytest.fixture(params=[1, 1024])
+    def patch(self, request):
+        """Twelve samples along two dimensions, without the fifth and sixth."""
+        time = _numbered_patch(request.param, 12).get_coord("time")
+        coords = {"x": [0, 1], "time": time, "good": ("time", np.repeat([1, 0], 6))}
+        patch = dc.Patch(np.arange(24).reshape(2, 12), coords, ("x", "time"))
+        return patch.select(time=np.arange(12) // 2 != 2)
+
+    @staticmethod
+    def _numbers(spool):
+        """The samples of the first channel of each patch, in order."""
+        return sorted(x.data[0].tolist() for x in spool)
+
+    @pytest.fixture(params=["memory", "folder"])
+    def spool(self, patch, request, tmp_path):
+        """A spool of the patch."""
+        if request.param == "memory":
+            return dc.spool(patch)
+        return dc.spool(spool_to_directory(dc.spool(patch), path=tmp_path)).update()
+
+    def test_one_window(self, patch, spool):
+        """Nothing joins the samples beside the gap."""
+        labels = patch.get_array("time")  # of samples 0-3 and 6-11
+        view = spool.select(time=labels[None, [1, 8]])
+        assert self._numbers(view) == [[1, 2, 3, 6, 7, 8, 9, 10]]
+        assert self._numbers(view.chunk(time=None)) == [[1, 2, 3], [6, 7, 8, 9, 10]]
+        assert len(view.get_gaps()) == 1
+        assert view.get_coverage()["coverage"].iloc[0] < 1
+        # a range inside the gap holds nothing
+        inside = labels[3] + (labels[4] - labels[3]) / 3 * np.array([1, 2])
+        assert not len(view.select(time=tuple(inside)))
+
+    def test_windows_on_two_dimensions(self, patch, spool):
+        """Whichever is named first."""
+        windows = {"x": np.array([[0, 0]]), "time": patch.get_array("time")[[[1, 8]]]}
+        for names in (("x", "time"), ("time", "x")):
+            view = spool.select(**{x: windows[x] for x in names})
+            out = list(view.chunk(time=None))
+            assert self._numbers(out) == [[1, 2, 3], [6, 7, 8, 9, 10]]
+            assert {len(x.data) for x in out} == {1}
+
+    def test_windows_along_time(self, spool):
+        """Windows of another coordinate leave the gap, and make their own."""
+        view = spool.select(good=np.array([[1, 1]]))
+        assert self._numbers(view.chunk(time=None)) == [[0, 1, 2, 3]]
+        view = spool.select(good=np.array([[0, 1]]))
+        whole = [[0, 1, 2, 3], [6, 7, 8, 9, 10, 11]]
+        assert self._numbers(view.chunk(time=None)) == whole
+
+    def test_windows_after_a_flag(self, patch):
+        """The samples a flag left out part those a window keeps."""
+        labels, flag = patch.get_array("time"), np.repeat([1, 0, 1], [2, 1, 7])
+        spool = dc.spool(patch.update_coords(flag=("time", flag))).select(flag=(1, 1))
+        view = spool.select(time=labels[None, [1, 8]])
+        assert self._numbers(view.chunk(time=None)) == [[1], [3], [6, 7, 8, 9, 10]]
+        view = spool.select(time=labels[[[0, 3], [1, 6]]]).concatenate(time=None)
+        cut = self._numbers(view.cut(time=labels[None, [0, -1]]))
+        assert [y for x in cut for y in x] == [0, 1, 3, 6, 7, 8]  # each once
+
+    def test_overlapping_windows(self, patch, spool):
+        """Joining windows of one patch doubles no sample, and none of its gap."""
+        labels = patch.get_array("time")
+        view = spool.select(time=labels[[[0, 3], [2, 6]]])
+        joined = view.concatenate(time=None)
+        cut = joined.cut(time=labels[None, [0, -1]])
+        whole = [[0, 1, 2, 3], [6, 7, 8]]
+        assert self._numbers(cut) == self._numbers(view.chunk(time=None)) == whole
+
+    def test_joined_uneven_windows(self):
+        """Nor does joining windows forget a gap between uneven labels."""
+        labels = T0 + np.array([0, 1, 4, 9, 36, 49, 81]) * ONE_SECOND
+        patch = dc.Patch(np.arange(7), {"time": labels}, ("time",))
+        parts = [patch.select(time=x, samples=True) for x in ((0, 3), (4, 7))]
+        (gapped,) = dc.spool(parts).concatenate(time=None)
+        joined = dc.spool(gapped).select(time=labels[None, [1, 5]])
+        joined = joined.concatenate(time=None).chunk(time=None)
+        assert [x.data.tolist() for x in joined] == [[1, 2], [4, 5]]
+
+    def test_read_nothing(self, tmp_path):
+        """The index knows the gaps, so a plan opens no file, uneven or not."""
+        gapped = _numbered_patch(1, 12).select(time=np.arange(12) // 2 != 2)
+        uneven = gapped.update_coords(time=T0 + np.arange(10) ** 2 * ONE_SECOND)
+        for num, patch in enumerate((gapped, uneven)):
+            labels = patch.get_array("time")
+            path = tmp_path / str(num)
+            spool = dc.spool(spool_to_directory(dc.spool(patch), path=path)).update()
+            view = spool.select(time=labels[None, [1, 6]])
+            view.get_contents()
+            with mock.patch.object(dc, "scan_payloads", wraps=dc.scan_payloads) as scan:
+                assert len(view.chunk(time=None)) == 2 - num
+            assert not scan.call_count
+
+
+@pytest.mark.wasm_skip
 class TestSpoolFillGaps:
     """Spool.fill_gaps fills lazily, and chunk and cut join across what it filled."""
 

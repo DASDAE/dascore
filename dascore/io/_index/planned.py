@@ -1410,7 +1410,7 @@ class PlanResolver(PatchResolver):
         derives that select), and one which fills or restates attrs.
         """
         fills = self.merge_kwargs.get("fill_value") is not None
-        if self.mode != "chunk" or self.stamped or fills:
+        if self.mode not in ("chunk", "select") or self.stamped or fills:
             return None
         records = self._member_records
         rows = [records[x] for x in self._members_by_output[output]]
@@ -1866,10 +1866,7 @@ def derived_catalog(
         coord_names={x for x in coord_dims_map if f"_{x}_dims" in used} - {name},
     )
     if parent is not None and "_index_row" in sources.columns:
-        concat = mode == "concat"
-        records = _with_parent_runs(
-            records, parent.backend, trims, sources, name, concat
-        )
+        records = _with_parent_runs(records, parent.backend, trims, sources, name, mode)
     if snapped:
         records = _with_snapped(records, snapped)
     backend.write_sources(records)
@@ -1896,7 +1893,7 @@ def _with_snapped(records, snapped) -> list:
 
 
 def _with_parent_runs(
-    records, parent_backend, trims, sources, name: str, concat: bool = False
+    records, parent_backend, trims, sources, name: str, mode: str = "chunk"
 ) -> list:
     """
     The records with the runs their members' coordinates hold in the parent.
@@ -1906,7 +1903,8 @@ def _with_parent_runs(
     envelope. An output of several takes runs only for a coordinate which
     kept its identity, and so equals each member's. None takes runs along
     the planned dimension, which the plan cut at its holes (or filled),
-    except a concatenation's, which keeps each member's runs as segments.
+    except a concatenation's, which keeps each member's runs as segments, and
+    windows' (mode "select"), which keep their member's gaps.
     Members find their runs through the parent's patch rows (``_index_row``).
     """
     # whole columns as lists, which box as iterating them does, only faster
@@ -1919,6 +1917,7 @@ def _with_parent_runs(
         members.setdefault(str(int(output_id)), []).append(index_rows.get(patch_row))
     known = {x for ids in members.values() for x in ids if pd.notna(x)}
     runs = parent_backend.patch_runs(known)
+    concat = mode == "concat"
     if not runs and not concat:
         return records
     rows = trims.groupby("output_id", sort=False)
@@ -1930,7 +1929,7 @@ def _with_parent_runs(
             held = runs.get(ids[0], {}) if ids and pd.notna(ids[0]) else {}
             coords = []
             for coord in patch.coords:
-                planned = name in str(coord.coord_dims).split(",")
+                planned = name in str(coord.coord_dims).split(",") and mode != "select"
                 parent = held.get(coord.coord_name)
                 several = len(ids) > 1 and not coord.data_id
                 if concat and coord.coord_name == name:
@@ -1964,10 +1963,19 @@ def _segment_runs(coord, members, runs, index_rows, name: str):
         if held is not None and held.runs:
             # a member in another spelling of the unit states its runs in it
             to = partial(convert_units, to_units=coord.units, from_units=held.units)
+            low, high = (row[f"{name}_{x}"] for x in ("min", "max"))
             for run in index_runs(held.runs, kind, absolute):
                 if kind == "num" and held.units != coord.units:
                     step = run.step and to(run.min + run.step) - to(run.min)
                     run = replace(run, min=to(run.min), max=to(run.max), step=step)
+                if run.max < low or run.min > high:
+                    continue  # the member is a window beside it
+                start, stop = max(run.min, low), min(run.max, high)
+                if (start, stop) != (run.min, run.max):
+                    if run.step is None:  # only a read tells its samples now
+                        return replace(coord, run_count=held.run_count, runs=())
+                    part = (stop - start) / (run.max - run.min) * (run.count - 1)
+                    run = RunRecord(round(part) + 1, start, stop, run.step)
                 records.append(run)
             continue
         low, high, step = (row[f"{name}_{x}"] for x in ("min", "max", "step"))
@@ -2015,23 +2023,33 @@ def cut_before_plans(catalog: PatchCatalog, dim: str) -> set:
 
     Such an output states a coordinate with no step as that selection left
     it stated, unless a chunk along ``dim``, which reads its labels, followed.
+    So do windows of a coordinate riding ``dim``; those of ``dim`` itself end
+    on labels, and hold what they keep of its runs.
     """
     dims = catalog.backend.coord_dims_map()
 
     def plans(resolver):
         return getattr(resolver, "plan_entries", dict)()
 
-    def cut(plan):
-        if plan.mode == "chunk" and plan.dim == dim:
+    def cut(plan, inner=True):
+        # a plan over windows plans over their members, which state themselves
+        if plan.dim == dim and (
+            plan.mode == "chunk" or (inner and plan.mode == "select")
+        ):
             return False
         names = {x for coords, _, _ in plan.parent_residuals for x in coords}
+        if plan.mode == "select" and not inner:
+            on = plan.member_rows.get(f"_{plan.dim}_dims", pd.Series(dtype=object))
+            if plan.dim != dim and any(dim in x.split(",") for x in on.dropna()):
+                return True
+            names.discard(dim)
         if any(dim in dims.get(x, x).split(",") for x in names):
             return True
         parent = plan.loader
         alone = isinstance(parent, PlanResolver)
         return any(map(cut, [parent] if alone else plans(parent).values()))
 
-    found = [x for x, y in plans(catalog.resolver).items() if cut(y)]
+    found = [x for x, y in plans(catalog.resolver).items() if cut(y, inner=False)]
     if not found:
         return set()
     rows = catalog.to_df()
