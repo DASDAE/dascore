@@ -2328,6 +2328,9 @@ def _coerce_length_overlap(value, overlap, start_dtype):
     if time_like:
         value = to_timedelta64(value) if value is not None else None
         overlap = to_timedelta64(overlap) if overlap is not None else None
+    elif is_timedelta64(value) or (overlap and is_timedelta64(overlap)):
+        msg = "A duration can't be a length or overlap along labels which are "
+        raise ParameterError(msg + "numbers; give a number.")
     return value, overlap
 
 
@@ -3273,6 +3276,10 @@ def build_chunk_plan(
         tolerance = GapTolerance.from_user(tolerance, name, seam=True)
     max_shift = resolve_max_shift(max_shift)
     value = None if value is Ellipsis else value
+    # pandas' own Timedelta is a timedelta too, and planned as it is
+    value, overlap = (
+        to_timedelta64(x) if type(x) is timedelta else x for x in (value, overlap)
+    )
     # Police quantities before merge_mode is decided: a NaN magnitude is
     # null, so a nan-valued size would silently merge the whole spool
     # when the user asked for a size *cap*.

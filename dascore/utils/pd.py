@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Collection, Generator, Hashable, Iterator, Mapping
+from datetime import datetime, timedelta
 from typing import Any, TypeVar, cast
 
 import numpy as np
@@ -600,6 +601,11 @@ def adjust_segments(df, ignore_bad_kwargs=False, **kwargs):
     kwargs
         The keyword arguments for filtering.
     """
+    # no rows have no kind that a date or a duration could be converted to
+    times = (np.datetime64, np.timedelta64, datetime, timedelta)
+    bounds = [x for value in kwargs.values() if is_range(value) for x in value]
+    if df.empty and any(isinstance(x, times) for x in bounds):
+        return df.assign(_modified=False)
     # apply filtering, this creates a copy so we *should* be ok to update inplace.
     out = df[filter_df(df, ignore_bad_kwargs=ignore_bad_kwargs, **kwargs)]
     # Track which rows have been modified

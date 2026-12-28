@@ -899,6 +899,34 @@ class TestCoordDataId:
             hash(coord)
 
 
+class TestSelectByDuration:
+    """A duration is no label along dates or numbers (#2075)."""
+
+    seconds = np.arange(10) * np.timedelta64(1_000_000_000, "ns")
+    dates = np.datetime64("2024-01-01", "ns") + seconds
+
+    @pytest.mark.parametrize("uneven", (False, True))
+    @pytest.mark.parametrize("numbers", (False, True))
+    @pytest.mark.parametrize("bound", (np.timedelta64(5, "s"), pd.Timedelta("5s")))
+    def test_refused(self, uneven, numbers, bound):
+        """The error names the kind of the labels, and relative for dates."""
+        labels = np.arange(10) if numbers else self.dates
+        coord = get_coord(data=labels[[0, 1, 5, 7]] if uneven else labels)
+        match = "are numbers" if numbers else "relative=True"
+        for bounds in ((0 * bound, bound), (bound, None), (None, bound)):
+            with pytest.raises(ParameterError, match=match):
+                coord.select(bounds)
+
+    def test_still_selects(self):
+        """Offsets, open bounds and durations along durations are no error."""
+        start, stop = self.seconds[[2, 5]]
+        dates, durations = get_coord(data=self.dates), get_coord(data=self.seconds)
+        assert len(dates.select((start, stop), relative=True)[0]) == 4
+        assert len(durations.select((start, stop))[0]) == 4
+        assert len(durations.select((stop * 4, stop * 5))[0]) == 0
+        assert len(dates.select((np.timedelta64("NaT"), self.dates[3]))[0]) == 4
+
+
 class TestSelect:
     """Generic tests for selecting values from coords."""
 
