@@ -79,6 +79,7 @@ from dascore.utils._chunk_plan import (
     _Windows,
     grid_between,
     grid_fits,
+    only_labels,
     patch_local_adjusted_envelopes,
     stretch_coordinate,
     unknown_riders,
@@ -1659,6 +1660,7 @@ def derived_catalog(
     stamped: tuple[str, ...] | Mapping[str, str] = (),
     lossy: bool = False,
     snapped: Mapping[int, Mapping[str, Any]] | None = None,
+    restated: bool = True,
 ) -> PatchCatalog:
     """
     Materialize a plan into a fresh in-memory catalog.
@@ -1669,6 +1671,8 @@ def derived_catalog(
     file root, nested plans) and the residual selections its view
     carried, which member loading re-applies; ``stamped`` may map to dtypes.
     ``snapped`` maps outputs to the coordinates a snap gives them at load.
+    ``restated`` says the rows identify what the selections leave of labels,
+    as `with_cut_coords` states it.
     """
     token = secrets.token_hex(8)
     name = plan.dim
@@ -1773,9 +1777,16 @@ def derived_catalog(
     # coordinates on the trimmed dims would describe the untrimmed values
     trimmed_dims = _trimmed_dims(residuals, coord_dims_map, sources)
     outputs = plan.outputs
-    stale_keys = stale_def_keys(residuals, coord_dims_map, outputs.columns)
-    if stale_keys:
-        outputs = outputs.drop(columns=stale_keys)
+    if stale_keys := stale_def_keys(residuals, coord_dims_map, outputs.columns):
+        windows = residuals[len(parent_residuals) :]
+        cut = {name, *_trimmed_dims(windows, coord_dims_map)}
+        # the ends of labels don't tell them apart, so what does is kept
+        held = {
+            x: outputs[x].where(only_labels(outputs, x[1:-8]))
+            for x in stale_keys
+            if restated and x[1:-8] not in cut
+        }
+        outputs = outputs.drop(columns=stale_keys).assign(**held)
     fills = merge_kwargs.get("fill_value") is not None
     aux_info = _aux_coord_info(
         sources,

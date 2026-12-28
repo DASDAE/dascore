@@ -69,6 +69,7 @@ class ExplicitSelectCatalog:
                 merge_kwargs={},
                 mode="chunk",
                 lossy=True,
+                restated=False,
             )
             for method, args, kwargs in self.operations:
                 catalog = getattr(catalog, method)(*args, **kwargs)

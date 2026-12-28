@@ -4141,6 +4141,13 @@ def _structural(df: pd.DataFrame, coord: str) -> np.ndarray:
     return _names_dim(df["dims"], coord)
 
 
+def only_labels(rows: pd.DataFrame, name: str) -> np.ndarray:
+    """Whether each row's coordinate is of text, or of several labels and no step."""
+    low, high, step = (rows[f"{name}_{x}"] for x in ("min", "max", "step"))
+    text = low.map(lambda x: isinstance(x, str)).astype(bool)
+    return (text | (low.notna() & step.isna() & (low != high))).to_numpy()
+
+
 def _member_key_digests(sorted_df: pd.DataFrame, codes: np.ndarray, name: str):
     """
     A "cat:" identity per output, digesting the identities it joins.

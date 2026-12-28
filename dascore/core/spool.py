@@ -918,6 +918,13 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         df = self._df.reset_index(drop=True)
         files, read = {}, {}
         lost = [(x, unknown_riders(df, x)) for x in names or self.unresolved_coords]
+        # what such a coordinate rides is read too where a plan's row no longer
+        # identifies it
+        for name, rows in list(lost):
+            for dims in set(df.loc[rows, f"_{name}_dims"]):
+                if (key := f"_{dims}_def_key") in df:
+                    told = df[key].notna().to_numpy()
+                    lost.append((dims, rows & _structural(df, dims) & ~told))
         # a dimension labels cut states what it held before
         for dims, rows in label_cuts(df, self._catalog.residuals).items():
             lost += [(x, rows) for x in dims.split(",")]
@@ -2790,6 +2797,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             # a re-plan from the members would load them unsnapped
             lossy=bool(merge),
             snapped=snapped,
+            restated=False,
         )
 
     # --- restructuring (materializing) operations -----------------------
@@ -2870,7 +2878,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             working, selected, lambda row, x: None if x == placed else read(row, x)
         )
         if dim is not None:  # patches group by what they load, not by their sources
-            args = (dim, self._catalog, key, held, files)
+            # the ends of a plan's labels don't tell which of them it still holds
+            plans = getattr(self._catalog.resolver, "plan_entries", dict)()
+            args = (dim, self._catalog, key, held, files, read if plans else None)
             base, working = with_cut_coords(base.loc[working.index], working, *args)
         return base, working, read, held, files
 

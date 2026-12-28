@@ -291,6 +291,41 @@ class TestFilesOfOneStation:
             assert len(view.get_coverage()) == 1
 
 
+class TestLabelsInTheMiddle:
+    """Patches alike in their first and last label are told apart (#1980)."""
+
+    queries = (dict(channel="HHZ"), dict(depth=(0, 4)), dict(depth=(0, 1)))
+
+    @pytest.mark.parametrize("files", [False, True])
+    @pytest.mark.parametrize("start", [0, 4])
+    @pytest.mark.parametrize("first", queries)
+    @pytest.mark.parametrize("second", queries)
+    def test_two_selections(self, tmp_path, files, start, first, second):
+        """A plan between two selections gives what its patches do."""
+        names = [["A.HHZ", f"{x}.HHZ", "Y.HHZ", "Z.HHN"] for x in "BC"]
+        patches = [_traces(*x, t0=t) for x, t in zip(names, (0, start), strict=True)]
+        patches = [x.set_dims(x="name") for x in patches]
+        spool = _write(patches, tmp_path / "files") if files else dc.spool(patches)
+        with suppress_warnings(DASCoreWarning):
+            cut = spool.select(**first).chunk(time=2).select(**second)
+            loaded = dc.spool(list(cut))
+            for func in (dc.Spool.chunk, dc.Spool.concatenate):
+                out = func(cut, time=None)
+                assert _held(out) == _held(func(loaded, time=None)) != []
+
+    def test_other_ends(self, tmp_path):
+        """What two files hold of the same labels joins, whatever else they held."""
+        patches = [_traces("A.Z", "B.Z", "C.Z"), _traces("B.Z", "C.Z", "D.Z", t0=4)]
+        depth = ("name", [2.0, 4.0, 6.0])
+        patches = [x.set_dims(x="name").drop_coords("x") for x in patches]
+        patches[1] = patches[1].update_coords(depth=depth)
+        view = _write(patches, tmp_path / "files").select(depth=(2, 5))
+        with suppress_warnings(DASCoreWarning):
+            (joined,) = view.chunk(time=2).select(depth=(2, 4)).chunk(time=None)
+        assert joined.get_array("name").tolist() == ["B.Z", "C.Z"]
+        assert joined.shape == (2, 8)
+
+
 class TestCutPatches:
     """What a view states, and plans, of patches holding several labels."""
 
