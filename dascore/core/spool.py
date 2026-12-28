@@ -922,10 +922,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         if held := self._selections_beside(names or self.unresolved_coords):
             # what they cut can wait until the labels are stated
             first, later = held
-            out = first.load_coords(*names)
-            if out is first:
-                return self
-            out = out._catalog
+            out = first.load_coords(*names)._catalog
             return self._new_from_catalog(out._view(out._queries, later))
         df = self._df.reset_index(drop=True)
         files, read = {}, {}
