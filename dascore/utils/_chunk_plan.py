@@ -664,7 +664,8 @@ def _known_coord(row: Mapping, name: str):
     Ticks rebuild exactly, counted in the unit their file stores. Floats do
     in the dtype they are stored in, from the grid the index records or one
     needing no rounding even in float32, in which some float64 labels are
-    computed. Any other coordinate is known by its ends alone.
+    computed. One label with no step is known where its identity confirms it,
+    and any other coordinate by its ends alone.
     """
     # Circular import: patch assembly imports the index and its plan utilities.
     from dascore.utils.patch_assembly import (  # noqa: PLC0415
@@ -673,6 +674,14 @@ def _known_coord(row: Mapping, name: str):
     )
 
     stepless = pd.isnull(row.get(f"{name}_step"))
+    if stepless and row[f"{name}_min"] == row[f"{name}_max"]:
+        units = row.get(f"_{name}_units")
+        units = units if isinstance(units, str) and units else None
+        stored = row.get(f"_{name}_coord_dtype")
+        label = np.array(_row_ends(row, name)[:1])
+        label = label.astype(stored) if isinstance(stored, str) else label
+        lone = get_coord(values=label, units=units)
+        return lone if row.get(f"_{name}_def_key") == f"fp:{lone.data_id}" else None
     held = not (stepless or _units_converted(row, name))
     coord = _held_coord(row, name) if held else None
     if coord is None or (grid := coord._grid) is None:
@@ -706,7 +715,7 @@ def _held_codes(source: pd.DataFrame, name: str) -> tuple[np.ndarray, Any, list[
     """
     low, high, origin = f"{name}_min", f"{name}_max", f"_{name}_source_envelope"
     private = ("grid", "coord_dtype", "units", "units_source", "src_low")
-    private += ("src_high", "src_step")
+    private += ("src_high", "src_step", "direction")
     columns = [low, high, f"{name}_step", *(f"_{name}_{x}" for x in private)]
     columns = [c for c in columns if c in source]
     keys = {c: source[c].to_numpy() for c in columns}
@@ -717,6 +726,10 @@ def _held_codes(source: pd.DataFrame, name: str) -> tuple[np.ndarray, Any, list[
         keys["grid"] = [x.get(f"_{name}_grid") for x in held]
         keys["grid"] = pd.Series(keys["grid"], dtype=object).to_numpy()
         columns.append(origin)
+    if (known := f"_{name}_def_key") in source:  # confirms a lone label
+        lone = source[f"{name}_step"].isna() & (source[low] == source[high])
+        keys[known] = source[known].where(lone, None).to_numpy(object)
+        columns.append(known)
     labels = (low, high, origin, f"_{name}_src_low", f"_{name}_src_high")
     labels = [c for c in labels if c in keys]
     first, start = keys[low], None
@@ -781,6 +794,8 @@ class _Kept(NamedTuple):
     # whether none is kept, and whether a range left none or was asked of none
     empty: bool
     gone: bool
+    # whether those that load may lie apart, on no step the row can state
+    apart: bool = False
 
 
 def _range_ends(ends: tuple, units, value, relative: bool) -> tuple | None:
@@ -814,13 +829,21 @@ def _kept_samples(row: Mapping, names, axis: str, cuts) -> _Kept:
     here can name, so nothing after it counts from either end.
     """
     held = {x: _known_coord(row, x) for x in names}
+    if not axis:  # a label on no dimension has no samples to run out of
+        held = {x: y for x, y in held.items() if y is not None and len(y) > 1}
     sizes = [len(x) for x in (held.get(axis), *held.values()) if x is not None]
     held = {x: y for x, y in held.items() if y is not None and len(y) == sizes[0]}
     size = sizes[0] if sizes else 0
     kept, bounds, stands = range(size), {}, {axis}
-    sure, trimmed, gone = True, False, False
+    sure, trimmed, gone, apart, holed = True, False, False, False, False
     for coords, samples, relative, _ in cuts:
         for name in sorted(set(names).intersection(coords)):
+            # 0 says its labels are in no order, or that some are missing
+            mixed = name not in held and row.get(f"_{name}_direction") == 0
+            stored = row.get(f"_{name}_coord_dtype")
+            whole_numbers = isinstance(stored, str) and np.dtype(stored).kind in "iu"
+            if holed and (samples or relative):
+                sure = False  # it counts what a range left
             whole = sure and len(kept) == size
             if gone or (size and not kept):
                 gone |= not samples
@@ -845,21 +868,25 @@ def _kept_samples(row: Mapping, names, axis: str, cuts) -> _Kept:
                     units = row.get(f"_{name}_units")
                     new = _range_ends(old, units, coords[name], relative)
                     if new == old:
-                        continue  # it keeps every label
+                        # it keeps every label, but no NaN
+                        holed |= mixed and not whole_numbers
+                        continue
                     if new is not None:
                         bounds[name], gone = new, new[0] > new[1]
                 sure, trimmed = False, trimmed or not samples
+                apart |= mixed and not samples
                 stands = {axis} if new is None else {axis, name}
     empty = gone or bool(size and not kept)
     if empty or not size:
-        return _Kept(bounds, {}, sure, sure and not empty, trimmed, empty, gone)
+        whole = sure and not empty
+        return _Kept(bounds, {}, sure, whole, trimmed, empty, gone, apart)
     edges, stop = [kept[0], kept[-1]], kept.stop
     ends = {x: tuple(np.sort(y._get_index_values(edges))) for x, y in held.items()}
     ends = {x: y for x, y in (bounds | ends).items() if sure or x in stands}
     stated = [x for x in held if isinstance(row.get(f"_{x}_grid"), tuple | Grid)]
     grids = {x: _grid_terms(held[x][kept.start : stop]._grid) for x in stated}
     whole = sure and len(kept) == size
-    return _Kept(ends, grids, sure, whole, trimmed, False, False)
+    return _Kept(ends, grids, sure, whole, trimmed, False, False, apart)
 
 
 def _row_ends(row: Mapping, name: str) -> tuple:
@@ -957,6 +984,10 @@ def _cut_to_samples(source, out, cuts, riders=True):
                 exact = [x for x in at if name in loads[codes[x]].grids]
                 terms = [loads[codes[x]].grids[name] for x in exact]
                 _set_cells(out, grid, out.index[rows[exact]], terms)
+        if axis in on and (apart := np.array([x.apart for x in loads])[codes]).any():
+            apart = out.index[rows[apart & on[axis][rows]]]
+            lost = [x for x in (f"{axis}_step", f"_{axis}_grid") if x in out]
+            out.loc[apart, lost] = None
         if "," in axis:  # it trims several dimensions, by samples no row says
             cut = rows[~np.array([x.whole for x in loads])[codes]]
             for name in dims.keys() - on.keys():
@@ -1172,6 +1203,8 @@ def patch_local_adjusted_envelopes(
             cut = source.loc[out.index].assign(_modified=False)
             cut = _adjust_absolute_envelopes(cut, coords)
             out, rows = out.loc[cut.index], cut["_modified"] | placed
+            for name in coords:  # it may leave out labels that are missing
+                rows |= cut.get(f"_{name}_direction", pd.Series(1, cut.index)).eq(0)
             for end in (f"{x}_{y}" for x in coords for y in ("min", "max")):
                 if end in out:
                     old, new = out[end], cut[end]

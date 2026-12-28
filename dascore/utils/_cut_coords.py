@@ -4,14 +4,17 @@ State the coordinates a view's selections cut as its patches load them.
 A selection waits until a patch loads, so a view's rows keep the identities
 of their sources' coordinates, which say nothing of the samples kept. Plans
 group patches by those identities, so planning restates the cut ones here,
-and a view groups its patches as it would the patches it loads. No file is
-read: a coordinate comes from its patch in memory, from the index where its
-identity confirms what the index rebuilds, or from labels read already.
+and a view groups its patches as it would the patches it loads. A coordinate
+comes from its patch in memory, from the index where its identity confirms
+what the index rebuilds, or from labels read already. Files are read only to
+tell apart the samples positions pick from different sources, or a cut of
+sources which state no identity, and the first only where these hold text.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from itertools import accumulate
 
 import numpy as np
 import pandas as pd
@@ -36,7 +39,7 @@ def with_cut_coords(
     dim: str,
     catalog,
     key: str = "_patch_row",
-    read: Mapping | None = None,
+    read: dict | None = None,
     files: dict | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
@@ -60,14 +63,17 @@ def with_cut_coords(
     key
         The column naming each row's patch in the catalog's index.
     read
-        Coordinates read already, as they load, by patch and name.
+        Coordinates read already, as they load, by patch and name, which
+        takes those read here.
     files
         The sources read already, as `file_source_coords` holds them.
     """
     if not catalog.residuals or working.empty:
         return base, working
     ids = working[key].to_numpy()
-    cuts = _Cuts(working, dim, catalog, ids, read or {}, files or {})
+    read = {} if read is None else read  # an empty one takes what is read
+    files = {} if files is None else files
+    cuts = _Cuts(working, dim, catalog, ids, read, files)
     axes = sorted(cuts.axes() - {dim})
     for axis in axes:
         cuts.restate(axis)
@@ -158,6 +164,17 @@ class _Cuts:
         }
         riders = [x for x in chosen if x != axis and x in valued]
         marks = [self._mark(x, axis, riders) for x in firsts]
+        blind = [x for x, y in enumerate(loads) if axis not in y]
+        counted = any(y and not {*x}.isdisjoint(on) for x, y, _ in self.residuals)
+        text = counted and self._share_text(axis, firsts)
+        # not known to be alike, on a dimension (some labels lie on none)
+        if axis and (len({*marks}) > 1 or marks.count(None) > 1):
+            for num in blind if text or None in marks else ():
+                names, row = [x for x in on if on[x][firsts[num]]], firsts[num]
+                args = (stored[self.ids[row]], row, axis, names)
+                loads[num] = self._loaded(*args, scan=True)
+                if axis in loads[num]:
+                    self.read[self.ids[row], axis] = loads[num][axis]
         self._share(loads, marks, axis)
         for name, held in on.items():
             known = np.array([name in x for x in loads], dtype=bool)[codes]
@@ -168,6 +185,15 @@ class _Cuts:
                 self.unknown.append((name, rows[rest]))
                 continue
             self._set(axis, f"_{axis}_def_key", rows[rest], codes[rest], marks)
+
+    def _share_text(self, axis: str, rows) -> bool:
+        """Whether text labels of two of ``rows`` lie in ranges that meet."""
+        if not axis:
+            return False
+        ends = zip(*(self.rows[f"{axis}_{x}"].iloc[rows] for x in ("min", "max")))
+        ends = sorted(x for x in ends if isinstance(x[0], str))
+        tops = accumulate((x[1] for x in ends), max)
+        return any(low <= top for (low, _), top in zip(ends[1:], tops))
 
     @staticmethod
     def _share(loads, marks, axis) -> None:
@@ -193,12 +219,16 @@ class _Cuts:
         stored = self.catalog.backend.query(patch_rows=ids)
         return {x["_patch_row"]: x for x in stored.to_dict("records")}
 
-    def _loaded(self, stored: Mapping, row: int, axis: str, names: list[str]) -> dict:
-        """The coordinates of ``names`` a row loads, where they can be known."""
+    def _loaded(self, stored: Mapping, row: int, axis: str, names, scan=False) -> dict:
+        """
+        The coordinates of ``names`` a row loads, where they can be known.
+
+        That takes no file not read already, unless ``scan``.
+        """
         # the selections replay on the dimension and what they select by
         needed = {axis, *(x for x in names if x in self.selected)}
         try:
-            coords = self._source(stored, row, names, needed)
+            coords = self._source(stored, row, names, needed, scan)
             on = {x: (axis, y) for x, y in coords.items()} | {axis: coords[axis]}
             manager = get_coord_manager(on, dims=(axis,))
             out = dict(_select_manager(manager, self.residuals).coord_map)
@@ -208,14 +238,14 @@ class _Cuts:
         out |= {x: y for x, y in read.items() if y is not None}
         return {x: y for x, y in out.items() if len(y)}
 
-    def _source(self, stored: Mapping, row: int, names, needed) -> dict:
+    def _source(self, stored: Mapping, row: int, names, needed, scan) -> dict:
         """The uncut coordinates of ``names``; KeyError if one ``needed`` is unknown."""
         resolver, coords = self.catalog.resolver, {}
         if str(stored["source_path"]) not in resolver.live_entries():
             coords = {x: _indexed_coord(stored, x, self.keys[x][row]) for x in names}
             coords = {x: y for x, y in coords.items() if y is not None}
         if not needed <= set(coords):
-            manager = _source_manager(resolver, stored, self.files, scan=False)
+            manager = _source_manager(resolver, stored, self.files, scan=scan)
             held = {} if manager is None else manager.coord_map
             coords = {x: held[x] for x in names if x in held}
         return coords if needed <= set(coords) else {}

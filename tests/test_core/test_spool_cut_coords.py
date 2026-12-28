@@ -638,3 +638,155 @@ class TestKindsOfTime:
         plan = store(*uneven).concatenate(time=None)
         view = plan.select(time=(5, 20), samples=True)
         _assert_as_loaded(view, verb, 1, distance=None)
+
+
+class TestPickedSamples:
+    """Flags and positions keep samples which the index can't name."""
+
+    @staticmethod
+    def _line(size, **coords):
+        """Samples a second apart, holding their own numbers."""
+        num = np.arange(size, dtype=float)
+        coords = {x: ("time", y) for x, y in ({"number": num} | coords).items()}
+        return dc.Patch(num, {"time": num} | coords, ("time",))
+
+    @staticmethod
+    def _stations(start, names, **coords):
+        """Four seconds of some stations."""
+        coords = {x: ("station", y) for x, y in coords.items()}
+        coords |= {"station": names, "time": np.arange(start, start + 4.0)}
+        return dc.Patch(np.zeros((len(names), 4)), coords, ("station", "time"))
+
+    @staticmethod
+    def _stated(spool, name="time"):
+        """What the contents state of a coordinate."""
+        row = spool.get_contents().iloc[0]
+        return [float(row[f"{name}_{x}"]) for x in ("min", "max", "step")]
+
+    def test_flag_leaves_no_step(self, store):
+        """Every third sample is not on the step of them all."""
+        view = store(self._line(26, flag=np.arange(26) % 3)).select(flag=(1, 1))
+        assert np.isnan(self._stated(view)[2])
+        assert self._stated(view.load_coords()) == [1, 25, 3]
+        bare = store(self._line(26, flag=np.arange(26) % 3).drop_coords("number"))
+        assert self._stated(bare.select(flag=(1, 1)).load_coords()) == [1, 25, 3]
+
+    def test_ordered_rider_keeps_step(self, store):
+        """A range of labels in order keeps neighbours, on the step they had."""
+        view = store(self._line(9, depth=np.arange(9.0) ** 2)).select(depth=(3, 30))
+        assert self._stated(view)[2] == 1
+
+    def test_positions_after_missing_label(self, store):
+        """A range drops NaN, so positions after it count without that sample."""
+        labels = [0, 1, np.nan, 2, 3, 4, 5, 6]
+        view = store(self._line(8, y=labels)).select(y=(0, None))
+        view = view.select(time=(2, 5), samples=True)
+        low, high, _ = self._stated(view)
+        assert low <= 3 and high >= 5
+        assert view[0].get_array("time").tolist() == [3, 4, 5]
+        (out,) = view.chunk(time=None)
+        assert out.data.tolist() == [3, 4, 5]
+
+    def test_fill_after_missing_label(self, store):
+        """The sample a range dropped is filled, positions taken or not."""
+        view = store(self._line(6, y=[0, 1, np.nan, 2, 3, 4])).select(y=(0, None))
+        for spool in (view, view.select(time=(0, None), samples=True)):
+            (out,) = spool.fill_gaps(time=None)
+            assert np.array_equal(out.data, [0, 1, np.nan, 3, 4, 5], equal_nan=True)
+
+    def test_whole_number_flag_keeps_all(self, store):
+        """No whole number is missing, so a range of all of them cuts nothing."""
+        spool = store(self._line(8, flag=np.arange(8) % 2)).select(flag=(0, 1))
+        assert self._stated(spool.select(time=(2, 5), samples=True)) == [2, 4, 1]
+        assert len(spool.select(time=(2, 5), samples=True).select(time=(0, 1))) == 0
+
+    def test_covering_flag_reads_nothing(self, tmp_path):
+        """Uneven labels state no step anyway, so a flag that cuts none reads none."""
+        coords = {"x": [0.0, 2.0, 8.0], "flag": ("x", [1, 0, 1])}
+        dc.Patch(np.arange(3.0), coords, ("x",)).io.write(tmp_path / "0.h5", "DASDAE")
+        view = dc.spool(tmp_path).update(progress=None).select(flag=(0, 1))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DASCoreWarning)
+            assert view.load_coords() is view
+
+    def test_coordinate_on_no_dimension(self, store):
+        """An emptied coordinate that lies on no dimension leaves the samples."""
+        patch = self._line(6).update_coords(corner=(None, np.array([42.0])))
+        view = store(patch).select(corner=(1, 2), samples=True)
+        plans = (view.chunk(time=None), view.cut(time=[[0, 5]]), view.fill_gaps("time"))
+        for spool in plans:
+            assert [x.data.tolist() for x in spool] == [list(range(6))]
+
+    def test_spectrum(self):
+        """Positions on the time a spectrum came from leave it whole."""
+        patch = self._line(6).dft("time")
+        view = dc.spool(patch).select(time=(1, 3), samples=True)
+        (out,) = view.chunk(ft_time=None)
+        assert np.array_equal(out.data, view[0].data)
+
+    def test_other_stations_read_nothing(self, tmp_path):
+        """Files whose stations can't be the same are not opened."""
+        for num, names in enumerate((["AAA", "BBB"], ["CCC", "DDD"])):
+            self._stations(4 * num, names).io.write(tmp_path / f"{num}.h5", "DASDAE")
+        view = dc.spool(tmp_path).update(progress=None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DASCoreWarning)
+            out = view.select(station=(0, None), samples=True).chunk(time=None)
+            assert len(out) == 2
+
+    def test_positions_past_one_label(self, store):
+        """A patch of one sample is known to hold none past it."""
+        view = store(self._line(1)).select(time=(1, 3), samples=True)
+        assert np.isnan(self._stated(view)).all()
+        assert view[0].shape == (0,)
+
+    def test_flag_then_another_coordinate(self, store):
+        """Plans after two selections go by the samples left, in either order."""
+        spool = store(self._line(30, good=np.arange(30) % 2))
+        first = spool.select(good=(1, 1)).select(number=(12, 25))
+        other = spool.select(number=(12, 25)).select(good=(1, 1))
+        for view in (first, other):
+            pieces = [x.data.tolist() for x in view.chunk(time=8, keep_partial=True)]
+            assert pieces == [[13, 15, 17, 19], [21, 23, 25]]
+            (one,) = view.fill_gaps(time=None).select(time=(23, 23))
+            assert one.data.tolist() == [23]
+
+    @pytest.mark.parametrize("load", [False, True])
+    def test_position_joins_one_station(self, store, load):
+        """One station joins however many its file holds beside it."""
+        view = store(self._stations(0, ["AAA", "BBB"]), self._stations(4, ["AAA"]))
+        view = view.select(station=(0, 1), samples=True)
+        (out,) = (view.load_coords() if load else view).chunk(time=None)
+        assert out.get_array("station").tolist() == ["AAA"]
+        assert out.get_array("time").tolist() == list(range(8))
+
+    @pytest.mark.parametrize("load", [False, True])
+    def test_position_keeps_two_stations(self, store, load):
+        """Stations differing in the middle stay apart after a plan."""
+        channel = ["Z", "Z", "Z", "N"]
+        patches = [
+            self._stations(0, ["AAA", x, "YYY", "ZZZ"], channel=channel)
+            for x in ("BBB", "CCC")
+        ]
+        view = store(*patches).select(channel="Z").chunk(time=None)
+        view = view.select(station=(1, 2), samples=True)
+        out = (view.load_coords() if load else view).chunk(time=None)
+        assert [x.get_array("station").tolist() for x in out] == [["BBB"], ["CCC"]]
+
+    def test_same_stations_read_nothing(self, tmp_path):
+        """Files of the same stations are cut alike, so none is opened."""
+        for num in range(3):
+            patch = self._stations(4 * num, ["AAA", "BBB", "CCC"])
+            patch.io.write(tmp_path / f"{num}.h5", "DASDAE")
+        view = dc.spool(tmp_path).update(progress=None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DASCoreWarning)
+            view = view.select(station=(1, 2), samples=True).chunk(time=None)
+        assert view[0].shape == (1, 12)
+
+    def test_load_coords_leaves_out_emptied(self, store):
+        """Reading a coordinate leaves out patches which hold no sample."""
+        view = store(self._stations(0, ["A", "B", "C"], depth=[0.0, 1, 5]))
+        view = view.select(station=(0, 2), samples=True)
+        view = view.select(time=(9, None), samples=True).load_coords()
+        assert list(view.concatenate(time=None)) == []

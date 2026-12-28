@@ -111,6 +111,7 @@ from dascore.exceptions import (
 )
 from dascore.units import Quantity
 from dascore.utils._chunk_plan import (
+    _PATCH_LOCAL_EMPTY,
     _SOURCE_COLUMNS,
     _drop_emptied,
     _ensure_patch_row,
@@ -891,7 +892,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Reads the labels of each named coordinate (by default, each of
         `unresolved_coords`) for the
         rows which state its range unknown, from their sources and without
-        their data, warning how many files it read. Leaves out the patches a
+        their data, warning how many files it read. What a selection cut
+        along the same dimension is stated with it. Leaves out the patches a
         selection left without samples, if it reads any of these. Returns
         this spool where no row states one unknown.
 
@@ -916,21 +918,43 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             msg = f"Coordinates {sorted(missing)} are not in this spool."
             raise CoordError(msg)
         df = self._df.reset_index(drop=True)
-        files, read = {}, {}
-        lost = [(x, unknown_riders(df, x)) for x in names or self.unresolved_coords]
+        files, read, named = {}, {}, set()
+        left = {x: unknown_riders(df, x) for x in self._catalog.coord_names()}
+        lost = [(x, left[x]) for x in names or self.unresolved_coords]
+        # one whose samples a flag picked states no step; a range marks its rows
+        ranged = df.get("_modified", pd.Series(False, df.index)).fillna(False)
+        cut = {x for coords, *_ in self._catalog.residuals for x in coords}
+        for name in sorted(x for x in cut if f"_{x}_direction" in df and not names):
+            mixed = df[f"_{name}_direction"].eq(0) & ranged.astype(bool)
+            for dim in df.loc[mixed, f"_{name}_dims"].dropna().unique():
+                if dim != name and f"{dim}_step" in df:
+                    rows = mixed & df[f"_{name}_dims"].eq(dim)
+                    lost.append((dim, rows & df[f"{dim}_step"].isna()))
         # a dimension labels cut states what it held before
         for dims, rows in label_cuts(df, self._catalog.residuals).items():
             lost += [(x, rows) for x in dims.split(",")]
         for name, rows in lost:
             for index in np.flatnonzero(rows):
-                row = df.iloc[index].to_dict()
-                if (coord := self._read_coord(row, name, None, files)) is not None:
-                    read.setdefault(int(index), {})[name] = coord
+                if name in (held := read.setdefault(int(index), {})):
+                    continue
+                coords = self._read_coords(df.iloc[index], name, None, files)
+                if coords is None or name not in coords.coord_map:
+                    continue
+                named.add(name)
+                on = set(coords.dim_map[name])  # one cut trims all along these
+                for other, dims in coords.dim_map.items():
+                    if on & {*dims} and (other == name or not left[other][index]):
+                        held[other] = coords.coord_map[other]
+        read = {x: y for x, y in read.items() if y}
         if not read:
             return self
-        _warn_read({x for y in read.values() for x in y}, files)
+        _warn_read(named, files)
         out = self._new_from_catalog(self._materialize_lossy(snapped=read))
-        kept = [all(map(len, read.get(x, {}).values())) for x in range(len(df))]
+        empty = df.get(_PATCH_LOCAL_EMPTY, pd.Series(False, df.index))
+        kept = [
+            not x and all(map(len, read.get(num, {}).values()))
+            for num, x in enumerate(empty)
+        ]
         return out if all(kept) else out[np.array(kept)]  # ty: ignore[invalid-return-type]
 
     def get_unread_sources(self) -> list[Path | UPath]:
@@ -2948,8 +2972,16 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         return read
 
     def _read_coord(self, row, name: str, key: str | None, files: dict):
+        """The row's coordinate, read from its source (see `_read_coords`)."""
+        coords = self._read_coords(row, name, key, files)
+        return None if coords is None else coords.coord_map.get(name)
+
+    def _read_coords(self, row, name: str, key: str | None, files: dict):
         """
-        The row's coordinate, read from its source and selected as it loads.
+        The row's coordinates, read from its source and selected as it loads.
+
+        They are those a selection of ``name`` alone needs, which are all of
+        them where one names another.
 
         ``key`` names the column holding the row's place in this spool's
         relation, None where the row is one of its own.
@@ -2966,7 +2998,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         coords = _source_manager(catalog.resolver, source, files, projection)
         if coords is None:
             return None
-        return _select_manager(coords, residuals).coord_map.get(name)
+        return _select_manager(coords, residuals)
 
     def _build_chunk_plan(self, dim_kwargs, **params):
         """Build one plan from this spool's current source rows."""
