@@ -1679,16 +1679,12 @@ class TestSelectorMeansOneThing:
         assert sorted(out.get_contents()["tag"]) == ["stated", "unstated"]
 
     def test_a_glob_is_sqlites(self, inventory):
-        """
-        A negated class is spelled the way the index reads it.
-
-        `[!x]` is fnmatch's spelling and `[^x]` SQLite's; reaching for
-        fnmatch made each spelling select the half the other did not.
-        """
+        """A glob selects alike whether the index or the inventory answers it."""
         spool = _two_row_spool(inventory, firmware_version="v1.2.3")
         assert len(spool.select(firmware_version="v[^x]*")) == 2
-        assert len(spool.select(firmware_version="v[!x]*")) == 0
+        assert len(spool.select(firmware_version="v[!x]*")) == 2
         assert len(spool.select(firmware_version="v[^1]*")) == 0
+        assert len(spool.select(firmware_version="v[!1]*")) == 0
         assert len(spool.select(firmware_version=["none", "v[^x]*"])) == 2
         assert len(spool.select(firmware_version=["v1", "v[^1]*"])) == 0
 

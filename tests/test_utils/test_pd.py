@@ -90,18 +90,12 @@ class TestFilterDfBasic:
         out = filter_df(example_df, first_name="J???")
         assert {"Jake"} == set(example_df[out].first_name)
 
-    def test_character_class_uses_sqlite_spelling(self, example_df):
-        """
-        Globs use SQLite's class spelling, the one the index applies.
-
-        `[^...]` negates, so `M[^a]*` keeps both Ms; `!` is a plain member,
-        so `M[!a]*` asks for a name starting `M!` or `Ma` and this frame
-        has none. fnmatch reads both the other way round.
-        """
+    def test_negated_character_class(self, example_df):
+        """Both `[^...]` and `[!...]` negate a class."""
         out = filter_df(example_df, last_name="M[^a]*")
         assert {"Miller", "Milner"} == set(example_df[out].last_name)
         out = filter_df(example_df, last_name="M[!a]*")
-        assert not set(example_df[out].last_name)
+        assert {"Miller", "Milner"} == set(example_df[out].last_name)
 
     def test_unreadable_glob_matches_nothing(self, example_df):
         """

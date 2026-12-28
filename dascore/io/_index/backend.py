@@ -26,6 +26,7 @@ from dascore.core.coords import (
     _EXACT_GRID_FIELDS,
     _FLOAT_GRID_FIELDS,
     Grid,
+    _reaches_end,
     float_grid,
 )
 from dascore.exceptions import (
@@ -214,6 +215,7 @@ class SQLiteIndexBackend:
         self._con.execute("PRAGMA foreign_keys = ON")
         self._con.execute("PRAGMA busy_timeout = 30000")
         self._con.create_function("hive_data_id", 2, hive_data_id, deterministic=True)
+        self._con.create_function("reaches_end", 6, _reaches_end, deterministic=True)
         self._con.create_function(
             "may_hold_label", 3, may_hold_label, deterministic=True
         )
