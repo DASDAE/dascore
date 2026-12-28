@@ -1289,6 +1289,30 @@ class TestSpoolFillGaps:
         (filled,) = windows.fill_gaps(x=None)
         assert filled.data.tolist() == numbers.tolist()
 
+    def test_whole_numbers_beside_a_hole(self):
+        """Whole numbers planned beside a patch with a hole are kept (#2045)."""
+
+        def spool(rate, *parts):
+            labels = [(np.array(x) * 10**9 + rate // 2) // rate for x in parts]
+            pairs = zip(parts, labels, strict=True)
+            return dc.spool(
+                [dc.Patch(np.array(x) * 1.0, {"x": y}, ("x",)) for x, y in pairs]
+            )
+
+        def filled(windows):
+            (out,) = windows.fill_gaps(x=None)
+            return np.nan_to_num(out.data, nan=-1).tolist()
+
+        # windows of an even patch
+        hole = [0, 1, 2, *range(5, 15)]
+        windows = spool(300, hole, range(15, 19)).chunk(x=1e7, keep_partial=True)
+        assert filled(windows) == [0, 1, 2, -1, -1, *range(5, 19)]
+        # a range of windows, merged
+        parts = range(38), range(42, 55), [55, 56, 57, 60, 61, 62, 63]
+        windows = spool(1024, *parts).chunk(x=5e9 / 1024, overlap=2e9 / 1024)
+        part = windows.select(x=(41_000_000, 48_900_000))
+        assert filled(part.chunk(x=None)) == list(range(42, 51))
+
     @pytest.mark.parametrize("reverse", [False, True])
     def test_one_whole_number(self, reverse):
         """One sample selected along whole numbers is kept by a fill (#2045)."""

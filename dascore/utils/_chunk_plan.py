@@ -4332,6 +4332,8 @@ def _sample_lattices(rows: pd.DataFrame, name: str):
         kept = known | source.isna()
         first, grids = first.where(kept, source), grids.where(kept, counted)
         known = known | source.notna()
+    if low.dtype.kind in "iu":  # a column with a start missing holds floats
+        first = first.astype(low.dtype)
     steps = rows[f"{name}_step"]
     base, steps = first.to_numpy(), steps.fillna(steps.iloc[:0].sum() * 0)
     if base.dtype.kind in "Mm":  # nanosecond ticks, whatever the frame's unit
@@ -4812,7 +4814,7 @@ def _carry_grids(outputs, members, sources, name):
         return zip(rows["_patch_row"], starts)
 
     lattice = {}  # place -> (num, den, ideal % |num|, ideal)
-    ticks = sources[low].dtype.kind in "mM"
+    ticks = sources[low].dtype.kind in "mMiu"
     starts = zip(*(x.tolist() for x in _sample_lattices(sources, name)[:4]))
     # the segment's grid, else the source's, as `_sample_lattices` takes them
     grids = (own or x for x, (_, own) in zip(sources[col], places(sources, col)))
