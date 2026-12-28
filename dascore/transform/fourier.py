@@ -521,7 +521,7 @@ def _scaled_step(coord, freqs, count):
     one. The spacing of the frequencies tells which.
     """
     exact, rounded = _exact_step(coord), to_float(coord.step)
-    if exact == rounded or len(freqs) < 2:
+    if exact == rounded or not freqs.step:
         return exact
     units = _get_dft_coord_units(coord.units)
     if freqs.units is not None and units is not None:
@@ -684,7 +684,7 @@ class Idft(PatchProcessor):
 
     dim: Any = None
 
-    __version__ = "1.2"
+    __version__ = "1.3"
 
     def get_metadata(self, meta):
         """Return the restored metadata, and the axes, sizes and trim."""
@@ -1071,7 +1071,7 @@ class Istft(PatchProcessor):
     [Patch.stft](`dascore.Patch.stft`), [Patch.idft](`dascore.Patch.idft`)
     """
 
-    __version__ = "2.2"
+    __version__ = "2.3"
 
     def check(self, patch):
         """Refuse a patch stft did not make, or made past inverting."""

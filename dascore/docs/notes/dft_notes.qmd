@@ -271,7 +271,7 @@ Real transforms retain only non-negative frequencies. DASCore does not automatic
 
 Only `output="FFT"` retains the complex coefficients required by [`Patch.idft(...)`](`dascore.Patch.idft`).
 
-The sample spacing is the exact step of the coordinate, 1/48000 s at 48 kHz. Up to version 1.0.0b1 it was rounded to a whole nanosecond, so that amplitudes and frequencies were off by 1.6e-5 at 48 kHz and by 5e-7 at 1024 Hz. `Patch.idft` and `Patch.istft` still invert spectra saved then, as the spacing of the frequencies tells which step scaled them. Don't combine such a spectrum with a new one: at rates such as 44.1 and 48 kHz their frequencies differ, and only the shared ones remain. [`Patch.correlate_shift`](`dascore.Patch.correlate_shift`) divides by the exact step too, so a product of two saved spectra comes out off by the rounding.
+The sample spacing is the exact step of the coordinate, 1/48000 s at 48 kHz. Up to version 1.0.0b1 it was rounded to a whole nanosecond, so that the frequencies, the coefficients of `"FFT"` and the densities of `"PSD"` were off by 1.6e-5 at 48 kHz and by 5e-7 at 1024 Hz (`"AS"` and `"PS"` were right, but for their frequencies). `Patch.idft` and `Patch.istft` still invert spectra saved then, as the spacing of the frequencies tells which step scaled them. Don't combine such a spectrum with a new one: at rates such as 44.1 and 48 kHz their frequencies differ, and only the shared ones remain. [`Patch.correlate_shift`](`dascore.Patch.correlate_shift`) divides by the exact step too, so a product of two saved spectra comes out off by the rounding.
 
 ## Conclusions
 

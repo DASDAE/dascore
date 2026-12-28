@@ -381,3 +381,19 @@ class TestWhitenOnDask:
             out = lazy.whiten(smooth_size=5)
         assert isinstance(out.data, da.Array)
         assert np.allclose(out.data.compute(), patch.whiten(smooth_size=5).data)
+
+
+@pytest.mark.parametrize("rate", [100, 1024, 44_100, 48_000])
+def test_range_of_two_steps(rate):
+    """A range just two frequency steps wide is accepted at any rate (#1845)."""
+    size = 1750
+    time = dc.get_coord(
+        start=np.datetime64("2026-01-01", "ns"), step=(1, rate), shape=(size,)
+    )
+    data = np.random.default_rng(1).normal(size=size)
+    patch = dc.Patch(data, {"time": time}, ("time",))
+    for low in range(2, 40):
+        edges = (low * rate / size, (low + 2) * rate / size)
+        assert patch.whiten(time=edges).shape == patch.shape
+    with pytest.raises(ParameterError, match="too narrow"):
+        patch.whiten(time=(rate / size, 2.9 * rate / size))
