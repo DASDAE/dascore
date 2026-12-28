@@ -1768,15 +1768,27 @@ class TestDurationsBesideOtherLabels:
         (out,) = spool.select(time=(None, stop))
         assert np.array_equal(out.get_array("time"), self.seconds[:5])
 
-    def test_refused_as_on_a_patch(self, mixed):
-        """Where every patch would refuse a range, the selection does (#2077)."""
-        durations, _, *numbers = (dc.spool([x]) for x in mixed)
-        for relative in (False, True):
-            with pytest.raises(ParameterError, match="a date, but the labels are dur"):
-                durations.select(time=(self.dates[0], None), relative=relative)
-            for spool in numbers:
+    @pytest.mark.parametrize("start", (0, 2, "NaT"))
+    @pytest.mark.parametrize("stop", (5, -2))
+    def test_offsets_in_durations(self, mixed, start, stop):
+        """They select from dates and durations, and leave out numbers (#2077)."""
+        bounds = tuple(np.timedelta64(x, "s") for x in (start, stop))
+        expected = slice(2 if start == 2 else 0, 6 if stop == 5 else 8)
+        out = mixed.select(time=bounds, relative=True)
+        assert len(out) == 2
+        for patch, labels in zip(out, (self.seconds, self.dates), strict=True):
+            assert np.array_equal(patch.get_array("time"), labels[expected])
+        assert len(out.chunk(time=None)) == 2
+        # an open range is no duration
+        nat = np.timedelta64("NaT", "s")
+        assert len(mixed.select(time=(nat, None), relative=True)) == len(mixed)
+
+    def test_offsets_along_numbers_alone(self, mixed):
+        """Where no patch could take a duration, the selection raises (#2077)."""
+        for patch in mixed[2:]:
+            for bounds in ((None, self.seconds[3]), (self.seconds[2], None)):
                 with pytest.raises(ParameterError, match="are numbers"):
-                    spool.select(time=(None, self.seconds[3]), relative=relative)
+                    dc.spool([patch]).select(time=bounds, relative=True)
 
 
 class TestUnitCanonicalSelection:

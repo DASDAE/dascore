@@ -1194,7 +1194,7 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
         bounds = [] if self._partial else [_maybe_unpack(x) for x in select_tuple]
         if kind == "m":
             _refuse_dates(bounds)
-        elif not relative or kind in "iuf":  # offsets along dates are durations
+        elif not relative or kind in "biufc":  # offsets along dates are durations
             _refuse_durations(bounds, dates=kind == "M")
         p1, p2 = (
             self._get_compatible_value(x, relative=relative) for x in select_tuple

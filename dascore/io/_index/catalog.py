@@ -96,7 +96,6 @@ from dascore.utils.pd import (
     resolve_selector_namespaces,
 )
 from dascore.utils.time import (
-    _refuse_dates,
     _refuse_durations,
     to_datetime64,
     to_float,
@@ -123,7 +122,6 @@ def _as_durations(value: tuple) -> tuple:
     """
     if all(x is None or _is_number(x) for x in value):
         return value
-    _refuse_dates(value)
     out = []
     for bound in value:
         if hasattr(bound, "units"):
@@ -162,7 +160,7 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
     for name, value in coords.items():
         kinds = [*zip(*(meta.named(name)[x] for x in ("value_kind", "is_relative")))]
         durations = {None if x == "str" else x == "time" and bool(y) for x, y in kinds}
-        if is_range(value) and True in durations:
+        if is_range(value):
             value = tuple(
                 to_timedelta64(x) if isinstance(x, timedelta) else x for x in value
             )
@@ -180,18 +178,11 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
 
 
 def _refuse_offsets(backend, coords: dict) -> None:
-    """Raise for relative ranges that no patch can take, as `Patch.select` does."""
+    """Raise where a duration is an offset along numbers alone."""
     meta = backend._coord_rows(coords)
     for name, value in coords.items():
-        rows = meta.named(name)
-        durations = [
-            x == "time" and bool(y)
-            for x, y in zip(rows["value_kind"], rows["is_relative"])
-        ]
-        if is_range(value) and {*rows["value_kind"]} == {"num"}:
+        if is_range(value) and {*meta.named(name)["value_kind"]} == {"num"}:
             _refuse_durations(value, dates=False)
-        elif is_range(value) and durations and all(durations):
-            _refuse_dates(value)
 
 
 def _reject_string_coords(backend, coords: dict, operation: str) -> None:

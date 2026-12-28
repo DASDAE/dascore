@@ -15,6 +15,7 @@ import operator
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from enum import Enum, auto
 from typing import NamedTuple
 
@@ -77,6 +78,7 @@ class CoordExists:
 
 
 COORD_EXISTS = CoordExists()
+_DURATIONS = np.timedelta64 | timedelta
 
 
 @dataclass(frozen=True)
@@ -580,6 +582,10 @@ def _add_exists_clause(
         # refuses them), so they are never relative candidates. A
         # population with no other kind is rejected eagerly, in select.
         conditions.append("cd.value_kind != 'str'")
+    ends = [x for x in value.units_from or () if isinstance(x, _DURATIONS)]
+    if not all(pd.isnull(x) for x in ends):
+        # nor is a duration an offset along numbers
+        conditions.append("cd.value_kind != 'num'")
     compatible = None
     bounds = _dimensional_bounds(value.units_from)
     if bounds and len(rows):
