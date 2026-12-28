@@ -406,6 +406,26 @@ class TestAlignToCoord:
         back = out.align_to_coord(x="shift", samples=True, mode="valid", reverse=True)
         assert back.equals(patch)
 
+    @pytest.mark.parametrize("mode", ["full", "same", "valid"])
+    def test_falling_labels(self, simple_patch_for_alignment, mode):
+        """A shift adds to a trace's labels, also where the labels fall."""
+        patch = simple_patch_for_alignment
+        shifts = np.array([0.0, 0.2, -0.1, 0.0, 0.3])
+        patch = patch.update_coords(shift=("distance", shifts))
+        falling = patch.sort_coords("time", reverse=True)
+        out = falling.align_to_coord(time="shift", mode=mode, fill_value=-1)
+        expected = patch.align_to_coord(time="shift", mode=mode, fill_value=-1)
+        assert out.sort_coords("time").equals(expected, close=True)
+
+    def test_samples_along_falling_labels(self, simple_patch_for_alignment):
+        """A shift in samples moves data along the axis, whatever the labels."""
+        patch = simple_patch_for_alignment
+        patch = patch.update_coords(shift=("distance", np.arange(5) - 2))
+        falling = patch.update_coords(time=-patch.get_array("time"))
+        out = falling.align_to_coord(time="shift", samples=True)
+        expected = patch.align_to_coord(time="shift", samples=True)
+        assert np.array_equal(out.data, expected.data, equal_nan=True)
+
     def test_align_no_overlap(self, patch_non_overlapping_shifts):
         """Test that a patch with shifts that cause traces to not overlap."""
         patch = patch_non_overlapping_shifts
