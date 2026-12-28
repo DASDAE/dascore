@@ -1105,7 +1105,23 @@ class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
             raise CoordError(msg)
 
     def equals(self, other) -> bool:
-        """Return True if other coordinates are approx equal."""
+        """
+        Return True if other coordinates are approx equal.
+
+        Their units must be equal, and stated by both or by neither. Labels
+        in converted units are not equal, as nothing is converted here.
+        """
+        if not self._labels_equal(other):
+            return False
+        # Private coords don't have to be equal; see `_labels_equal`.
+        return all(
+            coord.units == other.coord_map[name].units
+            for name, coord in self.coord_map.items()
+            if name in self.dims or not name.startswith("_")
+        )
+
+    def _labels_equal(self, other) -> bool:
+        """Return True if other coordinates hold approx equal labels, in any units."""
         if not isinstance(other, BaseCoordManager):
             return False
         if not set(self.dims) == set(other.dims):
