@@ -986,6 +986,7 @@ class PatchCatalog:
         # Source records for rebuilding an in-memory backend (set by
         # __getstate__ so pickled catalogs survive losing the connection).
         self._rebuild_records: tuple = ()
+        self._names: tuple = ()
 
     # --- construction -------------------------------------------------
 
@@ -1224,6 +1225,8 @@ class PatchCatalog:
                     self._backend = self._syncer._backend
                 else:
                     self._backend = get_backend(":memory:")
+                    if self._names:
+                        self._backend.add_names(*self._names)
                     if self._rebuild_records:
                         records = list(self._rebuild_records)
                         self._backend.write_sources(records, keep_rows=True)
@@ -1269,6 +1272,8 @@ class PatchCatalog:
         else:
             records = self._backend.export_records(patch_rows=self._ids)
         state["_rebuild_records"] = tuple(records)
+        # a sort or selection may name what no patch sent along holds
+        state["_names"] = self._backend.names()
         return state
 
     def _view(

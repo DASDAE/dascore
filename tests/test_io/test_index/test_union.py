@@ -365,6 +365,29 @@ class TestPickledRows:
         assert b"dropped" not in out
         assert _tags(pickle.loads(out)) == ["kept"]
 
+    @pytest.mark.parametrize("times", [1, 2])
+    def test_emptied(self, times):
+        """An emptied spool knows its names and units, but holds no values."""
+        meter = dc.get_quantity("m")
+        patches = [
+            dc.Patch(np.arange(5), {"x": np.arange(5.0)}, ("x",)).set_units(x="m"),
+            dc.Patch(np.zeros(2), {"z": np.arange(2.0)}, ("z",), {"station": "here"}),
+        ]
+        spool = dc.spool(patches)
+        cut = spool.select(x=(-3 * meter, -1 * meter))
+        for given in (cut, cut.sort("station"), cut[::-1], spool[:0]):
+            assert b"here" not in pickle.dumps(given)
+            out = _pickled(given, times)
+            assert len(out) == len(out[::-1]) == len(out.sort("station")) == 0
+            assert len(out.select(x=(1 * meter, 2 * meter))) == 0
+            assert len(out.select(z=(0, 1))) == 0
+
+    def test_sorted_by_dropped_name(self, random_patch):
+        """A sort by what only a dropped patch states is kept."""
+        patches = [random_patch, random_patch.update_attrs(station="s", tag="b")]
+        spool = dc.spool(patches).select(tag="random").sort("station")
+        assert _tags(_pickled(spool)[::-1]) == ["random"]
+
     def test_ties(self, random_patch):
         """Patches a sort finds equal keep their order."""
         patches = [random_patch.update_attrs(tag=x, station="s") for x in "abc"]
