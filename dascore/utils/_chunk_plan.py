@@ -23,7 +23,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from fractions import Fraction
 from itertools import pairwise, repeat
 from pathlib import Path
@@ -491,6 +491,10 @@ def _adjust_absolute_envelopes(df, coords):
         missing = np.zeros(len(df), bool) if column is None else column.isna().values
         lacking = df[missing] if missing.any() else None
         held = df if lacking is None else df[~missing]
+        # no rows have no kind that a date or a duration could be converted to
+        times = np.datetime64 | np.timedelta64 | datetime | timedelta
+        if held.empty and is_range(value) and any(isinstance(x, times) for x in value):
+            continue
         if isinstance(value, _CanonicalRange):
             held = _adjust_unit_segments(held, name, value)
         elif is_range(value):

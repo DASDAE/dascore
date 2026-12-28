@@ -924,7 +924,14 @@ class TestSelectByDuration:
         assert len(dates.select((start, stop), relative=True)[0]) == 4
         assert len(durations.select((start, stop))[0]) == 4
         assert len(durations.select((stop * 4, stop * 5))[0]) == 0
-        assert len(dates.select((np.timedelta64("NaT"), self.dates[3]))[0]) == 4
+        assert len(dates.select((np.timedelta64("NaT", "ns"), self.dates[3]))[0]) == 4
+
+    def test_no_labels(self):
+        """Without labels the error is about those, not about `relative`."""
+        empty = get_coord(data=self.dates).empty()
+        for relative in (False, True):
+            with pytest.raises(CoordError, match="without labels"):
+                empty.select(tuple(self.seconds[[0, 5]]), relative=relative)
 
 
 class TestSelect:

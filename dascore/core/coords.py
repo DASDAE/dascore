@@ -3048,7 +3048,7 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         if self._partial and (relative or not samples):
             # unknown labels answer no value query, only one bounding nothing
             if is_array(args) or not all(
-                _is_null(x) for x in self._get_slice_tuple(args)
+                _is_null(x) for x in sanitize_range_param(args)
             ):
                 raise CoordError(_BLANK_QUERY_MSG)
             return self, slice(None)

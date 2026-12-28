@@ -1459,7 +1459,8 @@ class TestDateText:
         spool = self._spool(kind, tmp_path, {"time": dates})
         with pytest.raises(ParameterError, match="relative=True"):
             spool.select(time=(0 * ONE_SECOND, 2 * ONE_SECOND))
-        numbers = self._spool("memory", tmp_path, {"time": np.arange(4)})
+        (path := tmp_path / "numbers").mkdir()
+        numbers = self._spool(kind, path, {"time": np.arange(4)})
         with pytest.raises(ParameterError, match="are numbers"):
             numbers.select(time=(0 * ONE_SECOND, 2 * ONE_SECOND))
 
