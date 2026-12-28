@@ -392,6 +392,7 @@ def coalesce_runs(plan: ChunkPlan, working: pd.DataFrame) -> ChunkPlan:
     merged = members[~same].copy()
     merged[lo] = members.groupby(piece, sort=False)[lo].min().to_numpy()
     merged[hi] = members.groupby(piece, sort=False)[hi].max().to_numpy()
+    merged["_held"] = members.groupby(piece, sort=False)["_held"].sum().to_numpy()
     return replace(plan, members=merged.reset_index(drop=True))
 
 
@@ -1683,7 +1684,7 @@ def _inside_stated(start, stop, step, base, rows) -> pd.Series:
 # --- the seam test and one grid per stretch (coordinate rules 5 and 6)
 
 # The diagnostic columns a plan's members carry and loading never sees.
-PIECE_COLUMNS = ("reason", "shift", "dropped")
+PIECE_COLUMNS = ("reason", "shift", "dropped", "_held")
 
 
 def resolve_max_shift(max_shift) -> float:
@@ -4613,7 +4614,8 @@ def _describe_pieces(outputs, members, pieces, rows, src, name, dtype):
     (`reason`): one starting where its source's kept labels do opens a
     stretch ("stretch" or "gap") or joins the piece before it across a
     seam the seam test passes ("seam") or only `tolerance` does
-    ("tolerance"); any other starts a window ("window").
+    ("tolerance"); any other starts a window ("window"). Each also counts the
+    positions of the output's slice it holds samples at (`_held`).
     """
     grids, relabel, out_grids, parts = pieces
     slices = [x if x is not None else (-1, 0, 0) for part in out_grids for x in part]
@@ -4653,11 +4655,16 @@ def _describe_pieces(outputs, members, pieces, rows, src, name, dtype):
     edge = np.where(down, members[f"{name}_max"], members[f"{name}_min"])
     kept = np.where(down, rows["_hi"].to_numpy()[src], rows["_lo"].to_numpy()[src])
     reason = np.where(edge == kept, rows["_joined"].to_numpy()[src], "window")
+    bounds = np.array([x[1:] for x in slices], np.int64).reshape(-1, 2)
+    begin, size = bounds[position].T
+    pos, count = (rows[x].to_numpy()[src] for x in ("_pos", "_count"))
+    inside = np.minimum(pos + count, begin + size) - np.maximum(pos, begin)
     members = members.assign(
         **{
             stretch_col: [specs[x] for x in position],
             "reason": reason,
             "dropped": rows["_dropped"].to_numpy()[src],
+            "_held": np.maximum(inside, 0),
         }
     )
     return outputs, members
