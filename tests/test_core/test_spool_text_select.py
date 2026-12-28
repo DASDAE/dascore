@@ -419,6 +419,21 @@ class TestLoadCoords:
         known = dc.spool(patches).select(num=(0, 2)).load_coords()
         assert [x.shape for x in known.chunk(time=None)] == [(1, 8)]
 
+    def test_positions(self, tmp_path):
+        """Samples selected by position are counted once."""
+        time = dc.to_datetime64(np.arange(8))
+        coords = {"time": time, "temp": ("time", np.arange(8.0) ** 2)}
+        patch = dc.Patch(np.arange(8), coords, ("time",))
+        view = _write([patch], tmp_path / "files").select(time=(1, 8), samples=True)
+        with suppress_warnings(DASCoreWarning):
+            known = view.load_coords().chunk(time=4)
+            assert [x.data.tolist() for x in known] == [[1, 2, 3, 4]]
+
+    def test_named_on_nothing(self):
+        """Naming a coordinate of a view without patches changes nothing."""
+        view = dc.spool([_traces("A.Z")]).select(time=(100, 200))
+        assert len(view.load_coords("depth")) == 0
+
     def test_some_unknown(self):
         """Patches of one station join where only some have coordinates unknown."""
         coords = {"x": np.array([0.0, 1.0, 3.0]), "time": np.arange(4.0)}
@@ -438,7 +453,7 @@ class TestLoadCoords:
         coords["good"] = ("time", [0, 1, 0, 0, 1, 0, 0, 0])
         spool = dc.spool([dc.Patch(np.ones(8), coords, ("time",))])
         known = spool.select(good=(1, 1)).load_coords()
-        known = known.select(time=(2, 3), samples=True).load_coords()
+        known = known.select(time=(8, 9), samples=True).load_coords()
         assert len(known.chunk(time=None)) == 0
 
     def test_segments(self):

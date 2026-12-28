@@ -2633,7 +2633,7 @@ def _state_unknown_riders(
 
 def _with_single_steps(df: pd.DataFrame, codes: np.ndarray, name: str) -> pd.DataFrame:
     """
-    State the step of each single value beside the dimensions as its partition does.
+    Drop the step of single values beside the dimensions which differ in it alone.
 
     A step says nothing of one value, which has one only if cut from several.
     Coordinates riding ``name`` are compared by `_mark_riders`.
@@ -2646,8 +2646,8 @@ def _with_single_steps(df: pd.DataFrame, codes: np.ndarray, name: str) -> pd.Dat
         single = (df[low] == df[high]) & ~_structural(df, coord)
         single &= ~_names_dim(dims, name)
         if df.loc[single, step].nunique(dropna=False) > 1:
-            stated = df[step].groupby(codes).transform("first")
-            df = df.assign(**{step: df[step].where(~single, stated)})
+            several = df[step].groupby(codes).transform("nunique", dropna=False) > 1
+            df = df.assign(**{step: df[step].mask(single & several)})
     return df
 
 

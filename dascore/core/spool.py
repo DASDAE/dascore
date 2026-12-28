@@ -937,7 +937,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         # may leave gaps in it, or where a plan's row no longer identifies it
         flags = {x for coords, *_ in residuals for x in coords}
         for name, rows in lost:
-            for dims in set(df.loc[rows, f"_{name}_dims"]):
+            for dims in set(df.loc[rows, f"_{name}_dims"]) if rows.any() else ():
                 if (key := f"_{dims}_def_key") in df:
                     told = df[key].notna().to_numpy() & (not flags - {dims})
                     if (unsure := rows & _structural(df, dims) & ~told).any():
@@ -953,6 +953,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             lost += [(x, rows & (df[f"_{x}_dims"] == dims)) for x in beside]
         for name, rows in lost:
             for index in np.flatnonzero(rows):
+                if name in read.get(int(index), {}):
+                    continue
                 row = df.iloc[index].to_dict()
                 if (coord := self._read_coord(row, name, None, files)) is not None:
                     read.setdefault(int(index), {})[name] = coord

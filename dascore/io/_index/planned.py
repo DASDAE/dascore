@@ -1778,8 +1778,7 @@ def derived_catalog(
     trimmed_dims = _trimmed_dims(residuals, coord_dims_map, sources)
     outputs = plan.outputs
     if stale_keys := stale_def_keys(residuals, coord_dims_map, outputs.columns):
-        windows = residuals[len(parent_residuals) :]
-        cut = {name, *_trimmed_dims(windows, coord_dims_map)}
+        cut = {name, *plan.trim_dims}
         # the ends of labels don't tell them apart, so what does is kept
         held = {
             x: outputs[x].where(only_labels(outputs, x[1:-8]) | (restated is not None))
