@@ -29,7 +29,7 @@ Coordinates are selected by range: a `(start, stop)` tuple or slice, with `None`
 
 A text coordinate is selected by its labels; see [Selecting by label](#selecting-by-label). Other scalars and value lists, and boolean sample masks, have no exact meaning across a whole spool, so they raise. Apply them per patch with `spool.map(lambda p: p.select(...))`. A boolean array over patches, `spool[mask]`, still picks patches.
 
-**Units.** The index stores each coordinate in the units its file used, so bare numbers mean the coordinate's own units, just as in `Patch.select`. Quantities convert to whatever units each patch uses. In an archive where files state different units for one coordinate, a bare range therefore picks a different physical interval per file; pass a quantity to mean one interval. Archives mixing patches with and without units work in one selection, because the exact trim is worked out per patch.
+**Units.** The index stores each coordinate in the units its file used, so bare numbers mean the coordinate's own units, just as in `Patch.select`. Quantities convert to whatever units each patch uses. A coordinate that states no unit is compared with a quantity's value in base units, so `1 * km` means 1000 there. In an archive where files state different units for one coordinate, a bare range therefore picks a different physical interval per file; pass a quantity to mean one interval. Archives mixing patches with and without units work in one selection, because the exact trim is worked out per patch.
 
 **Two stages.** The index first keeps patches whose stored ranges could overlap the request. Each patch is then trimmed exactly when it loads. `samples=True` never excludes a patch at the index stage.
 

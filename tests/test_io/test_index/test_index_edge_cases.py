@@ -790,8 +790,8 @@ class TestUnitHeterogeneity:
         assert set(df["source_path"]) == {"with_units.h5", "no_units.h5"}
         back.close()
 
-    def test_nonoverlapping_unitless_coord_stays_candidate(self, tmp_path):
-        """Numeric envelopes cannot exclude a unitless quantity candidate."""
+    def test_nonoverlapping_unitless_coord_dropped(self, tmp_path):
+        """A unitless coord is judged by the SI magnitudes, as loading does."""
         back = get_backend(tmp_path / "nonoverlap-unitless.sqlite3")
         back.write_sources(
             summaries_to_records(
@@ -803,7 +803,7 @@ class TestUnitHeterogeneity:
         )
         meters = get_quantity("m")
         df = back.query(Query(coords={"distance": (250 * meters, 300 * meters)}))
-        assert list(df["source_path"]) == ["no_units.h5"]
+        assert df.empty
         back.close()
 
     def test_all_unitless_quantity_query_keeps_candidates(self, tmp_path):

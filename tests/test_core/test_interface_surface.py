@@ -66,7 +66,12 @@ SET_ASIDE = {
     # A parameter named `coord` holding a netCDF variable, an index's
     # coordinate record or an xarray coordinate.
     ("coord", "io/netcdf/utils.py"): {"attrs", "name"},
-    ("coord", "io/_index/planned.py"): {"coord_name", "is_relative", "value_kind"},
+    ("coord", "io/_index/planned.py"): {
+        "coord_name",
+        "is_relative",
+        "step_int",
+        "value_kind",
+    },
     ("coord", "xarray/patch.py"): {"attrs", "dims"},
     # The `.coords` of a summary, a query, a plan or an xarray object, a mapping.
     **{

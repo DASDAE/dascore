@@ -305,7 +305,11 @@ class Correlate(PatchProcessor):
                 index = np.arange(len(coord))
                 source = index if self.samples else coord.values
             else:
-                index = coord.get_next_index(source, samples=self.samples)
+                falls = coord.reverse_sorted  # which get_next_index refuses
+                rising = coord[::-1] if falls else coord
+                index = rising.get_next_index(source, samples=self.samples)
+                if falls and not self.samples:
+                    index = len(coord) - 1 - index
             plan["index"] = np.atleast_1d(index)
             if self.samples:  # the sources are positions, which have no units
                 new_coord = dc.get_coord(data=np.atleast_1d(source))

@@ -40,14 +40,20 @@ def _get_taper_slices(patch, kwargs):
     start = start if isinstance(start, clses) or start is None else start * dur
     stop = stop if isinstance(stop, clses) or stop is None else stop * dur
     stop = -stop if stop is not None else stop
-    _, inds_1 = coord.select((None, start), relative=True)
-    _, inds_2 = coord.select((stop, None), relative=True)
-    return axis, (start, stop), inds_1, inds_2
+    falls, size = coord.reverse_sorted, len(coord)
+    rising = coord[::-1] if falls else coord
+    _, inds_1 = rising.select((None, start), relative=True)
+    _, inds_2 = rising.select((stop, None), relative=True)
+    _validate_windows((start, stop), inds_1, inds_2, size)
+    first = None if start is None else inds_1.stop
+    last = None if stop is None else inds_2.start
+    if falls:  # the lowest labels come last
+        first, last = (None if x is None else size - x for x in (last, first))
+    return axis, first, last
 
 
-def _validate_windows(samps, start_slice, end_slice, shape, axis):
+def _validate_windows(samps, start_slice, end_slice, max_len):
     """Validate the windows don't overlap or exceed dim len."""
-    max_len = shape[axis]
     start_ind = start_slice.stop
     end_ind = end_slice.start
 
@@ -99,7 +105,7 @@ class Taper(PatchProcessor):
         of total length of the dimension (if a decimal or percent, see examples),
         or absolute units. If a single value is passed, the taper will be applied
         to both ends. A length two tuple can specify different values for each
-        end, or no taper on one end.
+        end, or no taper on one end; the first is for the end of the lowest label.
 
     Returns
     -------
@@ -149,19 +155,14 @@ class Taper(PatchProcessor):
     def get_metadata(self, meta):
         """Return the axis, the ramps, and where each meets the untouched middle."""
         shape = meta.shape
-        axis, samps, start_slice, end_slice = _get_taper_slices(
-            meta, self.model_extra or {}
-        )
-        _validate_windows(samps, start_slice, end_slice, shape, axis)
+        axis, start, stop = _get_taper_slices(meta, self.model_extra or {})
         # Shaped to broadcast against the data along the axis.
         indexer = broadcast_for_index(len(shape), axis, slice(None), fill=None)
-        plan = {"axis": axis, "start": None, "stop": None, "head": None, "tail": None}
-        if samps[0] is not None:
-            plan["start"] = start_slice.stop
-            plan["head"] = get_ramp(self.window_type, plan["start"])[indexer]
-        if samps[1] is not None:
-            plan["stop"] = end_slice.start
-            ramp = get_ramp(self.window_type, shape[axis] - plan["stop"])[::-1]
+        plan = {"axis": axis, "start": start, "stop": stop, "head": None, "tail": None}
+        if start is not None:
+            plan["head"] = get_ramp(self.window_type, start)[indexer]
+        if stop is not None:
+            ramp = get_ramp(self.window_type, shape[axis] - stop)[::-1]
             plan["tail"] = ramp[indexer]
         return meta, plan
 
@@ -234,6 +235,8 @@ def _get_taper_curve(coord, ind_1, ind_2, window_type, reverse=False):
         old_coord = coord.select((ind_1, ind_2), samples=True)[0]
         new_coord = old_coord.snap().change_length(len(old_coord))
         old_x, new_x = to_float(old_coord.values), to_float(new_coord.values)
+        if coord.reverse_sorted:  # np.interp takes rising ones only
+            old_x, new_x = -old_x, -new_x
         assert len(old_x) == len(new_x) == len(taper)
         taper = np.interp(new_x, old_x, taper)
     return taper
@@ -348,8 +351,12 @@ class TaperRange(_Envelope):
         """Return the envelope, shaped to broadcast along its axis."""
         dim, ax, values = get_dim_axis_value(meta, kwargs=self.model_extra or {})[0]
         coord = meta.get_coord(dim, require_sorted=True)
-        inds = _get_taper_coord_inds(coord, values, self.relative, self.samples)
-        env = _get_range_envelope(coord, inds, self.window_type, self.invert)
+        # get_next_index refuses falling labels; positions are the same either way.
+        rising = coord[::-1] if coord.reverse_sorted else coord
+        inds = _get_taper_coord_inds(rising, values, self.relative, self.samples)
+        along = coord if self.samples else rising
+        env = _get_range_envelope(along, inds, self.window_type, self.invert)
+        env = env if along is coord else env[::-1]
         # Ensure envelope broadcasts to index
         indexer = broadcast_for_index(meta.ndim, ax, value=slice(None), fill=None)
         return meta, {"env": env[indexer]}

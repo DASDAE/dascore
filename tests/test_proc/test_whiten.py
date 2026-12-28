@@ -217,6 +217,15 @@ class TestWhiten:
         with pytest.raises(ParameterError, match="larger than Nyquist"):
             falling.whiten(smooth_size=1_000, time=None)
 
+    def test_range_along_falling_frequencies(self, random_patch):
+        """A frequency range keeps the same frequencies where the labels fall."""
+        spectrum = random_patch.dft("time")
+        falling = spectrum.sort_coords("ft_time", reverse=True)
+        out = falling.whiten(time=(10, 50)).sort_coords("ft_time")
+        assert out.equals(spectrum.whiten(time=(10, 50)), close=True)
+        with pytest.raises(ParameterError, match="too narrow"):
+            falling.whiten(time=(10, 10.01))
+
     def test_other_transformed_dimension_stays(self, random_patch):
         """Only the dimension that whiten transforms is inverted. See #1943."""
         patch = random_patch.select(distance=(0, 10), samples=True)
