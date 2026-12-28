@@ -29,6 +29,7 @@ import pandas as pd
 from upath import UPath
 
 import dascore as dc
+from dascore.core.coordmanager import _cell_edge_names
 from dascore.core.coords import (
     _EXACT_GRID_FIELDS,
     _FLOAT_GRID_FIELDS,
@@ -636,6 +637,19 @@ def _aux_coord_info(
                 "identified": not bare[index],
             }
             out.setdefault(int(output_ids[index]), {})[name] = info
+    # the grid an output's stretch gives it discards the bounds of its cells
+    cells = f"{plan_dim}_start" in coord_dims_map
+    if cells and (spec := f"_{plan_dim}_stretch") in members:
+        specs = members.groupby("output_id", sort=True)[spec].first()
+        for num, (output_id, stretch) in enumerate(specs.items()):
+            if not isinstance(stretch, tuple):
+                continue
+            # a fill's window of one sample keeps that as it is, if it holds one
+            lone = filled is not None and stretch[6] == 1 < stretch[3]
+            if not (lone and filled[0][num]):
+                info = out.get(int(output_id), {})
+                for name in _cell_edge_names(plan_dim, info):
+                    del info[name]
     return out
 
 
@@ -1778,6 +1792,10 @@ def derived_catalog(
             stated = zip(*(stated[x].tolist() for x in columns), strict=True)
             loader.file.hold_decodes(directory_decodes(parent.resolver, stated))
     coord_dims_map = {} if parent is None else parent.backend.coord_dims_map()
+    # sources planned anew hold the bounds of cells their parent's join discarded
+    for edge in (f"{name}_start", f"{name}_stop"):
+        if len(dims := sources.get(f"_{edge}_dims", pd.Series(dtype=object)).dropna()):
+            coord_dims_map.setdefault(edge, dims.iloc[0])
     # a coordinate riding a dimension it is not named for, on any member,
     # is associated; the array path rebuilds dimension coordinates only
     aux_coords = frozenset(
