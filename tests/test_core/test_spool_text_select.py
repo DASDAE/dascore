@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import dascore as dc
+from dascore.core import concat_coords
 from dascore.exceptions import CoordError, CoordMergeError, InvalidSpoolQueryError
 from dascore.utils._text_labels import may_hold_label
 from dascore.utils.misc import suppress_warnings
@@ -418,6 +419,15 @@ class TestLoadCoords:
         ]
         known = dc.spool(patches).select(num=(0, 2)).load_coords()
         assert [x.shape for x in known.chunk(time=None)] == [(1, 8)]
+
+    def test_runs_beside(self, tmp_path):
+        """Several runs of times beside a dimension a range cut are read."""
+        runs = [np.arange(3).astype("m8[s]") + x for x in (0, 10)]
+        when = concat_coords(*[dc.get_coord(data=x) for x in runs])
+        coords = {"x": np.arange(6.0), "when": ("x", when)}
+        dc.Patch(np.zeros(6), coords, ("x",)).io.write(tmp_path / "a.h5", "dasdae")
+        (out,) = dc.spool(tmp_path / "a.h5").select(x=(1, 4)).load_coords()
+        assert np.array_equal(out.get_array("when"), when.values[1:5])
 
     def test_positions(self, tmp_path):
         """Samples selected by position are counted once."""

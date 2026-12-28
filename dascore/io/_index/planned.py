@@ -1913,7 +1913,9 @@ def _with_parent_runs(
                 if concat and coord.coord_name == name:
                     group = rows.get_group(int(patch.source_patch_key))
                     coord = _segment_runs(coord, group, runs, index_rows, name)
-                if parent is None or planned or several:
+                # without ends a record states no values, whose kind it doesn't know
+                unstated = coord.min_float is None and coord.min_int is None
+                if parent is None or planned or several or unstated:
                     coords.append(coord)
                     continue
                 same = (parent.value_kind, parent.is_relative, parent.units)
