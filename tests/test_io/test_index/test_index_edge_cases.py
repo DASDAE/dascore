@@ -21,6 +21,7 @@ import sys
 import threading
 import warnings
 import warnings as warnings_mod
+from decimal import Decimal
 from typing import Any
 
 import h5py
@@ -1971,3 +1972,76 @@ class TestScanUnitStats:
 
         monkeypatch.setattr(pathlib.Path, "stat", gone)
         assert scan_unit_stats(unit) == (None, None)
+
+
+class TestRangesOnTheEnds:
+    """A spool keeps what each patch keeps of a range ending on its end labels."""
+
+    @staticmethod
+    def _patch(labels, units=None):
+        """A patch with these labels along ``x``."""
+        coord = get_coord(data=np.asarray(labels), units=units)
+        return dc.Patch(data=np.zeros(len(labels)), coords={"x": coord}, dims=("x",))
+
+    @staticmethod
+    def _check(spool, patches, bounds):
+        """The spool counts, lists and loads what the patches keep."""
+        kept = [x.select(x=bounds).get_array("x").tolist() for x in patches]
+        kept = [x for x in kept if x]
+        out = spool.select(x=bounds)
+        assert len(out) == len(kept)
+        assert len(out.get_contents()) == len(kept)
+        assert [x.get_array("x").tolist() for x in out] == kept
+        return kept
+
+    @pytest.mark.parametrize("unit, first", [("ft", 1), ("cm", 7), ("ms", 5)])
+    @pytest.mark.parametrize("last", [2.0, 2.7])
+    def test_units(self, unit, first, last):
+        """Converting a bound loses no label, evenly spaced or not."""
+        starts = [first, *range(20, 40)]
+        patches = [self._patch(x + np.array([0, 1, last]), unit) for x in starts]
+        spool = dc.spool(patches)
+        for patch in patches:
+            low, high = patch.get_array("x")[[0, -1]] * get_quantity(unit)
+            assert self._check(spool, patches, (None, low))
+            assert self._check(spool, patches, (high, None))
+
+    @pytest.mark.parametrize("dtype", ["float64", "float32"])
+    @pytest.mark.parametrize("order", [1, -1])
+    def test_plain_numbers(self, dtype, order, tmp_path):
+        """Nor does a number a float grid's label is a rounding away from."""
+        labels = (np.arange(3, 7) * 0.1).astype(dtype)[::order]
+        patches = [self._patch(labels), self._patch(labels + 10)]
+        for num, patch in enumerate(patches):
+            patch.io.write(tmp_path / f"{num}.h5", "dasdae")
+        for spool in (dc.spool(patches), dc.spool(tmp_path).update()):
+            spool = spool.sort("x")
+            for bounds in ((None, 0.3), (0.6, None), (10.6, None), (0.3, 0.3)):
+                assert self._check(spool, patches, bounds)
+
+    def test_past_rounding(self):
+        """A bound further off than rounding, or on labels no grid holds, is strict."""
+        even, uneven = 3 + np.arange(4) * 0.1, np.array([3, 3.1, 3.7])
+        for labels, off in ((even, 1e-5), (uneven, 1e-12)):
+            patch = self._patch(labels)
+            low, high = labels[[0, -1]]
+            for bounds in ((None, low - off), (high + off, None)):
+                assert not self._check(dc.spool([patch]), [patch], bounds)
+
+    def test_one_sample_of_a_grid(self):
+        """A single label cut from a grid is kept once by two bounds."""
+        patch = self._patch(np.arange(3, 6) * 0.1).select(x=(0, 1), samples=True)
+        assert self._check(dc.spool([patch]), [patch], (0.3, 0.3))
+
+    def test_whole_numbers(self):
+        """A whole number takes no label but its own, as in `Patch.select`."""
+        labels = [np.arange(1, 4) + 1e-7, np.arange(-3.0, 0), np.arange(1, 4) + 1e-12]
+        patches = [self._patch(x) for x in labels]
+        for bounds in ((None, 1), (None, 1.0), (4, None)):
+            self._check(dc.spool(patches), patches, bounds)
+
+    def test_decimal_quantity(self):
+        """A quantity of a `Decimal` selects as one of a float."""
+        spool = dc.spool([self._patch([0.0, 1.0, 2.0], "m")])
+        out = spool.select(x=(None, Decimal("1") * m))
+        assert out[0].get_array("x").tolist() == [0, 1]

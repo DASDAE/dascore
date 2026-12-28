@@ -1676,6 +1676,21 @@ def _float_allowance(values, step, dtype=None) -> float:
     return max(_GRID_RTOL * abs(float(step)), ulps)
 
 
+def _reaches_end(end, bound, low, high, step, dtype) -> bool:
+    """
+    Whether `_onto_grid` takes a bound for the ``end`` label of a float grid,
+    known by what the index states: its least and greatest label and its step.
+    Never on float16, whose grids the index can't rebuild.
+    """
+    if np.dtype(dtype) not in (np.float32, np.float64):
+        return False
+    slack = 2 * _float_allowance(np.array([low, high]), step, dtype)
+    # whole numbers and coarse labels are left to `_get_float_index`'s rounding
+    if 2 * slack >= abs(step) or isinstance(bound, int | np.integer):
+        slack = 5e-11 * abs(step)
+    return bool(abs(end - float(bound)) <= slack)
+
+
 def _least_step(*coords) -> float:
     """The least step; with none, the least distance of two labels, 0 for one."""
     steps = [x.step for x in coords if x.step is not None]

@@ -41,6 +41,7 @@ from dascore.core.coords import (
     Grid,
     _grid_coord,
     _linspace_labels,
+    _reaches_end,
     get_coord,
 )
 from dascore.exceptions import (
@@ -461,22 +462,43 @@ def _resolve_group_attrs(group, columns) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
+def _adjust_to_range(df, name, bounds):
+    """
+    Trim envelopes by one range, keeping whole a row only rounding parts from it.
+
+    `_cut_to_samples` leaves such a row the label at that end.
+    """
+    out = adjust_segments(df, ignore_bad_kwargs=True, **{name: bounds})
+    columns = [f"{name}_min", f"{name}_max", f"{name}_step", f"_{name}_coord_dtype"]
+    if len(out) == len(df) or not set(columns) <= set(df):
+        return out
+    lost, bounds = df[~df.index.isin(out.index)], order_range_tuple(bounds)
+    near = [
+        any(
+            bound is not None and _reaches_end(end, bound, *row)
+            for end, bound in zip(row[1::-1], bounds, strict=True)
+        )
+        for row in zip(*(lost[x] for x in columns), strict=True)
+    ]
+    if not any(near):
+        return out
+    return pd.concat([out, lost[near].assign(_modified=True)]).sort_index()
+
+
 def _adjust_unit_segments(df, name, canonical):
     """Trim envelopes by a canonical range expressed in each row's units."""
     unit_col = f"_{name}_units"
     if df.empty:
         return df
     if unit_col not in df.columns:
-        return adjust_segments(
-            df, ignore_bad_kwargs=True, **{name: canonical.magnitudes}
-        )
+        return _adjust_to_range(df, name, canonical.magnitudes)
     pieces = []
     for unit, sub in df.groupby(df[unit_col], dropna=False, sort=False):
         if unit is None or pd.isnull(unit) or unit == "":
             rng = canonical.magnitudes
         else:
             rng = canonical.magnitudes_in(str(unit))
-        pieces.append(adjust_segments(sub, ignore_bad_kwargs=True, **{name: rng}))
+        pieces.append(_adjust_to_range(sub, name, rng))
     return pd.concat(pieces).sort_index()
 
 
@@ -494,7 +516,7 @@ def _adjust_absolute_envelopes(df, coords):
         if isinstance(value, _CanonicalRange):
             held = _adjust_unit_segments(held, name, value)
         elif is_range(value):
-            held = adjust_segments(held, ignore_bad_kwargs=True, **{name: value})
+            held = _adjust_to_range(held, name, value)
         df = held
         if lacking is not None:
             lacking = lacking.assign(_modified=lacking.get("_modified", False))

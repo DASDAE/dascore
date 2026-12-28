@@ -32,7 +32,7 @@ from dascore.io._index.ingest import TypedValue, typed_value
 from dascore.io._index.schema import PatchRow, glob_expr, quote
 from dascore.units import convert_units, get_quantity
 from dascore.utils._text_labels import as_labels, label_query
-from dascore.utils.misc import glob_to_regex, is_range
+from dascore.utils.misc import _canonical_range, glob_to_regex, is_range
 from dascore.utils.misc import stated_units as _normalize_unit
 from dascore.utils.pd import resolve_selector_namespaces
 from dascore.utils.time import to_timedelta64
@@ -596,6 +596,22 @@ def _add_exists_clause(
     )
 
 
+def _end_clause(column: str, op: str, bound) -> tuple[str, list]:
+    """
+    The SQL of a number against one end of an envelope, as `Patch.select` has it.
+
+    A float grid takes a bound within rounding of a label for that label. Only
+    a bound within half a step of the end can be, which SQL tells by itself.
+    """
+    near = f"abs(cd.{column} - ?) < abs(cd.step_float) / 2"
+    terms = "cd.min_float, cd.max_float, cd.step_float, pc.dtype"
+    reaches = f"reaches_end(cd.{column}, ?, {terms})"
+    # whole numbers stay so, as they round less; SQLite takes them to int64
+    if not isinstance(bound, int | np.integer) or abs(int(bound)) > _INT64.max:
+        bound = float(bound)
+    return f"(cd.{column} {op} ? OR ({near} AND {reaches}))", [bound] * 3
+
+
 def _numbers_on_times(conditions: list, params: list, lo, hi) -> tuple[list, list]:
     """
     Widen a bare number range's conditions to definitions held as times.
@@ -707,21 +723,22 @@ def build_coord_clause(
     conditions.append("cd.value_kind = ?")
     params.append(kind_match)
     # lo bounds the coord max (overlap), hi bounds the coord min.
-    # typed_values holds the coerced non-open bounds in (lo, hi) order,
-    # so each side pairs with its TypedValue (which knows the bound's
-    # own units) here.
-    sides = []
-    for bound, bound_col, op in ((lo, max_col, ">="), (hi, min_col, "<=")):
-        if bound is None:
-            continue
-        sides.append((bound, typed_values[len(sides)], bound_col, op))
+    sides = [
+        (bound, bound_col, op)
+        for bound, bound_col, op in ((lo, max_col, ">="), (hi, min_col, "<="))
+        if bound is not None
+    ]
     if compatible_units is None:
         # A bare range means each definition's native units: one plain
         # predicate against the envelopes, which are stored in the
         # coordinate's original units.
-        for bound, _typed, bound_col, op in sides:
-            conditions.append(f"cd.{bound_col} {op} ?")
-            params.append(bound)
+        given = [x for x in value if x is not None and x is not Ellipsis]
+        for (bound, bound_col, op), raw in zip(sides, given, strict=True):
+            clause, args = f"cd.{bound_col} {op} ?", [bound]
+            if kind == "num":
+                clause, args = _end_clause(bound_col, op, raw)
+            conditions.append(clause)
+            params.extend(args)
         if kind == "num" and "time" in kinds:
             conditions, params = _numbers_on_times(conditions, params, lo, hi)
     else:
@@ -732,18 +749,19 @@ def build_coord_clause(
         # each bound's bare SI magnitude on a unitless coordinate, which
         # can't be proven dimensionally incompatible, and orders the two.
         branches = []
+        canonical = _canonical_range(value)
+        assert canonical is not None  # as a bound carries units
         for unit in (None, *sorted(compatible_units)):
-            vals = [
-                bound
-                if unit is None or typed.units is None
-                else convert_units(bound, to_units=unit, from_units=typed.units)
-                for bound, typed, *_ in sides
-            ]
+            vals = canonical.magnitudes
+            if unit is not None:
+                vals = canonical.magnitudes_in(unit)
+            vals = [x for x in vals if x is not None]
             sub_clauses = ["cd.units IS ?"]
             sub_params: list = [unit]
-            for val, (*_, bound_col, op) in zip(sorted(vals), sides, strict=True):
-                sub_clauses.append(f"cd.{bound_col} {op} ?")
-                sub_params.append(val)
+            for val, (_, bound_col, op) in zip(sorted(vals), sides, strict=True):
+                clause, args = _end_clause(bound_col, op, val)
+                sub_clauses.append(clause)
+                sub_params.extend(args)
             branches.append("(" + " AND ".join(sub_clauses) + ")")
             params.extend(sub_params)
         conditions.append("(" + " OR ".join(branches) + ")")

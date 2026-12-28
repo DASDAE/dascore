@@ -1010,14 +1010,18 @@ class _CanonicalRange:
     bound's own meaning — a metre query must never trim a seconds
     coordinate as 1-2 s, and a bare bound beside a metre bound must not
     turn into metres.
+
+    ``given`` holds the bounds as they were asked for. A coordinate with units
+    converts those, as `Patch.select` does; going through SI rounds twice.
     """
 
-    __slots__ = ("magnitudes", "units")
+    __slots__ = ("given", "magnitudes", "units")
 
-    def __init__(self, magnitudes: tuple, units: tuple):
+    def __init__(self, magnitudes: tuple, units: tuple, given: tuple):
         assert len(magnitudes) == len(units)
         self.magnitudes = magnitudes
         self.units = units
+        self.given = given
 
     def __eq__(self, other) -> bool:
         """Value equality so equal selections compare equal (spool __eq__)."""
@@ -1030,17 +1034,9 @@ class _CanonicalRange:
 
     def for_patch_coord(self, coord) -> tuple:
         """Return the range in the representation this coord needs."""
-        # deferred: dascore.units imports this module at import time
-        from dascore.units import get_quantity  # noqa: PLC0415
-
-        coord_units = getattr(coord, "units", None)
-        if coord_units is None:
-            # unitless coords: bare magnitudes for every bound
-            return self.magnitudes
-        return tuple(
-            mag if mag is None or unit is None else mag * get_quantity(unit)
-            for mag, unit in zip(self.magnitudes, self.units, strict=True)
-        )
+        # unitless coords: bare magnitudes for every bound
+        unitless = getattr(coord, "units", None) is None
+        return self.magnitudes if unitless else self.given
 
     def magnitudes_in(self, unit: str) -> tuple:
         """Return the bound magnitudes re-expressed in one target unit.
@@ -1054,10 +1050,8 @@ class _CanonicalRange:
         from dascore.units import convert_units  # noqa: PLC0415
 
         return tuple(
-            mag
-            if mag is None or bound_units is None
-            else convert_units(mag, to_units=unit, from_units=bound_units)
-            for mag, bound_units in zip(self.magnitudes, self.units, strict=True)
+            convert_units(x, to_units=unit) if hasattr(x, "units") else x
+            for x in self.given
         )
 
 
@@ -1072,12 +1066,17 @@ def _canonical_range(value) -> _CanonicalRange | None:
         return None
     magnitudes = []
     units = []
+    given = []
     for bound in value:
+        given.append(bound)
         if bound is None or bound is Ellipsis:
+            given[-1] = None
             magnitudes.append(None)
             units.append(None)
         elif hasattr(bound, "units"):  # pint quantity -> SI magnitude
             base = bound.to_base_units()
+            if not isinstance(bound.magnitude, int | float | np.generic):  # Decimal
+                given[-1] = type(bound)(float(bound.magnitude), bound.units)
             magnitudes.append(float(base.magnitude))
             units.append(str(base.units))
         elif isinstance(bound, bool | np.bool_):
@@ -1096,7 +1095,7 @@ def _canonical_range(value) -> _CanonicalRange | None:
         return None
     if all(unit is None for unit in units):
         return None
-    return _CanonicalRange(tuple(magnitudes), tuple(units))
+    return _CanonicalRange(tuple(magnitudes), tuple(units), tuple(given))
 
 
 def express_range_for_coord(value, coord):

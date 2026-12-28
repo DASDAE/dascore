@@ -352,12 +352,14 @@ class TestCanonicalRange:
     def test_eq_and_hash(self):
         """Equal bounds compare and hash equal; other types don't."""
         units = ("m", "m")
-        r1 = _CanonicalRange((1.0, 2.0), units)
-        r2 = _CanonicalRange((1.0, 2.0), units)
+        given = (1 * m, 2 * m)
+        r1 = _CanonicalRange((1.0, 2.0), units, given)
+        r2 = _CanonicalRange((1.0, 2.0), units, given)
         assert r1 == r2
         assert hash(r1) == hash(r2)
-        assert r1 != _CanonicalRange((1.0, 3.0), units)
-        assert r1 != _CanonicalRange((1.0, 2.0), ("m", None))  # bare bound
+        assert r1 != _CanonicalRange((1.0, 3.0), units, (1 * m, 3 * m))
+        bare = _CanonicalRange((1.0, 2.0), ("m", None), (1 * m, 2.0))
+        assert r1 != bare
         assert r1 != (1.0, 2.0)  # non-CanonicalRange comparand
 
 
