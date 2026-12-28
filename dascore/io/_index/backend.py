@@ -806,7 +806,8 @@ class SQLiteIndexBackend:
         rather than inserted one at a time. New sources take ordinals from
         next_ordinal, or after the largest stored one when it is None;
         returns the ordinal a next write would start from. With
-        keep_rows an empty index gives patches the rows they were exported from.
+        keep_rows an empty index gives patches the rows their records name,
+        and lists them by those alone: all sources take one ordinal.
         """
         with self._transaction():
             paths = [record.source_path for record in records]
@@ -829,7 +830,7 @@ class SQLiteIndexBackend:
             defs_needed: dict[str, object] = {}
             attr_groups: dict[tuple[str, ...], list] = {}
             for record in records:
-                ordinal = kept_ordinals.get(record.source_path)
+                ordinal = 0 if keep_rows else kept_ordinals.get(record.source_path)
                 if ordinal is None:
                     ordinal = next_ordinal
                     next_ordinal += 1

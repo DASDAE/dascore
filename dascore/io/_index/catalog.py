@@ -1009,7 +1009,8 @@ class PatchCatalog:
         deduplicate by def key); file-backed rows get absolute paths so
         members with different roots coexist, and the same source
         appearing in several members keeps a single entry (last one
-        wins). For catalog views, only the selected patches transfer —
+        wins), at its first place. Each member's patches keep their order.
+        For catalog views, only the selected patches transfer —
         note this respects row membership, not range trims; re-select
         on the result for exact envelopes.
         """
@@ -1036,23 +1037,31 @@ class PatchCatalog:
         # partial records for the same source — two members selecting
         # different patches of one multi-patch file — must merge into a
         # complete record or the later write would delete the earlier
-        # member's patches. Dict insertion order keeps first-occurrence
-        # position; the merge keeps last-occurrence metadata.
+        # member's patches. The merge keeps last-occurrence metadata.
         merged: dict[str, SourceRecord] = {}
+        # the place of each patch, by its source and key; the first counts
+        places: dict[tuple[str, str], int] = {}
         for catalog in catalogs:
             # a view transfers only the rows it presents; a root transfers
             # all of them, which lets the whole table move as-is
-            patch_rows = (
-                catalog.to_df()["_patch_row"].tolist() if catalog.is_view else None
+            if not (rows := catalog.ordered_rows()):
+                continue
+            records = catalog.backend.export_records(
+                patch_rows=rows if catalog.is_view else None
             )
-            records = catalog.backend.export_records(patch_rows=patch_rows)
             root = getattr(catalog.resolver, "_root", None)
             if root is not None:
                 upaths = resolver.file._upaths
                 records = [_absolutize_record(x, root, upaths) for x in records]
+            keys = {}
             for record in records:
                 path = record.source_path
                 merged[path] = _merge_source_records(merged.get(path), record)
+                keys |= {
+                    x.patch_row: (path, x.source_patch_key) for x in record.patches
+                }
+            for row in rows:
+                places.setdefault(keys[row], len(places) + 1)
             # only the live entries this member actually transfers ride
             # along; the rest of the registry stays with its own catalog
             member_paths = {record.source_path for record in records}
@@ -1062,7 +1071,13 @@ class PatchCatalog:
                 (x.source_path, x.source_format, x.format_version) for x in records
             ]
             resolver.file.hold_decodes(directory_decodes(catalog.resolver, sources))
-        backend.write_sources(list(merged.values()))
+        for path, record in merged.items():
+            patches = tuple(
+                replace(x, patch_row=places[path, x.source_patch_key])
+                for x in record.patches
+            )
+            merged[path] = replace(record, patches=patches)
+        backend.write_sources(list(merged.values()), keep_rows=True)
         out._invalidate()
         return out
 
@@ -1308,31 +1323,6 @@ class PatchCatalog:
         """The presentation order: a user order spec, else the default."""
         return self._order if self._order is not None else self._default_order
 
-    def transfer_is_lossy(self) -> bool:
-        """
-        Whether a table-level transfer of this view would lose state.
-
-        Row membership (attr predicates, windows, id arrays) survives a
-        table union as-is, but residual trims and order specs live
-        Python-side and would silently vanish. A catalog default order
-        (directory time presentation) is lost only when ordinal-grain
-        transfer would actually present rows differently — an
-        interleaved multi-patch file — so ordinary archives keep
-        record-grain transfer and its same-source deduplication.
-        """
-        if self._residuals or self._order is not None:
-            return True
-        if self._default_order is None:
-            return False
-        by_ordinal = tuple(
-            self.backend.query_rows(
-                list(self._queries) or None,
-                order_by=None,
-                patch_rows=self._ids,
-            )
-        )
-        return tuple(self.ordered_rows()) != by_ordinal
-
     @property
     def residuals(self) -> tuple[tuple[dict, bool, bool], ...]:
         """
@@ -1379,8 +1369,7 @@ class PatchCatalog:
         if self._drops_sql_rows():
             return tuple(self._load_df()["_patch_row"])
         if self._ids is not None and self._order is None:
-            if not self._queries:
-                return self._ids
+            # a folder may have lost some
             matched = set(
                 self.backend.query_rows(list(self._queries), patch_rows=self._ids)
             )
@@ -1422,7 +1411,8 @@ class PatchCatalog:
             )
         else:
             ids = (self.ordered_rows() if ids is None else ids)[item]
-        return self._view(self._queries, self._residuals, ids=tuple(ids))
+        # the ids are in order, which a sort would undo for a reversed slice
+        return self._view(self._queries, self._residuals, order=None, ids=tuple(ids))
 
     def restrict(self, indices, ids=None) -> PatchCatalog:
         """
@@ -1436,7 +1426,7 @@ class PatchCatalog:
         ids = np.asarray(self.ordered_rows() if ids is None else ids)
         picked = ids[np.asarray(indices)]
         deduped = tuple(dict.fromkeys(int(x) for x in picked))
-        return self._view(self._queries, self._residuals, ids=deduped)
+        return self._view(self._queries, self._residuals, order=None, ids=deduped)
 
     def _invalidate(self) -> None:
         with self._revision.lock:
