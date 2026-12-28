@@ -6506,8 +6506,8 @@ class TestChunkSamples:
     def _spool(rate, *sizes, folder=None, fall=False):
         """Consecutive patches of the given sizes whose data number the samples."""
         edges, patches = np.cumsum([0, *sizes]), []
-        for low, high in pairwise(edges):
-            ids = np.arange(low, high)[:: -1 if fall else 1]
+        for low, high in pairwise(edges):  # times in ns overflow 32 bit integers
+            ids = np.arange(low, high, dtype="int64")[:: -1 if fall else 1]
             time = np.datetime64("2024-01-01") + (ids * 10**9 // rate).astype("m8[ns]")
             coords = {"distance": [0.0], "time": time}
             patches.append(dc.Patch(ids[None], coords, ("distance", "time")))
