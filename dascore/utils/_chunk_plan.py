@@ -4381,6 +4381,9 @@ def _sample_lattices(rows: pd.DataFrame, name: str):
     if low.dtype.kind in "iu":  # a column with a start missing holds floats
         first = first.astype(low.dtype)
     steps = rows[f"{name}_step"]
+    # no step at all leaves a column of any kind, dates too, which have no zero
+    if steps.isna().all():
+        steps = pd.Series(0.0, index=steps.index)
     base, steps = first.to_numpy(), steps.fillna(steps.iloc[:0].sum() * 0)
     if base.dtype.kind in "Mm":  # nanosecond ticks, whatever the frame's unit
         base, steps = to_int(base), to_int(pd.to_timedelta(steps).to_numpy())

@@ -445,6 +445,16 @@ class TestMixedKinds:
         assert len(got) == len(expected)
         assert all(x.equals(y) for x, y in zip(got, expected, strict=True))
 
+    def test_concatenate_uneven_after_range(self):
+        """Uneven times of two kinds stay apart after a range too (#2050)."""
+        numbers = np.array([1.0, 1.5, 2.5])
+        durations = (numbers * 1000).astype("timedelta64[ms]")
+        spool = dc.spool([self._patch(numbers), self._patch(durations)])
+        out = spool.select(time=(None, 3.8)).concatenate(time=None)
+        got = [x.get_array("time") for x in out]
+        assert len(got) == 2
+        assert np.array_equal(got[0], numbers) and np.array_equal(got[1], durations)
+
     @pytest.mark.parametrize("on_disk", [False, True])
     def test_segments_beside_absolute(self, tmp_path, on_disk):
         """Numbers in segments beside absolute times keep their step (#1699)."""
