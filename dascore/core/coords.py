@@ -4748,7 +4748,10 @@ def _rounding_identity(grid: Grid, dtype) -> tuple:
             indices = np.arange(start, min(start + 2**18, grid.count))
             labels = (x.labels(indices, dtype) for x in (grid, plain))
             if not np.array_equal(*labels, equal_nan=dtype.kind == "f"):
-                return (("last", str(wide), str(last)),)
+                whole = isinstance(last, int | np.integer)
+                # the text of a float's str follows NumPy's print options
+                text = str(last) if whole else np.format_float_scientific(last)
+                return (("last", str(wide), text),)
     return ()
 
 

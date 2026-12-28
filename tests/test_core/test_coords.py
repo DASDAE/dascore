@@ -782,7 +782,7 @@ class TestCoordDataId:
             tracemalloc.stop()
 
     def test_an_id_of_rare_terms(self):
-        """Neither undefined bytes nor an array around a term is in the id."""
+        """Undefined bytes, arrays around terms and print options aren't in the id."""
 
         def data_id(origin, step, dtype="float64"):
             grid = Grid(origin, step, 0, 1_000)
@@ -793,6 +793,10 @@ class TestCoordDataId:
             data_id(np.float32(0), x(0.1), "float32") for x in (np.array, np.float64)
         }
         assert len(ids) == 1
+        mixed = np.float64(0), np.float32(0.1)
+        expected = data_id(*mixed)
+        with np.printoptions(legacy="1.13"):
+            assert data_id(*mixed) == expected
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert data_id(np.inf, 1.0, "float32") != data_id(1.0, 1.0, "float32")
