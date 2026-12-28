@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import pickle
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -284,16 +284,14 @@ class TestPickledRows:
 
     @pytest.mark.parametrize("times", [1, 2])
     def test_order(self, lettered, times):
-        """Slices, arrays and `map` find the patches iteration gives."""
+        """Slices, arrays and parts hold the patches iteration gives."""
         spool = lettered[:0:-1]
         loaded, tags = _pickled(spool, times), _tags(spool)
         assert _tags(loaded) == tags
         assert _tags(loaded[:2]) == tags[:2]
         assert _tags(loaded[[2, 0]]) == [tags[2], tags[0]]
         assert _tags(_pickled(loaded[1:])) == tags[1:]
-        with ThreadPoolExecutor(1) as client:
-            out = loaded.map(_tag, client=client, size=1, progress=None)
-        assert list(out) == tags
+        assert [x for part in loaded.split(size=1) for x in _tags(part)] == tags
 
     def test_cached(self, lettered):
         """A table of the patches computed before pickling names their rows."""
