@@ -800,7 +800,7 @@ def fill_on_grid(patch, dim: str, grid, merge, dtype=None):
     coord: Any = patch.get_coord(dim)  # numeric, as only those fill
     if grid is None or coord == grid:
         return patch
-    sign = 1 if grid.sorted or len(grid) < 2 else -1
+    sign = -1 if to_float(grid.step) < 0 else 1  # one sample has a step too
     first = round(grid._samples_in((coord[0] - grid[0]) * sign)) if len(grid) else 0
     start, stop = max(-first, 0), min(len(coord), len(grid) - first)
     blocks = ((start, stop, first + start),) if stop > start else ()

@@ -2117,11 +2117,10 @@ def _fit_grids(rows, codes, n_parts, name, max_shift, dtype, lattice):
             continue  # no grid states it on its ticks: the labels stay
         origin = int(sign[part] * begin[part])
         grid = Grid(origin, int(sign[part] * step.numerator), step.denominator, size)
-        if pick == top and lat_den[top] > 1 and sign[part] > 0:
+        if pick == top and lat_den[top] > 1:
             # a stretch on its first row's own fractional grid keeps its phase
             args = (int(base[top]), int(stride[top]), int(lat_den[top]), size)
-            grid = Grid(*args, phase=int(lat_phase[top]))
-            grid = grid.sliced(int(grid.index_of(origin, True)), 1, size)
+            grid = _grid_from(origin, int(sign[part]), *args, int(lat_phase[top]))
         grids[part] = grid
     # one whole row on its own grid already has the stretch's labels
     sizes = np.bincount(codes, minlength=n_parts)
@@ -2132,6 +2131,12 @@ def _fit_grids(rows, codes, n_parts, name, max_shift, dtype, lattice):
     with np.errstate(invalid="ignore", divide="ignore"):
         shift = np.fmax(np.abs(near - pos * steps), np.abs(far - end * steps)) / steps
     return grids, relabel, np.nan_to_num(shift)  # no grid, no move
+
+
+def _grid_from(label, sign, base, stride, den, size, phase):
+    """A row's own fractional grid from one of its labels, up or down it."""
+    grid = Grid(base, stride, den, size, phase=phase)
+    return grid.sliced(int(grid.index_of(label, sign > 0)), sign, size)
 
 
 def _fill_grids(rows, codes, n_parts, name, dtype, lattice):
@@ -2184,9 +2189,9 @@ def _fill_grids(rows, codes, n_parts, name, dtype, lattice):
             grids[part] = Grid(origin, sign[head] * own[head], 0, size)
             continue
         base, stride, den, phase = (int(x[head]) for x in lattice[:4])
-        if den > 1 and stride > 0 and sign[head] > 0:  # its own fractional grid
-            grid = Grid(base, stride, den, size, phase=phase)
-            grids[part] = grid.sliced(int(grid.index_of(int(origin), True)), 1, size)
+        if den > 1 and stride > 0:  # its own fractional grid
+            terms = (base, stride, den, size, phase)
+            grids[part] = _grid_from(int(origin), int(sign[head]), *terms)
         else:  # a half tick, as a 1024 Hz step has, is exact in a float
             num, den = Fraction(own[head]).limit_denominator(1024).as_integer_ratio()
             grids[part] = Grid(int(origin), int(sign[head] * num), den, size)
@@ -3774,7 +3779,7 @@ def build_chunk_plan(
     if labels is not None:  # kept labels state the step selecting them infers
         ends = (members[x].to_numpy() for x in (min_name, max_name))
         held = (members["output_id"], labels[src_rows], *ends)
-        outputs[f"{name}_step"] = _inferred_steps(outputs, name, *held)
+        outputs = _with_inferred_steps(outputs, name, *held)
     members["shift"] = shift_all[src_rows]
     if not warned and (moved := members["shift"].max()) > 1:
         msg = (
@@ -4412,9 +4417,9 @@ def _sorted_labels(values, dtype):
     return values[order].astype(dtype), order, values
 
 
-def _inferred_steps(outputs, name, ids, labels, lows, highs):
+def _with_inferred_steps(outputs, name, ids, labels, lows, highs):
     """
-    Each output's step with no grid, as its members' labels infer it.
+    The outputs with no grid stating the step and grid their labels infer.
 
     ``ids`` names the output of each member, which holds ``labels`` (see
     `_sorted_labels`, None where not read) from ``lows`` to ``highs``.
@@ -4428,16 +4433,23 @@ def _inferred_steps(outputs, name, ids, labels, lows, highs):
             label = stored[np.sort(order[first:stop])]
         held.setdefault(out, []).append(label)
     steps = outputs[f"{name}_step"].astype(object).to_numpy(copy=True)
+    exact = list(outputs[f"_{name}_grid"])
     specs = zip(outputs["output_id"], outputs[f"_{name}_stretch"], strict=True)
     for num, (out, spec) in enumerate(specs):
         if spec == "labels" and all(x is not None for x in held[out]):
             # as the index states the step of the patch that loads
-            coord = get_coord(data=np.concatenate(held[out]))
+            coord: Any = get_coord(data=np.concatenate(held[out]))
             steps[num] = coord.to_summary().step
+            # a rounded step alone would place the samples off their labels
+            if coord.evenly_sampled and lows.dtype.kind in "mM":
+                exact[num] = _grid_terms(coord.runs[0])
     steps = pd.Series(steps, index=outputs.index)
     if lows.dtype.kind in "mM":
-        return pd.to_timedelta(steps)
-    return steps.astype(outputs[f"{name}_step"].dtype)
+        steps = pd.to_timedelta(steps)
+    else:
+        steps = steps.astype(outputs[f"{name}_step"].dtype)
+    grids = pd.Series(exact, index=outputs.index, dtype=object)
+    return outputs.assign(**{f"{name}_step": steps, f"_{name}_grid": grids})
 
 
 def _snapped_cuts(cuts, start, step) -> list:
