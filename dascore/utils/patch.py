@@ -60,7 +60,7 @@ from dascore.utils.attrs import (
     combine_patch_attrs,
     warn_if_histories_differ,
 )
-from dascore.utils.coordmanager import merge_coord_managers
+from dascore.utils.coordmanager import labels_equal, merge_coord_managers
 from dascore.utils.identity import (
     _ID_FIELDS,
     ids_enabled,
@@ -1302,7 +1302,7 @@ def _align_metadata(meta1: dc.PatchMeta, meta2: dc.PatchMeta):
     check_kind(meta1, meta2)
     meta2 = _in_units_of(meta1, meta2)
     # Equal coords in another dim order still need transposing.
-    if meta1.coords._labels_equal(meta2.coords) and meta1.dims == meta2.dims:
+    if labels_equal(meta1.coords, meta2.coords) and meta1.dims == meta2.dims:
         return meta1, meta2, None, None
     shared_dims = set(meta1.dims) & set(meta2.dims)
     if not shared_dims:

@@ -558,6 +558,7 @@ class TestMiniSeedRead:
         joined = dc.spool([saved, later]).chunk(time=None, conflict="drop")
         assert len(joined) == 1
         assert joined[0].shape == (3, 2 * len(time))
+        assert "sample_rate" not in dict(joined[0].attrs)
 
     @pytest.mark.parametrize(
         ("version", "rate", "step"),

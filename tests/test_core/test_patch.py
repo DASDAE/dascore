@@ -1048,7 +1048,8 @@ class TestEquals:
         metres = plain.set_units(**{name: "m"})
         feet = plain.set_units(**{name: "ft"})
         converted = metres.convert_units(**{name: "ft"})
-        for other in (plain, feet, converted):
+        scaled = plain.set_units(**{name: "100 cm"})
+        for other in (plain, feet, converted, scaled):
             for one, two in ((metres, other), (other, metres)):
                 assert one != two and not one.equals(two, close=True)
                 assert one.drop_data() != two.drop_data()
