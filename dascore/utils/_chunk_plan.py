@@ -680,6 +680,13 @@ def _held_coord(row: Mapping, name: str):
     return None if coord is None or coord._partial else coord
 
 
+def _on_step(row: Mapping, name: str) -> bool:
+    """Whether a row's ends lie whole steps apart, in ticks."""
+    cells = (row[f"{name}_{x}"] for x in ("min", "max", "step"))
+    low, high, step = (int(to_int(x)) for x in cells)
+    return not step or (high - low) % step == 0
+
+
 def _known_coord(row: Mapping, name: str):
     """
     The very labels a row's patch holds of ``name``, or None.
@@ -703,6 +710,8 @@ def _known_coord(row: Mapping, name: str):
     stored = row.get(f"_{name}_coord_dtype")
     stored = np.dtype(stored) if isinstance(stored, str) else coord.dtype
     if coord.dtype.kind in "iumM":
+        if not isinstance(row.get(f"_{name}_grid"), tuple) and not _on_step(row, name):
+            return None  # its step is rounded, as of a segment the index states
         same = stored == coord.dtype
         return coord if same else coord_at_stored_unit(coord, row, name)
     kind = np.float16 if stored == np.float16 else np.float32
@@ -5062,6 +5071,19 @@ def _owned(df, same, name, req, pos, join, spans):
     return lo, hi, keep
 
 
+def _segment_grid(row, dim: str, coord, segments) -> dict:
+    """The grid cells of a row's segment, as `with_runs` states them read."""
+    low, grid = f"{dim}_min", f"_{dim}_grid"
+    for stretch, run in zip(segments, coord.runs):
+        if stretch.min <= row[low] and row[f"{dim}_max"] <= stretch.max:
+            terms = _grid_terms(run)
+            return {
+                grid: terms,
+                f"_{dim}_source_envelope": {low: stretch.min, grid: terms},
+            }
+    return {}
+
+
 def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> ChunkPlan:
     """
     Plan each window's piece of each row it reaches, clipped to its samples.
@@ -5128,7 +5150,12 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
         lo, hi = mins[pos], maxs[pos]
         if dim == name and join is not None:
             lo, hi = owned_lo.astype(lo.dtype), owned_hi.astype(hi.dtype)
-        trim = np.flatnonzero(has[pos] & ~spans[req])
+        # a segment whose step the index rounds takes its grid from its labels
+        cells = df.get(f"_{dim}_source_envelope", pd.Series(None, index=df.index))
+        rounded = np.array(
+            [isinstance(x, dict) and x.get(f"{dim}_min") is None for x in cells], bool
+        )
+        trim = np.flatnonzero(has[pos] & (~spans[req] | rounded[pos]))
         ints = whole(req[trim], pos[trim])
         low, high = bounds(req[trim], pos[trim])
         low, high = np.maximum(low, lo[trim]), np.minimum(high, hi[trim])
@@ -5141,11 +5168,19 @@ def window_plan(df, windows: Mapping, catalog, sources=None, join=None) -> Chunk
                 continue
             row, patch = df.iloc[num := pos[trim][at[0]]], df["_patch_row"].iloc[num]
             if (coord := coords.get(patch)) is None:
+                if spans[req[trim[at]]].all():
+                    continue
                 msg = f"No {dim!r} labels in {row.get('source_path')!r}: "
                 raise MissingPatchError(msg + "coordinate metadata is unavailable.")
             if patch not in segments:
-                several = len(getattr(coord, "runs", ())) > 1
+                several = len(getattr(coord, "runs", ())) > 1 or rounded[num]
                 segments[patch] = coord._run_records() if several else ()
+            if rounded[num]:
+                for col, cell in _segment_grid(
+                    row, dim, coord, segments[patch]
+                ).items():
+                    df[col] = df[col].astype(object)
+                    df.at[num, col] = cell
             unit = stated_units(units.iloc[num])
             args = (low[at], high[at], unit, ints[:, at], segments[patch])
             lo[trim[at]], hi[trim[at]], held = _sample_bounds(coord, *args)
