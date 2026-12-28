@@ -68,8 +68,10 @@ from dascore.io._index.schema import (
     TRIGGERS,
     WHAT_IS_THIS,
     WIDEN_TIME_SPAN,
+    AttrMetaRow,
     CoordDefRow,
     CoordRunRow,
+    CoordVariantRow,
     MetaDataRow,
     PatchCoordRow,
     PatchRow,
@@ -808,7 +810,8 @@ class SQLiteIndexBackend:
         rather than inserted one at a time. New sources take ordinals from
         next_ordinal, or after the largest stored one when it is None;
         returns the ordinal a next write would start from. With
-        keep_rows an empty index gives patches the rows they were exported from.
+        keep_rows an empty index gives patches the rows their records name,
+        and lists them by those alone: all sources take one ordinal.
         """
         with self._transaction():
             paths = [record.source_path for record in records]
@@ -831,7 +834,7 @@ class SQLiteIndexBackend:
             defs_needed: dict[str, object] = {}
             attr_groups: dict[tuple[str, ...], list] = {}
             for record in records:
-                ordinal = kept_ordinals.get(record.source_path)
+                ordinal = 0 if keep_rows else kept_ordinals.get(record.source_path)
                 if ordinal is None:
                     ordinal = next_ordinal
                     next_ordinal += 1
@@ -1728,6 +1731,26 @@ class SQLiteIndexBackend:
             ("name_holds_runs", name),
             lambda: self._con.execute(sql, (name,)).fetchone() is not None,
         )
+
+    def names(self) -> tuple[list, list]:
+        """The rows which state the attr and coordinate names the index knows."""
+        tables = ("attr_meta", "coord_variants")
+        return self._cached(
+            ("names",),
+            lambda: tuple(
+                self._con.execute(f"SELECT * FROM {x}").fetchall() for x in tables
+            ),
+        )
+
+    def add_names(self, attrs: list, variants: list) -> None:
+        """Let an empty index know `names` of one whose patches it lacks."""
+        with self._transaction():
+            for row in map(AttrMetaRow._make, attrs):
+                kind = KIND_STORAGE[row.value_kind]
+                self._execute(add_column_sql("attrs", row.column_name, kind))
+            self._bulk_insert("attr_meta", AttrMetaRow._fields, attrs)
+            rows = [CoordVariantRow._make(x)._replace(patch_count=0) for x in variants]
+            self._bulk_insert("coord_variants", CoordVariantRow._fields, rows)
 
     def widest_steps(self, name: str) -> dict:
         """The largest step a coordinate states per unit: a number, and ns (or None)."""

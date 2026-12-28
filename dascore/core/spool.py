@@ -2792,13 +2792,13 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         """
         Return the catalog which represents this spool in a union.
 
-        A view whose state a table transfer would lose first bakes it
-        into a derived catalog (tables only — no patch data is loaded);
-        `PatchCatalog.transfer_is_lossy` is what knows which those are.
+        A transfer of tables keeps which patches a view holds and their
+        order, but not what a selection trims, which is first baked into a
+        derived catalog (tables only — no patch data is loaded).
         """
         self = self._with_labels_cut()
         catalog = self._catalog
-        return self._materialize_lossy() if catalog.transfer_is_lossy() else catalog
+        return self._materialize_lossy() if catalog.residuals else catalog
 
     def _with_labels_cut(self) -> Self:
         """The spool, with what labels cut read, for a derived catalog to state."""

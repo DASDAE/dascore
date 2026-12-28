@@ -2813,6 +2813,100 @@ class TestSort:
         assert df["distance_min"].is_monotonic_increasing
 
 
+class TestOrder:
+    """A spool, and a sum of spools, keep the order asked for last."""
+
+    @pytest.fixture(params=["memory", "files", "file"])
+    def lettered(self, request, tmp_path):
+        """Patches b, d, a and c, in the order of their labels."""
+        patches = [
+            dc.Patch(np.arange(3), {"x": np.arange(3.0) + 5 * i}, ("x",), {"tag": x})
+            for i, x in enumerate("bdac")
+        ]
+        if request.param == "memory":
+            return dc.spool(patches)
+        if request.param == "file":
+            dc.write(dc.spool(patches), tmp_path / "all.h5", "dasdae")
+            return dc.spool(tmp_path / "all.h5").sort("x")
+        for patch in patches:
+            patch.io.write(tmp_path / f"{patch.attrs.tag}.h5", "dasdae")
+        return dc.spool(tmp_path).update(progress=None).sort("x")
+
+    @pytest.fixture()
+    def other(self):
+        """A spool of the patch z."""
+        patch = dc.Patch(np.arange(3), {"x": np.arange(3.0) + 90}, ("x",))
+        return dc.spool([patch.update_attrs(tag="z")])
+
+    @staticmethod
+    def _tags(spool):
+        """The tags as they load, which the contents state in the same order."""
+        tags = "".join(x.attrs.tag for x in spool)
+        assert "".join(spool.get_contents()["tag"]) == tags
+        return tags
+
+    def test_sorted_then_reversed(self, lettered):
+        """A reversed slice of a sorted spool stays reversed in what follows."""
+        out = lettered.sort("tag")[::-1]
+        assert self._tags(out) == "dcba"
+        assert out[0].attrs.tag == "d"
+        assert self._tags(out[1:3]) == "cb"
+        assert self._tags(out.select(tag="[ac]")) == "ca"
+        assert [self._tags(x) for x in out.split(size=2)] == ["dc", "ba"]
+        assert self._tags(out.sort("x")) == "bdac"
+
+    def test_sorted_then_array(self, lettered):
+        """An array picks patches of a sorted spool in its own order."""
+        out = lettered.sort("tag")[np.array([3, 0, 1])]
+        assert self._tags(out) == "dab"
+
+    def test_sum(self, lettered, other):
+        """A sum lists the patches of each spool as that spool does."""
+        by_tag = lettered.sort("tag")
+        assert self._tags(by_tag + other) == "abcdz"
+        assert self._tags(by_tag[::-1] + other) == "dcbaz"
+        assert self._tags(other + lettered[::-1]) == "zcadb"
+        out = by_tag[np.array([2, 1, 0])].select(tag="[ab]") + other
+        assert self._tags(out) == "baz"
+        assert self._tags((lettered[::-1] + other)[::-1]) == "zbdac"
+
+    def test_sum_in_between(self, lettered, other):
+        """A sum of a sum, whose spools share patches, holds each once."""
+        out = lettered[:1] + other + lettered[::-1]
+        assert self._tags(out) == "bzcad"
+        assert self._tags(pickle.loads(pickle.dumps(out))) == "bzcad"
+        assert self._tags(lettered.sort("tag") + lettered) == "abcd"
+
+    def test_sum_keeps_holes(self, other):
+        """A patch that a sort and labels leave whole keeps its runs in a sum."""
+        runs = [dc.get_coord(data=np.arange(3.0) + x) for x in (0, 10)]
+        coords = {"x": dc.core.concat_coords(*runs), "flag": ("x", ["a"] * 6)}
+        spool = dc.spool([dc.Patch(np.zeros(6), coords, ("x",))])
+        whole = spool.sort("x").select(flag="a")
+        assert len((whole + other).select(x=(4, 6))) == 0
+        assert len(whole + spool) == 1
+
+    def test_sum_with_emptied(self, lettered, tmp_path):
+        """A spool which holds nothing brings no way of reading a file along."""
+        path = tmp_path / "one.h5"
+        lettered[0].io.write(path, "dasdae")
+        empty = dc.spool(path, snap=False).sort("tag")[:0]
+        assert len(empty + dc.spool(path, snap=True)) == 1
+
+    def test_slice_after_loss(self, lettered, tmp_path):
+        """Positions of a sorted slice count the files a folder still has."""
+        folder = tmp_path / "folder"
+        folder.mkdir()
+        for patch in lettered:
+            patch.io.write(folder / f"{patch.attrs.tag}.h5", "dasdae")
+        spool = dc.spool(folder).update(progress=None)
+        out = spool.sort("tag")[:]
+        (folder / "a.h5").unlink()
+        spool.update(progress=None)
+        assert self._tags(out[:1]) == out[0].attrs.tag == "b"
+        assert self._tags(out + dc.spool([])) == "bcd"
+
+
 class TestSplit:
     """Tests splitting spools into smaller spools."""
 

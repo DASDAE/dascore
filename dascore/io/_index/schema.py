@@ -160,9 +160,9 @@ class SourceRow(NamedTuple):
     # The catalog's explicit ordering contract: patch rows present in
     # (ordinal, patch_row) order. Assigned at ingest (insertion
     # sequence); a replaced source keeps its position while new
-    # sources append, so merging catalogs concatenates and
-    # deduplication keeps first-occurrence position with
-    # last-occurrence metadata (dict-merge semantics). The directory
+    # sources append (dict-merge semantics). A catalog merged from
+    # several, or rebuilt after pickling, numbers its patch rows in
+    # their order instead, with one ordinal for all. The directory
     # syncer renumbers to time order after each sync, preserving the
     # conventional time-ordered presentation of file archives.
     ordinal: int
