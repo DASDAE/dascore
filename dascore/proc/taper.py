@@ -42,6 +42,8 @@ def _get_taper_slices(patch, kwargs):
     stop = -stop if stop is not None else stop
     _, inds_1 = coord.select((None, start), relative=True)
     _, inds_2 = coord.select((stop, None), relative=True)
+    if coord.reverse_sorted:  # the lowest labels come last
+        start, stop, inds_1, inds_2 = stop, start, inds_2, inds_1
     return axis, (start, stop), inds_1, inds_2
 
 
@@ -99,7 +101,7 @@ class Taper(PatchProcessor):
         of total length of the dimension (if a decimal or percent, see examples),
         or absolute units. If a single value is passed, the taper will be applied
         to both ends. A length two tuple can specify different values for each
-        end, or no taper on one end.
+        end, or no taper on one end; the first is for the end of the lowest label.
 
     Returns
     -------

@@ -97,6 +97,18 @@ class TestTaperBasics:
         assert np.all(data[inds_start] < 0.09)
         assert np.all(data[inds_end] < 0.09)
 
+    @pytest.mark.parametrize("value", [0.2, (0.3, 0.1), (0.3, None), (None, 4 * m)])
+    @pytest.mark.parametrize(
+        "labels", [np.arange(10) * 2.0, np.array([0, 1, 2, 4, 6, 7, 9, 13, 16, 18.0])]
+    )
+    def test_falling_labels(self, labels, value):
+        """Each label is weighted the same whichever way the labels run."""
+        patch = dc.Patch(np.ones(10), {"distance": labels}, ("distance",))
+        patch = patch.set_units(distance="m")
+        falling = patch.sort_coords("distance", reverse=True)
+        out = falling.taper(distance=value)
+        assert np.array_equal(out.data[::-1], patch.taper(distance=value).data)
+
     def test_taper_start_only(self, patch_ones):
         """Ensure tapering only start works."""
         patch = patch_ones.taper(time=(0.05, None))
