@@ -641,7 +641,8 @@ def _aux_coord_info(
     cells = f"{plan_dim}_start" in coord_dims_map
     if cells and (spec := f"_{plan_dim}_stretch") in members:
         specs = members.groupby("output_id", sort=True)[spec].first()
-        for num, (output_id, stretch) in enumerate(specs.items()):
+        outputs = specs.index.to_numpy()
+        for num, (output_id, stretch) in enumerate(zip(outputs, specs, strict=True)):
             if not isinstance(stretch, tuple):
                 continue
             # a fill's window of one sample keeps that as it is, if it holds one
