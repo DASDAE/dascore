@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import dascore as dc
-from dascore.exceptions import CoordError, InvalidSpoolQueryError
+from dascore.exceptions import CoordError, CoordMergeError, InvalidSpoolQueryError
 from dascore.utils._text_labels import may_hold_label
 from dascore.utils.misc import suppress_warnings
 from dascore.warnings import DASCoreWarning
@@ -289,6 +289,33 @@ class TestFilesOfOneStation:
         for view in (spool, spool.select(time=(1, 2))):
             assert view.get_gaps().empty
             assert len(view.get_coverage()) == 1
+
+    @pytest.mark.parametrize("names", [["A.Z"], ["A.Z", "B.Z"], ["A.Z", "C.Z"]])
+    def test_one_value_beside(self, tmp_path, names):
+        """The step of a single depth, cut from two or none, is no conflict (#2006)."""
+        patches = [_traces("A.Z", "B.Z"), _traces(*names, t0=4), _traces("A.Z", t0=8)]
+        depths = [("x", np.arange(len(x.get_array("x"))) * 1.5) for x in patches]
+        depths[0] = ("x", [0, 2.5])
+        patches = [
+            x.update_coords(depth=y).set_dims(x="name")
+            for x, y in zip(patches, depths, strict=True)
+        ]
+        for spool in (dc.spool(patches), _write(patches, tmp_path / "files")):
+            view = spool.select(station="A")
+            with suppress_warnings(DASCoreWarning):
+                (joined,) = view.chunk(time=None)
+                assert len(view.chunk(time=3)) == 4
+            assert joined.shape == (1, 12)
+            assert joined.get_array("depth").tolist() == [0]
+
+    def test_values_beside(self):
+        """Other values beside the dimension are still refused."""
+        patches = [_traces("A.Z", "B.Z", t0=x) for x in (0, 4)]
+        patches[1] = patches[1].update_coords(depth=("x", [0, 2.5]))
+        spool = dc.spool([x.set_dims(x="name") for x in patches])
+        for view in (spool, spool.select(station="B")):
+            with pytest.raises(CoordMergeError, match="depth_"):
+                view.chunk(time=None)
 
 
 class TestLabelsInTheMiddle:
