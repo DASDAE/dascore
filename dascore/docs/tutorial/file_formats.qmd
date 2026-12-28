@@ -98,6 +98,13 @@ one_station = patch.select(seed_id="UU.AR.*")
 
 Labels are text, so `select` takes a label, a pattern or an array of labels rather than a range; `samples=True` selects rows by position. An ASDF trace's `tag` attribute is its waveform tag, such as `raw_data`, which keeps raw and processed traces apart.
 
+The sampling rate is no attribute, as the time coordinate states it. Find the patches of one rate by their `time_step`:
+
+```python
+step = dc.to_timedelta64(1 / 100)  # 100 Hz
+at_100_hz = spool[spool.get_contents()["time_step"] == step]
+```
+
 Stations which recorded different stretches of time join with `join="outer"`, which pads each to the range of them all (with NaN by default):
 
 ```python

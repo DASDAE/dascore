@@ -34,6 +34,7 @@ from typing import NamedTuple, get_args, get_type_hints
 # when an index written by an older dascore would be read wrongly rather
 # than merely incompletely -- including when what a *stored value* means
 # changes, not only when a column does.
+# Version 51 drops the `sample_rate` attribute of MiniSEED and ASDF patches.
 # Version 50 joins MiniSEED 2 records whose starts are off by their rounding.
 # Version 49 names the rows of a MiniSEED or ASDF patch in its key.
 # Version 48 gives each recording of a MiniSEED source a file holds twice over
@@ -95,7 +96,7 @@ from typing import NamedTuple, get_args, get_type_hints
 # version 15 stored source coordinate and numeric attribute dtypes.
 # Earlier indexes lack the metadata required for reconstruction and are
 # rebuilt when opened.
-INDEX_VERSION = 50
+INDEX_VERSION = 51
 # Identity string so any tool can sanity-check what it opened.
 WHAT_IS_THIS = "dascore_spool_index"
 

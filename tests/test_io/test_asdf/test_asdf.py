@@ -87,7 +87,7 @@ class TestRead:
         assert time.min() == np.datetime64(_START, "ns")
         assert time.step == np.timedelta64(10, "ms")
         assert patch.attrs.tag == "raw_data"
-        assert patch.attrs.sample_rate == 100.0
+        assert "sample_rate" not in dict(patch.attrs)
 
     def test_incompatible_traces_split(self, spool):
         """Start, rate, count, location and tag each split a patch."""

@@ -105,11 +105,7 @@ def _scan(h5, keys=frozenset()):
     for (tag, key), group in _group_segments(
         [x for x in traces if x.sample_count], _group_key
     ):
-        attrs = {
-            "data_type": "",
-            "tag": tag,
-            "sample_rate": key.sample_rate,
-        }
+        attrs = {"data_type": "", "tag": tag}
         groups[f"{tag}:{_source_patch_key(key, group)}"] = (attrs, group)
     return groups
 
