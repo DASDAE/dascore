@@ -35,6 +35,7 @@ import pandas as pd
 import dascore as dc
 from dascore.constants import CONFLICT, attr_conflict_description
 from dascore.core.coords import (
+    _EXACT_GRID_FIELDS,
     _GRID_RTOL,
     _GRID_ULPS,
     _MIN_FRACTION_TICKS,
@@ -1271,6 +1272,7 @@ def _drop_emptied(df: pd.DataFrame, names, read) -> pd.DataFrame:
 
 def _holds_no_sample(rows: pd.DataFrame, name: str) -> np.ndarray:
     """Whether no label of each row's lattice lies inside its envelope."""
+    rows = _integer_ticks(rows, name)
     lattice = _sample_lattices(rows, name)
     base, stride, den, phase, *_ = lattice
     lows, highs = (rows[f"{name}_{x}"].to_numpy() for x in ("min", "max"))
@@ -4376,6 +4378,8 @@ def _sample_lattices(rows: pd.DataFrame, name: str):
         kept = known | source.isna()
         first, grids = first.where(kept, source), grids.where(kept, counted)
         known = known | source.notna()
+    if low.dtype.kind in "iu":  # a column with a start missing holds floats
+        first = first.astype(low.dtype)
     steps = rows[f"{name}_step"]
     base, steps = first.to_numpy(), steps.fillna(steps.iloc[:0].sum() * 0)
     if base.dtype.kind in "Mm":  # nanosecond ticks, whatever the frame's unit
@@ -4512,11 +4516,12 @@ def _with_inferred_steps(outputs, name, ids, labels, lows, highs):
     for num, (out, spec) in enumerate(specs):
         if spec == "labels" and all(x is not None for x in held[out]):
             # as the index states the step of the patch that loads
-            coord: Any = get_coord(data=np.concatenate(held[out]))
-            steps[num] = coord.to_summary().step
+            loads = get_coord(data=np.concatenate(held[out])).to_summary()
+            steps[num] = loads.step
             # a rounded step alone would place the samples off their labels
-            if coord.evenly_sampled and lows.dtype.kind in "mM":
-                exact[num] = _grid_terms(coord.runs[0])
+            if loads.step_numerator is not None:
+                terms = (getattr(loads, x) for x in _EXACT_GRID_FIELDS)
+                exact[num] = (*terms, loads.len)
     steps = pd.Series(steps, index=outputs.index)
     if lows.dtype.kind in "mM":
         steps = pd.to_timedelta(steps)
@@ -4664,6 +4669,8 @@ def grid_fits(grid, low, high, dtype=None) -> bool:
     if isinstance(grid, Grid):
         return sorted(grid.labels([0, grid.count - 1], dtype)) == [low, high]
     whole = isinstance(low, int) or _value_family(low) not in ("number", "text")
+    # a frame may hold integer labels as floats
+    whole |= dtype is not None and np.dtype(dtype).kind in "iu"
     if not isinstance(grid, tuple) or not whole or pd.isnull(low):
         return False
     num, den, phase, count = grid
@@ -4853,7 +4860,7 @@ def _carry_grids(outputs, members, sources, name):
         return zip(rows["_patch_row"], starts)
 
     lattice = {}  # place -> (num, den, ideal % |num|, ideal)
-    ticks = sources[low].dtype.kind in "mM"
+    ticks = sources[low].dtype.kind in "mMiu"
     starts = zip(*(x.tolist() for x in _sample_lattices(sources, name)[:4]))
     # the segment's grid, else the source's, as `_sample_lattices` takes them
     grids = (own or x for x, (_, own) in zip(sources[col], places(sources, col)))

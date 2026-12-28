@@ -1382,7 +1382,9 @@ class PlanResolver(PatchResolver):
                 spec = members[f"_{dim}_stretch"].iloc[0]
                 units = _stated_units(members[f"_{dim}_units"].iloc[0])
                 # a whole stretch keeps the grid its members fill onto themselves
-                whole = not isinstance(spec, tuple) or spec[5:7] == (0, spec[3])
+                if gridless := not isinstance(spec, tuple):
+                    trim = {}  # nothing fills: loaded whole, then cut by its labels
+                whole = gridless or spec[5:7] == (0, spec[3])
                 grid = None if whole and not trim else stretch_coordinate(spec, units)
                 if (window := trim.get(dim)) is not None:
                     # other policies settle attrs over every member
