@@ -615,13 +615,12 @@ def _get_idft_attrs(patch, dims, new_coords):
     # unless something else, such as a correlation, has set one.
     before = new.get("_pre_dft_dims", "").split(",")
     left = set(_transformed_dims(new_coords)).difference(before)
-    if "_pre_dft_data_type" in new and not left:
-        old = new.pop("_pre_dft_data_type")
-        new.pop("_pre_dft_dims", None)
+    if not left:
+        old = new.pop("_pre_dft_data_type", new["data_type"])
         if new["data_type"] == "fourier_transform":
             new["data_type"] = old
-        new.pop("_dft_output", None)
-        new.pop("_dft_padded", None)
+        for name in ("_pre_dft_dims", "_dft_output", "_dft_padded"):
+            new.pop(name, None)
     if not _transformed_dims(new_coords):
         new.pop("_dft_real_after", None)
     return PatchAttrs(**new)
