@@ -351,6 +351,16 @@ class TestPickledRows:
         assert out == _tags(cut)
         assert len(out) == 3
 
+    @pytest.mark.parametrize("stop", [0, 5])
+    def test_names(self, lettered, stop):
+        """A name which only patches a selection dropped hold is still known."""
+        extra = dc.Patch(np.zeros(2), {"x": np.array([90.0, 91])}, ("x",))
+        spool = lettered + dc.spool([extra.update_attrs(station="s")])
+        for given in (spool, dc.spool(list(spool))):
+            cut = given.select(x=(-1, stop - 1))
+            assert _tags(_pickled(cut).sort("station")) == _tags(cut.sort("station"))
+            assert _tags(_pickled(cut.sort("tag"))[:]) == _tags(cut.sort("tag"))
+
     def test_ties(self, random_patch):
         """Patches a sort finds equal keep their order."""
         patches = [random_patch.update_attrs(tag=x, station="s") for x in "abc"]
