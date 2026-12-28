@@ -533,6 +533,33 @@ class TestMiniSeedRead:
         assert time.step_exact == Fraction(1, 3000)
         assert time.coord_range() == np.timedelta64(10 * 10**9 // 3000, "ns")
 
+    def test_rate_belongs_to_the_time_axis(self, tmp_path):
+        """No attribute repeats the rate; patches are found by step (#1952)."""
+        for rate in (10.0, 1024.0):
+            _write_mseed(tmp_path / f"{rate}.mseed", sample_rates=[rate] * 3)
+        spool = dc.spool(tmp_path).update()
+        contents = spool.get_contents()
+        assert "sample_rate" not in contents
+        for rate in (10.0, 1024.0):
+            patch = spool[contents["time_step"] == dc.to_timedelta64(1 / rate)][0]
+            assert patch.get_coord("time").step_exact == 1 / Fraction(rate)
+            assert "sample_rate" not in dict(patch.attrs)
+
+    def test_saved_with_the_attribute(self, tmp_path):
+        """Patches saved with the rate as attribute load, and join with new ones."""
+        path = _write_mseed(tmp_path / "a.mseed", sample_rates=[10.0] * 3)
+        new = dc.read(path)[0]
+        new.update_attrs(sample_rate=10.0).io.write(tmp_path / "saved.h5", "dasdae")
+        saved = dc.read(tmp_path / "saved.h5")[0]
+        assert saved.attrs.sample_rate == 10.0
+        assert saved == new
+        time = new.get_coord("time")
+        later = new.update_coords(time_min=time.max() + time.step)
+        joined = dc.spool([saved, later]).chunk(time=None, conflict="drop")
+        assert len(joined) == 1
+        assert joined[0].shape == (3, 2 * len(time))
+        assert "sample_rate" not in dict(joined[0].attrs)
+
     @pytest.mark.parametrize(
         ("version", "rate", "step"),
         [(3, -3.0, Fraction(3)), (2, 33.3333, Fraction(3, 100))],

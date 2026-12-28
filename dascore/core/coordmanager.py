@@ -80,7 +80,7 @@ from dascore.models import (
     frozen_dict_serializer,
     frozen_dict_validator,
 )
-from dascore.units import percent
+from dascore.units import percent, units_match
 from dascore.utils._display import (
     RichRepr,
     Row,
@@ -88,6 +88,7 @@ from dascore.utils._display import (
     Table,
     render_text,
 )
+from dascore.utils.coordmanager import labels_equal
 from dascore.utils.docs import compose_docstring
 from dascore.utils.indexing import compose_indexers, get_indexers, positional_indexer
 from dascore.utils.mapping import FrozenDict
@@ -1105,23 +1106,20 @@ class CoordManager(RichRepr, DascoreBaseModel, BaseCoordManager):
             raise CoordError(msg)
 
     def equals(self, other) -> bool:
-        """Return True if other coordinates are approx equal."""
-        if not isinstance(other, BaseCoordManager):
+        """
+        Return True if other coordinates are approx equal.
+
+        Their units must be equal, and stated by both or by neither. Labels
+        in converted units are not equal, as nothing is converted here.
+        """
+        if not labels_equal(self, other):
             return False
-        if not set(self.dims) == set(other.dims):
-            return False
-        if self.scalar != other.scalar:
-            return False
-        # Account for private coords (which don't have to be equal).
-        s1 = {x for x in self.coord_map if x in self.dims or not x.startswith("_")}
-        s2 = {x for x in other.coord_map if x in other.dims or not x.startswith("_")}
-        if not s1 == s2:
-            return False
-        cdict_1, cdict_2 = self.coord_map, other.coord_map
-        for name in s1:
-            if not cdict_1[name].approx_equal(cdict_2[name]):
-                return False
-        return True
+        # Private coords don't have to be equal; see `labels_equal`.
+        return all(
+            units_match(coord.units, other.coord_map[name].units)
+            for name, coord in self.coord_map.items()
+            if name in self.dims or not name.startswith("_")
+        )
 
     __eq__ = equals
 

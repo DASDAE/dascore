@@ -394,6 +394,10 @@ def equals(self: PatchType, other: Any, only_required_attrs=True, close=False) -
     """
     Determine if the current patch equals another.
 
+    Patches whose labels have different units are not equal, nor are ones
+    where only one side has units. Nothing is converted: the same places in
+    metres and in feet are not equal either.
+
     Parameters
     ----------
     other

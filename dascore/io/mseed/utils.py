@@ -428,7 +428,6 @@ def _metadata_from_segments(key: str, segments: list[_TraceSummary]) -> dc.Patch
     first = min(segments, key=_row_order)
     attrs = {
         "data_type": "",
-        "sample_rate": first.sample_rate,
         "sample_type": first.sample_type,
         "mseed_publication_version": first.publication_version,
     }
