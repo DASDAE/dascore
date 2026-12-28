@@ -1040,6 +1040,14 @@ class TestEquals:
         patch_2 = random_patch.new(coords=new_coords, dims=new_dims)
         assert not patch_2.equals(random_patch)
 
+    def test_coords_not_equal(self, random_patch):
+        """Ensure if the coords are not equal neither are the arrays."""
+        with suppress_warnings():
+            new_coords = dict(random_patch.coords)
+        new_coords["distance"] = new_coords["distance"].values + 10
+        patch_2 = random_patch.new(coords=new_coords)
+        assert not patch_2.equals(random_patch)
+
     def test_dimensions_in_another_order(self):
         """A patch doesn't equal its transpose, even where the data do."""
         labels = np.arange(3.0)
@@ -1050,14 +1058,6 @@ class TestEquals:
         assert patch.drop_data() != turned.drop_data()
         assert patch == turned.transpose("a", "b")
         assert patch.drop_data() == turned.transpose("a", "b").drop_data()
-
-    def test_coords_not_equal(self, random_patch):
-        """Ensure if the coords are not equal neither are the arrays."""
-        with suppress_warnings():
-            new_coords = dict(random_patch.coords)
-        new_coords["distance"] = new_coords["distance"].values + 10
-        patch_2 = random_patch.new(coords=new_coords)
-        assert not patch_2.equals(random_patch)
 
     def test_attrs_not_equal(self, random_patch):
         """Ensure if the attributes are not equal the arrays are not equal."""
