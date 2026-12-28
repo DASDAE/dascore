@@ -29,6 +29,7 @@ import pandas as pd
 from upath import UPath
 
 import dascore as dc
+from dascore.core.coordmanager import _cell_edge_names
 from dascore.core.coords import (
     _EXACT_GRID_FIELDS,
     _FLOAT_GRID_FIELDS,
@@ -79,6 +80,7 @@ from dascore.utils._chunk_plan import (
     _Windows,
     grid_between,
     grid_fits,
+    only_labels,
     patch_local_adjusted_envelopes,
     stretch_coordinate,
     unknown_riders,
@@ -640,6 +642,20 @@ def _aux_coord_info(
                 "identified": not bare[index],
             }
             out.setdefault(int(output_ids[index]), {})[name] = info
+    # the grid an output's stretch gives it discards the bounds of its cells
+    cells = f"{plan_dim}_start" in coord_dims_map
+    if cells and (spec := f"_{plan_dim}_stretch") in members:
+        specs = members.groupby("output_id", sort=True)[spec].first()
+        outputs = specs.index.to_numpy()
+        for num, (output_id, stretch) in enumerate(zip(outputs, specs, strict=True)):
+            if not isinstance(stretch, tuple):
+                continue
+            # a fill's window of one sample keeps that as it is, if it holds one
+            lone = filled is not None and stretch[6] == 1 < stretch[3]
+            if not (lone and filled[0][num]):
+                info = out.get(int(output_id), {})
+                for name in _cell_edge_names(plan_dim, info):
+                    del info[name]
     return out
 
 
@@ -1691,6 +1707,7 @@ def derived_catalog(
     stamped: tuple[str, ...] | Mapping[str, str] = (),
     lossy: bool = False,
     snapped: Mapping[int, Mapping[str, Any]] | None = None,
+    restated: tuple[str, ...] | None = None,
 ) -> PatchCatalog:
     """
     Materialize a plan into a fresh in-memory catalog.
@@ -1701,6 +1718,8 @@ def derived_catalog(
     file root, nested plans) and the residual selections its view
     carried, which member loading re-applies; ``stamped`` may map to dtypes.
     ``snapped`` maps outputs to the coordinates a snap gives them at load.
+    ``restated`` names the dimensions the rows identify as selections leave
+    them, None where `with_cut_coords` restated all.
     """
     token = secrets.token_hex(8)
     name = plan.dim
@@ -1782,6 +1801,10 @@ def derived_catalog(
             stated = zip(*(stated[x].tolist() for x in columns), strict=True)
             loader.file.hold_decodes(directory_decodes(parent.resolver, stated))
     coord_dims_map = {} if parent is None else parent.backend.coord_dims_map()
+    # sources planned anew hold the bounds of cells their parent's join discarded
+    for edge in (f"{name}_start", f"{name}_stop"):
+        if len(dims := sources.get(f"_{edge}_dims", pd.Series(dtype=object)).dropna()):
+            coord_dims_map.setdefault(edge, dims.iloc[0])
     # a coordinate riding a dimension it is not named for, on any member,
     # is associated; the array path rebuilds dimension coordinates only
     aux_coords = frozenset(
@@ -1807,9 +1830,15 @@ def derived_catalog(
     # coordinates on the trimmed dims would describe the untrimmed values
     trimmed_dims = _trimmed_dims(residuals, coord_dims_map, sources)
     outputs = plan.outputs
-    stale_keys = stale_def_keys(residuals, coord_dims_map, outputs.columns)
-    if stale_keys:
-        outputs = outputs.drop(columns=stale_keys)
+    if stale_keys := stale_def_keys(residuals, coord_dims_map, outputs.columns):
+        cut = {name, *plan.trim_dims}
+        # the ends of labels don't tell them apart, so what does is kept
+        held = {
+            x: outputs[x].where(only_labels(outputs, x[1:-8]) | (restated is not None))
+            for x in stale_keys
+            if x[1:-8] not in cut and (restated is None or x[1:-8] in restated)
+        }
+        outputs = outputs.drop(columns=stale_keys).assign(**held)
     fills = merge_kwargs.get("fill_value") is not None
     aux_info = _aux_coord_info(
         sources,
@@ -1907,7 +1936,9 @@ def _with_parent_runs(
                 if concat and coord.coord_name == name:
                     group = rows.get_group(int(patch.source_patch_key))
                     coord = _segment_runs(coord, group, runs, index_rows, name)
-                if parent is None or planned or several:
+                # without ends a record states no values, whose kind it doesn't know
+                unstated = coord.min_float is None and coord.min_int is None
+                if parent is None or planned or several or unstated:
                     coords.append(coord)
                     continue
                 same = (parent.value_kind, parent.is_relative, parent.units)

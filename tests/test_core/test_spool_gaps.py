@@ -1301,6 +1301,90 @@ class TestSpoolFillGaps:
         assert [x.data.tolist() for x in out] == wanted
 
 
+class TestCellsOfOutputs:
+    """The contents state the bounds of cells where the loaded patch has them."""
+
+    @staticmethod
+    def _cells(*time, dtype=float):
+        """A patch of cells which state where they start and stop."""
+        time = np.array(time, dtype=dtype)
+        coords = {
+            "time": time,
+            "time_start": ("time", time - 0.5),
+            "time_stop": ("time", time + 0.5),
+        }
+        return dc.Patch(time.astype(float), coords, ("time",))
+
+    @staticmethod
+    def _held(spool):
+        """Whether each patch has the bounds, as its contents state."""
+        held = ["time_start" in x.coords.coord_map for x in spool]
+        contents = spool.get_contents()
+        for name in ("time_start_min", "time_stop_min"):
+            stated = contents.get(name, pd.Series(np.nan, contents.index))
+            assert stated.notna().tolist() == held
+        return held
+
+    @pytest.mark.parametrize(
+        ("second", "method"),
+        [
+            ((3, 4, 5), "chunk"),
+            ((3, 4, 5), "fill_gaps"),
+            ((5, 6, 7), "fill_gaps"),
+        ],
+    )
+    def test_joined(self, second, method):
+        """Joining discards the bounds, so a selection by them is refused."""
+        spool = dc.spool([self._cells(0, 1, 2), self._cells(*second)])
+        joined = getattr(spool, method)(time=None)
+        assert self._held(joined) == [False]
+        with pytest.raises(InvalidSpoolQueryError, match="time_start"):
+            joined.select(time_start=(1, 3))
+
+    def test_not_joined(self):
+        """An output of one patch keeps them beside one which was joined."""
+        patches = [self._cells(*np.arange(x, x + 3)) for x in (0, 3, 9)]
+        joined = dc.spool(patches).chunk(time=None)
+        assert self._held(joined) == [False, True]
+        (found,) = joined.select(time_stop=(10, 11))
+        assert found.data.tolist() == [10]
+
+    def test_windows_of_a_fill(self):
+        """Windows of one recorded sample keep them; one of fill has none."""
+        spool = dc.spool([self._cells(0, 1), self._cells(3, 4)]).fill_gaps(time=None)
+        windows = spool.chunk(time=1)
+        assert self._held(windows) == [True, True, False, True, True]
+        assert [x.data.tolist() for x in windows.select(time_start=(0, 3))] == [
+            [1],
+            [3],
+        ]
+
+    def test_irregular(self):
+        """Irregular patches which join without a gap keep their cells."""
+        times = (range(0, 3), range(3, 6), range(7, 10))
+        spool = dc.spool([self._cells(*x, dtype=int) for x in times])
+        windows = spool.chunk(time=6, tolerance=2, keep_partial=True)
+        with suppress_warnings(UserWarning):
+            assert "time_start" in windows[0].coords.coord_map
+            assert windows.select(time_start=(0, 1))[0].data.tolist() == [1]
+
+    def test_nothing_to_fill(self):
+        """Uneven labels stay as they are; a lone sample is put on its grid."""
+        filled = dc.spool(self._cells(0, 1.2, 2.1, 3.4)).fill_gaps(time=None)
+        assert "time_start" in filled[0].coords.coord_map
+        assert "time_start_min" in filled.get_contents()
+        lone = self._cells(0, 1, 2).select(time=(1, 1))
+        assert self._held(dc.spool(lone).fill_gaps(time=None)) == [False]
+
+    def test_planned_anew(self):
+        """A patch cut from a join and planned again has its own."""
+        joined = dc.spool([self._cells(0, 1, 2), self._cells(3, 4, 5)]).chunk(time=None)
+        again = joined.select(time=(0, 2)).chunk(time=None)
+        assert self._held(again) == [True]
+        (found,) = again.select(time_start=(0, 2))
+        assert found.data.tolist() == [1, 2]
+
+
 class TestSelectBesideFilled:
     """A filled spool finds patches by the coordinates beside what it filled."""
 
