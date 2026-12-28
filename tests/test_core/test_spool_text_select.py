@@ -354,9 +354,14 @@ class TestLabelsInTheMiddle:
 
 
 class TestLoadCoords:
-    """Reading labels changes nothing that a view gives (#2004)."""
+    """Reading labels changes nothing that a view gives (#1947, #2004)."""
 
     views = (
+        [dict(station="A")],
+        [dict(station="A"), dict(depth=(0, 1))],
+        [dict(good=(1, 1)), dict(station="A")],
+        [dict(station="A"), dict(good=(1, 1), depth=(0, 1))],
+        [dict(time=(1, 3), samples=True), dict(station="A")],
         [dict(good=(1, 1))],
         [dict(time=(1, 14)), dict(good=(1, 1))],
     )
@@ -377,7 +382,7 @@ class TestLoadCoords:
 
     @pytest.mark.parametrize("view", views)
     def test_plans_and_reports(self, spool, view):
-        """Gaps stay."""
+        """Gaps stay, and the files of one station join."""
         with suppress_warnings(DASCoreWarning):
             for query in view:
                 spool = spool.select(**query)
@@ -401,6 +406,40 @@ class TestLoadCoords:
             known = flagged.load_coords("temp")
             assert len(known.get_gaps()) == len(flagged.get_gaps()) > 0
         assert spool.load_coords() is spool
+
+    def test_selected_beside(self):
+        """What a selection leaves is stated by its labels, not by its bounds."""
+        names = (["A.Z", "B.Z"], ["A.Z", "B.Z", "C.Z"])
+        patches = [
+            _traces(*x, t0=4 * num)
+            .set_dims(x="name")
+            .update_coords(num=("name", [1.0, 5.0, 6.0][: len(x)]))
+            for num, x in enumerate(names)
+        ]
+        known = dc.spool(patches).select(num=(0, 2)).load_coords()
+        assert [x.shape for x in known.chunk(time=None)] == [(1, 8)]
+
+    def test_some_unknown(self):
+        """Patches of one station join where only some have coordinates unknown."""
+        coords = {"x": np.array([0.0, 1.0, 3.0]), "time": np.arange(4.0)}
+        coords["station"] = ("x", ["A", "B", "C"])
+        coords["channel"] = ("x", ["Z", "Z", "Z"])
+        one = dc.Patch(np.ones((3, 4)), coords, ("x", "time"))
+        two = one.update_coords(time=np.arange(4.0, 8)).select(station="B")
+        view = dc.spool([one, two]).select(station="B").chunk(time=2)
+        with suppress_warnings(DASCoreWarning):
+            joined = view.select(channel="Z").chunk(time=None)
+        assert [x.shape for x in joined] == [(1, 8)]
+
+    def test_empty_window(self):
+        """A window past the samples flags leave holds nothing, and raises nothing."""
+        time = np.datetime64("2024-01-01", "ns") + np.arange(8) * 10**9 // 1024
+        coords = {"time": time, "temp": ("time", np.arange(8.0) ** 2)}
+        coords["good"] = ("time", [0, 1, 0, 0, 1, 0, 0, 0])
+        spool = dc.spool([dc.Patch(np.ones(8), coords, ("time",))])
+        known = spool.select(good=(1, 1)).load_coords()
+        known = known.select(time=(2, 3), samples=True).load_coords()
+        assert len(known.chunk(time=None)) == 0
 
     def test_segments(self):
         """The gap of a joined patch stays too."""

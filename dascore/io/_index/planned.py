@@ -1660,7 +1660,7 @@ def derived_catalog(
     stamped: tuple[str, ...] | Mapping[str, str] = (),
     lossy: bool = False,
     snapped: Mapping[int, Mapping[str, Any]] | None = None,
-    restated: bool = True,
+    restated: tuple[str, ...] | None = None,
 ) -> PatchCatalog:
     """
     Materialize a plan into a fresh in-memory catalog.
@@ -1671,8 +1671,8 @@ def derived_catalog(
     file root, nested plans) and the residual selections its view
     carried, which member loading re-applies; ``stamped`` may map to dtypes.
     ``snapped`` maps outputs to the coordinates a snap gives them at load.
-    ``restated`` says the rows identify what the selections leave of labels,
-    as `with_cut_coords` states it.
+    ``restated`` names the dimensions the rows identify as selections leave
+    them, None where `with_cut_coords` restated all.
     """
     token = secrets.token_hex(8)
     name = plan.dim
@@ -1782,9 +1782,9 @@ def derived_catalog(
         cut = {name, *_trimmed_dims(windows, coord_dims_map)}
         # the ends of labels don't tell them apart, so what does is kept
         held = {
-            x: outputs[x].where(only_labels(outputs, x[1:-8]))
+            x: outputs[x].where(only_labels(outputs, x[1:-8]) | (restated is not None))
             for x in stale_keys
-            if restated and x[1:-8] not in cut
+            if x[1:-8] not in cut and (restated is None or x[1:-8] in restated)
         }
         outputs = outputs.drop(columns=stale_keys).assign(**held)
     fills = merge_kwargs.get("fill_value") is not None

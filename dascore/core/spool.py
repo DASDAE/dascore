@@ -912,6 +912,10 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert not spool.unresolved_coords
         >>> assert spool.get_contents()["lat_min"].iloc[0] == lat[10]
         """
+        from dascore.io._index.catalog import (  # noqa: PLC0415
+            _residual_cuts_unmarked_rows,
+        )
+
         if missing := set(names) - self._catalog.coord_names():
             msg = f"Coordinates {sorted(missing)} are not in this spool."
             raise CoordError(msg)
@@ -927,26 +931,38 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         files, read = {}, {}
         lost = [(x, unknown_riders(df, x)) for x in names or self.unresolved_coords]
         residuals = self._catalog.residuals
+        # a dimension labels cut states what it held before
+        cuts = label_cuts(df, residuals)
         # what such a coordinate rides is read too where a selection by a rider
         # may leave gaps in it, or where a plan's row no longer identifies it
         flags = {x for coords, *_ in residuals for x in coords}
-        for name, rows in list(lost):
+        for name, rows in lost:
             for dims in set(df.loc[rows, f"_{name}_dims"]):
                 if (key := f"_{dims}_def_key") in df:
                     told = df[key].notna().to_numpy() & (not flags - {dims})
-                    lost.append((dims, rows & _structural(df, dims) & ~told))
-        # a dimension labels cut states what it held before
-        for dims, rows in label_cuts(df, residuals).items():
+                    if (unsure := rows & _structural(df, dims) & ~told).any():
+                        cuts[dims] = cuts.get(dims, False) | unsure
+        for dims, rows in cuts.items():
+            # and so may one that something else cut, or a plan's of no identity
+            other = df.get("_modified", False) | _residual_cuts_unmarked_rows(residuals)
+            other |= df.get(f"_{dims}_def_key", pd.Series(0, df.index)).isna()
+            rows = rows | (np.asarray(other, dtype=bool) & _structural(df, dims))
             lost += [(x, rows) for x in dims.split(",")]
+            # the ends of what a selection cut beside it may be the selection's
+            beside = [x for x in flags if f"_{x}_dims" in df and x != dims]
+            lost += [(x, rows & (df[f"_{x}_dims"] == dims)) for x in beside]
         for name, rows in lost:
             for index in np.flatnonzero(rows):
                 row = df.iloc[index].to_dict()
                 if (coord := self._read_coord(row, name, None, files)) is not None:
                     read.setdefault(int(index), {})[name] = coord
+                else:
+                    cuts.pop(name, None)
         if not read:
             return self
         _warn_read({x for y in read.values() for x in y}, files)
-        out = self._new_from_catalog(self._materialize_lossy(snapped=read))
+        catalog = self._materialize_lossy(snapped=read, restated=tuple(cuts))
+        out = self._new_from_catalog(catalog)
         kept = [all(map(len, read.get(x, {}).values())) for x in range(len(df))]
         return out if all(kept) else out[np.array(kept)]  # ty: ignore[invalid-return-type]
 
@@ -2793,7 +2809,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         return self.load_coords() if cuts else self
 
     def _materialize_lossy(
-        self, stamp=None, dtypes=None, snapped=None, held=None, **merge
+        self, stamp=None, dtypes=None, snapped=None, held=None, restated=(), **merge
     ):
         """
         Bake residual trims and presentation order into a derived catalog.
@@ -2803,7 +2819,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         with trimmed envelopes as the output envelopes and the trims
         themselves re-applied at load through the plan resolver. `stamp`
         maps attrs to record on every output, `dtypes` their presented dtypes.
-        `held` is the columns members keep beside their rows'.
+        `held` is the columns members keep beside their rows', and `restated`
+        the dimensions of which `snapped` holds each coordinate selections cut.
         """
         from dascore.io._index.planned import derived_catalog  # noqa: PLC0415
 
@@ -2837,7 +2854,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             # a re-plan from the members would load them unsnapped
             lossy=bool(merge),
             snapped=snapped,
-            restated=False,
+            restated=restated,
         )
 
     # --- restructuring (materializing) operations -----------------------
