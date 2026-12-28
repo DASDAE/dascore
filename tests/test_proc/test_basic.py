@@ -1325,6 +1325,13 @@ class TestPadProcessor:
         assert out.data.dtype == dtype
         assert np.array_equal(out.data[0, 0], expected, equal_nan=True)
 
+    def test_dtype_without_a_numpy_name(self, random_patch):
+        """A dtype NumPy cannot name, as torch's bfloat16, isn't checked."""
+        unnamed = object()
+        meta = random_patch.drop_data().new(dtype=unnamed)
+        pipe = dc.Pipeline().pad(time=1, samples=True, constant_values=1)
+        assert pipe(meta).dtype is unnamed
+
     def test_unused_value(self, random_patch):
         """Where no sample is added, the value isn't checked."""
         patch = random_patch.new(data=np.ones(random_patch.shape, dtype="int32"))

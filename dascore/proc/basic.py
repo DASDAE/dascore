@@ -1416,7 +1416,8 @@ class Pad(PatchProcessor):
         )
         # Zero is a value of any dtype, a date's too; another has to fit.
         if coords.size > meta.coords.size and np.any(self.constant_values != 0):
-            _fill_scalar(self.constant_values, _as_numpy_dtype(meta.dtype))
+            with suppress(TypeError):  # a dtype NumPy has no name for is not checked
+                _fill_scalar(self.constant_values, _as_numpy_dtype(meta.dtype))
         return meta.new(coords=coords), {"pad_width": tuple(pad_width)}
 
     def numpy_kernel(self, data, *, pad_width):
