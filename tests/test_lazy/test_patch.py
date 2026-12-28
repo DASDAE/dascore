@@ -310,6 +310,6 @@ class TestUnstack:
         patch = dc.Patch(data=recipe, coords=coords, dims=("distance", "time"))
         line, position = ("distance", [0, 0, 1]), ("distance", [0, 1, 1])
         patch = patch.update_coords(line=line, position=position)
-        with pytest.raises(ParameterError, match="fill_value=0"):
+        with pytest.raises(ParameterError, match="such as 0"):
             patch.unstack(**_TO_CUBE)
         assert patch.unstack(**_TO_CUBE, fill_value=0).dtype == np.int32

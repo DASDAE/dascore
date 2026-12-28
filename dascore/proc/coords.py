@@ -1546,7 +1546,7 @@ def _fill_scalar(value, dtype) -> np.ndarray:
     if not same:
         msg = (
             f"Cannot fill data of dtype {np.dtype(dtype)} with {value!r}. Pass "
-            "a value of that dtype, such as fill_value=0, or cast the data first "
+            "a value of that dtype, such as 0, or cast the data first "
             "(eg to float for NaN)."
         )
         raise ParameterError(msg)
