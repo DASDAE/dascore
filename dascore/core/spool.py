@@ -3067,6 +3067,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         group: str | Sequence[str] | None = None,
         on_missing_dim: Literal["raise", "drop"] = "raise",
         max_shift: float | None = None,
+        samples: bool = False,
         **kwargs,
     ):
         """
@@ -3111,6 +3112,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             conflict=conflict,
             group=group,
             on_missing_dim=on_missing_dim,
+            in_samples=samples,
         )
         return plan
 
@@ -3330,6 +3332,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         group: str | Sequence[str] | None = None,
         on_missing_dim: Literal["raise", "drop"] = "raise",
         max_shift: float | None = None,
+        samples: bool = False,
         **kwargs,
     ) -> Self:
         """
@@ -3381,6 +3384,11 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             this and the precision labels are stored in. A plain number,
             0 <= max_shift < 0.5; None means `dascore.config.max_shift`
             (0.2). It bounds each seam, not how far labels move in total.
+        samples
+            If True, the length and `overlap` are whole numbers of samples,
+            counted on each stretch's grid, so every full window holds the
+            same number of them; by length, counts may differ by one. A
+            stretch which isn't evenly sampled raises.
         kwargs
             kwargs are used to specify the dimension along which to chunk, eg:
             `time=10` chunks along the time axis in 10 second increments.
@@ -3413,6 +3421,8 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> unit_chunked = spool.chunk(time=10 * s)
         >>> # get patches whose data arrays are at most ~1 MB
         >>> size_chunked = spool.chunk(time=1 * megabytes)
+        >>> # get patches of 500 samples, each sharing 100 with the one before
+        >>> samples_chunked = spool.chunk(time=500, overlap=100, samples=True)
         >>> # merge along time axis
         >>> time_merged = spool.chunk(time=...)
         >>> # also join seams up to 1.5 steps wide, as v0.1.24 did by default
@@ -3484,6 +3494,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             conflict=conflict,
             group=group,
             on_missing_dim=on_missing_dim,
+            in_samples=samples,
         )
         return self._chunked(source_rows, plan)
 

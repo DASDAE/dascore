@@ -434,9 +434,11 @@ class TestLoad:
         coords = {"x": np.array(["a", "b", "c"]), "y": np.arange(4.0)}
         grid = dc.Patch(data=np.ones((3, 4)), coords=coords, dims=("x", "y"))
         assert dc.spool(grid).select(y=(1, 2)).load()[0].shape == (3, 2)
-        # A text range counts nothing either: the budget of none lets the load
-        # through to the reader, which is what refuses a text range.
-        selected = dc.spool(patch).select(x=("a", "b"))
+        # A text range, which select takes where some patches hold numbers,
+        # counts nothing either: the budget of none lets the load through to
+        # the reader, which refuses it.
+        numbered = self._line(np.ones(3), np.arange(3.0))
+        selected = dc.spool([patch, numbered]).select(x=("a", "b"))
         assert selected.get_contents()["x_max"].tolist() == ["b"]
         with pytest.raises(CoordError, match="do not support range selection"):
             selected.load()

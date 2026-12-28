@@ -3257,6 +3257,7 @@ def build_chunk_plan(
     group=None,
     on_missing_dim: Literal["raise", "drop"] = "raise",
     fill_value=None,
+    in_samples: bool = False,
     **kwargs,
 ) -> ChunkPlan:
     """
@@ -3266,6 +3267,7 @@ def build_chunk_plan(
     one keyword names the dimension to chunk and its length (`None`/`...`
     merges). Patches join under the seam test (`_cell_seams`) and each
     stretch gets one grid (`_fit_grids`), which windows are cut from;
+    with ``in_samples`` its length and overlap count positions on that grid.
     ``fill_value``, which only `Spool.fill_gaps` passes, instead fills the
     seams `tolerance` joins, keeping each source's labels.
 
@@ -3307,6 +3309,12 @@ def build_chunk_plan(
             "keep_partial and overlap are not supported."
         )
         raise ParameterError(msg)
+    lengths = [x for x in (value, overlap) if x is not None]
+    # numpy counts a timedelta64 among its integers
+    whole = [isinstance(x, int | np.integer) and not is_timedelta64(x) for x in lengths]
+    if in_samples and not all(whole):
+        msg = "When samples==True values must be integers."
+        raise ParameterError(msg)
     if not merge_mode:
         assert value is not None  # pd.isnull(None) is True, so merge_mode covers it
         zero = to_timedelta64(0) if is_timedelta64(value) else 0
@@ -3330,6 +3338,7 @@ def build_chunk_plan(
         fill_value=fill_value,
         conflict=conflict,
         on_missing_dim=on_missing_dim,
+        samples=in_samples,
         group=group_attrs,
         sampling_group_tolerance=dc.get_config().sampling_group_tolerance,
     )
@@ -3356,6 +3365,7 @@ def build_chunk_plan(
                         group=group,
                         on_missing_dim=on_missing_dim,
                         fill_value=fill_value,
+                        in_samples=in_samples,
                         **{name: value},
                     )
                 )
@@ -3369,7 +3379,9 @@ def build_chunk_plan(
     # a fill spreads no labels
     warned = fill_value is None and _warn_tolerance_joins(seams, name, tolerance)
     per_partition = _needs_partition_resolution(value, overlap)
-    if not per_partition:
+    if in_samples:
+        value_c, overlap_c = value, overlap
+    elif not per_partition:
         value_c, overlap_c = _coerce_length_overlap(value, overlap, df[min_name].dtype)
     size_diagnostics: list[dict] = []
     sorted_df, codes, seg_starts, g_starts, g_stops = _partition_frames(
@@ -3517,15 +3529,24 @@ def build_chunk_plan(
                 break
             if diag is not None:
                 size_diagnostics.append({"first_output_id": next_id, **diag})
+        if in_samples and not merge_mode and not gridded[part]:
+            msg = f"{name!r} is not evenly sampled, so chunk can't count its samples. "
+            msg += "Use Spool.snap_coords to put the labels on a grid."
+            deferred = CoordError(msg)
+            break
         if gridded[part]:
             if merge_mode:
                 firsts = np.array([0], dtype=np.int64)
                 lasts = np.array([grids[part].count - 1], dtype=np.int64)
             else:
-                sub_sample[part] = value_c < abs(part_step)
+                grid = grids[part]
+                if in_samples:  # counted along its positions, 0, 1, 2, ...
+                    grid = Grid(0, 1, 1, grid.count)
+                else:
+                    sub_sample[part] = value_c < abs(part_step)
                 try:
                     firsts, lasts = _grid_windows(
-                        grids[part], value_c, overlap_c, keep_partial
+                        grid, value_c, overlap_c, keep_partial
                     )
                 except ChunkError:  # partition too short; skip (D8)
                     continue
@@ -3748,7 +3769,10 @@ def build_chunk_plan(
             spans = (g_stops - g_starts) + np.abs(part_steps)
             best = int(np.argmax(spans))
             longest, requested = spans[best], value
-            if is_timedelta64(longest):
+            if in_samples:
+                longest = f"{max(x.count for x in grids)} samples"
+                requested = f"{value} samples"
+            elif is_timedelta64(longest):
                 # seconds, which is what a time value is given in
                 longest = f"{to_float(longest)} s"
                 requested = f"{to_float(requested)} s"

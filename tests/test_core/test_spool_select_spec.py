@@ -868,21 +868,6 @@ class TestBoundBetweenSamples:
         out = dc.spool(patches).select(time=(1.2, 1.4))
         assert len(out) == len(list(out)) == 0
 
-    def test_text_range_counts_in_sql(self):
-        """
-        Text labels have no lattice to fall between, so a range counts in SQL.
-
-        A performance guard (rule C): how the catalog's backend counts is
-        not public, so its coordinate projection is watched.
-        """
-        coords = {"station": ["a", "b", "c"], "time": np.arange(4.0)}
-        patch = dc.Patch(data=np.zeros((3, 4)), coords=coords, dims=("station", "time"))
-        out = dc.spool([patch]).select(station=("a", "b"))
-        backend = out._catalog.backend
-        with mock.patch.object(backend, "_pivot_coords") as pivot:
-            assert len(out) == 1
-        pivot.assert_not_called()
-
     def test_wide_range_counts_in_sql(self, kind):
         """
         A range a step wide holds a sample, so counting it projects nothing.

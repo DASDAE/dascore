@@ -1499,11 +1499,7 @@ class PatchCatalog:
     # --- selection ------------------------------------------------------
 
     def number_ranges(self, coords: dict) -> dict:
-        """
-        The selectors, validated, which are ranges of anything but text.
-
-        A range of text still filters rows, and loading refuses to cut by it.
-        """
+        """The selectors, validated, which are ranges of anything but text."""
         query = resolve_query(set(), set(coords), self._takes_labels, _coords=coords)
         return {
             k: v
@@ -1591,6 +1587,11 @@ class PatchCatalog:
             _reject_string_coords(
                 self.backend, self.number_ranges(query.coords), "range"
             )
+            for name, value in query.coords.items():
+                if is_range(value) and self.backend.is_text(name):
+                    from dascore.core.coords import get_coord  # noqa: PLC0415
+
+                    get_coord(data=[""]).select(value)  # raises, as on a patch
             si_coords, residual_coords = _canonical_coord_selectors(
                 self.backend, query.coords
             )
@@ -1748,7 +1749,7 @@ class PatchCatalog:
                 "dur" if kind == "time" and relative else kind
                 for kind, relative in zip(meta["value_kind"], meta["is_relative"])
             }
-            if kinds <= {"str"}:  # labels have no lattice
+            if kinds <= {"str"}:  # text has no lattice; files may be gone
                 continue
             if len(kinds) > 1:
                 return True
