@@ -6804,6 +6804,54 @@ class TestTextWidths:
         assert all(x == stations[0] for x in stations)
 
 
+class TestChunkByDuration:
+    """Lengths given as durations (#2074)."""
+
+    numbers = dc.Patch(np.arange(10.0), {"time": np.arange(10.0)}, ("time",))
+    dates = numbers.update_coords(time=dc.to_datetime64(np.arange(10)))
+
+    @pytest.mark.parametrize("length", (np.timedelta64(5, "s"), timedelta(seconds=5)))
+    @pytest.mark.parametrize("mixed", (False, True))
+    def test_refused_along_numbers(self, length, mixed):
+        """The error says what is wrong, also beside patches along dates."""
+        spool = dc.spool([self.dates, self.numbers] if mixed else self.numbers)
+        with pytest.raises(ParameterError, match="labels which are numbers"):
+            spool.chunk(time=length)
+        with pytest.raises(ParameterError, match="labels which are numbers"):
+            spool.chunk(time=5, overlap=-length)
+
+    def test_not_read_as_nanoseconds(self):
+        """Whole numbers beside durations don't take 20 ns for 20 labels."""
+        x = np.array([0, 1, 3, 6])
+        labels = (x, x * np.timedelta64(1, "ns"))
+        spool = dc.spool([dc.Patch(x, {"time": t}, ("time",)) for t in labels])
+        with pytest.raises(ParameterError, match="labels which are numbers"):
+            spool.chunk(time=np.timedelta64(20, "ns"), keep_partial=True)
+
+    @pytest.mark.parametrize(
+        "zero", (np.timedelta64(0, "s"), pd.Timedelta(0), timedelta(0))
+    )
+    def test_no_duration(self, zero):
+        """No overlap is none, and no length merges, in any type."""
+        spool = dc.spool(self.numbers)
+        assert len(spool.chunk(time=5, overlap=zero)) == 2
+        assert len(spool.chunk(time=np.timedelta64("NaT", "ns"))) == 1
+
+    @pytest.mark.parametrize("filled", (False, True))
+    def test_datetime_timedelta(self, filled):
+        """`datetime.timedelta` gives the windows of a NumPy timedelta."""
+        spool = dc.spool(
+            [self.dates.isel(time=slice(0, 4)), self.dates.isel(time=slice(6, None))]
+        )
+        spool = spool.fill_gaps(time=None, fill_value=0) if filled else spool
+        out, expected = (
+            spool.chunk(time=x(4), overlap=x(1), keep_partial=True)
+            for x in (lambda n: timedelta(seconds=n), lambda n: np.timedelta64(n, "s"))
+        )
+        assert len(out) == len(expected) > 1
+        assert all(a.equals(b) for a, b in zip(out, expected))
+
+
 class TestChunkZeroStep:
     """A one-sample coordinate with a zero step keeps the step through a merge."""
 

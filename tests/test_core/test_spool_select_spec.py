@@ -1435,8 +1435,19 @@ class TestDateText:
         """An offset without `relative` raises, also where it reaches no row."""
         dates = np.datetime64("2024-01-01") + np.arange(4)
         spool = self._spool(kind, tmp_path, {"time": dates})
-        with pytest.raises((TypeError, NotImplementedError)):
+        with pytest.raises((ParameterError, NotImplementedError)):
             len(spool.select(time=bounds))
+
+    def test_durations_name_relative(self, kind, tmp_path):
+        """The error of a timedelta says how to select by an offset."""
+        dates = np.datetime64("2024-01-01") + np.arange(4)
+        spool = self._spool(kind, tmp_path, {"time": dates})
+        with pytest.raises(ParameterError, match="relative=True"):
+            spool.select(time=(0 * ONE_SECOND, 2 * ONE_SECOND))
+        (path := tmp_path / "numbers").mkdir()
+        numbers = self._spool(kind, path, {"time": np.arange(4)})
+        with pytest.raises(ParameterError, match="are numbers"):
+            numbers.select(time=(0 * ONE_SECOND, 2 * ONE_SECOND))
 
     def test_no_date_beside_durations_raises(self, kind, tmp_path):
         """Text which is neither raises along time."""
@@ -1716,6 +1727,35 @@ class TestOriginalUnitsPresentation:
         assert len(got) == 1
         direct = patch.select(distance=(-117.0, -116.95))
         assert got[0].get_coord("distance") == direct.get_coord("distance")
+
+
+class TestDurationsBesideOtherLabels:
+    """A range of one kind leaves out patches of the others (#2075)."""
+
+    seconds = np.arange(10) * np.timedelta64(1_000_000_000, "ns")
+    dates = np.datetime64("2024-01-01", "ns") + seconds
+
+    @pytest.fixture(params=(False, True), ids=("sources", "chunked"))
+    def mixed(self, request):
+        """Patches along durations, dates, and numbers."""
+        labels = (self.seconds, self.dates, np.arange(10), np.arange(10.0))
+        spool = dc.spool([dc.Patch(x, {"time": x}, ("time",)) for x in labels])
+        return spool.chunk(time=None) if request.param else spool
+
+    def test_range_in_durations(self, mixed):
+        """Only durations are selected, and none outside the range."""
+        (out,) = mixed.select(time=(self.seconds[2], self.seconds[4]))
+        assert np.array_equal(out.get_array("time"), self.seconds[2:5])
+        for first in (mixed, mixed[1:]):
+            outside = first.select(time=(self.seconds[2] * 10, self.seconds[4] * 10))
+            assert len(outside) == 0 == len(list(outside))
+
+    def test_range_in_dates(self, mixed):
+        """Dates select only dates, also where a range left only durations."""
+        (out,) = mixed.select(time=(self.dates[2], self.dates[4]))
+        assert np.array_equal(out.get_array("time"), self.dates[2:5])
+        durations = mixed.select(time=(self.seconds[2], self.seconds[4]))
+        assert len(durations.select(time=(self.dates[2], self.dates[4]))) == 0
 
 
 class TestUnitCanonicalSelection:

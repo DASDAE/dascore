@@ -23,7 +23,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from fractions import Fraction
 from itertools import pairwise, repeat
 from pathlib import Path
@@ -514,6 +514,10 @@ def _adjust_absolute_envelopes(df, coords):
         missing = np.zeros(len(df), bool) if column is None else column.isna().values
         lacking = df[missing] if missing.any() else None
         held = df if lacking is None else df[~missing]
+        # no rows have no kind that a date or a duration could be converted to
+        times = np.datetime64 | np.timedelta64 | datetime | timedelta
+        if held.empty and is_range(value) and any(isinstance(x, times) for x in value):
+            continue
         if isinstance(value, _CanonicalRange):
             held = _adjust_unit_segments(held, name, value)
         elif is_range(value):
@@ -2352,6 +2356,9 @@ def _coerce_length_overlap(value, overlap, start_dtype):
     if time_like:
         value = to_timedelta64(value) if value is not None else None
         overlap = to_timedelta64(overlap) if overlap is not None else None
+    elif any(is_timedelta64(x) and x and not pd.isnull(x) for x in (value, overlap)):
+        msg = "A duration can't be a length or overlap along labels which are "
+        raise ParameterError(msg + "numbers; give a number.")
     return value, overlap
 
 
@@ -3299,6 +3306,10 @@ def build_chunk_plan(
         tolerance = GapTolerance.from_user(tolerance, name, seam=True)
     max_shift = resolve_max_shift(max_shift)
     value = None if value is Ellipsis else value
+    value, overlap = (
+        to_timedelta64(x) if isinstance(x, timedelta) and not pd.isnull(x) else x
+        for x in (value, overlap)
+    )
     # Police quantities before merge_mode is decided: a NaN magnitude is
     # null, so a nan-valued size would silently merge the whole spool
     # when the user asked for a size *cap*.

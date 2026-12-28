@@ -93,6 +93,7 @@ from dascore.utils.misc import (
     sanitize_range_param,
 )
 from dascore.utils.time import (
+    _refuse_durations,
     dtype_time_like,
     is_datetime64,
     is_timedelta64,
@@ -1188,6 +1189,9 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
             coordinate.
         """
         select_tuple = sanitize_range_param(select)
+        kind = np.dtype(self.dtype).kind
+        if kind != "m" and not (relative or self._partial):
+            _refuse_durations(map(_maybe_unpack, select_tuple), dates=kind == "M")
         p1, p2 = (
             self._get_compatible_value(x, relative=relative) for x in select_tuple
         )

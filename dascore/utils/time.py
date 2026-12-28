@@ -21,7 +21,7 @@ from dascore.constants import (
     ONE_SECOND,
     timeable_types,
 )
-from dascore.exceptions import TimeError, TimeOverflowError, UnitError
+from dascore.exceptions import ParameterError, TimeError, TimeOverflowError, UnitError
 
 _NAT_DATETIME64 = np.datetime64("NaT", "ns")
 _NAT_TIMEDELTA64 = np.timedelta64("NaT", "ns")
@@ -359,6 +359,15 @@ def to_timedelta64(obj: float | np.ndarray | str | timedelta):
         return _NAT_TIMEDELTA64
     msg = f"type {type(obj)} is not supported"
     raise NotImplementedError(msg)
+
+
+def _refuse_durations(bounds, dates: bool) -> None:
+    """Raise if a bound of a range along dates, or else numbers, is a duration."""
+    for bound in bounds:
+        if isinstance(bound, np.timedelta64 | timedelta) and not pd.isnull(bound):
+            msg = f"The range bound {bound!r} is a duration, but the labels are "
+            hint = "dates; use relative=True to count from their minimum or maximum."
+            raise ParameterError(msg + (hint if dates else "numbers."))
 
 
 def numpy_time(value: datetime | date | timedelta) -> np.datetime64 | np.timedelta64:

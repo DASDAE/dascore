@@ -94,7 +94,13 @@ from dascore.utils.pd import (
     requested_selector_names,
     resolve_selector_namespaces,
 )
-from dascore.utils.time import to_datetime64, to_float, to_int, to_timedelta64
+from dascore.utils.time import (
+    _refuse_durations,
+    to_datetime64,
+    to_float,
+    to_int,
+    to_timedelta64,
+)
 
 if TYPE_CHECKING:
     from dascore.core.coords import BaseCoord
@@ -151,13 +157,15 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
     numeric = {x for x in coords if "num" in meta.named(x)["value_kind"]}
     query_coords, residual_coords = {}, {}
     for name, value in coords.items():
-        kinds = zip(*(meta.named(name)[x] for x in ("value_kind", "is_relative")))
+        kinds = [*zip(*(meta.named(name)[x] for x in ("value_kind", "is_relative")))]
         durations = {None if x == "str" else x == "time" and bool(y) for x, y in kinds}
         if is_range(value) and durations == {True}:
             value = _as_durations(value)
         elif is_range(value) and durations == {False}:  # dates or numbers
             for text in (x for x in value if isinstance(x, str)):
                 to_datetime64(text)  # raises where `Patch.select` does
+            if len({x for x, _ in kinds}) == 1:
+                _refuse_durations(value, dates=kinds[0][0] == "time")
         canonical = _canonical_range(value) if name in numeric else None
         query_coords[name] = value
         residual_coords[name] = value if canonical is None else canonical
