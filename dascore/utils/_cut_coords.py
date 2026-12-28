@@ -8,12 +8,13 @@ and a view groups its patches as it would the patches it loads. A coordinate
 comes from its patch in memory, from the index where its identity confirms
 what the index rebuilds, or from labels read already. Files are read only to
 tell apart the samples positions pick from different sources, or a cut of
-sources which state no identity, and the first only where these hold text.
+sources which state no identity, the first only where these hold text, and
+where a plan's labels are cut again.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from itertools import accumulate
 
 import numpy as np
@@ -41,6 +42,7 @@ def with_cut_coords(
     key: str = "_patch_row",
     read: dict | None = None,
     files: dict | None = None,
+    reader: Callable | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Source and planning rows stating the coordinates selections cut as they load.
@@ -67,13 +69,16 @@ def with_cut_coords(
         takes those read here.
     files
         The sources read already, as `file_source_coords` holds them.
+    reader
+        What reads a row's coordinate by name, for a dimension with no step
+        whose cut is not known otherwise. Without it, no file is read.
     """
     if not catalog.residuals or working.empty:
         return base, working
     ids = working[key].to_numpy()
     read = {} if read is None else read  # an empty one takes what is read
     files = {} if files is None else files
-    cuts = _Cuts(working, dim, catalog, ids, read, files)
+    cuts = _Cuts(working, dim, catalog, ids, read, files, reader)
     axes = sorted(cuts.axes() - {dim})
     for axis in axes:
         cuts.restate(axis)
@@ -114,9 +119,9 @@ def cut_source(row, name: str, selected) -> tuple | None:
 class _Cuts:
     """The coordinates a view's selections cut, restated one dimension at a time."""
 
-    def __init__(self, rows, dim, catalog, ids, read, files):
+    def __init__(self, rows, dim, catalog, ids, read, files, reader=None):
         self.rows, self.dim, self.catalog, self.ids = rows, dim, catalog, ids
-        self.read, self.files = read, files
+        self.read, self.files, self.reader = read, files, reader
         self.residuals = catalog.residuals
         # every coordinate the rows identify, and where each row holds it
         self.names = [x for x in _identified_coords(rows) if f"_{x}_dims" in rows]
@@ -236,6 +241,11 @@ class _Cuts:
             out = {}  # out of reach, or a selection loading refuses by name
         read = {x: self.read.get((self.ids[row], x)) for x in names}
         out |= {x: y for x, y in read.items() if y is not None}
+        if self.reader and axis not in out:
+            held = self.rows.iloc[row]
+            if pd.isnull(held.get(f"{axis}_step")):
+                coord = self.reader(held, axis)
+                out |= {} if coord is None else {axis: coord}
         return {x: y for x, y in out.items() if len(y)}
 
     def _source(self, stored: Mapping, row: int, names, needed, scan) -> dict:

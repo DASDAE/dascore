@@ -72,10 +72,17 @@ jobs:
   # Run the full pytest suite inside a Pyodide virtual environment.
   # Tests needing threads, subprocesses, or network are deselected since
   # WebAssembly does not support them; wasm_skip marks slow tests, which the
-  # native jobs run in full.
+  # native jobs run in full. The suite is split because one job met the time
+  # limit on a slow runner; the second half takes whatever the first leaves.
   test_wasm_suite:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - tests/test_core
+          - tests --ignore=tests/test_core
     env:
       # The toolchain that builds the xbuildenv is pinned alongside the runtime
       # so a new pyodide-build release cannot silently change the environment.
@@ -128,6 +135,6 @@ jobs:
 
       - name: Run test suite in WebAssembly
         run: >
-          .venv-pyodide/bin/python -m pytest tests
+          .venv-pyodide/bin/python -m pytest ${{ matrix.tests }}
           -m "not network and not concurrency and not wasm_skip"
           -p no:cacheprovider --tb=short --durations=100

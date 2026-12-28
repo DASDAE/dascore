@@ -914,48 +914,106 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         >>> assert not spool.unresolved_coords
         >>> assert spool.get_contents()["lat_min"].iloc[0] == lat[10]
         """
+        from dascore.io._index.catalog import (  # noqa: PLC0415
+            _residual_cuts_unmarked_rows,
+        )
+
         if missing := set(names) - self._catalog.coord_names():
             msg = f"Coordinates {sorted(missing)} are not in this spool."
             raise CoordError(msg)
+        if held := self._selections_beside(names or self.unresolved_coords):
+            # what they cut can wait until the labels are stated
+            first, later = held
+            out = first.load_coords(*names)._catalog
+            return self._new_from_catalog(out._view(out._queries, later))
         df = self._df.reset_index(drop=True)
         files, read, named = {}, {}, set()
         left = {x: unknown_riders(df, x) for x in self._catalog.coord_names()}
         lost = [(x, left[x]) for x in names or self.unresolved_coords]
+        residuals = self._catalog.residuals
         # one whose samples a flag picked states no step; a range marks its rows
         ranged = df.get("_modified", pd.Series(False, df.index)).fillna(False)
-        cut = {x for coords, *_ in self._catalog.residuals for x in coords}
-        for name in sorted(x for x in cut if f"_{x}_direction" in df and not names):
+        flags = {x for coords, *_ in residuals for x in coords}
+        for name in sorted(x for x in flags if f"_{x}_direction" in df and not names):
             mixed = df[f"_{name}_direction"].eq(0) & ranged.astype(bool)
             for dim in df.loc[mixed, f"_{name}_dims"].dropna().unique():
                 if dim != name and f"{dim}_step" in df:
                     rows = mixed & df[f"_{name}_dims"].eq(dim)
                     lost.append((dim, rows & df[f"{dim}_step"].isna()))
         # a dimension labels cut states what it held before
-        for dims, rows in label_cuts(df, self._catalog.residuals).items():
+        cuts = label_cuts(df, residuals)
+        # what such a coordinate rides is read too where a selection by a rider
+        # may leave gaps in it, or where a plan's row no longer identifies it
+        for name, rows in lost:
+            for dims in set(df.loc[rows, f"_{name}_dims"]) if rows.any() else ():
+                if (key := f"_{dims}_def_key") in df:
+                    told = df[key].notna().to_numpy() & (not flags - {dims})
+                    if (unsure := rows & _structural(df, dims) & ~told).any():
+                        cuts[dims] = cuts.get(dims, False) | unsure
+        for dims, rows in cuts.items():
+            # and so may one that something else cut, or a plan's of no identity
+            other = df.get("_modified", False) | _residual_cuts_unmarked_rows(residuals)
+            other |= df.get(f"_{dims}_def_key", pd.Series(0, df.index)).isna()
+            rows = rows | (np.asarray(other, dtype=bool) & _structural(df, dims))
             lost += [(x, rows) for x in dims.split(",")]
+            # the ends of what a selection cut beside it may be the selection's
+            beside = [x for x in flags if f"_{x}_dims" in df and x != dims]
+            lost += [(x, rows & (df[f"_{x}_dims"] == dims)) for x in beside]
         for name, rows in lost:
             for index in np.flatnonzero(rows):
                 if name in (held := read.setdefault(int(index), {})):
                     continue
                 coords = self._read_coords(df.iloc[index], name, None, files)
                 if coords is None or name not in coords.coord_map:
+                    cuts.pop(name, None)
                     continue
                 named.add(name)
+                held[name] = coords.coord_map[name]
                 on = set(coords.dim_map[name])  # one cut trims all along these
                 for other, dims in coords.dim_map.items():
-                    if on & {*dims} and (other == name or not left[other][index]):
+                    if on & {*dims} and not left[other][index]:
                         held[other] = coords.coord_map[other]
         read = {x: y for x, y in read.items() if y}
         if not read:
             return self
         _warn_read(named, files)
-        out = self._new_from_catalog(self._materialize_lossy(snapped=read))
+        catalog = self._materialize_lossy(snapped=read, restated=tuple(cuts))
+        out = self._new_from_catalog(catalog)
         empty = df.get(_PATCH_LOCAL_EMPTY, pd.Series(False, df.index))
         kept = [
             not x and all(map(len, read.get(num, {}).values()))
             for num, x in enumerate(empty)
         ]
         return out if all(kept) else out[np.array(kept)]  # ty: ignore[invalid-return-type]
+
+    def _selections_beside(self, names) -> tuple[Self, tuple] | None:
+        """
+        The view without its selections beside what `load_coords` reads, and those.
+
+        A derived catalog states only the ends of what a selection keeps, not
+        its gaps, so one on dimensions of which ``names`` read no label is
+        applied to the catalog instead. None if there is no such selection.
+        """
+        from dascore.io._index.planned import _trimmed_dims  # noqa: PLC0415
+
+        catalog, df = self._catalog, self._df
+        dims_map = catalog.backend.coord_dims_map()
+        rows = {x: unknown_riders(df, x) for x in names}
+        cells = [df.loc[y, f"_{x}_dims"] for x, y in rows.items() if y.any()]
+        lost = {z for x in cells for y in x.unique() for z in y.split(",")}
+        lost |= {y for x in label_cuts(df, catalog.residuals) for y in x.split(",")}
+        own, later = [], []
+        for coords, *flags in catalog.residuals if lost else ():
+            for name, value in coords.items():
+                part = ({name: value}, *flags)
+                on = _trimmed_dims([part], dims_map, df)
+                # what is named may lie on no dimension
+                (own if on & lost or name in names else later).append(part)
+        if not later:
+            return None
+        ids = catalog.ordered_rows()
+        first = catalog._view(catalog._queries, tuple(own), ids=ids)
+        return self._new_from_catalog(first), tuple(later)
 
     def get_unread_sources(self) -> list[Path | UPath]:
         """
@@ -2772,7 +2830,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         return self.load_coords() if cuts else self
 
     def _materialize_lossy(
-        self, stamp=None, dtypes=None, snapped=None, held=None, **merge
+        self, stamp=None, dtypes=None, snapped=None, held=None, restated=(), **merge
     ):
         """
         Bake residual trims and presentation order into a derived catalog.
@@ -2782,12 +2840,15 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         with trimmed envelopes as the output envelopes and the trims
         themselves re-applied at load through the plan resolver. `stamp`
         maps attrs to record on every output, `dtypes` their presented dtypes.
-        `held` is the columns members keep beside their rows'.
+        `held` is the columns members keep beside their rows', and `restated`
+        the dimensions of which `snapped` holds each coordinate selections cut.
         """
         from dascore.io._index.planned import derived_catalog  # noqa: PLC0415
 
         rows = self._df.reset_index(drop=True)
         working = rows.reset_index(drop=True)
+        if "_patch_row" in working:  # by which outputs keep their segments
+            working["_index_row"] = working["_patch_row"]
         ids = np.arange(len(working), dtype=np.int64)
         # outputs are not file rows: source bookkeeping stays on the
         # members (where loading needs it), never on the derived rows
@@ -2814,6 +2875,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             # a re-plan from the members would load them unsnapped
             lossy=bool(merge),
             snapped=snapped,
+            restated=restated,
         )
 
     # --- restructuring (materializing) operations -----------------------
@@ -2898,7 +2960,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
             working, selected, lambda row, x: None if x == placed else read(row, x)
         )
         if dim is not None:  # patches group by what they load, not by their sources
-            args = (dim, self._catalog, key, held, files)
+            # the ends of a plan's labels don't tell which of them it still holds
+            plans = getattr(self._catalog.resolver, "plan_entries", dict)()
+            args = (dim, self._catalog, key, held, files, read if plans else None)
             base, working = with_cut_coords(base.loc[working.index], working, *args)
         return base, working, read, held, files
 

@@ -129,6 +129,13 @@ VERBS = {
     "cut": lambda s: s.cut(x=np.array([[2, 9], [8, 16]])),
     "concatenate": lambda s: s.concatenate(x=None),
 }
+# WebAssembly runs three of them under each selection
+VERB_PARAMS = [
+    x
+    if x in ("merge", "windows", "concatenate")
+    else pytest.param(x, marks=pytest.mark.wasm_skip)
+    for x in VERBS
+]
 
 
 class TestIssue:
@@ -154,7 +161,7 @@ class TestIssue:
 class TestUneven:
     """Views of patches whose labels have no step."""
 
-    @pytest.mark.parametrize("verb", VERBS)
+    @pytest.mark.parametrize("verb", VERB_PARAMS)
     @pytest.mark.parametrize("selections", SELECTIONS)
     def test_as_loaded(self, selections, verb):
         """Each way to cut the labels, under each way to join them."""
@@ -278,7 +285,7 @@ class TestSegments:
         second = _segments(np.arange(12.0, 20), np.arange(24.0, 30))
         return dc.spool([first, second])
 
-    @pytest.mark.parametrize("verb", VERBS)
+    @pytest.mark.parametrize("verb", VERB_PARAMS)
     @pytest.mark.parametrize("selections", SELECTIONS)
     def test_as_loaded(self, spool, selections, verb):
         """The holes a selection leaves end a patch, and those it removes don't."""

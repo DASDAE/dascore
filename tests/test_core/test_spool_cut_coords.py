@@ -16,6 +16,7 @@ import pytest
 import dascore as dc
 from dascore.exceptions import CoordMergeError
 from dascore.units import get_quantity
+from dascore.utils._cut_coords import _Cuts
 from dascore.warnings import DASCoreWarning
 
 # planning over uneven labels in files reads them, and says so
@@ -25,6 +26,8 @@ M, FT = get_quantity("m"), get_quantity("ft")
 START = np.datetime64("2024-01-01", "ns")
 MS = np.timedelta64(1, "ms")
 UNEVEN = np.cumsum(np.random.default_rng(0).integers(1, 20, 300))
+# for the tests with the most cases, of which WebAssembly runs one verb
+VERBS = ["chunk", pytest.param("concatenate", marks=pytest.mark.wasm_skip)]
 
 
 def _at(ms):
@@ -83,7 +86,9 @@ def _assert_as_loaded(view, verb, number, **kwargs):
     assert sum(x.data.size for x in out) == sum(x.data.size for x in loaded)
 
 
-@pytest.fixture(params=["memory", "directory", "union"])
+@pytest.fixture(
+    params=["memory", "directory", pytest.param("union", marks=pytest.mark.wasm_skip)]
+)
 def store(request, tmp_path):
     """Serve patches from memory, from a file each, or the first beside files."""
 
@@ -182,7 +187,7 @@ ALONG_DISTANCE = {
 class TestPlansAsLoaded:
     """A view groups its patches as it would group them loaded (#1840)."""
 
-    @pytest.mark.parametrize("verb", ["concatenate", "chunk"])
+    @pytest.mark.parametrize("verb", VERBS)
     @pytest.mark.parametrize("case", ALONG_DISTANCE)
     def test_join_along_distance(self, store, case, verb):
         """Stretches of fiber join where their cut times are equal, and only there."""
@@ -548,7 +553,7 @@ class TestOtherPlans:
 class TestEqualSources:
     """Equal sources cut alike join, wherever each of them is held."""
 
-    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    @pytest.mark.parametrize("verb", VERBS)
     @pytest.mark.parametrize("rider", [[4, 5, 7, 9], [4.0, 5.0, 6.0, 7.0]])
     @pytest.mark.parametrize(
         "selection",
@@ -569,7 +574,7 @@ class TestEqualSources:
         ]
         _assert_as_loaded(store(*patches).select(**selection), verb, 1, time=None)
 
-    @pytest.mark.parametrize("verb", ["chunk", "concatenate"])
+    @pytest.mark.parametrize("verb", VERBS)
     @pytest.mark.parametrize(
         "selection",
         [
@@ -599,6 +604,12 @@ class TestEqualSources:
         view = store(*patches).select(depth=(1, 3), samples=True)
         with pytest.raises(CoordMergeError, match="depth"):
             list(getattr(view, verb)(time=None))
+
+    def test_unknown_sources(self):
+        """Of cuts whose sources state no identity, one unknown leaves all so."""
+        cuts = [{"distance": 1}, {}, {"distance": 2}]
+        _Cuts._share(cuts, [None, None, "cut:a"], "distance")
+        assert cuts == [{}, {}, {"distance": 2}]
 
 
 class TestKindsOfTime:
@@ -771,7 +782,35 @@ class TestPickedSamples:
         view = store(*patches).select(channel="Z").chunk(time=None)
         view = view.select(station=(1, 2), samples=True)
         out = (view.load_coords() if load else view).chunk(time=None)
-        assert [x.get_array("station").tolist() for x in out] == [["BBB"], ["CCC"]]
+        # they start together, so files list them in either order
+        found = sorted(x.get_array("station").tolist() for x in out)
+        assert found == [["BBB"], ["CCC"]]
+
+    def test_range_then_flag_keeps_channels_apart(self, store):
+        """Channels differing in the middle stay apart after both (#2055)."""
+        patches = [
+            dc.Patch(
+                np.zeros((3, 4)),
+                {
+                    "distance": np.array(distance),
+                    "time": np.arange(start, start + 4.0),
+                    "good": ("distance", np.ones(3)),
+                },
+                ("distance", "time"),
+            )
+            for start, distance in ((0, [0, 10, 30]), (4, [0, 20, 30]))
+        ]
+        out = store(*patches).select(distance=(5, 40)).select(good=(1, 1))
+        found = [x.get_array("distance").tolist() for x in out.chunk(time=None)]
+        assert found == [[10, 30], [20, 30]]
+
+    def test_load_coordinate_on_no_dimension(self, store):
+        """A coordinate on no dimension is stated beside another selection."""
+        patch = self._line(6).update_coords(corner=(None, np.array([1.0, 2, 4])))
+        view = store(patch).select(corner=(0, 2), samples=True)
+        view = view.select(time=(1, 3), samples=True).load_coords("corner")
+        assert not view.unresolved_coords
+        assert view.get_contents()["corner_max"].tolist() == [2.0]
 
     def test_same_stations_read_nothing(self, tmp_path):
         """Files of the same stations are cut alike, so none is opened."""
