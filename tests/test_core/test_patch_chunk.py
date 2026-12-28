@@ -6695,16 +6695,20 @@ class TestChunkByDuration:
 
     def test_not_read_as_nanoseconds(self):
         """Whole numbers beside durations don't take 20 ns for 20 labels."""
-        spans = (slice(0, 6), slice(6, 12), slice(0, 12))
-        labels = [np.arange(12)[x] * 5 for x in spans]
-        labels[2] = labels[2] * np.timedelta64(1_000_000_000, "ns")
-        patches = [
-            dc.Patch(x, {"time": x, "good": ("time", np.arange(len(x)) % 2)}, ("time",))
-            for x in labels
-        ]
-        spool = dc.spool(patches).select(good=(0, 0))
+        x = np.array([0, 1, 3, 6])
+        labels = (x, x * np.timedelta64(1, "ns"))
+        spool = dc.spool([dc.Patch(x, {"time": t}, ("time",)) for t in labels])
         with pytest.raises(ParameterError, match="labels which are numbers"):
             spool.chunk(time=np.timedelta64(20, "ns"), keep_partial=True)
+
+    @pytest.mark.parametrize(
+        "zero", (np.timedelta64(0, "s"), pd.Timedelta(0), timedelta(0))
+    )
+    def test_no_duration(self, zero):
+        """No overlap is none, and no length merges, in any type."""
+        spool = dc.spool(self.numbers)
+        assert len(spool.chunk(time=5, overlap=zero)) == 2
+        assert len(spool.chunk(time=np.timedelta64("NaT", "ns"))) == 1
 
     @pytest.mark.parametrize("filled", (False, True))
     def test_datetime_timedelta(self, filled):

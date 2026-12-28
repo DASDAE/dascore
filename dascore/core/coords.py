@@ -1189,8 +1189,9 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
             coordinate.
         """
         select_tuple = sanitize_range_param(select)
-        if not relative and (kind := np.dtype(self.dtype).kind) != "m":
-            _refuse_durations(select_tuple, dates=kind == "M")
+        kind = np.dtype(self.dtype).kind
+        if kind != "m" and not (relative or self._partial):
+            _refuse_durations(map(_maybe_unpack, select_tuple), dates=kind == "M")
         p1, p2 = (
             self._get_compatible_value(x, relative=relative) for x in select_tuple
         )
@@ -3048,7 +3049,7 @@ get_coord(start=0.0, stop=20.0, step=1.0)
         if self._partial and (relative or not samples):
             # unknown labels answer no value query, only one bounding nothing
             if is_array(args) or not all(
-                _is_null(x) for x in sanitize_range_param(args)
+                _is_null(x) for x in self._get_slice_tuple(args)
             ):
                 raise CoordError(_BLANK_QUERY_MSG)
             return self, slice(None)

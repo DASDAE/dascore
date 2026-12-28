@@ -366,7 +366,7 @@ def _refuse_durations(bounds, dates: bool) -> None:
     for bound in bounds:
         if isinstance(bound, np.timedelta64 | timedelta) and not pd.isnull(bound):
             msg = f"The range bound {bound!r} is a duration, but the labels are "
-            hint = "dates; use relative=True to count from their start or end."
+            hint = "dates; use relative=True to count from their minimum or maximum."
             raise ParameterError(msg + (hint if dates else "numbers."))
 
 

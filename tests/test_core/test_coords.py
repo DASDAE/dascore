@@ -916,6 +916,8 @@ class TestSelectByDuration:
         for bounds in ((0 * bound, bound), (bound, None), (None, bound)):
             with pytest.raises(ParameterError, match=match):
                 coord.select(bounds)
+        with pytest.raises(ParameterError, match=match):
+            coord.select((np.array(np.timedelta64(5, "s")), None))
 
     def test_still_selects(self):
         """Offsets, open bounds and durations along durations are no error."""
@@ -932,6 +934,7 @@ class TestSelectByDuration:
         for relative in (False, True):
             with pytest.raises(CoordError, match="without labels"):
                 empty.select(tuple(self.seconds[[0, 5]]), relative=relative)
+        assert empty.select(("NaT", None))[0] == empty
 
 
 class TestSelect:
