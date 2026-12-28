@@ -914,6 +914,18 @@ class TestSegmentsBetweenNanoseconds:
         got = [y for x in chunks for y in x.get_array("time").tolist()]
         assert got == labels.tolist()
 
+    def test_joined_by_a_cut_beside_the_gap(self):
+        """Patches with gaps which such a cut joins keep each label."""
+        time = _numbered_patch(1024, 600).get_coord("time")
+        coords = {"x": [0, 1, 2], "time": time}
+        patch = dc.Patch(np.zeros((3, 600)), coords=coords, dims=("x", "time"))
+        patch = patch.select(time=np.arange(600) // 20 % 10 != 1)
+        parts = [patch.select(time=x, samples=True) for x in ((0, 270), (270, None))]
+        cut = dc.spool(parts).cut(x=[[0, 1]])
+        assert len(cut) == 4
+        labels = [y for x in cut for y in x.get_array("time").tolist()]
+        assert labels == patch.get_array("time").tolist()
+
     def test_files_read(self, tmp_path):
         """Chunk opens a file with gaps once, and cut none its windows don't meet."""
         first = _numbered_patch(1024, 60)

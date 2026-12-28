@@ -3839,7 +3839,9 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         bounds, one holding no samples gives nothing, overlapping windows
         duplicate data, and inside a window an earlier source's samples are
         its own (rule 6). Unlike `chunk`'s windows, no window need be
-        complete. Planning reads coordinates but no data arrays.
+        complete. Planning reads coordinates but no data arrays: those of the
+        dimensions a window bounds, and of times with gaps whose step is no
+        whole number of nanoseconds (as at 1024 Hz), which joining needs.
 
         Each output states, as attrs and `get_contents` columns, its
         `window` (its row) or, cut by annotations, its `feature_id` (blank
