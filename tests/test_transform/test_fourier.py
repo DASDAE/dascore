@@ -1255,6 +1255,14 @@ class TestInverseSTFT:
         spectra = spectra.update_coords(ft_time=labels).set_units(ft_time="kHz")
         assert np.allclose(spectra.istft().data, patch.data, rtol=0, atol=1e-12)
 
+    def test_missing_label(self):
+        """A frequency without a label is refused."""
+        patch = dc.Patch(np.arange(16.0), {"t": np.arange(16)}, ("t",))
+        spectra = patch.stft(t=8, samples=True)
+        spectra = spectra.update_coords(ft_t=np.array([0, 0.125, np.nan, 0.375, 0.5]))
+        with pytest.raises(CoordError, match="lacks some"):
+            spectra.istft()
+
     def test_wrong_unit(self, random_patch):
         """A unit set without converting the labels is refused."""
         spectra = random_patch.stft(time=64, samples=True)

@@ -1074,7 +1074,7 @@ class Istft(PatchProcessor):
                 bins = nft.rfftfreq(nfft)[: len(freqs)]
             # half a bin off is another frequency
             off = np.abs(bins - freqs.values * step) if len(bins) == len(freqs) else 1
-            if np.any(off * nfft >= 0.5):
+            if not np.all(off * nfft < 0.5):  # a NaN fits none
                 msg = (
                     f"istft needs all of stft's frequencies, but ft_{dim} lacks some, "
                     "or states another unit than its labels are in."

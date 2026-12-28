@@ -431,9 +431,7 @@ def equals(self: PatchType, other: Any, only_required_attrs=True, close=False) -
     # so a patch and the metadata describing it cannot answer differently.
     if not self._metadata_equals(other, only_required_attrs):
         return False
-    # Test data equality or proximity.
-    if self.data.shape != other.data.shape:
-        return False
+    # Test data equality or proximity; equal coords have equal shapes.
     if close and not np.allclose(self.data, other.data):
         return False
     if not close and not np.equal(self.data, other.data).all():
