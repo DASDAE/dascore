@@ -32,7 +32,12 @@ from dascore.io._index.ingest import TypedValue, typed_value
 from dascore.io._index.schema import PatchRow, glob_expr, quote
 from dascore.units import convert_units, get_quantity
 from dascore.utils._text_labels import as_labels, label_query
-from dascore.utils.misc import _canonical_range, glob_to_regex, is_range
+from dascore.utils.misc import (
+    _canonical_range,
+    glob_to_regex,
+    is_range,
+    sqlite_glob,
+)
 from dascore.utils.misc import stated_units as _normalize_unit
 from dascore.utils.pd import resolve_selector_namespaces
 from dascore.utils.time import to_timedelta64
@@ -419,7 +424,7 @@ def build_attr_clause(
             if globs:  # one clause, since SQLite bounds how deep an OR may go
                 each = "SELECT 1 FROM json_each(?) g"
                 subclauses.append(f"EXISTS ({each} WHERE {col(kind)} GLOB g.value)")
-                params.append(json.dumps(globs))
+                params.append(json.dumps([sqlite_glob(x) for x in globs]))
         if not subclauses:
             where.add("FALSE")
         else:
@@ -429,7 +434,7 @@ def build_attr_clause(
         if "str" not in kinds:
             where.add("FALSE")
             return None
-        where.add(glob_expr(col("str")), value)
+        where.add(glob_expr(col("str")), sqlite_glob(value))
         return None
     typed = _coerce_scalar(value, kinds)
     kind = typed.kind

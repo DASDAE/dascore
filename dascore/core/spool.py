@@ -1354,7 +1354,7 @@ class Spool(NodeRepr, NamespaceOwner, BaseSpool):
         Sub-select parts of the spool.
 
         Can be used to specify dimension ranges, or glob matches on
-        string attributes, read as SQLite's GLOB reads them. Bare keyword
+        string attributes, where `[!...]` and `[^...]` negate. Bare keyword
         names resolve against attributes first, then coordinates; unknown
         names raise, unless the spool was made without patches; a folder's
         raises still, as it may get some.

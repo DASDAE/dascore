@@ -1555,21 +1555,33 @@ def validate_acquisition_key(value: str) -> str:
     return value
 
 
+def sqlite_glob(pattern: str) -> str:
+    """
+    Spell a glob's `[!...]` as `[^...]`, the negated class SQLite reads.
+
+    `[!]` negates nothing, so it stays the class holding `!`.
+    """
+    # whole classes in turn, since a `[` inside one is a member of it
+    classes = r"(?s)\[(?:!(?=.[^]]*\])|(\^?))(\]?[^]]*\])"
+    negated = lambda x: "^" if x[1] is None else x[1]  # noqa: E731
+    return re.sub(classes, lambda x: f"[{negated(x)}{x[2]}", pattern)
+
+
 @cache
 def glob_to_regex(pattern: str) -> re.Pattern:
     """
-    Translate a glob to the regex which matches what SQLite's GLOB does.
+    Translate a glob to the regex matching what SQLite's GLOB does (`sqlite_glob`).
 
     Every glob DASCore reads -- a spool query, a dataframe filter, a
     string coordinate -- means what SQLite's GLOB means, since the index
     answers some of those queries in SQL and one pattern must not mean two
-    things depending on which side answers it. SQLite is not `fnmatch`: a
-    class is negated with `[^...]`, where fnmatch spells that `[!...]` and
-    reads a leading `!` as a literal. An unterminated class matches
+    things depending on which side answers it. `[^...]` and `[!...]`
+    negate a class. An unterminated class matches
     nothing, as it does in SQLite; a class a regex cannot express at all
     (a reversed range, which SQLite reads leniently) matches nothing here
     rather than being guessed at.
     """
+    pattern = sqlite_glob(pattern)
     out, index, size = [], 0, len(pattern)
     while index < size:
         char = pattern[index]

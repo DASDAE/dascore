@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import pickle
 import re
 import sqlite3
@@ -24,7 +25,7 @@ from dascore.io._index.catalog import (
 from dascore.io._index.query import InvalidSpoolQueryError, glob_to_regex
 from dascore.units import m
 from dascore.utils._chunk_plan import _adjust_unit_segments
-from dascore.utils.misc import _canonical_range, _CanonicalRange
+from dascore.utils.misc import _canonical_range, _CanonicalRange, sqlite_glob
 
 
 @pytest.fixture(scope="class")
@@ -664,8 +665,8 @@ class TestGlobTranslation:
         """
         SQLite decides what a glob means, since it is what answers one.
 
-        Reaching for fnmatch instead made `[!x]` and `[^x]` each select
-        the half of a spool the other did not.
+        It reads each pattern as `sqlite_glob` spells it, as the index's
+        queries do.
 
         The patterns loop inside one test rather than parametrizing it:
         each is a fifth of a millisecond, and the assertion already names
@@ -673,6 +674,7 @@ class TestGlobTranslation:
         """
         patterns = ["a*", "a?c", "*", "?", "v[^x]*", "v[!x]*", "[abc]d", "[]]x"]
         patterns += ["a[b-d]e", "[^]]a", "x\\y*", "no_meta", "a[", "[]", "[z-a]"]
+        patterns += ["[!]a", "[!]]a", "[!^]a", "[!a-c]*", "[a[!]*", "[!a", "[^!]*"]
         patterns += ["[^z-a]", "[]-a]", "[^]-a]", "[]a]"]
         values = ["abc", "a1c", "vax", "vxx", "ad", "]x", "ace", "", "a", "a["]
         values += ["x\\yz", "!a", "^a", "]a", "no_meta", "[]", "-", "]", "_"]
@@ -681,9 +683,22 @@ class TestGlobTranslation:
                 regex = glob_to_regex(pattern)
                 for value in values:
                     expected = connection.execute(
-                        "SELECT ? GLOB ?", (value, pattern)
+                        "SELECT ? GLOB ?", (value, sqlite_glob(pattern))
                     ).fetchone()[0]
                     assert bool(expected) == bool(regex.match(value)), (pattern, value)
+
+    def test_both_negations(self):
+        """`[!...]` and `[^...]` are one class, which fnmatch agrees on."""
+        values = ["AB01", "AB02", "AB0!", "AB0]", "AB0^", "AB0[", "AB0-"]
+        for body in ("1", "]", "]1", "12", "0-1", "^", "1!", "[", "!"):
+            bang, caret = (glob_to_regex(f"AB0[{x}{body}]") for x in "!^")
+            for value in values:
+                expected = fnmatch.fnmatchcase(value, f"AB0[!{body}]")
+                assert bool(bang.match(value)) == expected, (body, value)
+                assert bool(caret.match(value)) == expected, (body, value)
+        # with nothing to negate, or inside a class, it is a member
+        assert glob_to_regex("a[!]").match("a!")
+        assert glob_to_regex("[a[!]b").match("!b")
 
     def test_a_reversed_range_matches_its_low_endpoint(self):
         """

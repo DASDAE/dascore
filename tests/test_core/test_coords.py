@@ -3535,6 +3535,7 @@ class TestStringCoords:
             (["AB*"], ["AB1", "AB2"]),
             (["CD?", "AB2"], ["AB2", "CD1"]),
             (["[x", "Z*"], ["[x"]),
+            (["AB[!1]"], ["AB2"]),
             (["AB", "Z*"], []),
         ):
             assert coord.select(kind(items))[0].values.tolist() == expected
