@@ -97,6 +97,25 @@ class TestTaperBasics:
         assert np.all(data[inds_start] < 0.09)
         assert np.all(data[inds_end] < 0.09)
 
+    @pytest.mark.parametrize("value", [0.2, (0.3, 0.1), (0.3, None), (None, 4 * m)])
+    @pytest.mark.parametrize(
+        "labels", [np.arange(10) * 2.0, np.array([0, 1, 2, 4, 6, 7, 9, 13, 16, 18.0])]
+    )
+    def test_falling_labels(self, labels, value):
+        """Each label is weighted the same whichever way the labels run."""
+        patch = dc.Patch(np.ones(10), {"distance": labels}, ("distance",))
+        patch = patch.set_units(distance="m")
+        falling = patch.sort_coords("distance", reverse=True)
+        out = falling.taper(distance=value)
+        assert np.array_equal(out.data[::-1], patch.taper(distance=value).data)
+
+    @pytest.mark.parametrize("labels", [np.arange(10.0), np.arange(10.0)[::-1]])
+    def test_upper_end_of_no_length(self, labels):
+        """An upper end of no length is refused whichever way the labels run."""
+        patch = dc.Patch(np.ones(10), {"distance": labels}, ("distance",))
+        with pytest.raises(ParameterError, match="exceed total dim length"):
+            patch.taper(distance=(None, 0))
+
     def test_taper_start_only(self, patch_ones):
         """Ensure tapering only start works."""
         patch = patch_ones.taper(time=(0.05, None))
@@ -300,6 +319,25 @@ class TestTaperRange:
         assert np.allclose(out.select(distance=(55, 90)).data, 1)
         assert np.allclose(out.select(distance=(126, 149)).data, 0)
         assert np.allclose(out.select(distance=(225, ...)).data, 0)
+
+    @pytest.mark.parametrize(
+        "labels", [np.arange(10) * 2.0, np.array([0, 1, 2, 4, 6, 7, 9, 13, 16, 18.0])]
+    )
+    def test_falling_labels(self, labels):
+        """A range weights each label the same whichever way the labels run."""
+        patch = dc.Patch(np.ones(10), {"distance": labels}, ("distance",))
+        falling = patch.sort_coords("distance", reverse=True)
+        for kwargs in (
+            {"distance": (2.0, 7.0, 9.0, 16.0)},
+            {"distance": (2.0, -4.0), "relative": True, "invert": True},
+        ):
+            out = falling.taper_range(**kwargs).sort_coords("distance")
+            assert np.allclose(out.data, patch.taper_range(**kwargs).data)
+        # Positions count from the first sample, whatever its label.
+        mirrored = patch.update_coords(distance=-labels)
+        out = mirrored.taper_range(distance=(1, 5, 6, 9), samples=True)
+        expected = patch.taper_range(distance=(1, 5, 6, 9), samples=True)
+        assert np.allclose(out.data, expected.data)
 
     def test_boxcar_window(self, patch_ones):
         """The boxcar window is actually no taper."""

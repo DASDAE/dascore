@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from dascore.io._index.catalog import PatchCatalog
-from dascore.io._index.planned import derived_catalog
+from dascore.io._index.planned import derived_catalog, with_untrimmed_origins
 from dascore.utils._chunk_plan import _ensure_patch_row, window_plan
 from dascore.utils._explicit_ranges import ExplicitRanges
 
@@ -61,6 +61,8 @@ class ExplicitSelectCatalog:
                 return self._cached
             source = _ensure_patch_row(self.parent.to_df().reset_index(drop=True))
             assert source["_patch_row"].is_unique, "catalog rows must be unique"
+            name = next(iter(self.ranges))  # the plan's
+            source = with_untrimmed_origins(source, name, self.parent)
             plan = window_plan(source, self.ranges, self.parent)
             catalog = derived_catalog(
                 source_rows=source,

@@ -55,7 +55,7 @@ class TauP(PatchProcessor):
     >>> _ = taup_patch.viz.waterfall(ax=ax)
     """
 
-    __version__ = "1.2"
+    __version__ = "1.3"
     velocities: Any
 
     required_dims = ("time", "distance")
@@ -109,6 +109,9 @@ class TauP(PatchProcessor):
         if uniform and distance < 0:  # the uniform loops count from the nearest
             data, distance = data[::-1], -distance
         func = _jit_taup_uniform if uniform else _jit_taup_general
+        if falls := dt < 0:  # the loops read time as rising
+            data, dt = data[:, ::-1], -dt
         # Summed in double, as many channels add up.
         out = func(data, distance, dt, p_vals)[1]
+        out = out[:, ::-1] if falls else out
         return out.astype(self.get_dtype(data.dtype), copy=False)

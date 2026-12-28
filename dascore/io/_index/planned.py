@@ -722,6 +722,34 @@ def _with_exact_grids(outputs, members, sources, plan_dim: str):
     return outputs, settled
 
 
+def _with_segment_grids(members: pd.DataFrame, name: str) -> pd.DataFrame:
+    """
+    State the part each member holds of the grid of its segment.
+
+    A source of several segments states no grid, and one whose samples a
+    selection thinned a finer one. A member cut from either says where the
+    segment starts, and on which grid.
+    """
+    stated = members[grid := f"_{name}_grid"]
+    held = members[f"_{name}_source_envelope"]
+    held = [x.get(grid) if isinstance(x, dict) else None for x in held]
+    # any other keeps its source's grid, which counts from the source's start
+    finer = [
+        isinstance(x, tuple) and isinstance(y, tuple) and x[:2] != y[:2]
+        for x, y in zip(held, stated)
+    ]
+    stated = stated.where(~np.array(finer, dtype=bool))
+    if stated.notna().all():
+        return members
+    alone = np.arange(len(members))  # each a source, and the output of it
+    # a stretch relabels the output, not what the member loads
+    rows = members.drop(columns=f"_{name}_stretch", errors="ignore")
+    rows = rows.assign(_patch_row=alone, output_id=alone)
+    rows[grid] = pd.Series(held, index=rows.index, dtype=object)
+    own = _carry_grids(rows, rows, rows, name)[grid]
+    return members.assign(**{grid: stated.where(stated.notna(), own)})
+
+
 def _cell_key(value):
     """A cell as a cache key: a float by its bits, so -0.0 is not 0.0."""
     return value.hex() if isinstance(value, float) else (type(value), value)
@@ -1735,6 +1763,8 @@ def derived_catalog(
         held = member_rows[origin]
         fallback = member_rows["_patch_row"].map(stated)
         member_rows[origin] = held.where(held.notna(), fallback)
+    if origin in trim_cols and f"_{name}_grid" in member_rows:
+        member_rows = _with_segment_grids(member_rows, name)
     # the member's trimmed range replaces the source envelope for loading
     member_rows = member_rows.drop(columns=["_patch_row"])
     loader = CompositeResolver()
@@ -1892,7 +1922,8 @@ def _with_parent_runs(
 def _segment_runs(coord, members, runs, index_rows, name: str):
     """A concatenated coordinate's runs: each member's, or the member as one."""
     kind, absolute = coord.value_kind, not coord.is_relative
-    if f"{name}_step" not in members:  # a dimension the concatenation made
+    # a dimension the concatenation made, or one segment on whole ticks
+    if f"{name}_step" not in members or coord.step_int:
         return coord
     records = []
     for row in members.to_dict("records"):

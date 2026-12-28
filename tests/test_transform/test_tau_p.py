@@ -223,6 +223,19 @@ class TestTauP:
         out = patch.isel(distance=[3, 2, 1, 0]).tau_p(np.array([1.0, 2.0])).data
         assert np.array_equal(out, expected)
 
+    @pytest.mark.parametrize("distance", ([0.0, 10, 20, 30], [0.0, 7, 20, 31]))
+    def test_falling_times(self, distance):
+        """Falling times give the rising result, turned round."""
+        pytest.importorskip("numba")
+        data = np.random.default_rng(0).normal(size=(4, 64))
+        coords = {"distance": np.array(distance), "time": np.arange(64) * 0.01}
+        patch = dc.Patch(data=data, coords=coords, dims=tuple(coords))
+        falling = patch.sort_coords("time", reverse=True)
+        velocities = np.array([100.0, 200.0])
+        out = falling.tau_p(velocities)
+        assert np.array_equal(out.get_array("time"), falling.get_array("time"))
+        assert np.array_equal(out.data[:, ::-1], patch.tau_p(velocities).data)
+
     def test_increasing_offsets_unchanged(self):
         """Uneven increasing distances round as before, at the last sample too."""
         pytest.importorskip("numba")
