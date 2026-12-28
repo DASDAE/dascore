@@ -1279,6 +1279,28 @@ class TestSpoolFillGaps:
         again = windows.chunk(time=3 / rate, keep_partial=True)
         assert np.concatenate([x.data for x in again]).tolist() == numbers.tolist()
 
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_windows_of_whole_numbers(self, reverse):
+        """Whole numbers rounded from a fractional step keep theirs (#2045)."""
+        numbers = np.arange(9)[:: -1 if reverse else 1]
+        labels = np.round(numbers * 1e9 / 1024).astype(np.int64)
+        spool = dc.spool(dc.Patch(numbers * 1.0, {"x": labels}, ("x",)))
+        windows = spool.chunk(x=3_906_250, keep_partial=True)
+        (filled,) = windows.fill_gaps(x=None)
+        assert filled.data.tolist() == numbers.tolist()
+
+    @pytest.mark.parametrize("window", [(3, 3), (1, 4), (2, None)])
+    def test_range_of_a_fill_with_no_step(self, window):
+        """Labels no exact step fits are selected from a fill as without one (#2047)."""
+        time = T0 + np.round(np.arange(6) * 1e9 / 1024).astype("m8[ns]")
+        spool = dc.spool(dc.Patch(np.arange(6), {"time": time}, ("time",)))
+        window = tuple(None if x is None else time[x] for x in window)
+        (wanted,), (out,) = (
+            x.select(time=window) for x in (spool, spool.fill_gaps(time=None))
+        )
+        assert out.data.tolist() == wanted.data.tolist()
+        assert out.get_coord("time") == wanted.get_coord("time")
+
     @pytest.mark.parametrize("rate", [100, 300, 44_100])
     @pytest.mark.parametrize("reverse", [False, True])
     def test_one_sample_of_a_fill(self, reverse, rate):

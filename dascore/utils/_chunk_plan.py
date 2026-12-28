@@ -4620,6 +4620,8 @@ def grid_fits(grid, low, high, dtype=None) -> bool:
     if isinstance(grid, Grid):
         return sorted(grid.labels([0, grid.count - 1], dtype)) == [low, high]
     whole = isinstance(low, int) or _value_family(low) not in ("number", "text")
+    # a frame may hold integer labels as floats
+    whole |= dtype is not None and np.dtype(dtype).kind in "iu"
     if not isinstance(grid, tuple) or not whole or pd.isnull(low):
         return False
     num, den, phase, count = grid
