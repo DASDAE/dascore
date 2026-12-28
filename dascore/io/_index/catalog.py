@@ -940,6 +940,11 @@ class PatchCatalog:
     (`add`, `update`, `remove`) is only allowed on the root view.
     """
 
+    # class defaults, as older pickles lack them: what `__getstate__` sends of
+    # the index, and the revision at which rows of `_ids` were held
+    _names: tuple = ()
+    _held_rows: tuple = (-1, ())
+
     def __init__(
         self,
         *,
@@ -986,7 +991,6 @@ class PatchCatalog:
         # Source records for rebuilding an in-memory backend (set by
         # __getstate__ so pickled catalogs survive losing the connection).
         self._rebuild_records: tuple = ()
-        self._names: tuple = ()
 
     # --- construction -------------------------------------------------
 
@@ -1374,11 +1378,16 @@ class PatchCatalog:
         if self._drops_sql_rows():
             return tuple(self._load_df()["_patch_row"])
         if self._ids is not None and self._order is None:
-            # a folder may have lost some
-            matched = set(
-                self.backend.query_rows(list(self._queries), patch_rows=self._ids)
-            )
-            return tuple(x for x in self._ids if x in matched)
+            if not self._queries and self._syncer is None:
+                return self._ids
+            # an update of a folder may have removed some
+            with self._revision.lock:
+                backend, revision = self.backend, self._revision.value
+                if self._held_rows[0] != revision:
+                    held = set(backend.query_rows(self._queries, patch_rows=self._ids))
+                    rows = tuple(x for x in self._ids if x in held)
+                    self._held_rows = (revision, rows)
+                return self._held_rows[1]
         return tuple(
             self.backend.query_rows(
                 list(self._queries) or None,
