@@ -1510,6 +1510,16 @@ class TestDurationBounds:
         (out,) = dc.spool([patch, late]).select(time=("21 seconds", None))
         assert out.equals(late.select(time=("21 seconds", None)))
 
+    @pytest.mark.parametrize(
+        "bounds",
+        [("20 seconds", "30 seconds"), (20 * s, None), (20 * ONE_SECOND, None)],
+    )
+    def test_outside_all(self, durations, bounds):
+        """A range past every patch leaves an empty spool (#1951)."""
+        out = durations.select(time=bounds)
+        assert len(out) == len(out.get_contents()) == len(list(out)) == 0
+        assert len(out.select(time=(0, 2), samples=True).chunk(time=None)) == 0
+
     def test_between_samples(self, durations):
         """Seconds between two samples hold none, so leave the patch out."""
         out = durations.select(time=(1.2, 1.4))
