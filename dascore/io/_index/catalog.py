@@ -1749,7 +1749,7 @@ class PatchCatalog:
                 "dur" if kind == "time" and relative else kind
                 for kind, relative in zip(meta["value_kind"], meta["is_relative"])
             }
-            if kinds <= {"str"}:  # labels have no lattice
+            if kinds <= {"str"}:  # text has no lattice; files may be gone
                 continue
             if len(kinds) > 1:
                 return True

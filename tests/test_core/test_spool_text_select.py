@@ -462,3 +462,17 @@ class TestRangeOfText:
         with pytest.raises(CoordError, match="range selection"):
             view[0]
         assert len(dc.spool(patches).select(x=(1, 2))[0].data) == 2
+
+    @pytest.mark.parametrize("labels", [None, ["a", "b"]])
+    def test_files_change(self, tmp_path, labels):
+        """A range chosen of numbers stays empty once the files hold none."""
+        spool = _write([dc.Patch(np.zeros(2), {"x": [1, 2]}, ("x",))], tmp_path / "a")
+        view = spool.select(x=(1, 2))
+        for path in (tmp_path / "a").glob("*.h5"):
+            path.unlink()
+        if labels is not None:
+            patch = dc.Patch(np.zeros(2), {"x": labels}, ("x",))
+            patch.io.write(tmp_path / "a" / "text.h5", "dasdae")
+        spool.update()
+        assert len(view) == 0
+        assert view.get_contents().empty
