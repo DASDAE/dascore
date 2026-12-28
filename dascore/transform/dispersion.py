@@ -181,6 +181,9 @@ class DispersionPhaseShift(PatchProcessor):
         if nlivef < 1:
             msg = "Combination of frequency resolution and range is not an array"
             raise ParameterError(msg)
+        live = slice(int(first_live_f), int(last_live_f))
+        if time.reverse_sorted:  # turned round, a frequency lies at its negative
+            live = -np.arange(first_live_f, last_live_f)
         attrs = meta.attrs.update(category="dispersion")
         # Neither dimension survives, so nothing riding them can.
         for dim in (time_dim, dist_dim):
@@ -204,18 +207,16 @@ class DispersionPhaseShift(PatchProcessor):
             "nf": nf,
             # Pad to a multiple of nf and decimate the bins so no sample is dropped.
             "step": -(-nt // nf),
-            "live": slice(int(first_live_f), int(last_live_f)),
+            "live": live,
             "dist": dist,
             "w": w,
-            "falls": time.reverse_sorted,
         }
 
     get_dtype = _makes_real_floats
 
-    def numpy_kernel(self, data, *, axes, nf, step, live, dist, w, falls):
+    def numpy_kernel(self, data, *, axes, nf, step, live, dist, w):
         """Return the normalized phase-shift stack of each velocity and frequency."""
         data = data if axes is None else np.permute_dims(data, axes)
-        data = data[..., ::-1] if falls else data
         nchan = dist.size
         # Each channel's kept bins, channels first: (channel, *extras, frequency).
         # astype copies, so no channel's full spectrum outlives its turn.

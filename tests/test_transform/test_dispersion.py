@@ -181,7 +181,8 @@ class TestDispersion:
             falling = patch.sort_coords("time", reverse=True)
             for kwargs in ({}, {"approx_resolution": 5.0, "approx_freq": (20, 80)}):
                 out = falling.dispersion_phase_shift(vels, **kwargs)
-                assert out.equals(patch.dispersion_phase_shift(vels, **kwargs))
+                expected = patch.dispersion_phase_shift(vels, **kwargs)
+                assert out.equals(expected, close=True)
 
     def test_left_going_wave(self):
         """The far end as source images a wave travelling toward lower distance."""
