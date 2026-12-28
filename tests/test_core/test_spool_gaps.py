@@ -847,6 +847,16 @@ class TestSegmentsBetweenNanoseconds:
                 assert np.array_equal(part.get_array("time"), labels[part.data])
 
     @pytest.mark.parametrize("rate", [300, 44_100, 48_000])
+    def test_fill_of_merged_samples(self, rate):
+        """A fill keeps every sample a flag kept, where none is missing."""
+        patch = _numbered_patch(rate, 13, half=np.arange(13) % 2)
+        patch = patch.select(time=(1, 13), samples=True)
+        merged = dc.spool(patch).select(half=(0, 0)).chunk(time=None)
+        (out,) = merged.fill_gaps(time=None, fill_value=-1)
+        assert out.data.tolist() == [*range(2, 13, 2)]
+        assert np.array_equal(out.get_array("time"), patch.get_array("time")[1::2])
+
+    @pytest.mark.parametrize("rate", [300, 44_100, 48_000])
     def test_windows_of_windows(self, rate):
         """Windows of windows keep every sample of a range over two patches."""
         patch = _numbered_patch(rate, 24)
