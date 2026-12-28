@@ -66,6 +66,11 @@ def spool(request, tmp_path_factory):
     return out
 
 
+def _slow(value):
+    """A parameter whose tests the WebAssembly suite leaves out."""
+    return pytest.param(value, marks=pytest.mark.wasm_skip)
+
+
 def _assert_as_loaded(selected, method, kwargs):
     """The plan's outputs are those of the same plan over the loaded patches."""
     got = list(getattr(selected, method)(**kwargs))
@@ -1016,9 +1021,10 @@ class TestRangeOnRider:
         out = view.chunk(time=2 / 1024, keep_partial=True)
         assert [x.data.tolist() for x in out] == [[1, 2], [3, 4], [5, 6], [7, 8], [9]]
 
-    @pytest.mark.parametrize("on_disk", [False, True])
-    @pytest.mark.parametrize("sign", [1, -1])
-    @pytest.mark.parametrize("step", [(1, 1024), (1, 3), 0.1, 2])
+    # slow, so WebAssembly runs two of the cases
+    @pytest.mark.parametrize("on_disk", [False, _slow(True)])
+    @pytest.mark.parametrize("sign", [1, _slow(-1)])
+    @pytest.mark.parametrize("step", [(1, 1024), _slow((1, 3)), _slow(0.1), 2])
     def test_random_chains(self, step, sign, on_disk, tmp_path):
         """Ranges and chunks do to a view what they do to its loaded patches."""
         rng, data = np.random.default_rng(0), np.arange(24.0)
@@ -1191,6 +1197,7 @@ class TestContentsStateWhatLoads:
         names = self.NAMES[:4]
         self._assert_states(view, self._loaded(patches, selections), names)
 
+    @pytest.mark.parametrize("spool", ["memory", _slow("files")], indirect=True)
     def test_random_selections(self, spool, patches):
         """Contents, patches and chunks are those of the patches selected alone."""
         rng = np.random.default_rng(3)
