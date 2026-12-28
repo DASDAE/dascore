@@ -34,6 +34,7 @@ from dascore.core.coords import concat_coords, get_coord
 from dascore.core.source import ArraySource
 from dascore.exceptions import (
     ChunkError,
+    CoordError,
     CoordMergeError,
     InvalidFiberIOError,
     LazyOperationError,
@@ -6496,6 +6497,117 @@ class TestChunkMergeRegressions:
         np.testing.assert_array_equal(np.concatenate(seconds), expected)
         data = np.concatenate([x.data for x in chunked])
         np.testing.assert_array_equal(data, expected)
+
+
+class TestChunkSamples:
+    """The length and overlap of a chunk counted in samples."""
+
+    @staticmethod
+    def _spool(rate, *sizes, folder=None, fall=False):
+        """Consecutive patches of the given sizes whose data number the samples."""
+        edges, patches = np.cumsum([0, *sizes]), []
+        for low, high in pairwise(edges):
+            ids = np.arange(low, high)[:: -1 if fall else 1]
+            time = np.datetime64("2024-01-01") + (ids * 10**9 // rate).astype("m8[ns]")
+            coords = {"distance": [0.0], "time": time}
+            patches.append(dc.Patch(ids[None], coords, ("distance", "time")))
+        if folder is None:
+            return dc.spool(patches)
+        for num, patch in enumerate(patches):
+            patch.io.write(folder / f"{num}.h5", "dasdae")
+        return dc.spool(folder).update()
+
+    @staticmethod
+    def _assert_windows(spool, total, length, overlap, fall=False, partial=False):
+        """Each window holds the samples counted from the stretch's first."""
+        kwargs = dict(overlap=overlap, keep_partial=partial, samples=True)
+        out = [x.data[0] for x in spool.chunk(time=length, **kwargs)]
+        ids = np.arange(total)[:: -1 if fall else 1]
+        firsts = range(0, total, length - (overlap or 0))
+        windows = [ids[x : x + length] for x in firsts]
+        if partial:  # none begins past the one which holds the last sample
+            last = next(x for x, y in enumerate(windows) if ids[-1] in y)
+            expected = windows[: last + 1]
+        else:
+            expected = [x for x in windows if len(x) == length]
+        assert len(out) == len(expected)
+        assert all(map(np.array_equal, out, expected))
+
+    @pytest.mark.parametrize("overlap", [None, 50])
+    def test_long_stretch(self, overlap):
+        """A step of no whole nanoseconds does not add up over many windows."""
+        total = 44_100 * 125
+        time = get_coord(
+            start=np.datetime64("2024-01-01", "ns"),
+            step=Fraction(1, 44_100),
+            shape=(total,),
+        )
+        patch = dc.Patch(np.zeros(total, "i1"), {"time": time}, ("time",))
+        length, hop = 100, 100 - (overlap or 0)
+        plan = dc.spool(patch).chunk_plan(time=length, overlap=overlap, samples=True)
+        firsts = np.arange(0, total - length + 1, hop)
+        assert np.array_equal(plan.outputs["time_min"], time.values[firsts])
+        lasts = firsts + length - 1
+        assert np.array_equal(plan.outputs["time_max"], time.values[lasts])
+
+    @pytest.mark.parametrize("fall", [False, True])
+    @pytest.mark.parametrize("files", [False, True])
+    @pytest.mark.parametrize("overlap", [None, 30, -7])
+    @pytest.mark.parametrize("partial", [False, True])
+    def test_windows(self, tmp_path, fall, files, overlap, partial):
+        """Windows are counted across patches, either way, from files too."""
+        folder = tmp_path if files else None
+        spool = self._spool(1024, 250, 1, 333, folder=folder, fall=fall)
+        self._assert_windows(spool, 584, 101, overlap, fall, partial)
+
+    def test_each_stretch(self):
+        """Each stretch counts from its first sample; one too short gives none."""
+        spool = self._spool(300, 100, 10, 45)
+        spool = dc.spool([spool[0], spool[2]])
+        out = [x.data[0] for x in spool.chunk(time=40, samples=True)]
+        assert [(x[0], x[-1]) for x in out] == [(0, 39), (40, 79), (110, 149)]
+        out = spool.chunk(time=60, samples=True)
+        assert [x.shape for x in out] == [(1, 60)]
+
+    def test_one_sample(self):
+        """A stretch of one sample is a window of one."""
+        spool = self._spool(100, 5, 3, 1)
+        spool = dc.spool([spool[0], spool[2]])
+        out = spool.chunk(time=1, samples=True)
+        assert [x.data.item() for x in out] == [0, 1, 2, 3, 4, 8]
+
+    def test_filled(self):
+        """The samples of a filled gap are counted."""
+        spool = self._spool(100, 20, 5, 20)
+        spool = dc.spool([spool[0], spool[2]]).fill_gaps(time=None, fill_value=-1)
+        out = spool.chunk(time=15, samples=True)
+        filled = np.r_[np.arange(20), [-1] * 5, np.arange(25, 45)]
+        assert np.array_equal(np.concatenate([x.data[0] for x in out]), filled)
+
+    def test_merge(self):
+        """Without a length nothing is counted."""
+        spool = self._spool(100, 5, 5)
+        out, expected = spool.chunk(time=None, samples=True), spool.chunk(time=None)
+        assert list(out) == list(expected)
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"time": 5.0}, {"time": "5"}, {"time": 5, "overlap": 0.5}]
+    )
+    def test_no_whole_number(self, kwargs):
+        """A length or overlap which isn't a whole number raises."""
+        with pytest.raises(ParameterError, match="must be integers"):
+            self._spool(100, 20).chunk(samples=True, **kwargs)
+
+    def test_uneven(self):
+        """Labels on no grid can't be counted along."""
+        patch = dc.Patch(np.arange(4), {"x": [0.0, 1.0, 3.0, 7.0]}, ("x",))
+        with pytest.raises(CoordError, match="not evenly sampled"):
+            dc.spool(patch).chunk(x=2, samples=True)
+
+    def test_too_long(self):
+        """The error for a length no stretch holds counts in samples."""
+        with pytest.raises(ChunkError, match=r"is 20 samples, .* of 21 samples\."):
+            self._spool(100, 20).chunk(time=21, samples=True)
 
 
 class TestChunkTextDistance:
