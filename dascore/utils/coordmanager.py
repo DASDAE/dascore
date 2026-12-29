@@ -36,6 +36,20 @@ def labels_equal(cm1, cm2) -> bool:
     return all(cm1.coord_map[x].approx_equal(cm2.coord_map[x]) for x in names1)
 
 
+def merge_order(coords: Sequence) -> list[int]:
+    """
+    The order in which members go along the dimension these coordinates label.
+
+    Data, labels, and the coordinates riding them all follow it, so each sample
+    keeps its label. It is not always the order of a plan: a file may hold
+    other labels than it did when it was indexed.
+    """
+    down = any(x.reverse_sorted for x in coords)
+    if all(len(x) == 1 for x in coords):  # these run as they are given
+        down = coords[0].min() > coords[-1].min()
+    return sorted(range(len(coords)), key=lambda x: coords[x].min(), reverse=down)
+
+
 def merge_coord_managers(
     coord_managers: Sequence[dc.CoordManager],
     dim: str,
@@ -237,13 +251,8 @@ def merge_coord_managers(
 
     dims = _get_dims(coord_managers)
     coord_managers, kept_unshared = _drop_unshared_coordinates(coord_managers)
-    merging = [x.coord_map[dim] for x in coord_managers]
-    down = any(x.reverse_sorted for x in merging)
-    if all(len(x) == 1 for x in merging):  # these run as they are given
-        down = merging[0].min() > merging[-1].min()
-    sort_managers = sorted(
-        coord_managers, key=lambda x: x.coord_map[dim].min(), reverse=down
-    )
+    order = merge_order([x.coord_map[dim] for x in coord_managers])
+    sort_managers = [coord_managers[x] for x in order]
     to_merge = coord_managers[0].dim_to_coord_map[dim]
     others = set(coord_managers[0].coord_map) - set(to_merge)
     # non-merge coords resolve in input order; merged ones in `dim` order

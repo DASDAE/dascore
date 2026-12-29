@@ -10,7 +10,7 @@ import warnings
 from collections import namedtuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from pathlib import PurePath
 from typing import Any, Literal, Protocol, cast, overload
 from urllib.parse import quote
@@ -60,7 +60,11 @@ from dascore.utils.attrs import (
     combine_patch_attrs,
     warn_if_histories_differ,
 )
-from dascore.utils.coordmanager import labels_equal, merge_coord_managers
+from dascore.utils.coordmanager import (
+    labels_equal,
+    merge_coord_managers,
+    merge_order,
+)
 from dascore.utils.identity import (
     _ID_FIELDS,
     ids_enabled,
@@ -660,24 +664,32 @@ def _get_merged_coord(merge_dim, coords, **kwargs):
     """
     from dascore.core.coords import concat_coords  # noqa: PLC0415
 
+    dim_coords = [cm.coord_map[merge_dim] for cm in coords]
+    ordered = [dim_coords[x] for x in merge_order(dim_coords)]
+    pairs = list(pairwise(ordered))
     try:
-        merged = concat_coords(*[cm.coord_map[merge_dim] for cm in coords])
+        merged = concat_coords(*dim_coords)
+        whole = all(x.max() < y.min() for x, y in pairs) or all(
+            x.min() > y.max() for x, y in pairs
+        )
     except CoordError:
-        # Non-monotonic (or otherwise unsegmentable) member coordinates:
-        # fall back to raw value concatenation of the dim coord.
+        whole = False
+    if not whole:
+        # Non-monotonic (or otherwise unsegmentable) member coordinates, or
+        # labels inside another member's gap, where its data don't go: fall
+        # back to raw value concatenation of the dim coord.
         return merge_coord_managers(coords, dim=merge_dim, **kwargs)
     # Passing the pre-built dim coord avoids materializing the members'
     # concatenated values only to discard them.
     return merge_coord_managers(coords, dim=merge_dim, dim_coord=merged, **kwargs)
 
 
-def _force_patch_merge(patch_dict_list, merge_kwargs, reverse=False):
+def _force_patch_merge(patch_dict_list, merge_kwargs):
     """
     Force a merge of the patches along a dimension.
 
     This function is used in conjunction with `spool.chunk`, which
-    does all the compatibility checks beforehand. ``reverse`` says that
-    patches of one sample go from the greatest label down.
+    does all the compatibility checks beforehand.
     """
     df = pd.DataFrame(patch_dict_list)
     merge_dim = _get_merge_dim(df)
@@ -690,10 +702,8 @@ def _force_patch_merge(patch_dict_list, merge_kwargs, reverse=False):
     patches = [x if x.dims == dims_tuple else x.transpose(*dims) for x in df["patch"]]
     axis = patches[0].get_axis(merge_dim)
     # data follow the merged coordinate's order; attrs keep plan order
-    reverse |= any(x.get_coord(merge_dim).reverse_sorted for x in patches)
-    ordered = sorted(
-        patches, key=lambda x: x.get_coord(merge_dim).min(), reverse=reverse
-    )
+    order = merge_order([x.get_coord(merge_dim) for x in patches])
+    ordered = [patches[x] for x in order]
     # get data, coords, attrs for merging patch together.
     data = [x.data for x in ordered]
     coords = [x.coords for x in patches]

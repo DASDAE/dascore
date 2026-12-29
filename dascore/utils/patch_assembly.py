@@ -56,7 +56,7 @@ from dascore.utils.attrs import (
     warn_if_histories_differ,
 )
 from dascore.utils.chunk import _READ_PAD
-from dascore.utils.coordmanager import merge_coord_managers
+from dascore.utils.coordmanager import merge_coord_managers, merge_order
 from dascore.utils.identity import (
     derive,
     encode,
@@ -936,7 +936,7 @@ class PatchAssembler:
             # Members whose merged size the rows do not state are merged as
             # patches; joining lazy ones keeps them lazy where it can.
             out = self._loaded_members(joined, df_dict_list, merge_dim, units)
-            out = _force_patch_merge(out, self.merge_kwargs, reverse=descending)
+            out = _force_patch_merge(out, self.merge_kwargs)
         else:
             out = self._loaded_members(joined, df_dict_list, merge_dim, units)
         patches = [x["patch"] for x in out]
@@ -1423,7 +1423,18 @@ class PatchAssembler:
     def _assemble(
         self, data, dims, merge_dim, coords, attrs, rows, defaults=None, grid=None
     ):
-        """Build the merged patch from the members' data, coords and attrs."""
+        """
+        Build the merged patch from the members' data, coords and attrs.
+
+        The data hold the members as they are given, each whole; they go in the
+        order of their labels, which a file changed since planning may alter.
+        """
+        members = [x.coord_map[merge_dim] for x in coords]
+        if (order := merge_order(members)) != list(range(len(members))):
+            ends, axis = [0, *accumulate(map(len, members))], dims.index(merge_dim)
+            parts = [slice(ends[x], ends[x + 1]) for x in order]
+            parts = [data[broadcast_for_index(data.ndim, axis, x)] for x in parts]
+            data = join(parts, axis=axis)
         coords, attrs = self._merged_meta(merge_dim, coords, attrs, rows, grid)
         # The merge drops empty and conflicting attrs, which the first
         # member's vendor model fills with its defaults; rows rebuild base
@@ -1462,14 +1473,16 @@ class PatchAssembler:
                 coords, dim=merge_dim, dim_coord=grid, **coord_kwargs
             )
         warn_if_histories_differ(attrs, "Merging")
-        lengths = [x.shape[x.dims.index(merge_dim)] for x in coords]
+        # each member's place in the data (see `_assemble`)
+        members = [x.coord_map[merge_dim] for x in coords]
+        order = merge_order(members)
+        starts = accumulate((len(members[x]) for x in order), initial=0)
+        offsets = [y for _, y in sorted(zip(order, starts, strict=False))]
         new_attrs = combine_patch_attrs(
             attrs,
             **attr_kwargs,
             drop_attrs=self.stamped,
-            merge_params=merge_layout(
-                merge_dim, [0, *accumulate(lengths)][:-1], coord_kwargs["conflict"]
-            ),
+            merge_params=merge_layout(merge_dim, offsets, coord_kwargs["conflict"]),
         )
         return new_coord, new_attrs
 
