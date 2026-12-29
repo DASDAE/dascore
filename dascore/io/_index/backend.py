@@ -53,6 +53,7 @@ from dascore.io._index.query import (
     Query,
     _as_query_list,
     _normalize_unit,
+    _Rows,
     apply_residuals,
     build_sql,
 )
@@ -487,7 +488,8 @@ class SQLiteIndexBackend:
         """
         Run the wrapped reads in one read transaction, so they see one commit.
 
-        A time selection is built from max_time_span; another connection
+        Rows, attrs, and coords are read apart, and must describe the same
+        patches. A time selection is built from max_time_span; another connection
         committing between the two reads could add a patch longer than
         the bound allows for, and the selection would see it but drop it.
         """
@@ -1133,8 +1135,10 @@ class SQLiteIndexBackend:
 
     def query(self, query=None, order_by=None, patch_rows=None) -> pd.DataFrame:
         """Return the flat patch-row relation for a query (or several)."""
-        queries, attr_meta, coord_meta = self._query_context(query, order_by=order_by)
+        # Rows, attrs, and coords are read apart, but must be of one commit.
+        # Only reads go in here: they keep other connections from committing.
         with self._snapshot():
+            queries, attr_meta, coord_meta = self._query_context(query, order_by)
             sql, params, residuals = build_sql(
                 queries,
                 attr_meta,
@@ -1144,8 +1148,9 @@ class SQLiteIndexBackend:
                 time_span=self._time_span(),
             )
             df = self._fetch_df(sql, params)
+            links, grids = self._fetch_coords(df)
         df, attr_columns = self._flatten(df, attr_meta)
-        df = self._pivot_coords(df)
+        df = self._pivot_coords(df, links, grids)
         # The row number goes private before the attrs land; residual queries
         # and the catalog's ordering read it under that name.
         df = df.rename(columns=dict(SPOOL_EARLY_RENAMES))
@@ -1167,8 +1172,8 @@ class SQLiteIndexBackend:
         offset: int = 0,
     ) -> list[int]:
         """Return ordered patch ids, optionally limited after exact filtering."""
-        queries, attr_meta, coord_meta = self._query_context(query, order_by=order_by)
         with self._snapshot():
+            queries, attr_meta, coord_meta = self._query_context(query, order_by)
             sql, params, residuals = build_sql(
                 queries,
                 attr_meta,
@@ -1193,8 +1198,8 @@ class SQLiteIndexBackend:
         queries = _as_query_list(query if query is not None else Query())
         if patch_rows is None and not any(q.attrs or q.coords for q in queries):
             return self._patch_count()
-        queries, attr_meta, coord_meta = self._query_context(queries)
         with self._snapshot():
+            queries, attr_meta, coord_meta = self._query_context(queries)
             sql, params, residuals = build_sql(
                 queries,
                 attr_meta,
@@ -1458,9 +1463,35 @@ class SQLiteIndexBackend:
                 out[key] = (*(int(x) for x in exact), int(length))
         return out
 
-    def _pivot_coords(self, out: pd.DataFrame) -> pd.DataFrame:
+    def _fetch_coords(self, rows: pd.DataFrame) -> tuple[pd.DataFrame | _Rows, dict]:
         """
-        Add per-coord envelope columns to the flat relation.
+        Read the coords of fetched patch rows, and their grids by definition.
+
+        For no rows, these are the kinds of time the index holds.
+        """
+        ids = [] if "patch_row" not in rows.columns else rows["patch_row"].tolist()
+        if not ids:
+            return self._coord_rows(("time",)).named("time"), {}
+        link_sql = (
+            "SELECT pc.patch_row, pc.coord_name, pc.coord_dims, cd.def_key, "
+            "cd.value_kind, pc.dtype, cd.is_relative, cd.units, cd.is_exact, "
+            "cd.min_float, cd.max_float, cd.step_float, "
+            "cd.min_int, cd.max_int, cd.step_int, cd.min_str, cd.max_str, "
+            "cd.direction FROM patch_coords pc "
+            "JOIN coord_defs cd ON cd.coord_row = pc.coord_row"
+        )
+        # Most patches selected: one scan plus a pandas filter (in
+        # `_pivot_coords`) beats many batched IN queries and their
+        # frame concatenation.
+        if len(ids) * 4 >= self._patch_count():
+            return self._fetch_df(link_sql), self._grids(None)
+        coords = self._fetch_in(link_sql, "pc.patch_row", ids)
+        keys = coords["def_key"].unique()
+        return coords, self._grids(keys) if len(keys) else {}
+
+    def _pivot_coords(self, out: pd.DataFrame, links, grids: dict) -> pd.DataFrame:
+        """
+        Add per-coord envelope columns, from `_fetch_coords`, to the flat relation.
 
         Emits {name}_min/{name}_max/{name}_step for every coord in the
         result beyond the absolute time ends the patch rows hold
@@ -1471,30 +1502,14 @@ class SQLiteIndexBackend:
         compatibility comparisons).
         """
         if out.empty or "patch_row" not in out.columns:
-            meta = self._coord_rows(("time",)).named("time")
-            kinds = zip(meta["value_kind"], meta["is_relative"])
+            kinds = zip(links["value_kind"], links["is_relative"])
             # dates would refuse bounds that are durations
             if {x == "time" and bool(y) for x, y in kinds} == {True}:
                 blank = pd.Series(dtype=object)
                 out = out.assign(time_min=blank, time_max=blank)
             return out
-        ids = out["patch_row"].tolist()
-        link_sql = (
-            "SELECT pc.patch_row, pc.coord_name, pc.coord_dims, cd.def_key, "
-            "cd.value_kind, pc.dtype, cd.is_relative, cd.units, cd.is_exact, "
-            "cd.min_float, cd.max_float, cd.step_float, "
-            "cd.min_int, cd.max_int, cd.step_int, cd.min_str, cd.max_str, "
-            "cd.direction FROM patch_coords pc "
-            "JOIN coord_defs cd ON cd.coord_row = pc.coord_row"
-        )
-        most = len(ids) * 4 >= self._patch_count()
-        if most:
-            # Most patches selected: one scan plus a pandas filter beats
-            # many batched IN queries and their frame concatenation.
-            coords = self._fetch_df(link_sql)
-            coords = coords[coords["patch_row"].isin(set(ids))].reset_index(drop=True)
-        else:
-            coords = self._fetch_in(link_sql, "pc.patch_row", ids)
+        held = links["patch_row"].isin(set(out["patch_row"]))
+        coords = links[held].reset_index(drop=True)
         if coords.empty:
             return out
         coords = self._add_envelope_objects(coords)
@@ -1502,7 +1517,6 @@ class SQLiteIndexBackend:
         coords.loc[coords["is_exact"] == 0, "_env_step"] = None
         # the exact grid where the envelope cannot restate it (None
         # elsewhere), so a row rebuilds the coordinate the file holds
-        grids = self._grids(None if most else coords["def_key"].unique())
         grids = coords["def_key"].map(grids).astype(object)
         coords["_grid"] = grids.where(grids.notna(), None)
         for name, group in coords.groupby("coord_name"):
