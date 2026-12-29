@@ -9,6 +9,7 @@ explicitly.
 
 from __future__ import annotations
 
+import datetime
 import pickle
 from unittest import mock
 
@@ -1771,6 +1772,52 @@ class TestDurationsBesideOtherLabels:
         assert np.array_equal(out.get_array("time"), self.dates[2:5])
         durations = mixed.select(time=(self.seconds[2], self.seconds[4]))
         assert len(durations.select(time=(self.dates[2], self.dates[4]))) == 0
+
+    @pytest.mark.parametrize("alone", (False, True))
+    def test_python_durations(self, mixed, alone):
+        """A `datetime.timedelta` selects what a NumPy one does (#2077)."""
+        spool = dc.spool([mixed[0]]) if alone else mixed
+        start, stop = (datetime.timedelta(seconds=x) for x in (2, 4))
+        (out,) = spool.select(time=(start, stop))
+        assert np.array_equal(out.get_array("time"), self.seconds[2:5])
+        (out,) = spool.select(time=(None, stop))
+        assert np.array_equal(out.get_array("time"), self.seconds[:5])
+
+    @pytest.mark.parametrize("start", (0, 2, "NaT"))
+    @pytest.mark.parametrize("stop", (5, -2))
+    def test_offsets_in_durations(self, mixed, start, stop):
+        """They select from dates and durations, and leave out numbers (#2077)."""
+        bounds = tuple(np.timedelta64(x, "s") for x in (start, stop))
+        expected = slice(2 if start == 2 else 0, 6 if stop == 5 else 8)
+        out = mixed.select(time=bounds, relative=True)
+        assert len(out) == 2
+        for patch, labels in zip(out, (self.seconds, self.dates), strict=True):
+            assert np.array_equal(patch.get_array("time"), labels[expected])
+        assert len(out.chunk(time=None)) == 2
+        # an open range is no duration
+        nat = np.timedelta64("NaT", "s")
+        assert len(mixed.select(time=(nat, None), relative=True)) == len(mixed)
+
+    def test_offset_beside_a_wrong_unit(self, mixed):
+        """Numbers without units don't hide that no patch can take a range."""
+        bounds = (self.seconds[2], 5 * m)
+        for spool in (mixed, mixed[:1]):
+            with pytest.raises(UnitError, match="no units compatible"):
+                spool.select(time=bounds, relative=True).get_contents()
+
+    def test_the_error_names_the_bound_given(self, mixed):
+        """It shows a `datetime.timedelta` as such."""
+        bound = datetime.timedelta(seconds=2)
+        for patch in mixed[1:]:
+            with pytest.raises(ParameterError, match=r"datetime\.timedelta"):
+                dc.spool([patch]).select(time=(bound, None))
+
+    def test_offsets_along_numbers_alone(self, mixed):
+        """Where no patch could take a duration, the selection raises (#2077)."""
+        for patch in mixed[2:]:
+            for bounds in ((None, self.seconds[3]), (self.seconds[2], None)):
+                with pytest.raises(ParameterError, match="are numbers"):
+                    dc.spool([patch]).select(time=bounds, relative=True)
 
 
 class TestUnitCanonicalSelection:

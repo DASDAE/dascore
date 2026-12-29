@@ -759,7 +759,8 @@ class Select(_Query):
         positive, or the end of the coordinate, if negative. The first bound
         remains the lower limit and the second the upper limit; if they
         cross after resolving the offsets, the selected patch is empty.
-        A range of durations (timedeltas) along dates needs this.
+        A range of durations (timedeltas) along dates needs this; along
+        numbers it is refused either way.
     samples
         If True, the query meaning is in samples.
     **kwargs

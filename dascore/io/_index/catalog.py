@@ -26,6 +26,7 @@ import warnings
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any
@@ -166,10 +167,22 @@ def _canonical_coord_selectors(backend, coords: dict) -> tuple[dict, dict]:
                 to_datetime64(text)  # raises where `Patch.select` does
             if len({x for x, _ in kinds}) == 1:
                 _refuse_durations(value, dates=kinds[0][0] == "time")
+        if is_range(value):
+            value = tuple(
+                to_timedelta64(x) if isinstance(x, timedelta) else x for x in value
+            )
         canonical = _canonical_range(value) if name in numeric else None
         query_coords[name] = value
         residual_coords[name] = value if canonical is None else canonical
     return query_coords, residual_coords
+
+
+def _refuse_offsets(backend, coords: dict) -> None:
+    """Raise where a duration is an offset along numbers alone."""
+    meta = backend._coord_rows(coords)
+    for name, value in coords.items():
+        if is_range(value) and {*meta.named(name)["value_kind"]} == {"num"}:
+            _refuse_durations(value, dates=False)
 
 
 def _reject_string_coords(backend, coords: dict, operation: str) -> None:
@@ -1583,6 +1596,7 @@ class PatchCatalog:
             return self._view(self._queries, (*self._residuals, residual))
         if relative and query.coords:
             _reject_string_coords(self.backend, query.coords, "relative")
+            _refuse_offsets(self.backend, query.coords)
             residual = (dict(query.coords), False, True)
             exists = {
                 name: CoordExists(value if is_range(value) else None)
