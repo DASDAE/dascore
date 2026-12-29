@@ -53,6 +53,7 @@ from dascore.io._index.query import (
     Query,
     _as_query_list,
     _normalize_unit,
+    _Rows,
     apply_residuals,
     build_sql,
 )
@@ -1462,7 +1463,7 @@ class SQLiteIndexBackend:
                 out[key] = (*(int(x) for x in exact), int(length))
         return out
 
-    def _fetch_coords(self, rows: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    def _fetch_coords(self, rows: pd.DataFrame) -> tuple[pd.DataFrame | _Rows, dict]:
         """
         Read the coords of fetched patch rows, and their grids by definition.
 
