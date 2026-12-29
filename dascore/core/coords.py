@@ -1229,7 +1229,7 @@ class _CoordModel(RichRepr, DascoreBaseModel, BaseCoord):
                     raise CoordError(msg)
                 new_shape[ind] = 0
         data = np.empty(tuple(new_shape), dtype=self.dtype)
-        return get_coord(data=data)
+        return get_coord(data=data, units=self.units)
 
     def index(self, indexer, axis: int | None = None) -> BaseCoord:
         """
@@ -1601,6 +1601,34 @@ def _is_null(value) -> bool:
     if _fraction_step(value) is not None:
         return False
     return bool(pd.isnull(_maybe_unpack(value)))
+
+
+def _infinite_sign(value) -> int:
+    """1 or -1 for an infinite end of a range, 0 for any other."""
+    value = getattr(value, "magnitude", value)
+    if is_array(value) and value.ndim == 0:
+        value = value[()]
+    infinite = isinstance(value, float | np.floating) and np.isinf(value)
+    return int(np.sign(value)) if infinite else 0
+
+
+def _without_infinite_ends(args, relative) -> tuple | None:
+    """
+    A range with the ends which bound nothing left open, None if it is empty.
+
+    No time is infinite, so such an end is settled before it is converted: it
+    is open on the side it points to and leaves nothing on the other.
+    """
+    start, stop = sanitize_range_param(args)
+    first, last = _infinite_sign(start), _infinite_sign(stop)
+    # absolute ends name an unordered interval
+    reversed_ends = first != last and (first == 1 or last == -1)
+    closed = not (relative or np.ndim(start) or np.ndim(stop))
+    if closed and reversed_ends and not (_is_null(start) or _is_null(stop)):
+        start, stop, first, last = stop, start, last, first
+    if first == 1 or last == -1:
+        return None
+    return (None if first else start), (None if last else stop)
 
 
 def _is_int(value) -> bool:
@@ -3072,6 +3100,13 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             return self._select_by_array(args, relative=relative, samples=samples)
         if samples:
             return self._select_by_samples(args)
+        if dtype_time_like(self.dtype) and any(
+            map(_infinite_sign, sanitize_range_param(args))
+        ):
+            self._get_slice_tuple(args, relative=relative)  # refuses a wrong end
+            if (args := _without_infinite_ends(args, relative)) is None:
+                index = slice(0, 0) if self.ndim == 1 else np.zeros(self.shape, bool)
+                return self.empty(), index
         if not self._direction():
             return self._select_by_mask(args, relative)
         value_1, value_2 = self._get_slice_tuple(args, relative=relative)
@@ -3101,11 +3136,9 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             for x in sanitize_range_param(args)
             if relative or getattr(x, "units", None) == percent
         ]
-        if not len(self) or any(np.ndim(x) for x in ends):
+        if not self.size or any(np.ndim(x) for x in ends):
             return False
-        # an infinite end of a time is open, as it is where labels are known
-        timed = dtype_time_like(self.dtype)
-        if all(_is_null(x) or (timed and x in (np.inf, -np.inf)) for x in ends):
+        if all(_is_null(x) for x in ends):
             return False
         return bool(pd.isnull(self.min()))
 

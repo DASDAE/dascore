@@ -623,8 +623,8 @@ def _numbers_on_times(conditions: list, params: list, lo, hi) -> tuple[list, lis
 
     `Patch.select` reads a number on a datetime as seconds since 1970 and on
     a duration as seconds, the same count of nanoseconds, which the index
-    holds both kinds as. A bound past what nanoseconds hold opens its side,
-    or leaves no time inside the range, as its sign says.
+    holds both kinds as. A bound past what nanoseconds hold, or an infinite
+    one, opens its side, or leaves no time inside the range, as its sign says.
     """
     branch: list = ["cd.value_kind = ?"]
     args: list = ["time"]
@@ -636,11 +636,14 @@ def _numbers_on_times(conditions: list, params: list, lo, hi) -> tuple[list, lis
             continue
         try:
             typed = typed_value(to_timedelta64(bound))
+            past = np.isinf(bound)
         except OverflowError:  # TimeOverflowError, or a float overflowing first
+            past = True
+        if past:
             if np.sign(bound) == side:
                 continue
             return conditions, params
-        if typed is not None:  # an infinity is NaT, an open side
+        if typed is not None:  # NaN is NaT, an open side
             branch.append(f"cd.{column} {op} ?")
             args.append(typed.value)
     numbers, times = (" AND ".join(x) for x in (conditions[1:], branch))
