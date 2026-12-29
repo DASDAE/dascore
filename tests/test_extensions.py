@@ -32,15 +32,19 @@ class TestExtensions:
 
     @pytest.mark.concurrency
     def test_import(self):
-        """The re-exports add no optional imports or work beyond loading this module."""
+        """
+        The re-exports add no optional imports or work beyond loading this module.
+
+        A dependency may import pytest where it can, as NumPy 2.6 does for SciPy.
+        """
         code = """
 import importlib
 import sys
+sys.modules["pytest"] = None  # importing it raises, as where it isn't installed
 import dascore
 before = set(sys.modules)
 from dascore import extensions
 assert set(sys.modules) - before == {"dascore.extensions"}
-assert "pytest" not in sys.modules
 for name in extensions.__all__:
     obj = getattr(extensions, name)
     assert obj is getattr(importlib.import_module(obj.__module__), name)
