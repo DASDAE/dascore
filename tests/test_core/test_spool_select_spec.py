@@ -947,6 +947,21 @@ class TestBoundBetweenSamples:
         chunked = view.chunk(**kwargs)
         assert chunked.get_contents()["time_min"].tolist() == [3.0, 6.0, 9.0]
 
+    @pytest.mark.parametrize("order", [1, -1])
+    def test_equal_steps_of_other_dtypes(self, order):
+        """The sample a range is on is kept, though both steps are equal."""
+        step = np.float32(0.1)
+        patches = []
+        for kind in (np.float32, np.float64)[::order]:
+            x = dc.get_coord(start=np.float64(0), step=kind(step), shape=1_000)
+            patches.append(dc.Patch(np.arange(1_000), {"x": x}, ("x",)))
+        for patch in patches:
+            label = patch.get_array("x")[900]
+            kept = [x.select(x=(label, label)).data.tolist() for x in patches]
+            spool = dc.spool(patches).select(x=(label, label))
+            assert [900] in kept
+            assert [x.data.tolist() for x in spool] == [x for x in kept if x]
+
 
 class TestRangeOnRider:
     """A range on another coordinate of a dimension chunks as what it loads."""

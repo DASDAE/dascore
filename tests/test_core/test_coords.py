@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import datetime
+import itertools
 import pickle
 import re
 import tracemalloc
+import warnings
 from collections.abc import Mapping
 from fractions import Fraction
 from functools import partial
@@ -37,7 +39,7 @@ from dascore.core.coords import (
     get_coord,
 )
 from dascore.exceptions import CoordError, ParameterError, TimeOverflowError
-from dascore.units import get_quantity, percent
+from dascore.units import get_quantity, m, percent
 from dascore.utils.array import _coerce_text_array, _is_text_coercible_array
 from dascore.utils.misc import all_close, register_func, suppress_warnings
 from dascore.utils.time import dtype_time_like, is_datetime64, is_timedelta64, to_float
@@ -739,6 +741,122 @@ class TestCoordDataId:
         assert first.data_id != get_coord(start=0.0, stop=20.0, step=1.0).data_id
         assert first.data_id != get_coord(start=1.0, stop=11.0, step=1.0).data_id
         assert first.data_id != get_coord(start=0.0, stop=10.0, step=0.5).data_id
+
+    @pytest.mark.parametrize("window", [slice(None), slice(3, 900, 7)])
+    def test_an_id_names_one_set_of_labels(self, window):
+        """Equal terms of other dtypes share an id only where the labels agree."""
+        kinds = (float, np.float64, np.float32)
+        held, shared = {}, 0
+        for start, step in itertools.product((0, 0.3, 1e6, 1e9), (0.1, 0.25, -1 / 3)):
+            start, step = float(np.float32(start)), float(np.float32(step))
+            for first, second in itertools.product(kinds, kinds):
+                coord = get_coord(start=first(start), step=second(step), shape=1_000)
+                coord = coord[window]
+                known = held.setdefault(coord.data_id, coord.values)
+                shared += known is not coord.values
+                assert known.dtype == coord.dtype
+                assert np.array_equal(known, coord.values)
+        assert shared  # a spelling that moves no label is still no identity
+
+    def test_a_step_that_moves_the_labels_is_another_id(self):
+        """A float32 step places other labels than the equal float64 one."""
+        step = np.float32(0.1)
+        first, second = (
+            get_coord(start=np.float64(0), step=x, shape=1_000)
+            for x in (step, np.float64(step))
+        )
+        assert first.dtype == second.dtype == np.float64
+        assert first.values[900] != second.values[900]
+        assert first.data_id != second.data_id
+
+    def test_an_id_of_many_labels_is_cheap(self):
+        """An id doesn't hold all the labels it tells apart."""
+        coord = get_coord(start=np.float64(0), step=np.float32(0.1), shape=10_000_000)
+        tracemalloc.start()
+        try:
+            assert coord.data_id
+            assert tracemalloc.get_traced_memory()[1] < 20_000_000
+        finally:
+            tracemalloc.stop()
+
+    def test_an_id_of_rare_terms(self):
+        """
+        Undefined bytes, arrays around terms and print options aren't in the id.
+
+        Of an internal, since `get_coord` gives such terms labels of their dtype.
+        """
+
+        def data_id(origin, step, dtype="float64", count=1_000):
+            grid = Grid(origin, step, 0, count)
+            return NumericCoord(runs=(grid,), dtype=np.dtype(dtype)).data_id
+
+        assert len({data_id(np.longdouble(1), 0.3) for _ in range(100)}) == 1
+        single = np.float32(0)
+        ids = {data_id(single, x(0.1), "float32") for x in (np.array, np.float64)}
+        assert len(ids) == 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert data_id(np.inf, 1.0, "float32") != data_id(1.0, 1.0, "float32")
+            assert data_id(0, 2**62, "float32") != data_id(0, 2**61, "float32")
+
+    @pytest.mark.parametrize("dtype", ("float64", "float32"))
+    def test_an_id_of_terms_in_arrays(self, dtype):
+        """A grid whose terms are arrays of one element has an id."""
+        zero, step = np.array([0.0]), np.float32(0.1)
+        for terms in ((zero, step), (np.float32(0), zero + 0.1), (zero, step + zero)):
+            coord = get_coord(runs=(Grid(*terms, 0, 1_000),), dtype=dtype)
+            other = get_coord(
+                runs=(Grid(terms[0], terms[1] * 2, 0, 1_000),), dtype=dtype
+            )
+            assert coord.data_id != other.data_id
+
+    @pytest.mark.parametrize("units", (None, "m"))
+    def test_an_id_of_terms_with_units(self, units):
+        """A start or step given as a quantity has an id."""
+        ids = {
+            get_coord(start=start, step=step * m, shape=100, units=units).data_id
+            for start in (0.0, 0.0 * m)
+            for step in (0.1, 0.2, np.float32(0.1))
+        }
+        assert len(ids) > 1
+
+    def test_many_equal_labels_are_compared_in_blocks(self):
+        """
+        Wider terms that place the same labels give the same id, and cheaply.
+
+        Of an internal, since `get_coord` gives such terms wider labels.
+        """
+        wide, own = (
+            NumericCoord(
+                runs=(Grid(x(0), x(0.25), 0, 4_000_000),), dtype=np.dtype("f4")
+            )
+            for x in (np.float64, np.float32)
+        )
+        tracemalloc.start()
+        try:
+            assert wide.data_id == own.data_id
+            assert tracemalloc.get_traced_memory()[1] < 20_000_000
+        finally:
+            tracemalloc.stop()
+
+    def test_print_options_are_not_in_the_id(self):
+        """Another print option of NumPy gives no other id."""
+        kwargs = {"start": np.float64(0), "step": np.float32(0.1), "shape": 1_000}
+        expected = get_coord(**kwargs).data_id
+        with np.printoptions(legacy="1.13"):
+            assert get_coord(**kwargs).data_id == expected
+
+    @pytest.mark.parametrize(
+        ("start", "step", "expected"),
+        [
+            (0.0, 0.1, "e0adc7c58cae949eeac63824eddbab9f"),
+            (np.float32(0), np.float32(0.1), "fc14b876ce29459e1f0eda2ef9a4fc46"),
+            (np.float64(0), np.float32(0.25), "c27d6fc4a37ff0b76a4be6dc747daa96"),
+        ],
+    )
+    def test_ids_already_written_still_name_their_labels(self, start, step, expected):
+        """An index holds these ids, so they must not change."""
+        assert get_coord(start=start, step=step, shape=1_000).data_id == expected
 
     def test_range_unit_spelling_is_part_of_the_id(self):
         """One length spelled two ways is two ids: they select differently."""
