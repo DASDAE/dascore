@@ -25,6 +25,8 @@ from dascore.exceptions import (
     PatchBroadcastError,
     PatchCoordinateError,
     PatchError,
+    TimeError,
+    UnitError,
     UnknownCoordinateError,
 )
 from dascore.units import get_quantity, percent
@@ -936,6 +938,151 @@ class TestSelect:
         time = sub_patch.get_coord("time")
         assert time.step is not None
         assert time.step == orig.step
+
+
+class TestSelectFromMissingLabels:
+    """A range counted from an end needs a label there."""
+
+    @pytest.mark.parametrize("dtype", ("float64", "float32", "M8[ns]", "m8[s]"))
+    @pytest.mark.parametrize("count", (1, 2, 3))
+    def test_relative_range_of_missing_labels(self, dtype, count):
+        """Without a label to count from, nothing lies in the range (#2089)."""
+        kind = np.dtype(dtype).kind
+        flag = np.array([1] + ["NaN" if kind == "f" else "NaT"] * count, dtype=dtype)
+        one = 1 if kind == "f" else np.timedelta64(1, "s")
+        coords = {"x": np.arange(count + 1), "flag": ("x", flag)}
+        patch = dc.Patch(np.arange(count + 1), coords, ("x",))
+        patch = patch.select(x=(1, None), samples=True)  # its label goes
+        ranges = [(0 * one, one), (0 * one, None), (None, -one), (one, -one)]
+        with suppress_warnings(RuntimeWarning):  # numpy's, of no label at all
+            for limits in ranges:
+                assert not patch.select(flag=limits, relative=True).data.size
+            assert not patch.select(flag=(0 * percent, 50 * percent)).data.size
+        assert patch.select(flag=(None, None), relative=True).data.size == count
+
+    @pytest.mark.parametrize("dtype", ("M8[ns]", "m8[ns]"))
+    def test_infinite_ends(self, dtype):
+        """An infinite end is open among missing times, as among known ones."""
+        flag = np.array([1, "NaT", "NaT"], "m8[s]").astype("m8[ns]").astype(dtype)
+        coords = {"x": np.arange(3), "flag": ("x", flag)}
+        patch = dc.Patch(np.arange(3), coords, ("x",)).select(x=(1, None), samples=True)
+        out = patch.select(flag=(-np.inf, np.inf), relative=True)
+        assert np.array_equal(out.data, [1, 2])
+
+    def test_emptied_coord_keeps_units(self):
+        """A coordinate left without samples is still in its units."""
+        coord = get_coord(data=np.array([1.0, np.nan, np.nan]), units="m")[1:]
+        with suppress_warnings(RuntimeWarning):
+            out, _ = coord.select((0, 1), relative=True)
+        assert not len(out) and out.units == coord.units
+
+    def test_single_label_without_dimension(self):
+        """An open range of a coordinate with no dimension keeps its label."""
+        coord = get_coord(data=np.array(-5.0))
+        assert coord.select((None, None))[0] == coord
+
+    def test_wrong_ends_still_raise(self):
+        """Missing labels don't hide an end which can't be one."""
+        flag = np.array([1, "NaT", "NaT"], "M8[s]")
+        coords = {"x": np.arange(3), "flag": ("x", flag)}
+        patch = dc.Patch(np.arange(3), coords, ("x",)).select(x=(1, None), samples=True)
+        mixed = (10 * percent, np.timedelta64(1, "s"))
+        with suppress_warnings(RuntimeWarning):
+            with pytest.raises(UnitError):
+                patch.select(flag=(get_quantity("1 kg"), None), relative=True)
+            with pytest.raises(TimeError):
+                patch.select(flag=("junk", None), relative=True)
+            with pytest.raises(ParameterError):
+                patch.select(flag=mixed)
+
+    @pytest.mark.parametrize("relative", (False, True))
+    def test_an_end_per_label(self, relative):
+        """An array as an end is compared label by label."""
+        patch = dc.Patch(np.arange(3), {"flag": np.array([1.0, 4.0, 2.0])}, ("flag",))
+        ends = np.array([0.0, 4.5, 0.0])  # from the least label, 1, if relative
+        out = patch.select(flag=(ends, None), relative=relative)
+        assert np.array_equal(out.data, [0, 2])
+
+
+class TestSelectInfiniteEnds:
+    """An infinite end is open on the side it points to, empty on the other."""
+
+    @pytest.fixture(params=("f8", "i8", "M8[ns]", "M8[s]", "m8[ns]", "m8[s]"))
+    def dtype(self, request):
+        """Numbers, dates and durations, which answer alike."""
+        return request.param
+
+    @pytest.fixture(
+        params=(
+            [1, 2, 3, 4],
+            [1, 2, 4, 7],
+            [4, 3, 2, 1],
+            [7, 4, 2, 1],
+            [1, 4, 2, 7],
+            [3],
+        )
+    )
+    def patch(self, request, dtype):
+        """A patch along even, uneven, falling, unsorted labels or one."""
+        labels = np.array(request.param).astype(dtype)
+        return dc.Patch(np.arange(len(labels)), {"time": labels}, ("time",))
+
+    @pytest.mark.parametrize("relative", (False, True))
+    def test_each_side(self, patch, relative):
+        """Patch and spool keep all samples or none, whatever the labels."""
+        inf = np.inf
+        everything = [(-inf, inf), (-inf, None), (None, inf)]
+        nothing = [(inf, None), (None, -inf), (inf, inf), (-inf, -inf)]
+        for limits in everything:
+            out = patch.select(time=limits, relative=relative)
+            assert np.array_equal(out.data, patch.data)
+            (loaded,) = dc.spool(patch).select(time=limits, relative=relative)
+            assert np.array_equal(loaded.data, patch.data)
+        for limits in nothing:
+            assert not patch.select(time=limits, relative=relative).data.size
+            view = dc.spool(patch).select(time=limits, relative=relative)
+            assert not sum(x.data.size for x in view)
+            # an absolute range is settled before anything is loaded
+            assert relative or not len(view)
+            assert not sum(x.data.size for x in view.chunk(time=None))
+
+    def test_beside_a_finite_end(self, patch):
+        """The other end still trims, and absolute ends may come reversed."""
+        labels = patch.get_array("time")
+        middle = np.sort(labels)[len(labels) // 2]
+        above, below = patch.data[labels >= middle], patch.data[labels <= middle]
+        zero_d = (np.array(np.inf), np.array(middle))
+        for limits in ((middle, np.inf), (np.inf, middle), zero_d):
+            assert np.array_equal(patch.select(time=limits).data, above)
+        for limits in ((-np.inf, middle), (middle, -np.inf)):
+            assert np.array_equal(patch.select(time=limits).data, below)
+
+    def test_reversed(self, patch):
+        """Reversed infinite ends are swapped if absolute, crossed if relative."""
+        limits = (np.inf, -np.inf)
+        assert np.array_equal(patch.select(time=limits).data, patch.data)
+        assert not patch.select(time=limits, relative=True).data.size
+
+    @pytest.mark.parametrize("dtype", ("M8[ns]", "m8[ns]"), indirect=True)
+    def test_quantities(self, patch):
+        """An infinity in seconds or percent is one, too."""
+        for infinity in (get_quantity("inf s"), np.inf * percent):
+            assert np.array_equal(patch.select(time=(-infinity, None)).data, patch.data)
+            assert not patch.select(time=(infinity, None)).data.size
+
+    def test_two_dimensions(self, dtype):
+        """The index is a mask along a coordinate of two dimensions."""
+        coord = get_coord(data=np.array([[1, 4], [2, 7]]).astype(dtype))
+        _, index = coord.select((np.inf, None))
+        assert index.shape == coord.shape and not index.any()
+
+    @pytest.mark.parametrize("dtype", ("M8[ns]", "m8[ns]"), indirect=True)
+    def test_wrong_end_raises(self, patch):
+        """An infinite end hides no wrong one."""
+        with pytest.raises(UnitError):
+            patch.select(time=(get_quantity("inf kg"), None))
+        with pytest.raises((TimeError, ValueError)):  # numpy's, along dates
+            patch.select(time=(np.inf, "junk"))
 
 
 class TestSelectOnOneDimension:
