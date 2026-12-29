@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import dascore as dc
@@ -126,3 +129,57 @@ class TestThreadedReads:
         with ThreadPoolExecutor(8) as pool:
             results = list(pool.map(select, range(8)))
         assert results == [[expected] * 25] * 8
+
+
+class TestOneCommit:
+    """The rows of a query are of one commit, whenever another one lands."""
+
+    @pytest.fixture
+    def changed(self):
+        """The source of ``path`` with other times, coords, and attrs."""
+        patch = dc.get_example_patch().update_coords(
+            time_min="2030-01-01", lat=("distance", np.arange(300.0))
+        )
+        return _records("a.h5", patch=patch, station="B", shot=3)
+
+    @staticmethod
+    def _query_while_written(path, records, place):
+        """Query; another connection writes before its statement at ``place``."""
+        reader, writer = get_backend(path), get_backend(path)
+        # a query which holds the index keeps the write out
+        writer._con.execute("PRAGMA busy_timeout = 0")
+        seen = []
+
+        def write(statement):
+            if len(seen) == place:
+                with suppress(sqlite3.OperationalError):
+                    writer.write_sources(records)
+            seen.append(statement)
+
+        reader._con.set_trace_callback(write)
+        out = reader.query()
+        reader._con.set_trace_callback(None)
+        reader.close()
+        writer.close()
+        return out, len(seen)
+
+    def test_replaced_source(self, path, changed, tmp_path):
+        """No row mixes a source's old and new metadata."""
+        before = path.read_bytes()
+        old = get_backend(path).query()
+        writer = get_backend(path)
+        writer.write_sources(changed)
+        new = writer.query()
+        writer.close()
+        assert not old.equals(new)
+        place, count = 0, 1
+        while place < count:
+            copy = tmp_path / f"{place}.sqlite3"
+            copy.write_bytes(before)
+            out, count = self._query_while_written(copy, changed, place)
+            expected = old if out["time_min"].equals(old["time_min"]) else new
+            pd.testing.assert_frame_equal(
+                out.drop(columns="_patch_row"), expected.drop(columns="_patch_row")
+            )
+            place += 1
+        assert count > 3
