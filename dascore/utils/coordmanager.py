@@ -42,12 +42,20 @@ def merge_order(coords: Sequence) -> list[int]:
 
     Data, labels, and the coordinates riding them all follow it, so each sample
     keeps its label. It is not always the order of a plan: a file may hold
-    other labels than it did when it was indexed.
+    other labels than it did when it was indexed. A member without samples
+    keeps its place, as it has no label to go by.
     """
-    down = any(x.reverse_sorted for x in coords)
-    if all(len(x) == 1 for x in coords):  # these run as they are given
-        down = coords[0].min() > coords[-1].min()
-    return sorted(range(len(coords)), key=lambda x: coords[x].min(), reverse=down)
+    out = list(range(len(coords)))
+    if len(held := [x for x in out if len(coords[x])]) < 2:
+        return out
+    # one sample states no direction, whatever its step is
+    down = any(coords[x].reverse_sorted for x in held if len(coords[x]) > 1)
+    if all(len(coords[x]) == 1 for x in held):  # these run as they are given
+        down = coords[held[0]].min() > coords[held[-1]].min()
+    ordered = sorted(held, key=lambda x: coords[x].min(), reverse=down)
+    for place, member in zip(held, ordered, strict=True):
+        out[place] = member
+    return out
 
 
 def merge_coord_managers(

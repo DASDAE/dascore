@@ -665,13 +665,12 @@ def _get_merged_coord(merge_dim, coords, **kwargs):
     from dascore.core.coords import concat_coords  # noqa: PLC0415
 
     dim_coords = [cm.coord_map[merge_dim] for cm in coords]
-    ordered = [dim_coords[x] for x in merge_order(dim_coords)]
-    pairs = list(pairwise(ordered))
+    ordered = [x for i in merge_order(dim_coords) if len(x := dim_coords[i])]
     try:
         merged = concat_coords(*dim_coords)
-        whole = all(x.max() < y.min() for x, y in pairs) or all(
-            x.min() > y.max() for x, y in pairs
-        )
+        if merged.reverse_sorted:
+            ordered.reverse()
+        whole = all(x.max() < y.min() for x, y in pairwise(ordered))
     except CoordError:
         whole = False
     if not whole:

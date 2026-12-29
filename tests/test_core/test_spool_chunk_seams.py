@@ -810,6 +810,60 @@ class TestChangedFiles:
         labels = self._check(spool.chunk(time=None))
         assert len(labels) == len(set(labels)) == 30
 
+    def _distances(self, path, second, call):
+        """Chunk files of 0-3, 4-7 and 8-11 m, the second rewritten, and check."""
+        for num, args in enumerate([(0, 4, 1), (4, 4, 1), (8, 4, 1), second]):
+            start, count, step = args
+            coord = get_coord(
+                start=1.0 * start, step=1.0 * step, shape=count, units="m"
+            )
+            coords = {"distance": coord, "time": np.arange(2)}
+            data = np.stack([coord.values] * 2, axis=1)
+            if num == 3:
+                spool = dc.spool(path).update()
+                spool.get_contents()
+            file = path / f"{num if num < 3 else 1}.h5"
+            file.unlink(missing_ok=True)
+            dc.Patch(data, coords, ("distance", "time")).io.write(file, "dasdae")
+        out = []
+        for patch in call(spool):
+            labels = patch.get_array("distance")
+            assert (patch.load().data == labels[:, None]).all()
+            out.append(labels.tolist())
+        return out
+
+    def test_one_sample_which_steps_down(self, tmp_path):
+        """The step of a single sample doesn't turn the others around."""
+        out = self._distances(tmp_path, (4, 1, -1), lambda x: x.chunk(distance=None))
+        assert out == [[0, 1, 2, 3, 4, 8, 9, 10, 11]]
+
+    def test_windows_of_a_reversed_file(self, tmp_path):
+        """A window may keep one sample of a file which now runs down."""
+        out = self._distances(tmp_path, (7, 4, -1), lambda x: x.chunk(distance=5))
+        assert out[0] == [0, 1, 2, 3, 4]
+        assert sorted(out[1]) == [5, 6, 7, 8, 9]
+
+    @pytest.mark.parametrize("first", [True, False])
+    def test_lazy(self, first, tmp_path):
+        """Members which are not read yet are joined in the order of their labels."""
+
+        def call(spool):
+            if first:
+                return spool.set_backend("lazy").chunk(distance=None)
+            return spool.chunk(distance=None).set_backend("lazy")
+
+        out = self._distances(tmp_path, (20, 4, 1), call)
+        assert out == [[0, 1, 2, 3, 8, 9, 10, 11, 20, 21, 22, 23]]
+
+    def test_member_without_samples(self, tmp_path):
+        """A file with nothing left in a selection doesn't hinder the others."""
+        out = self._distances(
+            tmp_path,
+            (-20, 4, 1),
+            lambda x: x.select(distance=(2, None)).chunk(distance=None),
+        )
+        assert out == [[2, 3, 8, 9, 10, 11]]
+
 
 class TestWriters:
     """A chunked drifting integer coordinate is written exactly, or refused."""

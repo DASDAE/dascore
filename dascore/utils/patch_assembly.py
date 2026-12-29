@@ -20,7 +20,7 @@ import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from typing import Any
 
 import numpy as np
@@ -1364,7 +1364,9 @@ class PatchAssembler:
         assert dims is not None
         if offset != buffer.shape[axis]:  # over-estimated; trim excess.
             buffer = buffer[broadcast_for_index(buffer.ndim, axis, slice(0, offset))]
-        out = self._assemble(buffer, dims, merge_dim, coords, attrs, df_dict_list)
+        parts = self._in_label_order([buffer], coords, merge_dim, axis)
+        data = buffer if len(parts) == 1 else join(parts, axis=axis)
+        out = self._assemble(data, dims, merge_dim, coords, attrs, df_dict_list)
         return out._with_backend(first)
 
     def _joined(
@@ -1410,8 +1412,10 @@ class PatchAssembler:
                 _loaded_to(x, chain[-1], via)
                 for x, via in zip(data, casts, strict=True)
             ]
+        axis = dims.index(merge_dim)
+        data = self._in_label_order(data, coords, merge_dim, axis)
         try:
-            merged = join(data, axis=dims.index(merge_dim))
+            merged = join(data, axis=axis)
         except (ParameterError, ValueError) as e:
             msg = (
                 f"Cannot merge patches; their shapes are incompatible "
@@ -1420,21 +1424,28 @@ class PatchAssembler:
             raise CoordMergeError(msg) from e
         return self._assemble(merged, dims, merge_dim, coords, attrs, rows)
 
+    @staticmethod
+    def _in_label_order(data: list, coords, merge_dim, axis) -> list:
+        """
+        The members' data in the order of their labels, which the plan's was.
+
+        A file changed since planning may alter it. ``data`` holds one array a
+        member, but for the first, which may hold several in memory.
+        """
+        members = [x.coord_map[merge_dim] for x in coords]
+        if (order := merge_order(members)) == list(range(len(members))):
+            return data
+        if held := len(members) - len(data):
+            first, ends = data[0], [0, *accumulate(map(len, members[: held + 1]))]
+            parts = [slice(*x) for x in pairwise(ends)]
+            parts = [first[broadcast_for_index(first.ndim, axis, x)] for x in parts]
+            data = [*parts, *data[1:]]
+        return [data[x] for x in order]
+
     def _assemble(
         self, data, dims, merge_dim, coords, attrs, rows, defaults=None, grid=None
     ):
-        """
-        Build the merged patch from the members' data, coords and attrs.
-
-        The data hold the members as they are given, each whole; they go in the
-        order of their labels, which a file changed since planning may alter.
-        """
-        members = [x.coord_map[merge_dim] for x in coords]
-        if (order := merge_order(members)) != list(range(len(members))):
-            ends, axis = [0, *accumulate(map(len, members))], dims.index(merge_dim)
-            parts = [slice(ends[x], ends[x + 1]) for x in order]
-            parts = [data[broadcast_for_index(data.ndim, axis, x)] for x in parts]
-            data = join(parts, axis=axis)
+        """Build the merged patch from the members' data, coords and attrs."""
         coords, attrs = self._merged_meta(merge_dim, coords, attrs, rows, grid)
         # The merge drops empty and conflicting attrs, which the first
         # member's vendor model fills with its defaults; rows rebuild base
@@ -1473,7 +1484,7 @@ class PatchAssembler:
                 coords, dim=merge_dim, dim_coord=grid, **coord_kwargs
             )
         warn_if_histories_differ(attrs, "Merging")
-        # each member's place in the data (see `_assemble`)
+        # each member's place in the data (see `_in_label_order`)
         members = [x.coord_map[merge_dim] for x in coords]
         order = merge_order(members)
         starts = accumulate((len(members[x]) for x in order), initial=0)
