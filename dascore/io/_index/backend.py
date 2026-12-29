@@ -487,7 +487,8 @@ class SQLiteIndexBackend:
         """
         Run the wrapped reads in one read transaction, so they see one commit.
 
-        A time selection is built from max_time_span; another connection
+        Rows, attrs, and coords are read apart, and must describe the same
+        patches. A time selection is built from max_time_span; another connection
         committing between the two reads could add a patch longer than
         the bound allows for, and the selection would see it but drop it.
         """
@@ -1461,11 +1462,15 @@ class SQLiteIndexBackend:
                 out[key] = (*(int(x) for x in exact), int(length))
         return out
 
-    def _fetch_coords(self, rows: pd.DataFrame) -> tuple[pd.DataFrame | None, dict]:
-        """Read the coords of fetched patch rows, and their grids by definition."""
+    def _fetch_coords(self, rows: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+        """
+        Read the coords of fetched patch rows, and their grids by definition.
+
+        For no rows, these are the kinds of time the index holds.
+        """
         ids = [] if "patch_row" not in rows.columns else rows["patch_row"].tolist()
         if not ids:
-            return None, {}
+            return self._coord_rows(("time",)).named("time"), {}
         link_sql = (
             "SELECT pc.patch_row, pc.coord_name, pc.coord_dims, cd.def_key, "
             "cd.value_kind, pc.dtype, cd.is_relative, cd.units, cd.is_exact, "
@@ -1496,8 +1501,7 @@ class SQLiteIndexBackend:
         compatibility comparisons).
         """
         if out.empty or "patch_row" not in out.columns:
-            meta = self._coord_rows(("time",)).named("time")
-            kinds = zip(meta["value_kind"], meta["is_relative"])
+            kinds = zip(links["value_kind"], links["is_relative"])
             # dates would refuse bounds that are durations
             if {x == "time" and bool(y) for x, y in kinds} == {True}:
                 blank = pd.Series(dtype=object)

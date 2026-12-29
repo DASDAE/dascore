@@ -7,13 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 
 import numpy as np
-import pandas as pd
 import pytest
 
 import dascore as dc
 from dascore.examples import spool_to_directory
 from dascore.io._index.backend import get_backend
 from dascore.io._index.ingest import summaries_to_records
+from dascore.io._index.query import Query
 
 
 def _records(name, patch=None, **attrs):
@@ -143,7 +143,7 @@ class TestOneCommit:
         return _records("a.h5", patch=patch, station="B", shot=3)
 
     @staticmethod
-    def _query_while_written(path, records, place):
+    def _query_while_written(path, records, place, query):
         """Query; another connection writes before its statement at ``place``."""
         reader, writer = get_backend(path), get_backend(path)
         # a query which holds the index keeps the write out
@@ -157,29 +157,46 @@ class TestOneCommit:
             seen.append(statement)
 
         reader._con.set_trace_callback(write)
-        out = reader.query()
+        out = reader.query(query)
         reader._con.set_trace_callback(None)
         reader.close()
         writer.close()
-        return out, len(seen)
+        return out.drop(columns="_patch_row", errors="ignore"), len(seen)
 
-    def test_replaced_source(self, path, changed, tmp_path):
-        """No row mixes a source's old and new metadata."""
-        before = path.read_bytes()
-        old = get_backend(path).query()
-        writer = get_backend(path)
-        writer.write_sources(changed)
-        new = writer.query()
-        writer.close()
+    def _assert_one_state(self, path, records, query=None):
+        """The query gives the old state or the new, wherever the write lands."""
+        before, found = path.read_bytes(), []
+        copy = path.with_name("copy.sqlite3")
+        copy.write_bytes(before)
+        old, _ = self._query_while_written(copy, records, -1, query)
+        new, _ = self._query_while_written(copy, records, 0, query)
         assert not old.equals(new)
         place, count = 0, 1
         while place < count:
-            copy = tmp_path / f"{place}.sqlite3"
             copy.write_bytes(before)
-            out, count = self._query_while_written(copy, changed, place)
-            expected = old if out["time_min"].equals(old["time_min"]) else new
-            pd.testing.assert_frame_equal(
-                out.drop(columns="_patch_row"), expected.drop(columns="_patch_row")
-            )
+            out, count = self._query_while_written(copy, records, place, query)
+            assert out.equals(old) or out.equals(new), place
+            found.append(out.equals(new))
             place += 1
-        assert count > 3
+        # the write came in before the query, and was kept out later
+        assert {True, False} == set(found)
+
+    def test_replaced_source(self, path, changed):
+        """No row mixes a source's old and new metadata."""
+        self._assert_one_state(path, changed)
+
+    def test_few_of_many(self, path, changed):
+        """The same for few patches of a larger index, read in batches."""
+        backend = get_backend(path)
+        for num in range(8):
+            backend.write_sources(_records(f"{num}.h5", station="C"))
+        backend.close()
+        self._assert_one_state(path, changed, Query(attrs={"station": ("A", "B")}))
+
+    def test_no_rows(self, path):
+        """A result without rows has the time columns of its own state."""
+        patch = dc.get_example_patch()
+        time = patch.get_array("time")
+        patch = patch.update_coords(time=time - time[0])
+        records = _records("a.h5", patch=patch, station="B")
+        self._assert_one_state(path, records, Query(attrs={"station": "B"}))
