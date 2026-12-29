@@ -3090,9 +3090,24 @@ get_coord(start=0.0, stop=20.0, step=1.0)
             out = self._run_window(value_1, value_2)
         else:
             out = self._window(value_1, value_2)
-        if self._slice_degenerate(out):
+        if self._slice_degenerate(out) or self._counts_from_missing(args, relative):
             return self.empty(), slice(0, 0)
         return self[out], out
+
+    def _counts_from_missing(self, args, relative) -> bool:
+        """Whether a range counts from the ends of labels which are all missing."""
+        ends = [
+            getattr(x, "magnitude", x)
+            for x in sanitize_range_param(args)
+            if relative or getattr(x, "units", None) == percent
+        ]
+        if not len(self) or any(np.ndim(x) for x in ends):
+            return False
+        # an infinite end of a time is open, as it is where labels are known
+        timed = dtype_time_like(self.dtype)
+        if all(_is_null(x) or (timed and x in (np.inf, -np.inf)) for x in ends):
+            return False
+        return bool(pd.isnull(self.min()))
 
     def _window(self, value_1, value_2) -> slice:
         """The samples of a monotonic coordinate inside [value_1, value_2]."""
@@ -3154,13 +3169,15 @@ get_coord(start=0.0, stop=20.0, step=1.0)
 
     def _select_by_mask(self, args, relative):
         """Select unordered labels by comparing every one of them."""
-        args = self._get_slice_tuple(args, relative=relative)
+        bounds = self._get_slice_tuple(args, relative=relative)
         values = self.values
         out = np.ones_like(values, dtype=np.bool_)
-        if (value_1 := self._get_compatible_value(args[0])) is not None:
+        if (value_1 := self._get_compatible_value(bounds[0])) is not None:
             out = out & (values >= value_1)
-        if (value_2 := self._get_compatible_value(args[1])) is not None:
+        if (value_2 := self._get_compatible_value(bounds[1])) is not None:
             out = out & (values <= value_2)
+        if self._counts_from_missing(args, relative):
+            out = np.zeros_like(out)
         if not np.any(out):
             return self.empty(), out
         if np.all(out):
