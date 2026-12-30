@@ -810,6 +810,19 @@ class TestChangedFiles:
         labels = self._check(spool.chunk(time=None))
         assert len(labels) == len(set(labels)) == 30
 
+    def test_inside_a_gap_between_runs(self, tmp_path):
+        """The same where a file states its labels as even runs."""
+        spool = self._spool(tmp_path, [np.arange(x, x + 10) for x in (0, 10, 20)])
+        for num, start in enumerate((40, 50, 45)):
+            self._write(tmp_path / f"{num}.part", np.arange(start, start + 5))
+        parts = [dc.read(tmp_path / f"{x}.part")[0] for x in (0, 1)]
+        runs = dc.spool(parts).concatenate(time=None)[0]
+        (tmp_path / "1.h5").unlink()
+        runs.io.write(tmp_path / "1.h5", "dasdae")
+        (tmp_path / "2.part").replace(tmp_path / "2.h5")
+        labels = self._check(spool.chunk(time=None))
+        assert sorted(labels) == [*range(10), *range(40, 55)]
+
     def _distances(self, path, second, call):
         """Chunk files of 0-3, 4-7 and 8-11 m, the second rewritten, and check."""
         for num, args in enumerate([(0, 4, 1), (4, 4, 1), (8, 4, 1), second]):
