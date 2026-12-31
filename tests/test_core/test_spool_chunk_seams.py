@@ -10,6 +10,7 @@ import sqlite3
 import warnings
 from fractions import Fraction
 from functools import partial
+from typing import ClassVar
 
 import numpy as np
 import pandas as pd
@@ -718,6 +719,163 @@ class TestRejoin:
         whole = spool.chunk(time=None)[0]
         rejoined = dc.spool(list(spool.chunk(time=0.25))).chunk(time=None)
         _same(rejoined[0], whole.get_coord("time"), whole.data)
+
+
+class TestChangedFiles:
+    """Samples keep their labels where a file has changed since it was indexed."""
+
+    calls: ClassVar = {
+        "chunk": lambda x: x.chunk(time=None),
+        "chunk_twice": lambda x: x.chunk(distance=1).chunk(time=None),
+        "cut": lambda x: x.cut(time=[[T0 - 40 * STEP, T0 + 60 * STEP]]),
+        "fill_gaps": lambda x: x.fill_gaps(time=5).chunk(time=None),
+        "concatenate": lambda x: x.concatenate(time=None),
+    }
+    # the first label, in steps, of files which held 0, 10, and 20
+    starts: ClassVar = {
+        "moved": (0, 30, 20),
+        "swapped": (10, 0, 20),
+        "rotated": (20, 0, 10),
+        "to_the_front": (0, 10, -30),
+        "overlapping": (0, 25, 20),
+    }
+
+    def _write(self, path, steps):
+        """Write a file whose data and other coordinate state its labels."""
+        path.unlink(missing_ok=True)
+        steps = np.asarray(steps)
+        coords = {
+            "time": T0 + steps * STEP,
+            "distance": np.arange(2),
+            "steps": ("time", steps),
+        }
+        data = np.stack([steps, steps + 1000], axis=1).astype(np.float64)
+        dc.Patch(data, coords, ("time", "distance")).io.write(path, "dasdae")
+
+    def _spool(self, path, before):
+        """An indexed spool of a file for each of these lists of steps."""
+        for num, steps in enumerate(before):
+            self._write(path / f"{num}.h5", steps)
+        spool = dc.spool(path).update()
+        spool.get_contents()
+        return spool
+
+    def _check(self, spool):
+        """Check each sample against its labels, and return all the labels."""
+        out = []
+        for patch in spool:
+            patch = patch.transpose("time", "distance")
+            steps = (patch.get_array("time") - T0) / STEP
+            data = patch.data - 1000 * patch.get_array("distance")
+            held = ~np.isnan(data[:, 0])
+            assert (data[held] == steps[held, None]).all()
+            if held.all():  # filling a gap drops what has no value there
+                assert (patch.get_array("steps") == steps).all()
+            out.extend(steps[held])
+        return out
+
+    @pytest.mark.parametrize("call", calls)
+    @pytest.mark.parametrize("change", starts)
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_labels_follow_samples(self, call, change, reverse, tmp_path):
+        """Whole files which change places take their labels with them."""
+        way = slice(None, None, -1 if reverse else 1)
+        spool = self._spool(tmp_path, [np.arange(x, x + 10)[way] for x in (0, 10, 20)])
+        for num, start in enumerate(self.starts[change]):
+            self._write(tmp_path / f"{num}.h5", np.arange(start, start + 10)[way])
+        assert self._check(self.calls[call](spool))
+
+    @pytest.mark.parametrize("change", ["moved", "overlapping"])
+    def test_selected(self, change, tmp_path):
+        """A range which the first file still reaches keeps the labels too."""
+        spool = self._spool(tmp_path, [np.arange(x, x + 10) for x in (0, 10, 20)])
+        for num, start in enumerate(self.starts[change]):
+            self._write(tmp_path / f"{num}.h5", np.arange(start, start + 10))
+        spool = spool.select(time=(T0 + STEP, None))
+        assert len(self._check(spool.chunk(time=None))) == 29
+
+    @pytest.mark.parametrize("first", [[1, 0, 2], [2, 0, 1], [7, 1, 2]])
+    def test_one_sample_each(self, first, tmp_path):
+        """Files of one sample, which state no direction, keep their labels."""
+        spool = self._spool(tmp_path, [[0], [1], [2]])
+        for num, step in enumerate(first):
+            self._write(tmp_path / f"{num}.h5", [step])
+        assert sorted(self._check(spool.chunk(time=None))) == sorted(first)
+
+    def test_inside_a_gap(self, tmp_path):
+        """Samples of one file inside another's gap keep their labels."""
+        spool = self._spool(tmp_path, [np.arange(x, x + 10) for x in (0, 10, 20)])
+        self._write(tmp_path / "1.h5", np.arange(40, 60, 2))
+        self._write(tmp_path / "2.h5", np.arange(39, 59, 2))
+        labels = self._check(spool.chunk(time=None))
+        assert len(labels) == len(set(labels)) == 30
+
+    def test_inside_a_gap_between_runs(self, tmp_path):
+        """The same where a file states its labels as even runs."""
+        spool = self._spool(tmp_path, [np.arange(x, x + 10) for x in (0, 10, 20)])
+        for num, start in enumerate((40, 50, 45)):
+            self._write(tmp_path / f"{num}.part", np.arange(start, start + 5))
+        parts = [dc.read(tmp_path / f"{x}.part")[0] for x in (0, 1)]
+        runs = dc.spool(parts).concatenate(time=None)[0]
+        (tmp_path / "1.h5").unlink()
+        runs.io.write(tmp_path / "1.h5", "dasdae")
+        (tmp_path / "2.part").replace(tmp_path / "2.h5")
+        labels = self._check(spool.chunk(time=None))
+        assert sorted(labels) == [*range(10), *range(40, 55)]
+
+    def _distances(self, path, second, call):
+        """Chunk files of 0-3, 4-7 and 8-11 m, the second rewritten, and check."""
+        for num, args in enumerate([(0, 4, 1), (4, 4, 1), (8, 4, 1), second]):
+            start, count, step = args
+            coord = get_coord(
+                start=1.0 * start, step=1.0 * step, shape=count, units="m"
+            )
+            coords = {"distance": coord, "time": np.arange(2)}
+            data = np.stack([coord.values] * 2, axis=1)
+            if num == 3:
+                spool = dc.spool(path).update()
+                spool.get_contents()
+            file = path / f"{num if num < 3 else 1}.h5"
+            file.unlink(missing_ok=True)
+            dc.Patch(data, coords, ("distance", "time")).io.write(file, "dasdae")
+        out = []
+        for patch in call(spool):
+            labels = patch.get_array("distance")
+            assert (patch.load().data == labels[:, None]).all()
+            out.append(labels.tolist())
+        return out
+
+    def test_one_sample_which_steps_down(self, tmp_path):
+        """The step of a single sample doesn't turn the others around."""
+        out = self._distances(tmp_path, (4, 1, -1), lambda x: x.chunk(distance=None))
+        assert out == [[0, 1, 2, 3, 4, 8, 9, 10, 11]]
+
+    def test_windows_of_a_reversed_file(self, tmp_path):
+        """A window may keep one sample of a file which now runs down."""
+        out = self._distances(tmp_path, (7, 4, -1), lambda x: x.chunk(distance=5))
+        assert out[0] == [0, 1, 2, 3, 4]
+        assert sorted(out[1]) == [5, 6, 7, 8, 9]
+
+    @pytest.mark.parametrize("first", [True, False])
+    def test_lazy(self, first, tmp_path):
+        """Members which are not read yet are joined in the order of their labels."""
+
+        def call(spool):
+            if first:
+                return spool.set_backend("lazy").chunk(distance=None)
+            return spool.chunk(distance=None).set_backend("lazy")
+
+        out = self._distances(tmp_path, (20, 4, 1), call)
+        assert out == [[0, 1, 2, 3, 8, 9, 10, 11, 20, 21, 22, 23]]
+
+    def test_member_without_samples(self, tmp_path):
+        """A file with nothing left in a selection doesn't hinder the others."""
+        out = self._distances(
+            tmp_path,
+            (-20, 4, 1),
+            lambda x: x.select(distance=(2, None)).chunk(distance=None),
+        )
+        assert out == [[2, 3, 8, 9, 10, 11]]
 
 
 class TestWriters:
