@@ -364,6 +364,21 @@ def _get_segy_compatible_patch(spool, round_error_max=3e-9):
             "patch.update_coords or resample the time axis with patch.resample"
         )
         raise PatchError(msg)
+    # The headers hold the count of samples and the step in two unsigned bytes each.
+    if len(time) > 65_535:
+        msg = (
+            "The SEGY writer stores at most 65535 samples per trace, but the input "
+            f"patch has {len(time)}. Split it into shorter patches first, as "
+            "Spool.chunk does with keep_partial=True."
+        )
+        raise PatchError(msg)
+    if not 1 <= round(time_step * 1_000_000) <= 65_535:
+        msg = (
+            "The SEGY writer stores a time step of 1 to 65535 microseconds, but "
+            f"that of the input patch is {time_step} seconds. Falling times need "
+            'patch.sort_coords("time"), and a step out of range patch.resample.'
+        )
+        raise PatchError(msg)
     if (start := pd.Timestamp(dc.to_datetime64(time.min()))) != start.floor("s"):
         msg = (
             "The SEGY writer stores the start time in whole seconds, so "
