@@ -162,6 +162,19 @@ class TestSegyWrite:
             assert out.get_coord("time").step == rising.get_coord("time").step
             assert np.allclose(out.data, rising.data)
 
+    def test_too_many_samples_raise(self, tmp_path):
+        """More samples than the header's unsigned two bytes count are refused."""
+        pytest.importorskip("segyio")
+        time = np.datetime64("2020-01-01", "ms") + np.arange(65_536)
+        coords = {"time": time, "channel": np.arange(2)}
+        patch = dc.Patch(np.zeros((65_536, 2), "f4"), coords, ("time", "channel"))
+        with pytest.raises(PatchError, match="at most 65535 samples"):
+            patch.io.write(tmp_path / "long.segy", "segy")
+        longest = patch.select(time=(0, 65_535), samples=True)
+        longest.io.write(tmp_path / "long.segy", "segy")
+        out = dc.read(tmp_path / "long.segy")[0]
+        assert np.array_equal(out.get_array("time"), longest.get_array("time"))
+
     @pytest.mark.parametrize("step", [1, 65_535])
     def test_extreme_steps_round_trip(self, channel_patch, tmp_path, step):
         """The shortest and the longest step stored are read back as they were."""

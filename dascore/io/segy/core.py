@@ -109,6 +109,7 @@ class SegyV1_0(FiberIO):  # noqa
         start second is dropped, with a warning.
 
         The time step is stored in whole microseconds, from 1 to 65535.
+        A trace holds at most 65535 samples.
 
         Based on the example from segyio:
         https://github.com/equinor/segyio/blob/master/python/examples/make-file.py
