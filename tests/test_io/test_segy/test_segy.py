@@ -145,6 +145,33 @@ class TestSegyWrite:
             with suppress_warnings():
                 patch.io.write(path, "segy")
 
+    @pytest.mark.parametrize("step", [-1_000, 0.001, 65_536, 1_000_000])
+    def test_unstorable_step_raises(self, channel_patch, tmp_path, step):
+        """A step which doesn't fit the header's unsigned two bytes is refused."""
+        pytest.importorskip("segyio")
+        time = np.datetime64("2020-01-01", "ns") + np.arange(5) * int(step * 1_000)
+        patch = channel_patch.select(time=(0, 5), samples=True)
+        patch = patch.update_coords(time=time)
+        with pytest.raises(PatchError, match="time step of 1 to 65535 microseconds"):
+            patch.io.write(tmp_path / "step.segy", "segy")
+        assert not (tmp_path / "step.segy").exists()
+        if step == -1_000:  # Sorted, as the message advises, it is written.
+            rising = patch.sort_coords("time")
+            rising.io.write(tmp_path / "step.segy", "segy")
+            out = dc.read(tmp_path / "step.segy")[0].transpose(*rising.dims)
+            assert out.get_coord("time").step == rising.get_coord("time").step
+            assert np.allclose(out.data, rising.data)
+
+    @pytest.mark.parametrize("step", [1, 65_535])
+    def test_extreme_steps_round_trip(self, channel_patch, tmp_path, step):
+        """The shortest and the longest step stored are read back as they were."""
+        pytest.importorskip("segyio")
+        step = np.timedelta64(step, "us")
+        patch = channel_patch.update_coords(time_step=step)
+        patch.io.write(tmp_path / "step.segy", "segy")
+        out = dc.read(tmp_path / "step.segy")[0]
+        assert out.get_coord("time").step == step
+
     def test_bad_dims_raises(self, random_patch, tmp_path):
         """Ensure a bad dimension name raises."""
         pytest.importorskip("segyio")

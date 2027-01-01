@@ -108,6 +108,8 @@ class SegyV1_0(FiberIO):  # noqa
         Trace headers store the start time in whole seconds, so a fractional
         start second is dropped, with a warning.
 
+        The time step is stored in whole microseconds, from 1 to 65535.
+
         Based on the example from segyio:
         https://github.com/equinor/segyio/blob/master/python/examples/make-file.py
         """
